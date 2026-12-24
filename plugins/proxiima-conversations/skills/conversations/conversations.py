@@ -1,14 +1,63 @@
 #!/usr/bin/env python3
 """Sends what was said in local agent sessions to a Proxiima server as utterance Facts.
 
-It reads the session files Claude Code, Codex and Grok keep and takes what the person typed and
-what the agent answered: no tool input or output, no thinking, nothing an agent said on its way
-to a tool call. It replaces credentials by their kind and writes each turn once: through
-`core_record_utterance_batch`, as many to a call as the server's listing says one takes, or
-through `core_record_utterance` where it lists no batch call. An answer that shows up again in
-another conversation is stored once and pointed to from there. A turn's key is the app's own
-id for it, so the server stores no turn twice: the places this keeps are a saving, not what
-makes it correct.
+It reads the session files Claude Code, Codex and Grok keep and sends whole exchanges. An exchange
+is what a person wrote to an agent and the answer they got. It opens with the first message after
+the exchange before it, whoever wrote that message, and closes when the agent's work on it ends,
+with an answer or without one. It is sent only when its person wrote in it and nothing they chose
+holds it back. Then their messages and the answer go, and nothing else in it: what other agents,
+tools or the app wrote stays, and so does what the agent said before the switch was on. An answer
+is never sent without its question.
+
+No tool input or output is read, no thinking, nothing an agent said on its way to a tool call and
+no command of the app itself, such as `/cost` or `!ls`; a command with words of the person's own,
+such as `/review the parser`, is theirs. What an agent asks through a tool and the reply to it are
+tool input and output, so they stay out too. Of an exchange the agent is still at work on nothing
+is sent. A later message joins it, also one typed while the agent works, and it goes once the file
+says that the work ended:
+
+    Claude Code   an answer is a text with the stop reason `end_turn` or `stop_sequence`, with every line
+                  of that message. The work ended without one where the app writes `turn_duration`, a
+                  line with `isApiErrorMessage`, or in the person's place one with `interruptedMessageId`.
+                  A file that does not say who typed a line has `[Request interrupted by user]` there.
+    Codex         an answer is all of a turn that is an `AgentMessage` of the phase `final_answer`. The work
+                  ended without one at `turn_aborted` or `task_complete`, which says so also of a turn
+                  that failed.
+    Grok          an answer is what the agent wrote without calling a tool. The file has no mark for work
+                  that ended without one, so the next message joins.
+    turn files    each line of an agent is an answer.
+
+Where a file does not show whose message it is or where an answer ends, less is sent. A text without
+such a mark is no answer, and an answer that follows no message this reads belongs to nobody's
+question. So where an app names no phase or stop reason, the person's messages go alone or wait.
+Where a text of Claude Code was cut off (`max_tokens`, `model_context_window_exceeded`, `refusal`),
+the app has the agent go on by itself, up to three times. The parts before are then no part of
+the answer, and where it gives up it writes a line with `isApiErrorMessage`. A line in the person's
+place is theirs where its `origin` is `human` or it has none.
+
+A session that another program wrote in the person's place sends nothing, whatever the rules say.
+Its file says so in a field: in Claude Code `"entrypoint"` is `t3-code` (T3 Code sends its own
+exchanges) or `sdk-cli` (`claude -p`), in the first line of a Codex file `"originator"` is `T3
+Code`, `"source"` is `exec` or names a `subagent`, and for Grok `summary.json` beside the session
+has the `"session_kind"` `headless` (`grok -p`). Whoever runs `claude -p`, `codex exec` or `grok
+-p` by hand loses those prompts too. A file without the field, or with another value, counts as the
+person's, as do `sdk-ts` and `sdk-py`, since editors use them for what a person types. A Codex file
+also says of each turn what started it, `"turn_trigger"` in its `task_started`. `user` is a person
+at the terminal. Codex starts a turn for `goal` and `daemon_recovery` without a message, so what
+stands there in the person's place was typed on the way, and such a turn goes by the session, as
+one that does not say what started it. Any other value is a program: `exec` for `codex exec
+resume`, `realtime` for a voice call, or `queue`, which `codex queue` writes for a script too. It
+also ends what the turn before left open.
+
+Credentials are replaced by their kind, and each turn is written once: through
+`core_record_utterance_batch`, as many to a call as the server's listing says one takes, or through
+`core_record_utterance` where it lists no batch call. An answer goes in a call after its
+question's. Where the server refuses the question, or holds it with other content, the answer
+stays. An exchange goes as a whole: where a run ended within one, the next sends all of it again,
+and only the server says what it holds. So a preview may show a question that is already there. An
+answer that shows up again in another conversation is stored once and pointed to from there. A
+turn's key is the app's own id for it, so the server stores no turn twice: the places this keeps
+are a saving, not what makes it correct.
 
 Each turn is one memory of the person's space. `keep` sets the server's retention for the
 conversation turns of that space, whoever sent them, and for no other schema. A turn ages from
@@ -17,22 +66,23 @@ when it was said, or from when it was sent where an app's file gives no time, as
     conversations.py connect ADDRESS       start a sign-in at the server's MCP address
     conversations.py connect               finish it, once the person allowed it on the server's page
     conversations.py scan [--since DAY]    count what the session files hold, send nothing
-    conversations.py preview [--since DAY] show the next turns as they would be sent, send nothing;
+    conversations.py preview [--since DAY] show the next exchanges as they would be sent, send nothing;
                                            `--limit N` of them (default 20)
     conversations.py on                    from now on, send what is said when a turn ends; run it
                                            again after a change of the tools, so that it counts at once
     conversations.py off                   stop
     conversations.py send                  send now what the stream has not sent yet
     conversations.py send --since DAY      send what was written since a day; run again to go on
-                                           (`--seconds N` or `--limit N` ends a run early)
+                                           (`--seconds N`, or `--limit N` writes the
+                                           server did not hold yet, ends a run early)
     conversations.py keep                  say for how many days the server keeps turns
     conversations.py keep DAYS | forever   ask it to keep them that long
     conversations.py status                signed in or not, on or off, the tools, the settings, the
                                            last background send
     conversations.py disconnect            forget the sign-in on this machine
 
-With `--since`, `scan`, `preview` and `send` leave out turns whose file gives no time, and say how
-many; `--include-undated` takes them. `--tool NAME`, given once or more, reads only those tools.
+With `--since`, `scan`, `preview` and `send` leave out exchanges whose file gives no time, and say
+how many; `--include-undated` takes them. `--tool NAME`, given once or more, reads only those tools.
 `send` takes chosen tools alone; `scan` and `preview` also show what one that is not chosen holds.
 
 Python 3.9 or newer on macOS or Linux, standard library only. It runs no other program, follows
@@ -43,18 +93,20 @@ State is kept in $PROXIIMA_CONVERSATIONS_HOME (default ~/.proxiima-conversations
 (`files.json`), the answers the server holds (`answers.json`), whether the stream is on and since
 when for each tool (`stream.json`), and what the last background send did (`last-send.json`).
 
-The stream takes a turn as new by its own time, and one without a time by its place: past what was
-read of its file, or in a file that was not there before and changed since the start of its tool,
-so a Grok session copied in from elsewhere with a new file time counts as new. Where an app wrote
-a file anew, or `offsets.json` is gone, turns go by their time alone, and those without one, or
-with one that was still to come when the file was looked at, stay and are counted as "undated".
-Where the clock was set back behind the start of a tool, the stream stops and says so until the
-clock has passed the start, or it is turned off and on again. The record of a send since a day, or
-of turn files, holds for exactly that send: with other settings, another sign-in or another space
-it starts over.
+One message of the person from before the start, or without a time that shows it, keeps its whole
+exchange here. The stream takes a turn as new by its own time, and one without a time by its place:
+past what was read of its file, or in a file that was not there before and changed since the start
+of its tool, so a Grok session copied in from elsewhere with a new file time counts as new. Where
+an app wrote a file anew, or `offsets.json` is gone, turns go by their time alone, and those
+without one, or with one that was still to come when the file was looked at, stay and count as
+"undated". Where the clock was set back behind the start of a tool, the stream stops and says so
+until the clock has passed the start, or it is turned off and on again. The record of a send since
+a day, or of turn files, holds for exactly that send: with other settings, another sign-in or
+another space it starts over.
 
 Where Claude Code copied turns from another session, as a fork of it, they are that session's: they
-are counted as "forked" and not sent, also where the app has deleted that session's file.
+are counted as "forked" and not sent, also where the app has deleted that session's file. A new
+answer to a question that is only a copy stays.
 
 `settings.json` there holds what the person chose. Every part may be missing.
 
@@ -72,15 +124,21 @@ text or speaker stands before. So a folder left out stays here, and an exception
 `/clients/acme/public`, stands before it: one rule with `"speaker": "user", "store": "user"` and
 one with `agent` for both, since `store` says whose words a turn is.
 
-A `no` rule looks at every folder the session was in, the one it started in and each from the
-typed prompt to the answer (a command of the app itself, such as `/cost`, is no such prompt), and
-`/clients/acme/` names the folder itself and all in it. Any other rule looks at the folder the
-turn was written in, so with an exception for `/clients/acme/public` an answer written there goes
-even if its session passed `/clients/acme/private` on the way. Write a folder as `scan --json`
-shows it, since upper and lower case and links count; `~` at the start of a path is the home
-folder. Where a file does not say the folder,
-`unknown_folders` decides: `send`, or `hold`, which keeps the turn here. If it is missing, such
-turns are held as soon as a rule names a `project`.
+A `no` rule that matches a message in the person's place keeps the whole exchange here, and so does
+one that names a `project` and matches the answer. Any other `no` rule on the answer leaves out the
+answer alone, all of it also where only a part matches: `{"speaker": "agent", "store": "no"}` sends
+only the person's own words. A message stored as an agent's (`"store": "agent"`) is not the
+person's: it does not go, and does not make the exchange theirs. No rule looks at what the app
+marks as its own, such as a task's notice.
+
+A `no` rule looks at every folder the session was in, the one it started in and each from where the
+exchange opened to its end, and `/clients/acme/` names the folder itself and all in it. Any other
+rule looks at the folder the turn was written in, so with an exception for `/clients/acme/public`
+an answer written there goes even if its session passed `/clients/acme/private` on the way. Write a
+folder as `scan --json` shows it, since upper and lower case and links count; `~` at the start of a
+path is the home folder. Where a file does not say the folder, `unknown_folders` decides: `send`,
+or `hold`, which keeps the exchange here. If it is missing, such exchanges are held as soon as a
+rule names a `project`.
 
 `cut` names text a host puts around what was said, which is taken out before the rules look.
 `redact` adds formats to replace. `blocks` describes JSON a host puts into a prompt and how it
@@ -108,19 +166,27 @@ and a folder is `null` where the app's file does not say it.
       TOOL     {"tool", "chosen", "read": whether its files were opened, "places": [where it looks],
                "files": how many are there}. It lists every tool with a usual place or named in the
                settings, and opens files of those that are chosen, or of those `--tool` names.
-      FOUND    "conversations", "characters": how many leave, "turns": [{"tool", "folder", "speaker",
-               "count"}] that leave, "left_out": [{"tool", "folder", "reason", "count"}] that stay,
-               "replaced": {KIND: COUNT}, "copies": answers pointed to, "applied": {the name of a
-               rule, cut or block: COUNT}, "not_turns": {why a line is no turn: COUNT}
-      reason   "rule", "held" (unknown folder), "undated" (no time that shows it), "earlier" (before
-               the day, or before the tool was started)
-    preview  {"since": TIME, "stream": {"on", "since"}, "tools": [{"tool", "chosen"}], "turns": [TURN],
-               "more": how many turns would follow, "left_out": as in FOUND, "notes": [what the send
-               would say first]}
-      TURN     {"tool", "conversation", "speaker", "at", "folder", "text", "replaced": [{"kind", "start",
-               "end"}]}: the text as it would be stored, before the server's bound on one text
-               splits it, and where in it, counted in characters (Unicode code points) from 0, a
-               replacement stands. An answer pointed to is one of the kind "copy".
+      FOUND    "conversations", "characters": how many leave, "exchanges": [{"tool", "folder", "count",
+               "turns": how many leave in them}], LEFT, "replaced": {KIND: COUNT}, "copies": answers
+               pointed to, "applied": {the name of a rule, cut or block: COUNT}, "not_turns": {why a
+               line is no turn: COUNT}
+      LEFT     "left_out": [{"tool", "folder", "reason", "rule": its name or null, "count"}], the exchanges
+               that stay, each once, and "answers_left_out": [{"tool", "folder", "rule", "count"}], the
+               answers a rule leaves out of an exchange that goes
+      reason   the first of these that holds: "earlier" (before the day, or before the tool was started),
+               "begun_earlier" (a message of the person is, and another is not),
+               "program" (another program wrote in the person's place), "not_person" (the person did not
+               write in it), "still_at_work" (for all the file says), "rule" (by speaker or text),
+               "undated" (no time that shows it), "folder" (a rule by folder), "held" (unknown folder).
+               So the number beside a folder that is left out is what would go without that rule
+      folder   of the person's first message in the exchange, or the one that keeps it here
+    preview  {"since": TIME, "stream": {"on", "since"}, "tools": [{"tool", "chosen"}], "exchanges":
+               [{"tool", "conversation", "folder", "turns": [TURN]}], "more": how many exchanges would
+               follow, LEFT, "notes": [what the send would say first]}
+      TURN     {"speaker", "at", "folder", "text", "replaced": [{"kind", "start", "end"}]}: the text as it
+               would be stored, before the server's bound on one text splits it, and where in it,
+               counted in characters (Unicode code points) from 0, a replacement stands. An answer
+               pointed to is one of the kind "copy".
     status   {"server": ADDRESS, "signed_in", "stream": {"on", "since", "stopped": why it sends nothing
                although it is on, or null}, "tools": [{"tool", "files", "since": when the stream
                started it}] that are chosen, "settings": the settings in effect in the form above, or
@@ -128,8 +194,8 @@ and a folder is `null` where the app's file does not say it.
       LAST     {"at", "ended": null while it runs or where it was killed, "sent": {OUTCOME: COUNT},
                "waiting": turns it had read that the server had not taken when it ended, null where
                it broke off, "failure": in plain words, or null}, and where it did not break off
-               FOUND, "calls", "refusals": {the server's words: COUNT}, "notes" and "stopped". A
-               send of an earlier version has its report as "text".
+               FOUND, "calls", "refusals": {the server's words: COUNT}, "notes" and "stopped". One
+               of an earlier version has no FOUND, or its report as "text".
 """
 
 from __future__ import annotations
@@ -145,6 +211,7 @@ import fcntl
 import glob
 import hashlib
 import http.client
+import itertools
 import json
 import os
 import re
@@ -155,7 +222,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Callable, Iterator, NamedTuple, NoReturn
+from typing import Callable, Iterable, Iterator, NamedTuple, NoReturn
 
 DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code"
 TURNS = "core/utterance-v1"  # the schema `core_record_utterance` writes
@@ -169,23 +236,46 @@ class Refused(Exception):
 
 
 class Skip(enum.Enum):
-    """Why a line of a session file is no turn, or why a turn is not sent."""
+    """Why a line of a session file holds no turn to send."""
 
     NOT_A_TURN = "another kind of record"
     INJECTED = "written by the harness, not typed"
     TOOL = "a tool's result"
+    COMMAND = "a command of the app itself"
+    OUTPUT = "what a command of the app itself put out"
     NO_TEXT = "no text in it"
     SIDECHAIN = "a subagent's line"
-    SYNTHETIC = "an error the app wrote in the agent's place"
-    NARRATION = "what the agent said on its way to a tool call"
-    RULE = "left out by a rule of the settings"
+    SYNTHETIC = "a line the app wrote in the agent's place"
+    NARRATION = "what the agent said without a word that its answer ends there, as on its way to a tool call"
+    ENDED = "the app's word that the agent stopped, failed or was done"
     MALFORMED = "not the shape this reads"
     FORKED = "copied from another session, in whose file its original stands"
-    NOT_CHOSEN = "its tool is not chosen"
-    NOT_STARTED = "the stream has not started its tool"
-    EARLIER = "written before the day asked for, or before its tool was added"
-    HELD = "held, since its file does not say its folder"
-    UNDATED = "without a time, so nothing shows that it was written since then"
+
+
+class Held(enum.Enum):
+    """Why an exchange stays on this machine, or what holds a turn of it back: the reasons of
+    `Proxiima.Conversations.Exchange` and `Proxiima.Conversations.Verdict`, in the order they are
+    told. What a choice of folders changes comes last, so the number beside a folder that is left
+    out is what would go without that rule."""
+
+    NOT_CHOSEN = "toolNotChosen"
+    NOT_STARTED = "toolNotStarted"
+    EARLIER = "earlier"
+    BEGUN_EARLIER = "begunEarlier"  # told in place of `earlier` where the person wrote in it since the start too
+    PROGRAM = "anotherProgramWrote"
+    NOT_PERSON = "personDidNotWrite"
+    STILL_AT_WORK = "stillAtWork"
+    RULE = "excludedByText"
+    UNDATED = "undated"
+    FOLDER = "excludedByFolder"
+    HELD = "folderUnknown"
+
+
+class Goes(enum.Enum):
+    """What leaves of an exchange that nothing holds back: `Proxiima.Conversations.Exchange`."""
+
+    WHOLE = "leaves"
+    WITHOUT_ANSWER = "leavesWithoutAnswer"
 
 
 class Tool(enum.Enum):
@@ -204,6 +294,14 @@ class Moment(enum.Enum):
     UNKNOWN = "unknown"
 
 
+class Excluded(enum.Enum):
+    """What the `no` rules say of a turn: `Proxiima.Conversations.Excluded`."""
+
+    BY_NO_RULE = "byNoRule"
+    BY_TEXT = "byText"
+    BY_FOLDER = "byFolder"
+
+
 class UnknownFolders(enum.Enum):
     """What becomes of a turn whose folder is unknown: `Proxiima.Conversations.UnknownFolders`."""
 
@@ -211,24 +309,69 @@ class UnknownFolders(enum.Enum):
     HOLD = "hold"
 
 
-def stays(tool: Tool, moment: Moment = Moment.SINCE, excluded: bool = False, folder_known: bool = True,
-          unknown: UnknownFolders = UnknownFolders.SEND, take_undated: bool = True) -> Skip | None:
-    """Why a turn stays on this machine, or None where it leaves: `Proxiima.Conversations.turnStays`.
-    What is not given is taken as what lets a turn leave. So asked with the tool alone, or with
-    the tool and the moment, it says which files and turns need no further look."""
+class Writer(enum.Enum):
+    """Who wrote the messages of an exchange: `Proxiima.Conversations.Writer`."""
+
+    PERSON = "person"
+    PROGRAM = "program"
+    OTHER = "other"
+
+
+class Ending(enum.Enum):
+    """How the agent's work on an exchange stands: `Proxiima.Conversations.Ending`."""
+
+    AT_WORK = "atWork"
+    ANSWERED = "answered"
+    WITHOUT_ANSWER = "withoutAnswer"
+
+
+def stays(tool: Tool, moment: Moment = Moment.SINCE, excluded: Excluded = Excluded.BY_NO_RULE, folder_known: bool = True,
+          unknown: UnknownFolders = UnknownFolders.SEND, take_undated: bool = True) -> Held | None:
+    """What holds a turn back by itself, or None: `Proxiima.Conversations.turnStays`. What is not
+    given is taken as what lets a turn leave, so asked with the tool alone it says whether that
+    tool's files are read."""
     if tool is Tool.NOT_CHOSEN:
-        return Skip.NOT_CHOSEN
+        return Held.NOT_CHOSEN
     if tool is Tool.NOT_STARTED:
-        return Skip.NOT_STARTED
+        return Held.NOT_STARTED
     if moment is Moment.EARLIER:
-        return Skip.EARLIER
-    if excluded:
-        return Skip.RULE
-    if not folder_known and unknown is UnknownFolders.HOLD:
-        return Skip.HELD
+        return Held.EARLIER
+    if excluded is Excluded.BY_TEXT:
+        return Held.RULE
     if moment is Moment.UNKNOWN and not take_undated:
-        return Skip.UNDATED
+        return Held.UNDATED
+    if excluded is Excluded.BY_FOLDER:
+        return Held.FOLDER
+    if not folder_known and unknown is UnknownFolders.HOLD:
+        return Held.HELD
     return None
+
+
+def held_together(verdicts: Iterable[Held | None]) -> Held | None:
+    """What holds some turns of one exchange back together: `Proxiima.Conversations.heldTogether`,
+    from the first to the last."""
+    found = set(verdicts)
+    return next((held for held in Held if held in found), None)
+
+
+def answer_together(verdicts: Iterable[Held | None]) -> Held | None:
+    """What holds the parts of one answer back together: `Proxiima.Conversations.answerTogether`."""
+    found = set(verdicts)
+    return held_together(found - {Held.EARLIER, Held.RULE}) or held_together(found)
+
+
+def exchange_stays(writer: Writer, ending: Ending, messages: Held | None, answer: Held | None) -> Held | Goes:
+    """What becomes of an exchange: `Proxiima.Conversations.exchangeStays`. `messages` is what
+    holds its messages back together and `answer` what holds its answer back."""
+    if messages in (Held.NOT_CHOSEN, Held.NOT_STARTED, Held.EARLIER):
+        return messages
+    if writer is not Writer.PERSON:
+        return Held.PROGRAM if writer is Writer.PROGRAM else Held.NOT_PERSON
+    if ending is Ending.AT_WORK:
+        return Held.STILL_AT_WORK
+    if ending is Ending.WITHOUT_ANSWER or answer in (Held.RULE, Held.EARLIER):
+        return messages or Goes.WITHOUT_ANSWER
+    return held_together((messages, answer)) or Goes.WHOLE
 
 
 @dataclasses.dataclass(frozen=True)
@@ -241,7 +384,36 @@ class Turn:
     text: str
     at: str | None  # RFC 3339, when it was written
     project: str | None  # the folder it was written in
-    folders: tuple[str, ...] = ()  # each folder a `no` rule looks at, as `Reader.read` gives them
+    folders: tuple[str, ...] = ()  # each folder a `no` rule looks at, as `Reader.exchanges` gives them
+    message: str | None = None  # what the lines of one answer have in common, where the app writes it as several
+
+
+class Said(NamedTuple):
+    """A turn, and where its line starts and ends in its file."""
+
+    turn: Turn
+    start: int
+    after: int
+
+
+@dataclasses.dataclass
+class Exchange:
+    """What a person wrote to an agent and the answer they got, as a file holds it. It opens with
+    the first message after the exchange before it, whoever wrote that message, and closes when
+    the agent's work on it ends, with an answer or without one."""
+
+    opened: int  # where the line starts that opened it
+    at: str | None  # when that line was written
+    folder: str | None  # the folder the session was in then
+    folders: tuple[str, ...] = ()  # the one the session started in, and each it was in from then to the end of the exchange
+    messages: list[Said] = dataclasses.field(default_factory=list)  # what may be the person's: not what the app marks as its own
+    answer: list[Said] = dataclasses.field(default_factory=list)
+    ending: Ending = Ending.AT_WORK
+    answered_by: str | None = None  # the agent's message that ended it, whose other lines belong to the answer too
+    program: bool = False  # another program wrote in the person's place
+    own: bool = False  # a line in it is this session's, not copied from another
+    after: int = 0  # where the line ends that ended it
+    tail: bytes = b""  # the last bytes before that
 
 
 def _texts(blocks: list, kinds: tuple[str, ...]) -> str:
@@ -264,6 +436,20 @@ class Format:
     pattern: re.Pattern
 
 
+class Part(enum.Enum):
+    """What a line is to an exchange."""
+
+    MESSAGE = "it stands in the user's place, whoever wrote it"
+    ANSWER = "it is an agent's answer, or a part of one"
+    END = "it says that the agent's work ended"
+
+
+def part_of(turn: Turn | Skip) -> Part | None:
+    if isinstance(turn, Turn):
+        return Part.MESSAGE if turn.speaker == "user" else Part.ANSWER
+    return {Skip.INJECTED: Part.MESSAGE, Skip.TOOL: Part.MESSAGE, Skip.ENDED: Part.END}.get(turn)
+
+
 class Reader(abc.ABC):
     """How one agent app's session files are read; one reader reads one file. A new agent is a
     new subclass: the settings can name it as a source from then on. With `files`, it is also
@@ -271,7 +457,9 @@ class Reader(abc.ABC):
 
     name: str  # how the settings name the app, and how its turns' keys begin
     files: str | None = None  # where the app usually keeps its session files
-    tells: tuple[bytes, ...] = ()  # where lines name folders: one of these is in each such line and each typed prompt
+    tells: tuple[bytes, ...] = ()  # where lines name folders: one of these is in each such line and each that is a `Part`
+    several = False  # whether a file holds several conversations, whose lines may alternate
+    anew = False  # whether an answer to what was said since the one before may have the same `Turn.message`
     known: dict[str, type[Reader]] = {}
 
     def __init_subclass__(cls, **more) -> None:
@@ -280,9 +468,12 @@ class Reader(abc.ABC):
 
     def __init__(self, path: str) -> None:
         self.path = path
-        self.tail = b""  # the last bytes before where the file is read
+        self.after = 0  # where the last line read ends
+        self.tail = b""  # the last bytes before that
         self.began: str | None = None  # the folder the session started in
-        self.passed: list[str] = []  # each folder since the last typed prompt, the present one last
+        self.passed: list[str] = []  # each folder since the exchange opened, the present one last
+        self.program = False  # whether another program writes in the person's place, as the session says in a field
+        self.answered_by: str | None = None  # the agent's message that ended the exchange before
 
     @abc.abstractmethod
     def turn(self, line: dict, at: int) -> Turn | Skip:
@@ -292,132 +483,265 @@ class Reader(abc.ABC):
         """The folder the session is in from this line on, where the line names one."""
         return None
 
-    def is_prompt(self, turn: Turn) -> bool:
-        """Whether `turn` is a prompt, from which on the folders of its answer count."""
-        return turn.speaker == "user"
+    def time(self, line: dict) -> str | None:
+        """When the line was written, where it says so."""
+        return _str(line.get("timestamp"))
 
     def is_copy(self, line: dict) -> bool:
         """Whether the app copied `line` from the file of another session. Its folder counts, and
-        so does the prompt it holds, but the turn is the other session's."""
+        so does its place in an exchange, but the turn is the other session's."""
         return False
 
-    def read(self, line: dict, at: int) -> Turn | Skip:
-        """`turn` for the next line of the file, with the folders the turn belongs to: the one
-        the session started in, and each from the typed prompt to this line."""
+    def is_command(self, turn: Turn) -> bool:
+        """Whether `turn` is a command. It is the app's own where its output comes next."""
+        return False
+
+    def note(self, line: dict) -> None:
+        """Keeps what the line says of its session."""
         folder = self.folder(line)
         if folder:
             self.began = self.began or folder
             self.passed = [passed for passed in self.passed if passed != folder] + [folder]
-        turn = self.turn(line, at)
-        if isinstance(turn, Skip):
-            return turn
-        if self.is_prompt(turn):
-            self.passed = self.passed[-1:]
-        if self.is_copy(line):
-            return Skip.FORKED
-        folders = (self.began, *self.passed, turn.project)
-        return dataclasses.replace(turn, folders=tuple(dict.fromkeys(filter(None, folders))))
 
-    def resume(self, offset: int) -> None:
-        """Puts a new reader where a read of the whole file stands at `offset`, which is the end
-        of a line. It looks for the first folder from the file's start, and from `offset` back to
-        the last typed prompt and the folder that one was typed in."""
-        if not self.tells or not offset:
-            return
-        for raw, after in complete_lines(self.path, 0):
-            if after > offset or self.began:
-                break
-            self.began = self.folder(self._telling(raw))
-        latest_first, typed = [], False
-        for raw in lines_before(self.path, offset):
-            line = self._telling(raw)
-            folder = self.folder(line)
-            if folder and folder not in latest_first:
-                latest_first.append(folder)
-            if not typed:
-                turn = self.turn(line, 0)
-                typed = isinstance(turn, Turn) and self.is_prompt(turn)
-            if typed and folder:
-                break
-        self.passed = latest_first[::-1]
+    def exchanges(self, offset: int, skipped: collections.Counter) -> Iterator[Exchange]:
+        """The exchanges of the file in the order they end, from the one that `offset`, the end of
+        a line, lies in or after, and last those the agent is still at work on. An answer with no
+        message before it is one in which the person did not write."""
+        self.after = self.resume(offset)
+        self.tail = tail_of(self.path, self.after) or b""
+        opened: dict[str | None, Exchange] = {}
+        typed: Said | None = None  # the line in the user's place just before, where it is a turn
+
+        def ended(of: str | None) -> Exchange:
+            exchange = opened.pop(of)
+            for turns in (exchange.messages, exchange.answer):
+                turns[:] = [said._replace(turn=dataclasses.replace(said.turn, folders=tuple(filter(None, dict.fromkeys((*exchange.folders, said.turn.project))))))
+                            for said in turns]
+            self.answered_by = exchange.answered_by
+            return exchange
+
+        def here() -> tuple[str, ...]:
+            return tuple(filter(None, (self.began, *self.passed)))
+
+        for raw, after in complete_lines(self.path, self.after):
+            start, self.after = self.after, after
+            self.tail = (self.tail + raw[-Place.TAIL :])[-Place.TAIL :]
+            line = line_of(raw) or {}
+            self.note(line)
+            turn = self.turn(line, start) if line else Skip.MALFORMED
+            copied, part, of = self.is_copy(line), part_of(turn), turn.conversation if self.several and isinstance(turn, Turn) else None
+            if start >= offset and (copied or isinstance(turn, Skip)):
+                skipped[Skip.FORKED if isinstance(turn, Turn) else turn] += 1
+            exchange = opened.get(of)
+            if turn is Skip.OUTPUT and typed and self.is_command(typed.turn) and exchange and typed in exchange.messages:
+                exchange.messages.remove(typed)
+                if exchange.opened == typed.start:
+                    del opened[of]
+            if turn in (Skip.COMMAND, Skip.OUTPUT):
+                typed = None
+            if part is Part.END and exchange:
+                if exchange.ending is Ending.AT_WORK:
+                    exchange.ending, exchange.after, exchange.tail = Ending.WITHOUT_ANSWER, after, self.tail
+                    exchange.folders = here()
+                yield ended(of)
+            if part not in (Part.MESSAGE, Part.ANSWER):
+                continue
+            if part is Part.ANSWER and turn.message and turn.message == self.answered_by and not self.anew:
+                continue  # a late line of the answer before, which is no answer to what was said since
+            if exchange and exchange.ending is Ending.ANSWERED and (part is Part.MESSAGE or turn.message != exchange.answered_by):
+                yield ended(of)
+                exchange = None
+            if exchange is None:
+                self.passed = self.passed[-1:]
+                exchange = opened[of] = Exchange(start, self.time(line), self.passed[-1] if self.passed else None)
+            exchange.own = exchange.own or not copied
+            exchange.folders = here()
+            said = Said(encodable(turn), start, after) if isinstance(turn, Turn) and not copied else None
+            if part is Part.MESSAGE:
+                exchange.program = exchange.program or self.program
+                typed = None if self.program else said
+                if typed:
+                    exchange.messages.append(typed)
+            else:
+                exchange.ending, exchange.after, exchange.tail = Ending.ANSWERED, after, self.tail
+                exchange.answered_by = turn.message
+                if said:
+                    exchange.answer.append(said)
+                if turn.message is None:  # nothing after it can be a part of it
+                    yield ended(of)
+        for of in sorted(opened, key=lambda of: opened[of].ending is Ending.AT_WORK):
+            yield ended(of)
+
+    def resume(self, offset: int) -> int:
+        """Puts a new reader where a read of the whole file stands at the opening of the exchange
+        that `offset` lies in, and gives where that is. From a place after an answer it is the
+        exchange of that answer, since more lines of it may follow."""
+        start = self._opening(offset)
+        if self.tells:
+            for raw, after in complete_lines(self.path, 0):
+                if after > start or self.began:
+                    break
+                self.note(self._telling(raw))
+            named = (self.folder(self._telling(raw)) for raw, _ in lines_before(self.path, start))
+            self.passed = list(itertools.islice(filter(None, named), 1))
+        return start
+
+    def _opening(self, offset: int) -> int:
+        """Where the line ends that ended the exchange before the one `offset` lies in or after."""
+        after, answered_by, within = offset, None, False
+        for raw, start in lines_before(self.path, offset):
+            turn = self.turn(self._telling(raw), start)
+            part = part_of(turn)
+            if part is Part.MESSAGE:
+                within = True
+            elif part is Part.END or (part is Part.ANSWER and (within or turn.message is None or turn.message != (answered_by or turn.message))):
+                self.answered_by = turn.message if part is Part.ANSWER else None
+                return start + len(raw) + 1 if within or answered_by else offset
+            elif part is Part.ANSWER:
+                answered_by = turn.message
+        return 0
 
     def _telling(self, raw: bytes) -> dict:
         """The line, or an empty one where its bytes show that it says nothing `resume` looks for."""
-        return (line_of(raw) or {}) if any(mark in raw for mark in self.tells) else {}
+        return (line_of(raw) or {}) if not self.tells or any(mark in raw for mark in self.tells) else {}
 
 
 class ClaudeCode(Reader):
     """A Claude Code session file."""
 
     name, files = "claude-code", "~/.claude/projects/*/*.jsonl"
-    tells = (b'"cwd"', b'"user"')
-    _OWN_COMMAND = re.compile(r"\s*<(?:command|local-command|bash)-")  # how the app writes `/cost` or `!ls` down
+    tells = (b'"cwd"', b'"user"', b'"assistant"', b'"queued_command"', b'"turn_duration"')
+    # `entrypoint` stands on each line: T3 Code's own sessions, and `claude -p`. The other values of
+    # the Agent SDK count as a person's, since editors use them for what a person types.
+    _PROGRAMS = ("t3-code", "sdk-cli")
+    _OUTPUT = re.compile(r"\s*<local-command-std")  # what `/cost` put out; the line before is its call
+    _COMMAND = re.compile(r"\s*<(?:command-|local-command-|bash-)")  # how the app writes `/cost` or `!ls` down
+    _WORDS = re.compile(r"\s*<command-.*<command-args>\s*(?!</command-args>)\S", re.S)  # a command with words of the person's own
+    _STOPPED = re.compile(r"\s*\[Request interrupted by user(?: for tool use)?\]\s*")  # the app writes it in the person's place
 
     def folder(self, line: dict) -> str | None:
         return _str(line.get("cwd"))
 
-    def is_prompt(self, turn: Turn) -> bool:
-        return super().is_prompt(turn) and not self._OWN_COMMAND.match(turn.text)
+    def note(self, line: dict) -> None:
+        super().note(line)
+        self.program = line.get("entrypoint") in self._PROGRAMS
+
+    def is_command(self, turn: Turn) -> bool:
+        return self._COMMAND.match(turn.text) is not None
 
     def is_copy(self, line: dict) -> bool:
         # A fork names the line's original so, and gives its last copy the time of the fork.
         return line.get("forkedFrom") is not None
 
     def turn(self, line: dict, at: int) -> Turn | Skip:
-        kind = line.get("type")
-        if kind not in ("user", "assistant"):
+        kind, queued = line.get("type"), line.get("attachment")
+        if kind == "attachment" and isinstance(queued, dict) and queued.get("type") == "queued_command":
+            # What came while the agent worked, and was given to it on the way. It reads as a line in the user's place.
+            kind, line = "user", {**line, "message": {"content": queued.get("prompt")}, "origin": queued.get("origin"),
+                                  "promptSource": "queued" if queued.get("commandMode") == "prompt" else "system"}
+        done = kind == "system" and line.get("subtype") == "turn_duration"
+        if kind not in ("user", "assistant") and not done:
             return Skip.NOT_A_TURN
         if line.get("isSidechain"):
             return Skip.SIDECHAIN
+        if done:
+            return Skip.ENDED
         message, session, event = line.get("message"), _str(line.get("sessionId")), _str(line.get("uuid"))
         if not isinstance(message, dict) or session is None or event is None:
             return Skip.MALFORMED
         content = message.get("content")
         if kind == "user":
+            blocks = content if isinstance(content, list) else [{"type": "text", "text": content}]
+            text = _texts(blocks, ("text",))
+            origin, source = line.get("origin"), line.get("promptSource")
+            if line.get("interruptedMessageId") is not None or (origin is None and source is None and any(
+                    isinstance(b, dict) and self._STOPPED.fullmatch(_texts([b], ("text",))) for b in blocks)):
+                return Skip.ENDED
+            if self._OUTPUT.match(text):
+                return Skip.OUTPUT
+            if self._COMMAND.match(text) and not self._WORDS.match(text):
+                return Skip.COMMAND
             injected = (line.get("isMeta") or line.get("isCompactSummary")
-                        or line.get("isVisibleInTranscriptOnly") or line.get("origin") is not None
-                        or line.get("promptSource") == "system")
+                        or line.get("isVisibleInTranscriptOnly") or source == "system"
+                        or (origin is not None and not (isinstance(origin, dict) and origin.get("kind") == "human")))
             if injected:
                 return Skip.INJECTED
-            if isinstance(content, str):
-                text = content
-            elif isinstance(content, list):
-                if any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
-                    return Skip.TOOL
-                text = _texts(content, ("text",))
-            else:
+            if any(isinstance(b, dict) and b.get("type") == "tool_result" for b in blocks):
+                return Skip.TOOL
+            if not isinstance(content, (str, list)):
                 return Skip.MALFORMED
         else:
-            if message.get("model") == "<synthetic>" or line.get("isApiErrorMessage"):
+            if line.get("isApiErrorMessage"):
+                return Skip.ENDED
+            if message.get("model") == "<synthetic>":
                 return Skip.SYNTHETIC
             if not isinstance(content, list):
                 return Skip.MALFORMED
             text = _texts(content, ("text",))
-            if text.strip() and message.get("stop_reason") == "tool_use":
+            if text.strip() and message.get("stop_reason") not in ("end_turn", "stop_sequence"):
                 return Skip.NARRATION
         text = text.strip()
         if not text:
             return Skip.NO_TEXT
         return Turn(key=f"claude-code/{event}", conversation=f"claude-code/{session}",
-                    speaker="user" if kind == "user" else "agent", text=text,
-                    at=_str(line.get("timestamp")), project=self.folder(line))
+                    speaker="user" if kind == "user" else "agent", text=text, at=self.time(line), project=self.folder(line),
+                    message=_str(message.get("id")) if kind == "assistant" else None)
 
 
 class Codex(Reader):
     """A Codex rollout file. Its first line names the folder the session started in, and a
-    `turn_context` before each prompt the folder of that turn."""
+    `turn_context` before each prompt the folder of that turn. All it says as a final answer in one
+    turn is one answer, but for what the person says in between."""
 
-    name, files = "codex", "~/.codex/sessions/*/*/*/*.jsonl"
-    tells = (b'"session_meta"', b'"turn_context"', b'"UserMessage"')
+    name, files, anew = "codex", "~/.codex/sessions/*/*/*/*.jsonl", True
+    tells = (b'"session_meta"', b'"turn_context"', b'"UserMessage"', b'"AgentMessage"', b'"turn_aborted"', b'"task_complete"', b'"turn_complete"',
+             b'"task_started"', b'"turn_started"')
+
+    def __init__(self, path: str) -> None:
+        super().__init__(path)
+        self.meta: dict | None = None  # what the first `session_meta` holds; a copy of the parent session's may follow
+        self.by_program = False  # what it says of the session as a whole
 
     def folder(self, line: dict) -> str | None:
         payload = line.get("payload")
         return _str(payload.get("cwd")) if line.get("type") in ("session_meta", "turn_context") and isinstance(payload, dict) else None
 
+    def note(self, line: dict) -> None:
+        super().note(line)
+        if self.meta is None and line.get("type") == "session_meta" and isinstance(line.get("payload"), dict):
+            self.meta = line["payload"]
+            source = self.meta.get("source")  # an object that names the subagent, in a subagent's own session
+            self.by_program = self.meta.get("originator") == "T3 Code" or source == "exec" or (isinstance(source, dict) and "subagent" in source)
+            self.program = self.by_program
+        elif self._program_starts(line) is not None:
+            self.program = self.by_program or self._program_starts(line)
+
+    @staticmethod
+    def _program_starts(line: dict) -> bool | None:
+        """Whether a program started the turn that begins with `line`; None where none begins."""
+        payload = line.get("payload")
+        if line.get("type") != "event_msg" or not isinstance(payload, dict) or payload.get("type") not in ("task_started", "turn_started"):
+            return None
+        turn = payload.get("turn_attribution")
+        return (turn.get("turn_trigger") if isinstance(turn, dict) else None) not in (None, "user", "goal", "daemon_recovery")
+
+    def resume(self, offset: int) -> int:
+        start = super().resume(offset)
+        for raw, at in lines_before(self.path, start):  # to the start of the turn that goes on there, if one does
+            line = self._telling(raw)
+            if self._program_starts(line) is not None:
+                self.note(line)
+                break
+            if self.turn(line, at) is Skip.ENDED:
+                break
+        return start
+
     def turn(self, line: dict, at: int) -> Turn | Skip:
         payload = line.get("payload")
         if line.get("type") != "event_msg" or not isinstance(payload, dict):
             return Skip.NOT_A_TURN
+        if payload.get("type") in ("turn_aborted", "task_complete", "turn_complete") or self._program_starts(line):
+            return Skip.ENDED
         if payload.get("type") != "item_completed":
             return Skip.NOT_A_TURN
         item = payload.get("item")
@@ -432,10 +756,11 @@ class Codex(Reader):
         text = _texts(content, ("text", "Text")).strip()
         if not text:
             return Skip.NO_TEXT
-        if speaker == "agent" and item.get("phase") == "commentary":
+        if speaker == "agent" and item.get("phase") != "final_answer":
             return Skip.NARRATION
         return Turn(key=f"codex/{thread}/{event}", conversation=f"codex/{thread}", speaker=speaker,
-                    text=text, at=_str(line.get("timestamp")), project=self.passed[-1] if self.passed else None)
+                    text=text, at=self.time(line), project=self.passed[-1] if self.passed else None,
+                    message=_str(payload.get("turn_id")) if speaker == "agent" else None)
 
 
 class Grok(Reader):
@@ -450,6 +775,13 @@ class Grok(Reader):
         session = os.path.dirname(os.path.abspath(path))
         self.session = os.path.basename(session)
         self.project = self._folder_of(os.path.dirname(session))
+        self.passed = [self.project] if self.project else []
+
+    def exchanges(self, offset: int, skipped: collections.Counter) -> Iterator[Exchange]:
+        # Only the file beside the lines tells a run of `grok -p`. The app writes that before it
+        # writes the first line, and puts each new version in the place of the one before whole.
+        self.program = load(Path(self.path).with_name("summary.json")).get("session_kind") == "headless"
+        return super().exchanges(offset, skipped)
 
     @staticmethod
     def _folder_of(group: str) -> str | None:
@@ -496,7 +828,13 @@ class TurnFile(Reader):
     `{"conversation": ..., "id": ..., "speaker": "user"|"agent", "text": ..., "at": ...}`, and
     `"project": FOLDER` where the app knows the folder. Each line speaks for its own turn alone."""
 
-    name = "turns"
+    name, several = "turns", True
+
+    def time(self, line: dict) -> str | None:
+        return _str(line.get("at"))
+
+    def resume(self, offset: int) -> int:
+        return 0  # an exchange may have opened anywhere before, among the lines of other conversations
 
     def turn(self, line: dict, at: int) -> Turn | Skip:
         conversation, event, speaker, text = (line.get(k) for k in ("conversation", "id", "speaker", "text"))
@@ -506,7 +844,7 @@ class TurnFile(Reader):
         if not text.strip():
             return Skip.NO_TEXT
         return Turn(key=f"file/{conversation}/{event}", conversation=conversation, speaker=speaker,
-                    text=text.strip(), at=_str(line.get("at")), project=_str(line.get("project")))
+                    text=text.strip(), at=self.time(line), project=_str(line.get("project")))
 
 
 class Source(NamedTuple):
@@ -547,7 +885,11 @@ class Rule:
     def matches(self, turn: Turn) -> bool:
         return ((self.speaker is None or self.speaker == turn.speaker)
                 and (self.text is None or self.text.search(turn.text) is not None)
-                and (self.project is None or any(map(self.project.search, self._folders(turn)))))
+                and (self.project is None or self.folder(turn) is not None))
+
+    def folder(self, turn: Turn) -> str | None:
+        """The folder of `turn` that `project` matches."""
+        return next((form.rstrip("/") or "/" for form in self._folders(turn) if self.project.search(form)), None)
 
     def _folders(self, turn: Turn) -> list[str]:
         """The folders `project` looks at. A `no` rule looks at every folder of the turn, and at
@@ -744,30 +1086,41 @@ def settings_at(path: Path) -> Settings:
         raise SettingsError(f"cannot be read: {error}") from None
 
 
-def seat(turn: Turn, settings: Settings = Settings(), applied: collections.Counter | None = None) -> Turn | Skip:
-    """The turn as the person's settings store it: whose words it is and how its blocks read,
-    or that it is left out. The first rule that matches it decides, but for its folder: there
-    the first that matches and names one does, so a rule by text does not send what a folder
-    keeps here."""
+class LeftOut(NamedTuple):
+    """A turn a `no` rule leaves out, and whose words it is but for that rule."""
+
+    rule: Rule  # the one by speaker or text, where both leave it out: the turn would stay without the other too
+    by_folder: Rule | None  # the one that names a folder
+    speaker: str
+
+
+def seat(turn: Turn, settings: Settings = Settings(), applied: collections.Counter | None = None) -> Turn | LeftOut | None:
+    """The turn as the person's settings store it: whose words it is and how its blocks read, the
+    `no` rule that leaves it out, or None where no text is left. The first rule that matches it
+    decides, but for its folder: there the first that matches and names one does, so a rule by
+    text does not send what a folder keeps here."""
     text = turn.text
     for wrapper in settings.cut:
         text, taken = wrapper.pattern.subn("", text)
         if taken and applied is not None:
             applied[wrapper.kind] += 1
     if not text.strip():
-        return Skip.NO_TEXT
+        return None
     turn = dataclasses.replace(turn, text=text.strip())
     matching = [rule for rule in settings.rules if rule.matches(turn)]
     of_folder = next((rule for rule in matching if rule.project), None)
-    deciding = of_folder if of_folder and of_folder.store is Store.NO else next(iter(matching), None)
+    deciding = next((rule for rule in matching if not (rule.project and rule.store is Store.NO)), None)
+    speaker = deciding.store.value if deciding and deciding.store is not Store.NO else turn.speaker
+    by_folder = of_folder if of_folder and of_folder.store is Store.NO else None
+    if by_folder and not (deciding and deciding.store is Store.NO):
+        deciding = by_folder
     if deciding:
         if applied is not None:
             applied[deciding.name] += 1
         if deciding.store is Store.NO:
-            return Skip.RULE
-        turn = dataclasses.replace(turn, speaker=deciding.store.value)
+            return LeftOut(deciding, by_folder, speaker)
     text = plain(turn.text, settings.blocks, applied)
-    return dataclasses.replace(turn, text=text) if text else Skip.NO_TEXT
+    return dataclasses.replace(turn, text=text, speaker=speaker) if text else None
 
 
 # Credential formats, each replaced by `[redacted:<kind>]`. A password written in prose is not
@@ -988,8 +1341,9 @@ def complete_lines(path: str, offset: int) -> Iterator[tuple[bytes, int]]:
             yield raw, offset
 
 
-def lines_before(path: str, end: int, block: int = 1 << 20) -> Iterator[bytes]:
-    """Each line of `path` before `end`, which is the end of a line, the last one first."""
+def lines_before(path: str, end: int, block: int = 1 << 20) -> Iterator[tuple[bytes, int]]:
+    """Each line of `path` before `end`, which is the end of a line, without its newline and with
+    where it starts, the last one first."""
     try:
         file = open(path, "rb")
     except FileNotFoundError:  # an app removed it since it was listed
@@ -1001,9 +1355,10 @@ def lines_before(path: str, end: int, block: int = 1 << 20) -> Iterator[bytes]:
             end -= size
             file.seek(end)
             begun, *whole = (file.read(size) + begun).split(b"\n")
-            yield from filter(None, reversed(whole))
+            starts = itertools.accumulate((len(raw) + 1 for raw in whole), initial=end + len(begun) + 1)
+            yield from reversed([(raw, start) for raw, start in zip(whole, starts) if raw])
         if begun:
-            yield begun
+            yield begun, 0
 
 
 def line_of(raw: bytes) -> dict | None:
@@ -1054,7 +1409,9 @@ class Place(NamedTuple):
     """How far a file was read, and what shows which of its turns are new. All before `end` was
     there when the file was looked at, which was at `seen`, so a later time in it shows nothing.
     While `mark` still fits what stands before `end`, all after it was written since. Where it does
-    not, an app wrote the file anew, and no place in it says when a turn was written."""
+    not, an app wrote the file anew, and no place in it says when a turn was written. All before
+    `read` is dealt with: it was sent or it stays, but for the exchanges that ended later, which
+    are read again from their opening and go as a whole. So no place stands within one."""
 
     TAIL = 4096  # how many bytes before `end` the mark is made of
 
@@ -1062,6 +1419,7 @@ class Place(NamedTuple):
     end: int
     mark: str
     seen: float
+    open: int = 0  # how far the file was read, where that found an exchange the agent was still at work on
 
     @staticmethod
     def mark_of(tail: bytes) -> str:
@@ -1086,13 +1444,19 @@ class Place(NamedTuple):
             return Place(*value)
         return NOWHERE
 
+    def record(self) -> list:
+        """The place as a record holds it, but for `open`."""
+        return list(self[:4])
+
     def fits(self, path: str) -> bool:
         tail = tail_of(path, self.end)
         return tail is not None and self.mark == Place.mark_of(tail)
 
     def past(self, after: int, tail: bytes) -> Place:
         """The place after a line that ends at `after`, with the bytes read up to there."""
-        return self._replace(read=after) if after < self.end else Place(after, after, Place.mark_of(tail), self.seen)
+        if after < self.end:
+            return self._replace(read=after, open=0)
+        return Place(after, after, Place.mark_of(tail), time.time())
 
 
 NOWHERE = Place(0, 0, "", 0.0)  # fits no file
@@ -1110,23 +1474,6 @@ def encodable(turn: Turn) -> Turn:
             return tuple(map(whole, value))
         return value.encode("utf-16", "surrogatepass").decode("utf-16", "replace") if isinstance(value, str) else value
     return Turn(*(whole(getattr(turn, field.name)) for field in dataclasses.fields(Turn)))
-
-
-def turns_of(reader: Reader, offset: int, skipped: collections.Counter) -> Iterator[tuple[Turn | None, int]]:
-    """The turns of a reader's file from `offset`, each with the offset after its line. A line
-    that is no turn yields `None`, so the caller can still move past it."""
-    offset = line_end(reader.path, offset)
-    reader.resume(offset)
-    reader.tail = tail_of(reader.path, offset) or b""
-    for raw, after in complete_lines(reader.path, offset):
-        reader.tail = (reader.tail + raw[-Place.TAIL :])[-Place.TAIL :]
-        line = line_of(raw)
-        turn = Skip.MALFORMED if line is None else reader.read(line, after - len(raw))
-        if isinstance(turn, Skip):
-            skipped[turn] += 1
-            yield None, after
-        else:
-            yield encodable(turn), after
 
 
 def files_of(source: Source, since: float = 0.0) -> list[str]:
@@ -1163,13 +1510,14 @@ def seconds_of(at: str | None) -> float | None:
         return None
 
 
-def moment_of(turn: Turn, start: float | None, placed: bool, seen: float | None = None) -> Moment:
-    """When `turn` was written, against `start`. A turn without a time counts by its place in
-    the file where that shows it was written after `start` (`placed`). So does one that was there
-    when the file was looked at, at `seen`, and gives a later time: the clock was ahead then."""
+def moment_of(at: str | None, start: float | None, placed: bool, seen: float | None = None) -> Moment:
+    """When a line that gives the time `at` was written, against `start`. One without a time counts
+    by its place in the file where that shows it was written after `start` (`placed`). So does one
+    that was there when the file was looked at, at `seen`, and gives a later time: the clock was
+    ahead then."""
     if start is None:
         return Moment.SINCE
-    written = seconds_of(turn.at)
+    written = seconds_of(at)
     if written is None or (seen is not None and round(written * 1000) > int(seen * 1000)):
         return Moment.SINCE if placed else Moment.UNKNOWN
     unit = 1000 if written % 1 else 1  # a time in whole seconds may be any within its second
@@ -1718,7 +2066,7 @@ class Places:
     """How far each session file was read, kept between runs. The stream has one such record. A
     send since a day and a send of turn files have one each, so that they go on where they stopped
     and leave the stream's alone. Theirs hold for exactly the send they were `made_for`: they
-    passed over the turns that one kept here, so any other starts over. The server stores no turn
+    passed over what that one kept here, so any other starts over. The server stores no turn
     twice."""
 
     every = 50  # writes between two saves, so a run that is cut off repeats few
@@ -1726,21 +2074,27 @@ class Places:
     def __init__(self, name: str = "offsets.json", made_for: dict | None = None) -> None:
         self.path, self.made_for = state_dir() / name, made_for
         self.read: dict[str, Place] = {}
-        self.stayed: dict[str, dict[str, int]] = {}  # how many turns stayed here, by file and why
+        self.stayed: dict[str, dict[str, int]] = {}  # how many exchanges stayed here, by file and why
         self.notes: list[str] = []
         kept = load(self.path)
-        read = kept.get("read")
+        read, made, still = kept.get("read"), kept.get("made_for"), kept.get("open")
         if made_for is None:
             read = read if isinstance(read, dict) else None
-        elif kept.get("made_for") != made_for or not isinstance(read, dict) or not _counts(kept.get("stayed")):
-            read, earlier = None, kept.get("made_for") if isinstance(kept.get("made_for"), dict) else kept
+        elif made != made_for or not isinstance(read, dict) or not _counts(kept.get("stayed")):
+            read, earlier = None, made if isinstance(made, dict) else kept
             if self.path.exists() and earlier.get("since", made_for["since"]) == made_for["since"]:
                 self.notes.append("This send starts over: the record of the one before cannot be read, or was made with other"
-                                  " settings, for another sign-in or for another space. The server stores no turn twice.")
+                                  " settings, by another version, for another sign-in or for another space. The server stores no turn twice.")
         else:
             self.stayed = kept["stayed"]
         self.lost = made_for is None and read is None
         self.read = {path: Place.kept(value) for path, value in (read or {}).items()}
+        if isinstance(still, dict):
+            self.read.update({path: self.read[path]._replace(open=size) for path, size in still.items() if path in self.read and _whole(size)})
+        elif made_for is None:
+            # A version that sent turn by turn left `seen` as it was when it read on past `end`.
+            now = time.time()
+            self.read = {path: place._replace(seen=now) if place.seen and place.read == place.end else place for path, place in self.read.items()}
 
     def _shown(self, path: str, start: float | None) -> Place | None:
         """The place in `path` after which all is new; None where nothing shows one. In a send of
@@ -1763,13 +2117,16 @@ class Places:
 
     def in_file(self, path: str, start: float | None) -> Place | None:
         """Where to read `path` on; None where it holds no more, or where an app is writing it
-        anew, so that this run leaves it to the next."""
+        anew, so that this run leaves it to the next. One that holds only exchanges the agent is
+        still at work on has no more for the stream; a send of its own counts them once more."""
         place = self._shown(path, start)
         if place is None:
             return None
         self.read[path] = place
         seen = look_at(path)
-        return None if seen is None or seen[0] == place.read else place
+        if seen is None or (seen[0] in (place.read, place.open) and (self.made_for is None or not place.open)):
+            return None
+        return place
 
     def mark(self, files: dict[str, int | None], now: float) -> None:
         """Keeps that all each file held at `now` was there already: it is passed over, or, with a
@@ -1788,16 +2145,19 @@ class Places:
             time.sleep(AT_REST)
             self.read.update({path: NOWHERE for path in moving if look_at(path) != first[path]})
 
-    def pass_line(self, path: str, place: Place, stayed: str | None) -> None:
-        """Counts a line as read, and as a turn that stays here for the reason `stayed`."""
+    def pass_to(self, path: str, place: Place, stayed: str | None = None) -> None:
+        """Counts what stands before `place` as dealt with, and an exchange that ends there as one
+        that stays here for the reason `stayed`."""
         self.read[path] = place
         if stayed:
             of_file = self.stayed.setdefault(path, {})
             of_file[stayed] = of_file.get(stayed, 0) + 1
 
     def save(self) -> None:
-        save(self.path, {"read": self.read} if self.made_for is None else
-             {"made_for": self.made_for, "read": self.read, "stayed": self.stayed})
+        # `open` tells the record from one of the version before, which sent turn by turn and passes over the word.
+        read = {path: place.record() for path, place in self.read.items()}
+        still = {path: place.open for path, place in self.read.items() if place.open}
+        save(self.path, {"read": read, "open": still, **({} if self.made_for is None else {"made_for": self.made_for, "stayed": self.stayed})})
 
 
 def _counts(value: object) -> bool:
@@ -1930,6 +2290,7 @@ def places_of_send(since: float | None, files: list[str] | None, settings: Setti
     chosen = tuple(source.place for source in stream.chosen(settings))
     return Places("files.json" if files else "history.json", {
         **settings_value(dataclasses.replace(settings, sources=chosen)), "since": since, "undated": take_undated,
+        "exchanges": True,  # a version that sent turn by turn made its record without this word
         **destination(sign_in, space)})
 
 
@@ -1986,10 +2347,23 @@ def tools_found(settings: Settings, stream: Stream, read: tuple[Reading, ...]) -
 class Ready:
     """A turn that leaves, as it is stored but for the copies in it."""
 
-    tool: str
     turn: Turn
     redacted: collections.Counter
     marks: tuple[Mark, ...]  # where the replacements stand in its text
+
+
+@dataclasses.dataclass(frozen=True)
+class Judged:
+    """What becomes of an exchange."""
+
+    tool: str
+    conversation: str | None
+    folder: str | None  # of the person's first message, or the one that holds the exchange back
+    held: Held | None = None  # why it stays
+    rule: str | None = None  # the rule that keeps it here, or, where the exchange goes, its answer
+    answer_left_out: bool = False
+    messages: tuple[Ready, ...] = ()  # the person's that leave
+    answer: tuple[Ready, ...] = ()  # its lines that leave
 
 
 class Tally:
@@ -1997,12 +2371,25 @@ class Tally:
 
     def __init__(self) -> None:
         self.not_turns: collections.Counter = collections.Counter()  # by `Skip`
-        self.left: collections.Counter = collections.Counter()  # turns that stay, by tool, folder and `Skip`
+        self.left: collections.Counter = collections.Counter()  # exchanges that stay, by tool, folder, `Held` and rule
+        self.answers: collections.Counter = collections.Counter()  # answers left out of an exchange that goes, by tool, folder and rule
+        self.open: collections.Counter = collections.Counter()  # those of `left` that no place has passed yet, by `Held`
         self.applied: collections.Counter = collections.Counter()  # by the name of the rule, block or cut
-        self.turns: collections.Counter = collections.Counter()  # by tool, folder and speaker
+        self.exchanges: collections.Counter = collections.Counter()  # by tool and folder
+        self.turns: collections.Counter = collections.Counter()  # by tool and folder
         self.redacted: collections.Counter = collections.Counter()  # by kind
         self.conversations: set[str] = set()
         self.characters = self.copies = 0
+
+    def count(self, judged: Judged) -> None:
+        """Counts an exchange, once."""
+        if judged.held:
+            self.left[(judged.tool, judged.folder, judged.held, judged.rule)] += 1
+        elif judged.messages or judged.answer:
+            self.exchanges[(judged.tool, judged.folder)] += 1
+            self.turns[(judged.tool, judged.folder)] += len(judged.messages + judged.answer)
+        if judged.answer_left_out:
+            self.answers[(judged.tool, judged.folder, judged.rule)] += 1
 
     def take(self, ready: Ready, answers: Answers) -> tuple[Turn, list[Mark]]:
         """Counts a turn that leaves, and gives it as it is sent: with a pointer for each answer
@@ -2011,58 +2398,125 @@ class Tally:
         shown, copies = answers.without_copies(ready.turn, marks)
         self.copies += copies
         self.redacted.update(ready.redacted)
-        self.turns[(ready.tool, ready.turn.project, ready.turn.speaker)] += 1
         self.conversations.add(ready.turn.conversation)
         self.characters += len(shown.text)
         return shown, marks
+
+    def left_out(self) -> dict:
+        """What stays, as data."""
+        return {"left_out": [{"tool": tool, "folder": folder, "reason": held.name.lower(), "rule": rule, "count": count}
+                             for (tool, folder, held, rule), count in self.left.items()],
+                "answers_left_out": [{"tool": tool, "folder": folder, "rule": rule, "count": count}
+                                     for (tool, folder, rule), count in self.answers.items()]}
 
     def value(self) -> dict:
         """What was found, as data; `found_lines` writes it out."""
         return {
             "conversations": len(self.conversations), "characters": self.characters,
-            "turns": [{"tool": tool, "folder": folder, "speaker": speaker, "count": count}
-                      for (tool, folder, speaker), count in self.turns.items()],
-            "left_out": [{"tool": tool, "folder": folder, "reason": skip.name.lower(), "count": count}
-                         for (tool, folder, skip), count in self.left.items()],
+            "exchanges": [{"tool": tool, "folder": folder, "count": count, "turns": self.turns[(tool, folder)]}
+                          for (tool, folder), count in self.exchanges.items()], **self.left_out(),
             "replaced": dict(self.redacted), "copies": self.copies, "applied": dict(self.applied),
             "not_turns": {skip.name.lower(): count for skip, count in self.not_turns.items()}}
 
 
-WHAT_TO_DO = {"rule": "a rule in the settings leaves them out",
-              "held": 'their file does not say their folder. `"unknown_folders": "send"` in the settings sends such turns',
-              "undated": "nothing shows that they were written since then. `send --since DAY --include-undated` takes them",
-              "refused": "the server does not take them as they are",
-              "conflict": "the server holds them with other content, and keeps that"}
+WHY = {"earlier": "written before the day asked for, or before their tool was started. `send --since DAY` takes them with an earlier day",
+       "begun_earlier": "the person began them before the day asked for, or before their tool was started, and wrote in them since."
+                        " `send --since DAY` takes them with an earlier day",
+       "program": "their file says that another program wrote them in the person's place, or started their turn",
+       "not_person": "the person did not write in them",
+       "still_at_work": "the agent is still at work on them, for all their file says. They go once it says that the work ended",
+       "rule": "a `no` rule by speaker or text leaves a message in them out",
+       "undated": "nothing shows that they were written since then. `send --since DAY --include-undated` takes them",
+       "folder": "a `no` rule leaves out a folder they were in",
+       "held": 'their file does not say their folder. `"unknown_folders": "send"` in the settings sends such exchanges',
+       "refused": "the server does not take a turn in them as it is",
+       "conflict": "the server holds a turn in them with other content, and keeps that"}
+
+
+def counted(count: int, what: str) -> str:
+    return f"{count} {what}{'' if count == 1 else 's'}"
+
+
+def by_rule(rows: list[dict]) -> str:
+    """How many each rule holds, where one does."""
+    rules: collections.Counter = collections.Counter()
+    for row in rows:
+        if row["rule"] is not None:
+            rules[row["rule"]] += row["count"]
+    return "".join(f"\n  by the rule {rule}: {count}" for rule, count in rules.most_common())
+
+
+def left_lines(found: dict) -> list[str]:
+    """`Tally.left_out` as a person reads it."""
+    rows = {reason: [row for row in found["left_out"] if row["reason"] == reason] for reason in WHY}
+    lines = [f"{counted(sum(row['count'] for row in held), 'exchange')} stayed: {WHY[reason]}.{by_rule(held)}" for reason, held in rows.items() if held]
+    answers = found["answers_left_out"]
+    if answers:
+        lines.append(f"{counted(sum(row['count'] for row in answers), 'answer')} stayed, and the question went: a `no` rule by speaker or text"
+                     f" leaves the answer out.{by_rule(answers)}")
+    return lines
 
 
 def found_lines(found: dict) -> list[str]:
     """`Tally.value` as a person reads it."""
-    speakers: collections.Counter = collections.Counter()
-    for row in found["turns"]:
-        speakers[(row["tool"], row["speaker"])] += row["count"]
-    why = collections.Counter(found["not_turns"])
-    for row in found["left_out"]:
-        why[row["reason"]] += row["count"]
-    earlier = why.pop("earlier", 0)
-    lines = [f"conversations {found['conversations']}  projects {len({row['folder'] for row in found['turns']})}  "
-             f"turns {sum(speakers.values())}  characters {found['characters']}",
-             *(f"  {tool:12} {speaker:5} {count}" for (tool, speaker), count in sorted(speakers.items())),
-             f"redacted: {found['replaced'] or 'nothing'}",
-             f"answers stored once and pointed to: {found['copies']}",
-             f"rules and blocks applied: {found['applied'] or 'none'}",
-             f"lines that are no turn: {({name: count for name, count in why.most_common() if count})}"]
-    lines += [f"{reason}: {why[reason]} turns, {WHAT_TO_DO[reason]}." for reason in ("held", "undated") if why[reason]]
-    if earlier:
-        lines.append(f"written earlier: {earlier} turns, before the day asked for or before their tool was started."
-                     " `send --since DAY` takes them with an earlier day.")
-    return lines
+    going = found["exchanges"]
+    tools = {tool: [row for row in going if row["tool"] == tool] for tool in sorted({row["tool"] for row in going})}
+    told = lambda rows: f"{counted(sum(row['count'] for row in rows), 'exchange')}, {counted(sum(row['turns'] for row in rows), 'turn')}"
+    return [f"conversations {found['conversations']}  projects {len({row['folder'] for row in going})}  characters {found['characters']}  {told(going)}",
+            *(f"  {tool:12} {told(rows)}" for tool, rows in tools.items()),
+            f"redacted: {found['replaced'] or 'nothing'}",
+            f"answers stored once and pointed to: {found['copies']}",
+            f"rules and blocks applied: {found['applied'] or 'none'}",
+            f"lines that are no turn: {dict(collections.Counter(found['not_turns']).most_common())}", *left_lines(found)]
+
+
+def judge(exchange: Exchange, reading: Reading, settings: Settings, take_undated: bool, moment: Callable[[int, str | None], Moment],
+          applied: collections.Counter) -> tuple[Held | Goes, list[tuple[Said, Turn]], Rule | None, str | None]:
+    """What becomes of `exchange`, by `exchange_stays`: with the turns that leave where it does, as
+    the settings store them, the `no` rule that keeps it or its answer here, and its folder."""
+    def verdict(said: Said, seated: Turn | LeftOut | None, when: Moment) -> Held | None:
+        excluded = Excluded.BY_NO_RULE if not isinstance(seated, LeftOut) else Excluded.BY_FOLDER if seated.rule.project else Excluded.BY_TEXT
+        return stays(reading.tool, when, excluded, said.turn.project is not None, settings.unknown, take_undated)
+
+    def whole(seated: Turn | LeftOut | None) -> Turn | LeftOut | None:
+        # Of an answer a rule by text leaves out that alone, one by folder the exchange: so the folder decides.
+        return seated._replace(rule=seated.by_folder) if isinstance(seated, LeftOut) and seated.by_folder else seated
+
+    written = [moment(said.start, said.turn.at) for said in exchange.messages]
+    if (written and all(when is Moment.EARLIER for when in written)) or (not written and moment(exchange.opened, exchange.at) is Moment.EARLIER):
+        return Held.EARLIER, [], None, exchange.messages[0].turn.project if written else exchange.folder  # known before any text is looked at
+    found: collections.Counter = collections.Counter()
+    seated = [(said, seat(said.turn, settings, found)) for said in exchange.messages]
+    persons = [turn is not None and turn.speaker == "user" for _, turn in seated]
+    messages = [(said, turn, verdict(said, turn, when if person else Moment.SINCE))
+                for (said, turn), when, person in zip(seated, written, persons)]
+    writer = Writer.PERSON if any(persons) else Writer.PROGRAM if exchange.program else Writer.OTHER
+    answer = [(said, turn, verdict(said, turn, moment(said.start, said.turn.at)))
+              for said, turn in ((said, whole(seat(said.turn, settings, found))) for said in exchange.answer) if turn is not None]
+    becomes = exchange_stays(writer, exchange.ending, held_together(held for _, _, held in messages),
+                             answer_together(held for _, _, held in answer) if answer else Held.RULE)
+    if becomes is not Held.EARLIER:
+        applied.update(found)
+    elif any(person and when is not Moment.EARLIER for when, person in zip(written, persons)):
+        becomes = Held.BEGUN_EARLIER
+    rule, folder = None, next((said.turn.project for said, person in zip(exchange.messages, persons) if person), exchange.folder)
+    if becomes in (Held.RULE, Held.FOLDER):
+        said, rule = next((said, turn.rule) for said, turn, held in messages + answer if held is becomes)
+        folder = rule.folder(said.turn) if becomes is Held.FOLDER else folder
+    elif becomes is Held.HELD:
+        folder = None
+    elif isinstance(becomes, Goes):
+        rule = next((turn.rule for _, turn, held in answer if held is Held.RULE), None)
+    going = [] if isinstance(becomes, Held) else [(said, turn) for (said, turn, _), person in zip(messages, persons) if person]
+    return becomes, going + ([(said, turn) for said, turn, _ in answer] if becomes is Goes.WHOLE else []), rule, folder
 
 
 def leaving(read: tuple[Reading, ...], settings: Settings, tally: Tally, places: Places | None = None,
-            streams: bool = False, take_undated: bool = False) -> Iterator[tuple[str, Place, Ready | Skip | None]]:
-    """Every line the sources hold past their places, as its file, the place after it and the
-    turn that leaves, or why it stays; None for a line that is no turn. `tally` counts the rest.
-    A file two sources name is read once, for the earlier start."""
+            streams: bool = False, take_undated: bool = False) -> Iterator[tuple[str, Place | None, Judged | None]]:
+    """Every exchange the sources hold past their places, as its file, the place after it and what
+    becomes of it. There is no place after one the agent is still at work on, so the run after the
+    file grew finds it again. The place at the end of what was read comes last, with None. `tally` counts the lines and the exchanges. A file two sources name is read once, for
+    the earlier start."""
     files: dict[str, tuple[Reader, Reading]] = {}
     for reading in read:
         if stays(reading.tool) is None:
@@ -2073,61 +2527,87 @@ def leaving(read: tuple[Reading, ...], settings: Settings, tally: Tally, places:
     if places and streams:
         places.settle({path: reading.start for path, (_, reading) in files.items()})
     for path, (reader, reading) in files.items():
-        start = reading.start
-        place = places.in_file(path, start) if places else Place.new()
-        if place is None:
+        begun = places.in_file(path, reading.start) if places else Place.new()
+        if begun is None:
             continue
-        for turn, after in turns_of(reader, place.read, tally.not_turns):
+        place, dealt = begun, line_end(path, begun.read)
+
+        def moment(at: int, written: str | None) -> Moment:
+            # In the stream, what stands past the end the file had was written after its tool started.
+            there = streams and at < begun.end and begun.seen > 0
+            return moment_of(written, reading.start, placed=streams and not there, seen=begun.seen if there else None)
+
+        still_open = False
+        for exchange in reader.exchanges(dealt, tally.not_turns):
             if streams and not place.fits(path):  # it is being written anew: what was just read may be old
                 break
-            result, past = None, place.past(after, reader.tail)
-            if turn is not None:
-                # In the stream, what stands past the end the file had was written after its tool started.
-                there = streams and place.read < place.end
-                moment = moment_of(turn, start, placed=streams and not there, seen=place.seen if there else None)
-                stay = stays(reading.tool, moment)
-                if stay is None:
-                    seated = seat(turn, settings, tally.applied)
-                    stay = seated if seated is Skip.NO_TEXT else stays(
-                        reading.tool, moment, seated is Skip.RULE, turn.project is not None, settings.unknown, take_undated)
-                if stay is Skip.NO_TEXT:
-                    tally.not_turns[stay] += 1
-                elif stay is not None:
-                    tally.left[(reader.name, turn.project, stay)] += 1
-                    result = stay
-                else:
-                    marks: list[Mark] = []
-                    text, found = redact(seated.text, settings.redact, marks)
-                    result = Ready(reader.name, dataclasses.replace(seated, text=text), found, tuple(marks))
-            place = past
-            yield path, place, result
+            at_work = exchange.ending is Ending.AT_WORK
+            if at_work:
+                still_open = True
+            elif exchange.after <= dealt:
+                continue
+            if not exchange.own:
+                continue
+            becomes, turns, rule, folder = judge(exchange, reading, settings, take_undated, moment, tally.applied)
+            ready: dict[str, list[Ready]] = {"user": [], "agent": []}  # by whose place each stands in
+            for said, turn in turns:
+                marks: list[Mark] = []
+                text, found = redact(turn.text, settings.redact, marks)
+                ready[said.turn.speaker].append(Ready(dataclasses.replace(turn, text=text), found, tuple(marks)))
+            held = becomes if isinstance(becomes, Held) else None
+            judged = Judged(reader.name, next((said.turn.conversation for said in exchange.messages), None), folder, held, rule.name if rule else None,
+                            rule is not None and held is None, tuple(ready["user"]), tuple(ready["agent"]))
+            tally.count(judged)
+            if at_work and held is not Held.EARLIER:
+                tally.open[held] += 1
+            if not at_work:
+                place = place.past(exchange.after, exchange.tail)
+            yield path, None if at_work else place, judged
+        else:
+            if places and reader.after > place.read and place.fits(path):
+                if not still_open:
+                    place = place.past(reader.after, reader.tail)
+                yield path, place._replace(open=reader.after if still_open else 0), None
 
 
-@dataclasses.dataclass
+@dataclasses.dataclass(eq=False)
+class _Sent:
+    """An exchange on its way to the server."""
+
+    held: Held | None = None  # why it stays, where nothing of it is sent
+    unanswered: int = 0  # writes of its messages the server has not answered yet
+    answer: list[tuple[_Line, Write]] = dataclasses.field(default_factory=list)  # goes once the server holds the messages
+    declined: Outcome | None = None  # what the server said of a turn it does not hold as it was sent; the rest then stays
+
+
+@dataclasses.dataclass(eq=False)
 class _Line:
-    """A line of a session file whose writes are not all answered yet."""
+    """A turn whose writes are not all answered yet, or, without a turn, the end of its exchange."""
 
-    path: str
-    place: Place  # the file's, once the line is done
-    turn: Turn | None  # the answer it holds, remembered once the server holds every write of it
-    waiting: int
-    stays: Skip | None = None  # why a turn in it is not sent
-    declined: Outcome | None = None  # what the server said of one it does not hold as it was sent
+    exchange: _Sent
+    turn: Turn | None = None
+    waiting: int = 0
+    declined: bool = False
+    path: str = ""  # with `place`, how far the file is read once the exchange is done
+    place: Place | None = None
 
 
 class Outbox:
     """Sends a run's writes: as many in one call as the server's batch takes, by its count and
-    its bytes, or one a call where it lists no batch. A line counts as read, and its answer as
-    held, once every write of it and of the lines before it is answered, so a run that stops
-    sends the rest again."""
+    its bytes, or one a call where it lists no batch. An answer goes in a later call than its
+    question, once the server holds that; where the server does not take the question, the rest of
+    the exchange stays. An exchange counts as dealt with once every write of it and of what stands
+    before it is answered. So a run that stops within one sends all of it again the next time, and
+    the server, which stores no turn twice, says anew whether it holds the question."""
 
     def __init__(self, server: Server, places: Places, answers: Answers, limit: int | None,
                  until: float | None, rate: float) -> None:
         self.server, self.places, self.answers = server, places, answers
         self.limit, self.until, self.rate = limit, until, rate
         self.lines: collections.deque[_Line] = collections.deque()
-        self.writes: list[Write] = []
-        self.size = self.sent = self.calls = self.saved = 0
+        self.writes: list[tuple[_Line, Write]] = []
+        self.free: collections.deque[_Sent] = collections.deque()  # their questions are held, so their answers may go
+        self.size = self.sent = self.new = self.calls = self.saved = 0  # `new` of those sent the server did not hold before
         self.outcomes: collections.Counter = collections.Counter()
         self.reasons: collections.Counter = collections.Counter()
 
@@ -2138,23 +2618,63 @@ class Outbox:
             return 1, None
         return batch.items, batch.bytes - len((self.server.space or "").encode())
 
-    def add(self, path: str, place: Place, turn: Turn | None, writes: list[Write], stays: Skip | None = None) -> None:
-        """A line read up to `place`, and its writes; none for a line that is no turn to send."""
-        self.lines.append(_Line(path, place, turn, len(writes), stays))
-        for write in writes:
-            if (self.limit is not None and self.sent + len(self.writes) >= self.limit) or (
-                    self.until is not None and time.monotonic() >= self.until):
-                self.flush()
+    def _spent(self, more: int = 0) -> bool:
+        return (self.limit is not None and self.new + len(self.writes) + more >= self.limit) or (
+            self.until is not None and time.monotonic() >= self.until)
+
+    def admit(self, turns: tuple[Ready, ...]) -> None:
+        """Makes room for an exchange with these turns. The limit counts the answers still to go,
+        so that it does not leave many questions behind without theirs."""
+        if self._spent(sum(len(exchange.answer) for exchange in {line.exchange for line in self.lines})):
+            self.flush()
+            if self._spent():  # the server may have held what went
                 raise LimitReached
+        undated = {ready.turn.conversation for ready in turns if ready.turn.at is None}
+        if any(line.turn and line.turn.conversation in undated for line in self.lines):  # the server keeps these in the order they come
+            self.flush()
+
+    def add(self, path: str, place: Place | None, held: Held | None = None, messages: Iterable[tuple[Ready, list[Write]]] = (),
+            answer: Iterable[tuple[Ready, list[Write]]] = ()) -> None:
+        """An exchange that ends at `place`: why it stays, or what goes of it, each turn with its writes."""
+        exchange = _Sent(held)
+
+        def lines(turns: Iterable[tuple[Ready, list[Write]]]) -> list[tuple[_Line, Write]]:
+            made = [(_Line(exchange, ready.turn, len(writes)), writes) for ready, writes in turns]
+            self.lines.extend(line for line, _ in made)
+            return [(line, write) for line, writes in made for write in writes]
+
+        asked, exchange.answer = lines(messages), lines(answer)
+        self.lines.append(_Line(exchange, path=path, place=place))
+        exchange.unanswered = len(asked)
+        if not asked:
+            self.free.append(exchange)
+        self._put(asked)
+        self._free()
+        self._settle()
+
+    def _put(self, writes: list[tuple[_Line, Write]]) -> None:
+        for line, write in writes:
             items, most = self._room()
             size = write.size()
             if self.writes and most is not None and self.size + size > most:
-                self.flush()
-            self.writes.append(write)
+                self._post()
+            if self._spent():
+                self._post()
+                if self._spent():
+                    raise LimitReached
+            if line.exchange.declined:
+                return
+            self.writes.append((line, write))
             self.size += size
             if len(self.writes) >= items or (most is not None and self.size >= most):
-                self.flush()
-        self._settle()
+                self._post()
+
+    def _free(self) -> None:
+        """Puts in line the answers whose questions the server holds."""
+        while self.free:
+            exchange = self.free.popleft()
+            answer, exchange.answer = exchange.answer, []
+            self._put(answer)
 
     def before(self, turn: Turn) -> None:
         """Sends what waits where `turn` holds the start of an answer that waits, so that the
@@ -2164,19 +2684,29 @@ class Outbox:
             self.flush()
 
     def flush(self) -> None:
-        """Sends what waits, if anything does."""
+        """Sends what waits, and then the answers that waited for that."""
+        self._free()
+        while self.writes:
+            self._post()
+            self._free()
+        self._settle()
+
+    def _post(self) -> None:
+        """One call with the writes in line."""
         if self.writes:
-            answered = self.server.write(self.writes)
+            answered = self.server.write([write for _, write in self.writes])
             self.calls += 1
             self.sent += len(self.writes)
-            waiting = iter(self.lines)
-            line = next(waiting)
-            for outcome, reason in answered:
-                while not line.waiting:
-                    line = next(waiting)
+            for (line, _), (outcome, reason) in zip(self.writes, answered):
                 line.waiting -= 1
+                self.new += outcome not in (Outcome.REPLAYED, Outcome.CONFLICT)
+                exchange = line.exchange
                 if outcome in (Outcome.CONFLICT, Outcome.REFUSED):
-                    line.declined = outcome
+                    exchange.declined, line.declined = outcome, True
+                if exchange.unanswered:
+                    exchange.unanswered -= 1
+                    if not exchange.unanswered:
+                        self.free.append(exchange)
                 self.outcomes[outcome] += 1
                 if reason:
                     self.reasons[reason] += 1
@@ -2187,12 +2717,14 @@ class Outbox:
             self.save()
 
     def _settle(self) -> None:
-        while self.lines and not self.lines[0].waiting:
+        """Passes what is answered, in order, and at once all of an exchange the server declined."""
+        while self.lines and (self.lines[0].exchange.declined or not self.lines[0].waiting):
             line = self.lines.popleft()
-            why = line.declined or line.stays
-            if line.turn is not None and why is None:
+            stayed = None if line.turn else line.exchange.declined or line.exchange.held
+            if line.turn and not line.waiting and not line.declined:
                 self.answers.remember(line.turn)
-            self.places.pass_line(line.path, line.place, None if why in (None, Skip.EARLIER) else why.name.lower())
+            if line.place is not None:
+                self.places.pass_to(line.path, line.place, None if stayed in (None, Held.EARLIER) else stayed.name.lower())
 
     def save(self) -> None:
         self.answers.save()
@@ -2216,8 +2748,8 @@ def scan(since: float | None, files: list[str] | None = None, tools: tuple[str, 
     """Counts what the session files hold, all of it or since `since`, and sends nothing."""
     settings, stream, answers, tally = settings_here(), Stream.here(), Answers(None), Tally()
     read = named_files(files, since) if files else readings(settings, stream, since, tools, chosen_only=False)
-    for _, _, ready in leaving(read, settings, tally, take_undated=take_undated):
-        if isinstance(ready, Ready):
+    for _, _, judged in leaving(read, settings, tally, take_undated=take_undated):
+        for ready in judged.messages + judged.answer if judged else ():
             tally.take(ready, answers)
             answers.remember(ready.turn)
     return tell({"since": stamp(since), "tools": tools_found(settings, stream, read), **tally.value()}, as_json, scan_lines)
@@ -2231,7 +2763,7 @@ def scan_lines(value: dict) -> list[str]:
 
 def preview(since: float | None, limit: int = 20, tools: tuple[str, ...] = (), take_undated: bool = False,
             as_json: bool = False) -> int:
-    """Shows the turns `send` would send next, or with `since` those `send --since` would, as it
+    """Shows the exchanges `send` would send next, or with `since` those `send --since` would, as it
     would send them if the server took each. It reads as a send does and writes nothing."""
     settings, stream = settings_here(), Stream.here()
     sign_in = load(state_dir() / "credentials.json")
@@ -2248,18 +2780,19 @@ def preview(since: float | None, limit: int = 20, tools: tuple[str, ...] = (), t
     else:
         places = places_of_send(since, None, settings, stream, take_undated, sign_in, None)
     shown, more = [], 0
-    for _, _, ready in leaving(read, settings, tally, places, since is None, take_undated):
-        if not isinstance(ready, Ready):
-            continue
-        turn, marks = tally.take(ready, answers)
-        answers.remember(ready.turn)
-        if len(shown) == limit:
+    for _, _, judged in leaving(read, settings, tally, places, since is None, take_undated):
+        turns = []
+        for ready in judged.messages + judged.answer if judged else ():
+            turn, marks = tally.take(ready, answers)
+            answers.remember(ready.turn)
+            turns.append({"speaker": turn.speaker, "at": turn.at, "folder": turn.project, "text": turn.text,
+                          "replaced": [dataclasses.asdict(mark) for mark in marks]})
+        if turns and len(shown) < limit:
+            shown.append({"tool": judged.tool, "conversation": judged.conversation, "folder": judged.folder, "turns": turns})
+        elif turns:
             more += 1
-            continue
-        shown.append({"tool": ready.tool, "conversation": turn.conversation, "speaker": turn.speaker, "at": turn.at,
-                      "folder": turn.project, "text": turn.text, "replaced": [dataclasses.asdict(mark) for mark in marks]})
-    return tell({"since": stamp(since), "stream": {"on": stream.on, "since": stamp(stream.since)}, "tools": asked, "turns": shown,
-                 "more": more, "left_out": tally.value()["left_out"], "notes": places.notes}, as_json, preview_lines)
+    return tell({"since": stamp(since), "stream": {"on": stream.on, "since": stamp(stream.since)}, "tools": asked, "exchanges": shown,
+                 "more": more, **tally.left_out(), "notes": places.notes}, as_json, preview_lines)
 
 
 def preview_lines(value: dict) -> list[str]:
@@ -2267,13 +2800,12 @@ def preview_lines(value: dict) -> list[str]:
         return ["The stream is off, so nothing is sent. `preview --since DAY` shows what `send --since DAY` would send."]
     lines = value["notes"] + [f"{tool['tool']} is not chosen: a send leaves it out until `sources` in the settings names it."
              for tool in value["tools"] if not tool["chosen"]]
-    for turn in value["turns"]:
-        lines += [f"--- {turn['speaker']}, {turn['at'] or 'no time'}, {turn['folder'] or 'unknown folder'}, {turn['conversation']}", turn["text"]]
-        lines += [f"    replaced: {mark['kind']} at {mark['start']} to {mark['end']}" for mark in turn["replaced"]]
-    left = collections.Counter()
-    for row in value["left_out"]:
-        left[row["reason"]] += row["count"]
-    return lines + [f"{len(value['turns'])} turns shown, {value['more']} more would go. Left out: {dict(left) or 'none'}"]
+    for exchange in value["exchanges"]:
+        lines.append(f"=== {exchange['tool']}, {exchange['folder'] or 'unknown folder'}, {exchange['conversation']}")
+        for turn in exchange["turns"]:
+            lines += [f"--- {turn['speaker']}, {turn['at'] or 'no time'}, {turn['folder'] or 'unknown folder'}", turn["text"]]
+            lines += [f"    replaced: {mark['kind']} at {mark['start']} to {mark['end']}" for mark in turn["replaced"]]
+    return lines + [f"{counted(len(value['exchanges']), 'exchange')} shown, {value['more']} more would go.", *left_lines(value)]
 
 
 def run(since: float | None, server: Server, limit: int | None, rate: float, files: list[str] | None = None,
@@ -2298,17 +2830,22 @@ def run(since: float | None, server: Server, limit: int | None, rate: float, fil
     answers, tally = Answers(state_dir() / "answers.json", destination(server.credentials, server.space)), Tally()
     outbox = Outbox(server, places, answers, limit, time.monotonic() + seconds if seconds is not None else None, rate)
     stopped = failure = None
+
+    def written(ready: Ready) -> list[Write]:
+        outbox.before(ready.turn)
+        return parts(tally.take(ready, answers)[0], server.bounds)
+
     try:
-        for path, place, ready in leaving(read, settings, tally, places, streams, take_undated):
-            if not isinstance(ready, Ready):
-                outbox.add(path, place, None, [], ready)
-            else:
-                outbox.before(ready.turn)
-                shown, _ = tally.take(ready, answers)
-                outbox.add(path, place, ready.turn, parts(shown, server.bounds))
+        for path, place, judged in leaving(read, settings, tally, places, streams, take_undated):
+            if judged is None or not (judged.messages or judged.answer):
+                outbox.add(path, place, judged.held if judged else None)
+                continue
+            outbox.admit(judged.messages + judged.answer)
+            outbox.add(path, place, None, *(
+                [(ready, written(ready)) for ready in turns] for turns in (judged.messages, judged.answer)))
         outbox.flush()
     except LimitReached:
-        stopped = f"its limit after {outbox.sent} writes; run again to go on"
+        stopped = f"its limit after {counted(outbox.new, 'write')}; run again to go on"
     except TryLater as why:
         failure = f"a turn the server did not take ({why}); it is sent again by the next run"
     outbox.save()
@@ -2319,15 +2856,15 @@ def run(since: float | None, server: Server, limit: int | None, rate: float, fil
         record.update(sent)
     lines = sent_lines(sent)
     if not streams and not stopped and not failure:
-        lines += all_sent(places, read, tools)
+        lines += all_sent(places, read, tools, tally.open)
     print("\n".join(lines))
     return 75 if failure else 0
 
 
-def all_sent(places: Places, read: tuple[Reading, ...], tools: tuple[str, ...]) -> list[str]:
-    """The word that a send of its own is done, with the turns of its files that did not go,
-    whichever of its runs passed them."""
-    stayed: collections.Counter = collections.Counter()
+def all_sent(places: Places, read: tuple[Reading, ...], tools: tuple[str, ...], still_open: collections.Counter) -> list[str]:
+    """The word that a send of its own is done, with the exchanges of its files that did not go,
+    whichever of its runs passed them, and with those of `still_open`, which no run has passed."""
+    stayed = collections.Counter({held.name.lower(): count for held, count in still_open.items()})
     for path in {path for reading in read if reading.tool is Tool.READY for path in files_of(reading.source)}:
         stayed.update(places.stayed.get(path, {}))
     what = f"{' and '.join(dict.fromkeys(tools))} wrote" if tools else "written"
@@ -2335,8 +2872,8 @@ def all_sent(places: Places, read: tuple[Reading, ...], tools: tuple[str, ...]) 
     if not stayed:
         return [f"{what} is sent."]
     why = ", ".join(f"{count} {reason}" for reason, count in sorted(stayed.items()))
-    return [f"{what} is sent, but for {sum(stayed.values())} turns that stayed here ({why}).",
-            *(f"  {reason}: {WHAT_TO_DO[reason]}." for reason in sorted(stayed))]
+    return [f"{what} is sent, but for {counted(sum(stayed.values()), 'exchange')} that stayed here ({why}).",
+            *(f"  {reason}: {WHY[reason]}." for reason in sorted(stayed))]
 
 
 def sent_lines(sent: dict) -> list[str]:
@@ -2407,6 +2944,8 @@ def last_send() -> dict | None:
     """The record of the last background send; None before the first. An earlier version kept
     what it printed in `last-send.log`, which is given as `text`."""
     kept = load(state_dir() / "last-send.json")
+    if "turns" in kept:  # of a version that counted turns: what it sent holds, its counts are of another shape
+        kept = {name: kept.get(name) for name in ("at", "ended", "sent", "waiting", "failure")}
     log = state_dir() / "last-send.log"
     if kept or not log.exists():
         return kept or None
@@ -2417,11 +2956,11 @@ def last_send() -> dict | None:
 def last_send_lines(record: dict) -> list[str]:
     if "text" in record:
         return [record["at"], record["text"]]
-    if "turns" in record:
+    if "exchanges" in record:
         return [record["at"], *sent_lines(record)]
     if record["ended"] is None:
         return [record["at"], "It is still running, or was stopped before it could say why."]
-    return [record["at"], f"stopped at {record['failure']}"]
+    return [record["at"], *([f"sent: {record['sent']}"] if record["sent"] else []), *([f"stopped at {record['failure']}"] if record["failure"] else [])]
 
 
 def turn_on() -> int:
@@ -2556,7 +3095,7 @@ def day(text: str) -> float:
 def count(text: str) -> int:
     if text.isascii() and text.isdigit():
         return int(text)
-    raise argparse.ArgumentTypeError(f"{text!r} is no number of turns")
+    raise argparse.ArgumentTypeError(f"{text!r} is no whole number")
 
 
 class Parser(argparse.ArgumentParser):
@@ -2576,15 +3115,15 @@ def arguments() -> argparse.Namespace:
         command = commands.add_parser(name)
         command.add_argument("--since", type=day, help="what was written since this day (YYYY-MM-DD)")
         command.add_argument("--tool", action="append", default=[], help="only this tool; may be given again")
-        command.add_argument("--include-undated", action="store_true", help="with --since, also turns whose file gives no time")
+        command.add_argument("--include-undated", action="store_true", help="with --since, also what an app's file gives no time for")
         if name != "preview":
             command.add_argument("--file", action="append", help="a turn file to read in place of the apps' session files")
         if name != "send":
             command.add_argument("--json", action="store_true", help="one JSON object, as the first lines of this file describe")
         if name == "preview":
-            command.add_argument("--limit", type=count, default=20, help="show this many turns (default 20)")
+            command.add_argument("--limit", type=count, default=20, help="show this many exchanges (default 20)")
         if name == "send":
-            command.add_argument("--limit", type=int, help="stop after this many writes")
+            command.add_argument("--limit", type=int, help="stop after this many writes the server did not hold yet")
             command.add_argument("--seconds", type=float, help="stop after about this many seconds")
             command.add_argument("--rate", type=float, default=5.0, help="calls a second (default 5)")
             command.add_argument("--space", help="the space to write into (default: the person's own)")
@@ -2606,7 +3145,7 @@ def arguments() -> argparse.Namespace:
         if args.since is None and args.tool and args.command == "send":
             raise Refused("`--tool` goes with `--since DAY`: the stream sends what every chosen tool wrote")
         if args.since is None and args.include_undated:
-            raise Refused("`--include-undated` goes with `--since DAY`: without a day no turn is left out for its time")
+            raise Refused("`--include-undated` goes with `--since DAY`: without a day nothing is left out for its time")
     return args
 
 

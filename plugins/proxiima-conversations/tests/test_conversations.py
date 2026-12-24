@@ -27,27 +27,76 @@ from conversations import Outcome, Refused, Skip, TryLater, Turn  # noqa: E402
 
 
 def claude(kind="user", content="fix the build", **more):
-    """A Claude Code line as the app writes a typed prompt or an agent's block."""
-    message = {"role": kind, "content": content}
-    if kind == "assistant":
-        message["stop_reason"] = more.pop("stop_reason", "end_turn")
+    """A Claude Code line as version 2.1.354 writes a typed prompt or an agent's block."""
     line = {"type": kind, "uuid": "u-1", "sessionId": "s-1", "timestamp": "2026-12-11T09:00:00.000Z",
-            "cwd": "/work/app", "isSidechain": False, "message": message}
+            "cwd": "/work/app", "isSidechain": False, "entrypoint": "cli", "message": {"role": kind, "content": content}}
+    if kind == "assistant":
+        line["message"].update(id=more.pop("message_id", f"message of {more.get('uuid', 'u-1')}"), model="claude-opus-5-6",
+                               stop_reason=more.pop("stop_reason", "end_turn"))
+        line["madeBy"] = "model"
+    else:
+        line.update(origin={"kind": "human"}, promptSource="typed", turnOrigin="human")
     line.update(more)
     return line
 
 
-def codex(item_type="UserMessage", text="fix the build", block="text", **item):
-    """A Codex rollout line for a finished item."""
-    body = {"type": item_type, "id": "item-1", "content": [{"type": block, "text": text}]}
+def older(line):
+    """A line in the user's place as a version wrote it that did not say where it came from."""
+    return {name: value for name, value in line.items() if name not in ("origin", "promptSource", "turnOrigin", "interruptedMessageId", "rowSource")}
+
+
+def tool_result(**more):
+    """A Claude Code line with what a tool gave back."""
+    return {**older(claude(content=[{"type": "tool_result", "tool_use_id": "tool-1", "content": "SECRET=1", "is_error": False}])),
+            "toolUseResult": {"stdout": "SECRET=1"}, **more}
+
+
+def claude_queued(prompt="and this", origin="human", mode="prompt", **more):
+    """The Claude Code line for what came while the agent worked and was given to it on the way."""
+    line = {**older(claude(**more)), "type": "attachment", "attachment": {
+        "type": "queued_command", "prompt": prompt, "source_uuid": "q-1", "commandMode": mode, "origin": {"kind": origin}, "humanTurn": origin == "human"}}
+    del line["message"]
+    return line
+
+
+def stopped(**more):
+    """The Claude Code line that says the person stopped the agent."""
+    return {**older(claude(content=[{"type": "text", "text": "[Request interrupted by user]"}])), "uuid": "stop",
+            "rowSource": "harness", "interruptedMessageId": "m-0", **more}
+
+
+def claude_done(**more):
+    """The Claude Code line that says the agent's work on a turn is over."""
+    line = {**older(claude()), "type": "system", "subtype": "turn_duration", "durationMs": 118, "isMeta": False, "uuid": "done", **more}
+    del line["message"]
+    return line
+
+
+def codex(item_type="UserMessage", text="fix the build", block=None, turn="turn-1", **item):
+    """A Codex rollout line for a finished item, as version 0.178.0 writes it."""
+    person = item_type == "UserMessage"
+    body = {"type": item_type, "id": "item-1", "content": [{"type": block or ("text" if person else "Text"), "text": text}]}
+    if person:
+        body["client_id"] = "c-1"
     body.update(item)
     return {"type": "event_msg", "timestamp": "2026-12-11T09:00:00.000Z", "ordinal": 7,
-            "payload": {"type": "item_completed", "thread_id": "t-1", "turn_id": "turn-1", "item": body}}
+            "payload": {"type": "item_completed", "thread_id": "t-1", "turn_id": turn, "item": body}}
 
 
 def codex_folder(folder, kind="turn_context"):
     """A Codex rollout line that names a folder: the session's first line, or a turn's."""
-    return {"type": kind, "timestamp": "2026-12-11T09:00:00.000Z", "payload": {"cwd": folder}}
+    first = {"originator": "codex-tui", "source": "cli", "thread_source": "user"} if kind == "session_meta" else {}
+    return {"type": kind, "timestamp": "2026-12-11T09:00:00.000Z", "payload": {"cwd": folder, **first}}
+
+
+def codex_event(kind="turn_aborted", turn="turn-1", **more):
+    """A Codex rollout line about a turn as a whole."""
+    return {"type": "event_msg", "timestamp": "2026-12-11T09:00:00.000Z", "payload": {"type": kind, "turn_id": turn, **more}}
+
+
+def codex_start(trigger="user", turn="turn-1"):
+    """The Codex rollout line that opens a turn and says what started it, or, for None, does not."""
+    return codex_event("task_started", turn, turn_attribution={"turn_id": turn, "turn_trigger": trigger, "parent_turn_id": None})
 
 
 def grok(kind="user", content="fix the build", **more):
@@ -82,21 +131,64 @@ class ClaudeLines(unittest.TestCase):
         blocks = [{"type": "text", "text": "Let me look."}, {"type": "tool_use", "name": "Bash", "input": {"command": "env"}}]
         self.assertIs(claude_turn(claude("assistant", blocks, stop_reason="tool_use")), Skip.NARRATION)
 
+    def test_a_line_in_the_users_place_is_a_persons_where_it_says_so_or_says_nothing(self):
+        for line in (claude(), older(claude()), claude_queued("fix the build"), claude_queued([{"type": "text", "text": "fix the build"}])):
+            self.assertEqual(claude_turn(line), claude_turn(claude()))
+        queued = claude_queued("fix the build")
+        del queued["attachment"]["origin"]
+        self.assertEqual(claude_turn(queued).speaker, "user")
+        queued["attachment"]["commandMode"] = "task-notification"
+        self.assertIs(claude_turn(queued), Skip.INJECTED)
+        for origin in ({"kind": "task-notification"}, {"kind": "one to come"}, {}, "human"):
+            self.assertIs(claude_turn(claude(origin=origin)), Skip.INJECTED)
+        for mode in ("prompt", "task-notification"):
+            self.assertIs(claude_turn(claude_queued(origin="task-notification", mode=mode)), Skip.INJECTED)
+        self.assertIs(claude_turn(claude_queued(isSidechain=True)), Skip.SIDECHAIN)
+        self.assertIs(claude_turn(claude_queued(None)), Skip.MALFORMED)
+
     def test_what_is_no_turn_says_why(self):
-        tool = [{"type": "tool_result", "content": "SECRET=1"}]
         cases = {
-            Skip.TOOL: claude(content=tool),
+            Skip.TOOL: tool_result(),
             Skip.INJECTED: claude(isMeta=True),
             Skip.SIDECHAIN: claude(isSidechain=True),
             Skip.NO_TEXT: claude("assistant", [{"type": "thinking", "thinking": "hm"}]),
-            Skip.SYNTHETIC: claude("assistant", [{"type": "text", "text": "API Error"}], isApiErrorMessage=True),
+            Skip.SYNTHETIC: claude("assistant"),
+            Skip.ENDED: claude("assistant", [{"type": "text", "text": "API Error"}], isApiErrorMessage=True),
             Skip.NOT_A_TURN: {"type": "attachment", "uuid": "u", "sessionId": "s"},
         }
+        cases[Skip.SYNTHETIC]["message"] = {"model": "<synthetic>", "content": [{"type": "text", "text": "No response requested."}]}
         for why, line in cases.items():
             self.assertIs(claude_turn(line), why)
         for injected in ({"isCompactSummary": True}, {"origin": {"kind": "task-notification"}},
                          {"promptSource": "system"}):
             self.assertIs(claude_turn(claude(**injected)), Skip.INJECTED)
+
+    def test_a_command_is_the_persons_only_with_words_of_their_own(self):
+        command = lambda name, words: f"<command-message>{name}</command-message>\n<command-name>/{name}</command-name>\n<command-args>{words}</command-args>"
+        self.assertEqual(claude_turn(claude(content=command("review", "the parser"))).speaker, "user")
+        for own in (command("cost", ""), command("cost", " \n"), "<command-name>/cost</command-name>", "<bash-input>ls</bash-input>",
+                    "<bash-stdout>a file</bash-stdout>"):
+            self.assertIs(claude_turn(claude(content=own)), Skip.COMMAND, own)
+        self.assertIs(claude_turn(claude(content="<local-command-stdout>3 cents</local-command-stdout>")), Skip.OUTPUT)
+
+    def test_only_the_apps_own_lines_say_that_the_work_ended(self):
+        for text in ("[Request interrupted by user]", "[Request interrupted by user for tool use]"):
+            for before in ([], [{"type": "tool_result", "content": "x"}]):
+                line = claude(content=[*before, {"type": "text", "text": text}])
+                self.assertIs(claude_turn(older(line)), Skip.ENDED)
+            self.assertEqual(claude_turn(claude(content=text)).text, text)  # a person typed just that
+        self.assertEqual(claude_turn(older(claude(content="what does [Request interrupted by user] mean?"))).speaker, "user")
+        self.assertIs(claude_turn(stopped(message={"role": "user", "content": "in words of a later version"})), Skip.ENDED)
+        self.assertIs(claude_turn(claude_done()), Skip.ENDED)
+        self.assertIs(claude_turn({**claude_done(), "subtype": "informational"}), Skip.NOT_A_TURN)
+        for kind in ("turn_aborted", "task_complete", "turn_complete"):
+            self.assertIs(codex_turn(codex_event(kind)), Skip.ENDED)
+
+    def test_a_text_that_no_mark_calls_the_answer_is_none(self):
+        text = [{"type": "text", "text": "Well"}]
+        for reason in ("tool_use", "pause_turn", "max_tokens", "refusal", "model_context_window_exceeded", None):
+            self.assertIs(claude_turn(claude("assistant", text, stop_reason=reason)), Skip.NARRATION)
+        self.assertIs(codex_turn(codex("AgentMessage", "Well", "Text")), Skip.NARRATION)
 
     def test_a_line_of_another_shape_is_malformed_not_guessed(self):
         for line in (claude(uuid=None), claude(sessionId=""), claude(message="text"),
@@ -125,11 +217,10 @@ class CodexLines(unittest.TestCase):
 
     def test_the_project_is_the_folder_of_the_turn_or_else_of_the_session(self):
         reader = conversations.Codex("rollout.jsonl")
-        self.assertIsNone(reader.read(codex(), 0).project)
-        self.assertIs(reader.read(codex_folder("/work/app", "session_meta"), 0), Skip.NOT_A_TURN)
-        self.assertEqual(reader.read(codex(), 0).project, "/work/app")
-        self.assertIs(reader.read(codex_folder("/work/clients/acme"), 0), Skip.NOT_A_TURN)
-        self.assertEqual(reader.read(codex(), 0).project, "/work/clients/acme")
+        self.assertIsNone(codex_turn(codex(), reader).project)
+        for folder, kind in (("/work/app", "session_meta"), ("/work/clients/acme", "turn_context")):
+            reader.note(codex_folder(folder, kind))
+            self.assertEqual(codex_turn(codex(), reader).project, folder)
 
 
 class GrokLines(unittest.TestCase):
@@ -233,7 +324,7 @@ class UsersSeat(unittest.TestCase):
         applied = collections.Counter()
         both = rules(self.RELAYED, self.NOTICE)
         self.assertEqual(conversations.seat(said("[Host: agent lead] rebase first"), both, applied), said("[Host: agent lead] rebase first", "agent"))
-        self.assertIs(conversations.seat(said("[Host: schedule nightly] run it"), both, applied), Skip.RULE)
+        self.assertIsInstance(conversations.seat(said("[Host: schedule nightly] run it"), both, applied), conversations.LeftOut)
         self.assertEqual(conversations.seat(said("lead the round"), both, applied), said("lead the round"))
         self.assertEqual(applied, collections.Counter({"relayed": 1, r"^\[Host:": 1}))
 
@@ -244,13 +335,13 @@ class UsersSeat(unittest.TestCase):
         wrapped = "<instructions>\nbe brief\n</instructions>\n[Host: agent lead] rebase first"
         self.assertEqual(conversations.seat(said(wrapped), settings, applied), said("[Host: agent lead] rebase first", "agent"))
         self.assertEqual(applied, collections.Counter({"instructions": 1, "relayed": 1}))
-        self.assertIs(conversations.seat(said("<instructions>be brief</instructions>"), settings), Skip.NO_TEXT)
+        self.assertIsNone(conversations.seat(said("<instructions>be brief</instructions>"), settings))
 
     def test_a_rule_names_turns_by_speaker_and_project_too(self):
         own_words = said("[Host: agent lead] is how the host marks it", "agent")
         self.assertEqual(conversations.seat(own_words, rules(self.RELAYED)), own_words)
         client = dataclasses.replace(said("the offer"), project="/work/clients/acme/app")
-        self.assertIs(conversations.seat(client, rules({"project": "/clients/acme/", "store": "no"})), Skip.RULE)
+        self.assertIsInstance(conversations.seat(client, rules({"project": "/clients/acme/", "store": "no"})), conversations.LeftOut)
         self.assertEqual(conversations.seat(said("the offer"), rules({"project": "/clients/acme/", "store": "no"})), said("the offer"))
 
     def test_only_a_no_rule_looks_at_every_folder_of_a_turn_and_at_the_folder_it_names_itself(self):
@@ -258,21 +349,21 @@ class UsersSeat(unittest.TestCase):
         inside = dataclasses.replace(inside, project="/clients/acme", folders=("/clients/acme",))
         outside = dataclasses.replace(outside, project="/work/app", folders=("/clients/acme", "/work/app"))
         for turn in (inside, outside):
-            self.assertIs(conversations.seat(turn, rules({"project": "/clients/acme/", "store": "no"})), Skip.RULE)
+            self.assertIsInstance(conversations.seat(turn, rules({"project": "/clients/acme/", "store": "no"})), conversations.LeftOut)
             self.assertEqual(conversations.seat(turn, rules({"project": "/clients/acme/", "store": "agent"})), turn)
 
     def test_a_folder_left_out_stays_whatever_rule_by_text_stands_before(self):
         folder, public = {"project": "/clients/acme/", "store": "no"}, {"project": "/clients/acme/public", "store": "user"}
         relayed = dataclasses.replace(said("[Host: agent lead] rebase first"), project="/clients/acme/app")
         applied = collections.Counter()
-        self.assertIs(conversations.seat(relayed, rules(self.RELAYED, folder), applied), Skip.RULE)
+        self.assertIsInstance(conversations.seat(relayed, rules(self.RELAYED, folder), applied), conversations.LeftOut)
         self.assertEqual(applied, collections.Counter({"/clients/acme/": 1}))
         shown = dataclasses.replace(relayed, project="/clients/acme/public")
         self.assertEqual(conversations.seat(shown, rules(public, folder)), shown)
         self.assertEqual(conversations.seat(shown, rules(self.RELAYED, public, folder)).speaker, "agent")
-        self.assertIs(conversations.seat(shown, rules(self.NOTICE | {"text": "^\\[Host: agent"}, public, folder)), Skip.RULE)
-        self.assertIs(conversations.seat(shown, rules(folder, public)), Skip.RULE)
-        self.assertIs(conversations.seat(relayed, rules(public, folder)), Skip.RULE)
+        self.assertIsInstance(conversations.seat(shown, rules(self.NOTICE | {"text": "^\\[Host: agent"}, public, folder)), conversations.LeftOut)
+        self.assertIsInstance(conversations.seat(shown, rules(folder, public)), conversations.LeftOut)
+        self.assertIsInstance(conversations.seat(relayed, rules(public, folder)), conversations.LeftOut)
         each = [{"project": "/clients/acme/public", "speaker": speaker, "store": speaker} for speaker in ("user", "agent")]
         for turn in (shown, dataclasses.replace(shown, speaker="agent")):
             self.assertEqual(conversations.seat(turn, rules(*each, folder)), turn)
@@ -285,7 +376,7 @@ class UsersSeat(unittest.TestCase):
                                         ("/work/app-old", (), True), ("/work", (), True), ("/clients/acme", (), True),
                                         ("/work/app", ("/clients/acme", "/work/app"), True)):
             seated = conversations.seat(dataclasses.replace(said("hello"), project=project, folders=folders), rules(only))
-            self.assertEqual(seated is Skip.RULE, stays, (project, folders))
+            self.assertEqual(isinstance(seated, conversations.LeftOut), stays, (project, folders))
 
 
 class Blocks(unittest.TestCase):
@@ -1005,7 +1096,8 @@ class Taking:
     takes none of its writes."""
 
     def __init__(self, batch=None, text=None):
-        self.written, self.calls, self.opened, self.answers = [], [], 0, {}
+        self.written, self.calls, self.opened, self.answers = [], [], 0, {}  # `written` has a write again that is replayed
+        self.holds = {}  # by key, what it stored
         self.batch, self.text, self.space, self.notes, self.given = batch, text, None, [], []
 
     @property
@@ -1019,9 +1111,14 @@ class Taking:
 
     def write(self, writes):
         self.calls.append([write.text for write in writes])
-        answers = [self.answers.pop(write.text, Outcome.WRITTEN) for write in writes]
+        answers = [self.answers.pop(write.text, None) for write in writes]
         if TryLater in answers:
             raise TryLater("http 503")
+        for number, write in enumerate(writes):
+            if answers[number] is None:
+                held = self.holds.get(write.key)
+                answers[number] = Outcome.WRITTEN if held is None else Outcome.REPLAYED if held == write.text else Outcome.CONFLICT
+                self.holds.setdefault(write.key, write.text)
         self.written += [write.text for write, answer in zip(writes, answers) if answer is not Outcome.REFUSED]
         self.given += [write.arguments() for write in writes]
         return [(answer, "") for answer in answers]
@@ -1042,6 +1139,7 @@ class Machine(unittest.TestCase):
         held.enter_context(unittest.mock.patch.object(conversations, "state_dir", lambda: self.state))
         self.said = held.enter_context(contextlib.redirect_stdout(io.StringIO()))
         self.server = Taking()
+        self.answered = 0  # how many messages of an agent `line` wrote
         held.enter_context(unittest.mock.patch.object(time, "time", lambda: self.now))
         held.enter_context(unittest.mock.patch.object(conversations, "AT_REST", 0.002))  # longer than a write takes here
 
@@ -1068,10 +1166,26 @@ class Machine(unittest.TestCase):
         """The time an app writes into a line now."""
         return time.strftime("%Y-%m-%dT%H:%M:%S.", time.gmtime(self.now)) + f"{int(self.now * 1000) % 1000:03}Z"
 
-    def say(self, text, session="s-1", folder=None, at=None, kind="user", **more):
+    def line(self, text, session="s-1", folder=None, at=None, kind="user", **more):
+        """One line of a Claude Code session. Each of an agent's is a message of its own."""
+        if kind == "assistant":
+            self.answered += 1
+            more = {"message_id": f"m-{self.answered}", **more}
         self.write((folder or self.sessions) / f"{session}.jsonl",
                    claude(kind, text if kind == "user" else [{"type": "text", "text": text}],
-                          uuid=f"u-{text[:20]}", sessionId=session, timestamp=at or self.at(), **more))
+                          **{"uuid": f"u-{text[:20]}", "sessionId": session, "timestamp": at or self.at(), **more}))
+
+    def say(self, text, session="s-1", folder=None, at=None, **more):
+        """A person says something and stops the agent, so it goes without an answer."""
+        self.line(text, session, folder, at, **more)
+        self.write((folder or self.sessions) / f"{session}.jsonl",
+                   stopped(sessionId=session, timestamp=at or self.at(), **{name: more[name] for name in ("cwd",) if name in more}))
+
+    def ask(self, text, answer, session="s-1", **more):
+        """A person asks something, and the agent answers."""
+        self.line(text, session, **more)
+        self.line(answer, session, kind="assistant", **more)
+        self.write(self.sessions / f"{session}.jsonl", claude_done(sessionId=session, timestamp=self.at()))
 
     def send(self, since=None, limit=None, ends=0):
         """What a send gives the server. The stream reads each tool since long ago unless the test turned it on or off."""
@@ -1097,6 +1211,11 @@ class Machine(unittest.TestCase):
     def turn_on(self):
         self.sign_in()
         self.assertEqual(conversations.turn_on(), 0)
+
+
+    def stayed(self, count, reason):
+        """What a send says of so many exchanges that stayed for this reason."""
+        return f"{conversations.counted(count, 'exchange')} stayed: {conversations.WHY[reason]}."
 
 
 class Sending(Machine):
@@ -1138,14 +1257,14 @@ class Sending(Machine):
         self.assertEqual(list(conversations.complete_lines(gone, 0)), [])
 
     def test_a_turn_the_server_refused_is_passed_and_no_copy_points_to_it(self):
-        self.say(self.LONG, session="builder", kind="assistant")
+        self.ask("push it", self.LONG, session="builder")
         self.server.answers[self.LONG] = Outcome.REFUSED
-        self.assertEqual(self.send(), [])
+        self.assertEqual(self.send(), ["push it"])
         self.say("the builder said: " + self.LONG)
         self.assertEqual(self.send(), ["the builder said: " + self.LONG])
 
     def test_an_answer_the_server_holds_is_pointed_to_by_the_next_send(self):
-        self.say(self.LONG, session="builder", kind="assistant")
+        self.ask("push it", self.LONG, session="builder")
         self.send()
         self.say("the builder said: " + self.LONG)
         self.assertEqual(self.send(), ["the builder said: [copy of an answer in claude-code/builder]"])
@@ -1248,10 +1367,9 @@ class Sending(Machine):
     def size(self, text):
         """The bytes a batch counts for `text` said in a session as long named as `s-1`."""
         self.say(text, session="s-0")
-        (turn,) = [turn for turn, _ in conversations.turns_of(
-            conversations.ClaudeCode(str(self.sessions / "s-0.jsonl")), 0, collections.Counter()) if turn]
+        ((said,),) = [exchange.messages for exchange in conversations.ClaudeCode(str(self.sessions / "s-0.jsonl")).exchanges(0, collections.Counter())]
         (self.sessions / "s-0.jsonl").unlink()
-        return conversations.parts(turn, conversations.Bounds(None, None))[0].size()
+        return conversations.parts(said.turn, conversations.Bounds(None, None))[0].size()
 
     def test_writes_are_packed_up_to_the_batch_bytes_the_server_lists_with_the_space_counted(self):
         one = self.size("aaaa")
@@ -1308,19 +1426,19 @@ class Sending(Machine):
 
     def test_an_answer_copied_within_one_batch_is_pointed_to_and_a_resend_sends_the_same(self):
         self.server = Taking(conversations.Batch(items=10, bytes=10**6))
-        self.say(self.LONG, session="builder", kind="assistant")
+        self.ask("push it", self.LONG, session="builder")
         self.say("the builder said: " + self.LONG)
-        pointed = [self.LONG, "the builder said: [copy of an answer in claude-code/builder]"]
+        pointed = ["push it", self.LONG, "the builder said: [copy of an answer in claude-code/builder]"]
         self.assertEqual(self.send(since=0.0), pointed)
-        self.assertEqual(self.server.calls, [[self.LONG], [pointed[1]]])
+        self.assertEqual(self.server.calls, [[text] for text in pointed])
         self.assertEqual(self.send(since=86400.0), pointed)
 
     def test_a_refused_write_in_a_batch_leaves_its_answer_unheld(self):
         self.server = Taking(conversations.Batch(items=10, bytes=10**6))
-        self.say(self.LONG, session="builder", kind="assistant")
+        self.ask("push it", self.LONG, session="builder")
         self.say("other")
         self.server.answers[self.LONG] = Outcome.REFUSED
-        self.assertEqual(self.send(), ["other"])
+        self.assertEqual(self.send(), ["push it", "other"])
         self.say("the builder said: " + self.LONG)
         self.assertEqual(self.send(), ["the builder said: " + self.LONG])
 
@@ -1349,9 +1467,16 @@ class Apps(Machine):
     def source(self, tool):
         return {"reader": tool, "files": conversations.Reader.known[tool].files}
 
-    def say_in(self, tool, text):
-        self.write(self.file(tool), {"claude-code": claude(content=text, uuid=text, timestamp=self.at()),
-                                     "codex": {**codex(text=text, id=text), "timestamp": self.at()}, "grok": grok(content=text)}[tool])
+    GROKS = "Done."  # Grok marks no turn as stopped, so there each is answered, and `send` leaves this answer out
+
+    def say_in(self, tool, text, path=None):
+        self.write(path or self.file(tool), *{
+            "claude-code": [claude(content=text, uuid=text, timestamp=self.at()), stopped(timestamp=self.at())],
+            "codex": [{**codex(text=text, id=text), "timestamp": self.at()}, {**codex_event(), "timestamp": self.at()}],
+            "grok": [grok(content=text), grok("assistant", self.GROKS)]}[tool])
+
+    def send(self, *given, **more):
+        return [text for text in super().send(*given, **more) if text != self.GROKS]
 
     def say_everywhere(self, text):
         for tool in self.USUAL:
@@ -1371,7 +1496,7 @@ class ChoosingTools(Apps):
         self.say_everywhere("after")
         self.assertEqual(self.send(), [])
         self.assertEqual(self.send(since=0.0), [])
-        self.assertEqual(conversations.load(self.state / "offsets.json"), {"read": {}})
+        self.assertEqual(conversations.load(self.state / "offsets.json")["read"], {})
 
     def test_with_every_tool_off_no_session_file_is_opened(self):
         self.settings(sources=[])
@@ -1448,8 +1573,8 @@ class ChoosingTools(Apps):
             name, files = "later-app", "~/later/*.jsonl"
 
         self.addCleanup(conversations.Reader.known.pop, "later-app")
-        say = lambda text: self.write(self.folder / "later" / "a.jsonl", {
-            "conversation": "c", "id": text, "speaker": "user", "text": text, "at": self.at()})
+        say = lambda text: self.write(self.folder / "later" / "a.jsonl", *({
+            "conversation": "c", "id": f"{speaker} {text}", "speaker": speaker, "text": said, "at": self.at()} for speaker, said in (("user", text), ("agent", self.GROKS))))
         say("not chosen")
         self.assertEqual(self.send(), [])
         self.assertEqual(conversations.turn_on(), 0)
@@ -1508,15 +1633,15 @@ class ChoosingTools(Apps):
         self.settings(sources=[self.source("claude-code"), self.source("grok")])
         long_ago = "2020-01-01T00:00:00.000Z"
         self.write(self.file("claude-code"), claude(content="a long prompt " * 20, timestamp=long_ago))
-        self.write(self.file("grok"), grok(content="a long prompt " * 20))
+        self.say_in("grok", "a long prompt " * 20)
         self.turn_on()
         for tool in ("claude-code", "grok"):
             self.file(tool).unlink()
-        self.write(self.file("claude-code"), claude(content="old", timestamp=long_ago))
-        self.write(self.file("grok"), grok(content="nothing says when"))
+        self.write(self.file("claude-code"), claude(content="old", timestamp=long_ago), stopped(timestamp=long_ago))
+        self.say_in("grok", "nothing says when")
         self.say_in("claude-code", "new")
         self.assertEqual(self.send(), ["new"])
-        self.assertIn("undated: 1 turns", self.said.getvalue())
+        self.assertIn(self.stayed(1, "undated"), self.said.getvalue())
 
     def test_a_day_can_be_named_for_one_tool(self):
         self.settings(sources=[self.source("claude-code"), self.source("codex")])
@@ -1535,9 +1660,9 @@ class ChoosingTools(Apps):
         self.say_everywhere("new")
         day = time.time() - 3600
         self.assertEqual(self.send(since=day), ["new in claude-code", "new in codex"])
-        self.assertIn("undated: 1 turns", self.said.getvalue())
+        self.assertIn(self.stayed(1, "undated"), self.said.getvalue())
         self.assertEqual(conversations.run(day, self.server, None, 1e9, take_undated=True), 0)
-        self.assertEqual(self.server.written, self.everywhere("new"))  # the turn passed over before is not lost
+        self.assertEqual(self.server.written, [*self.everywhere("new"), self.GROKS])  # the turn passed over before is not lost
         self.server.written.clear()
         self.assertEqual(conversations.run(day, self.server, None, 1e9, take_undated=True), 0)
         self.assertEqual(self.server.written, [])
@@ -1557,7 +1682,618 @@ class ChoosingTools(Apps):
             self.assertEqual(step, 0)
         self.assertEqual(self.server.written, ["new in codex", "new in claude-code"])
         self.assertIn("Everything codex wrote since that day is sent.\n", self.said.getvalue())
-        self.assertIn("Everything written since that day is sent, but for 1 turns that stayed here (1 undated).\n", self.said.getvalue())
+        self.assertIn("Everything written since that day is sent, but for 1 exchange that stayed here (1 undated).\n", self.said.getvalue())
+
+
+class Exchanges(Apps):
+    """What a person wrote to an agent and the answer they got go together, or not at all."""
+
+    RELAYED = {"name": "relayed", "speaker": "user", "text": "^relayed", "store": "agent"}
+    NOTICE = {"name": "notice", "text": "^notice", "store": "no"}
+
+    def setUp(self):
+        super().setUp()
+        self.choose()
+
+    def choose(self, *rules, **more):
+        self.settings(sources=[self.claude_code(self.sessions), self.source("codex"), self.source("grok")], rules=list(rules), **more)
+
+    def scanned(self, since=0.0):
+        """What a scan finds."""
+        self.told()
+        conversations.scan(since, as_json=True)
+        return json.loads(self.told())
+
+    def reasons(self, since=0.0):
+        """How many exchanges a scan leaves out, by reason and rule."""
+        return {(row["reason"], row["rule"]): row["count"] for row in self.scanned(since)["left_out"]}
+
+    def both(self, expected):
+        """The stream and a send since a day give the server the same."""
+        self.assertEqual((self.send(), self.send(since=5.0)), (expected, expected))
+
+    def notice(self, answer, **more):
+        """The app tells the agent of a finished task, and the agent answers."""
+        self.line("a task is done", origin={"kind": "task-notification"}, **more)
+        self.line(answer, kind="assistant", **more)
+
+    def test_an_answer_goes_only_with_its_question(self):
+        self.choose(self.NOTICE)
+        self.ask("notice: the build is done", "I saw it.")
+        self.ask("look at the parser", "It is fine.")
+        self.both(["look at the parser", "It is fine."])
+
+    def test_an_exchange_goes_only_when_its_person_wrote_in_it(self):
+        self.notice("The task is done, I go on.")
+        self.ask("look at the parser", "It is fine.")
+        self.both(["look at the parser", "It is fine."])
+
+    CLAUDE = [  # before, inside and after the person's own: another agent, the app and a tool in their place
+        claude(content="relayed: rebase"), claude("assistant", "Rebased."),
+        claude(content="a task is done", origin={"kind": "task-notification"}), claude("assistant", "Seen."),
+        claude(content="relayed: and the tests?"), claude(content="look at the parser"), claude("assistant", "Looking.", stop_reason="tool_use"),
+        tool_result(), claude(content="a task is done", isMeta=True), claude_queued("a task is done", "task-notification", "task-notification"),
+        claude_queued("and at the lexer"), claude(content="relayed: hurry"), claude("assistant", "Both are fine."), claude_done(),
+        tool_result(), claude("assistant", "That was late."),
+        claude(content="relayed: thanks"), claude("assistant", "Welcome."), claude(content="and now?"), claude("assistant", "Nothing.")]
+    CODEX = [codex(text="relayed: rebase"), codex("AgentMessage", "Rebased.", phase="final_answer"), codex_event("task_complete"),
+             {"type": "response_item", "payload": {"type": "message", "role": "user", "content": []}},
+             codex("AgentMessage", "Seen.", turn="turn-2", phase="final_answer"), codex_event("task_complete", "turn-2"),
+             codex(text="relayed: and the tests?", turn="turn-3"), codex(text="look at the parser", turn="turn-3"),
+             codex("AgentMessage", "Looking.", turn="turn-3", phase="commentary"), codex("CommandExecution", turn="turn-3"),
+             codex(text="and at the lexer", turn="turn-3"), codex(text="relayed: hurry", turn="turn-3"),
+             codex("AgentMessage", "Both are fine.", turn="turn-3", phase="final_answer"), codex_event("task_complete", "turn-3"),
+             codex(text="relayed: thanks", turn="turn-4"), codex("AgentMessage", "Welcome.", turn="turn-4", phase="final_answer"),
+             codex_event("task_complete", "turn-4"), codex(text="and now?", turn="turn-5"),
+             codex("AgentMessage", "Nothing.", turn="turn-5", phase="final_answer")]
+
+    def made_up(self, tool, lines, path=None):
+        """Writes these lines with an id and the time of now, and an agent's text as the app writes it."""
+        for number, line in enumerate(lines):
+            line = {**line, "timestamp": self.at()}
+            if tool == "claude-code":
+                line["uuid"] = f"u-{number}"
+                if line["type"] == "assistant":
+                    content = line["message"]["content"]
+                    line["message"] = {**line["message"], "id": f"m-{number}", "content": [{"type": "text", "text": content}] if isinstance(content, str) else content}
+            elif "item" in line["payload"]:
+                line["payload"] = {**line["payload"], "item": {**line["payload"]["item"], "id": f"i-{number}"}}
+            self.write(path or (self.sessions / "s-1.jsonl" if tool == "claude-code" else self.file(tool)), line)
+
+    def test_exactly_the_persons_exchanges_arrive_among_other_writers(self):
+        self.choose(self.RELAYED)
+        for tool, lines in (("claude-code", self.CLAUDE), ("codex", self.CODEX)):
+            with self.subTest(tool):
+                self.server = Taking()
+                (self.state / "stream.json").unlink(missing_ok=True)
+                self.made_up(tool, lines)
+                self.assertEqual(self.reasons(), {("not_person", None): 4 if tool == "claude-code" else 3})
+                self.both(["look at the parser", "and at the lexer", "Both are fine.", "and now?", "Nothing."])
+                self.assertEqual([write["speaker"] for write in self.server.given[:5]], ["user", "user", "agent", "user", "agent"])
+                for path in (self.sessions / "s-1.jsonl", self.file("codex")):
+                    path.unlink(missing_ok=True)
+
+    def test_an_exchange_waits_for_its_answer_through_any_number_of_runs(self):
+        for tool, asked, answered in (
+                ("claude-code", claude(content="how long?"), claude("assistant", [{"type": "text", "text": "Until now."}])),
+                ("codex", codex(text="how long?"), codex("AgentMessage", "Until now.", id="i-2", phase="final_answer")),
+                ("grok", grok(content="how long?"), grok("assistant", "Until now."))):
+            for since in (None, 5.0):
+                with self.subTest(tool, since=since):
+                    now = lambda line: {**line, "timestamp": self.at()} if tool != "grok" else line
+                    self.file(tool).unlink(missing_ok=True)
+                    self.settings(sources=[self.source(tool)])
+                    more = {} if since is None else {"take_undated": True}
+                    run = lambda: (conversations.run(since, self.server, None, 1e9, **more), self.server.written)[1]
+                    self.send()
+                    self.say_in(tool, "before")
+                    self.server.written = []
+                    run()
+                    self.server.written = []
+                    self.write(self.file(tool), now(asked))
+                    self.assertEqual((run(), run()), ([], []))
+                    self.assertIn(self.stayed(1, "still_at_work"), self.told())
+                    if since:
+                        self.assertIn("but for 1 exchange that stayed here (1 still_at_work)", (run(), self.told())[1])
+                    self.write(self.file(tool), now(answered))
+                    self.assertEqual(run(), ["how long?", "Until now."])
+                    self.assertEqual(run(), ["how long?", "Until now."])
+
+    def test_a_run_that_stops_between_a_question_and_its_answer_is_gone_on_with(self):
+        for tool in ("claude-code", "grok"):
+            for batch in (None, conversations.Batch(items=10, bytes=10**6)):
+                for later in (True, False):
+                    with self.subTest(tool, batch=batch, later=later):
+                        self.server = Taking(batch)
+                        for path in (self.sessions / "s-1.jsonl", self.file("grok"), self.state / "stream.json"):
+                            path.unlink(missing_ok=True)
+                        if tool == "grok":
+                            self.write(self.file("grok"), grok(content="and?"), grok("assistant", "Well."))
+                        else:
+                            self.ask("and?", "Well.")
+                        if later:
+                            self.server.answers["Well."] = TryLater
+                        self.assertEqual(self.send(limit=None if later else 1, ends=75 if later else 0), ["and?"])
+                        self.assertEqual(self.send(limit=None if later else 1), ["and?", "Well."])
+                        self.assertEqual((list(self.server.holds.values()), self.send()), (["and?", "Well."], []))
+
+    def test_an_answer_goes_only_to_a_server_that_holds_its_question(self):
+        def by_an_earlier_version():  # it sent the question and read past it, whatever the server said
+            self.line("and?")
+            self.send()
+            self.began = 0.0
+            self.by_the_version_before()
+
+        def refused():
+            by_an_earlier_version()
+            self.server = Taking()
+            self.server.answers["and?"] = Outcome.REFUSED
+
+        def held_by_a_rule_since_lifted():
+            self.choose({"text": "^and", "store": "no"})
+            by_an_earlier_version()
+            self.choose()
+
+        def another_server():
+            self.ask("and?", "Well.")
+            self.assertEqual(self.send(limit=1), ["and?"])
+            self.server = Taking()
+
+        for before, holds in ((refused, []), (held_by_a_rule_since_lifted, ["and?", "Well."]), (another_server, ["and?", "Well."])):
+            with self.subTest(before.__name__):
+                for path in (self.sessions / "s-1.jsonl", self.state / "stream.json"):
+                    path.unlink(missing_ok=True)
+                self.server = Taking()
+                before()
+                if before is not another_server:
+                    self.line("Well.", kind="assistant")
+                self.send()
+                self.assertEqual(list(self.server.holds.values()), holds)
+
+    def test_a_limit_gets_past_what_the_server_holds(self):
+        """A limit counts what the server did not hold, so an exchange of any length goes in the end."""
+        for batch in (None, conversations.Batch(items=10, bytes=10**6)):
+            self.server = Taking(batch)
+            for path in (self.sessions / "s-1.jsonl", self.state / "stream.json"):
+                path.unlink(missing_ok=True)
+            self.line("one")
+            self.line("two")
+            self.ask("three", "Four.")
+            for held in (1, 2, 3, 4):
+                self.send(limit=1)
+                self.assertEqual(len(self.server.holds), held)
+            self.server.answers["held otherwise"] = Outcome.CONFLICT
+            self.ask("held otherwise", "Stays.")
+            self.say("last")
+            self.assertEqual(self.send(limit=1), ["held otherwise", "last"])
+
+    def test_an_answer_stays_where_the_server_does_not_take_its_question(self):
+        for batch in (None, conversations.Batch(items=10, bytes=10**6)):
+            for outcome, since in ((Outcome.REFUSED, None), (Outcome.CONFLICT, 5.0)):
+                with self.subTest(batch=batch, outcome=outcome):
+                    self.server = Taking(batch)
+                    (self.sessions / "s-1.jsonl").unlink(missing_ok=True)
+                    (self.state / "stream.json").unlink(missing_ok=True)
+                    self.ask("and?", "Well.")
+                    self.ask("then?", "So.")
+                    self.server.answers["and?"] = outcome
+                    self.send(since=since)
+                    self.assertCountEqual([write["text"] for write in self.server.given], ["and?", "then?", "So."])
+                    self.assertEqual(self.send(since=since), [])
+                    if since:
+                        self.assertIn(f"but for 1 exchange that stayed here (1 {outcome.name.lower()})", self.told())
+
+    def test_a_batch_holds_an_answer_back_until_its_question_is_held(self):
+        self.server = Taking(conversations.Batch(items=10, bytes=10**6))
+        for number in range(3):
+            self.ask(f"ask {number}", f"tell {number}", session=f"s-{number}")
+        self.send()
+        self.assertEqual(self.server.calls, [["ask 0", "ask 1", "ask 2"], ["tell 0", "tell 1", "tell 2"]])
+
+    def test_a_limit_leaves_no_question_behind_that_it_could_not_answer(self):
+        self.server = Taking(conversations.Batch(items=10, bytes=10**6))
+        for number in range(3):
+            self.ask(f"ask {number}", f"tell {number}", session=f"s-{number}")
+        self.assertEqual([self.send(limit=3), self.send(limit=3)], [["ask 0", "ask 1", "tell 0"], ["ask 1", "ask 2", "tell 1", "tell 2"]])
+
+    def test_what_has_no_time_is_sent_in_the_order_it_was_said(self):
+        self.server = Taking(conversations.Batch(items=10, bytes=10**6))
+        said = ["one?", "One.", "two?", "Two."]
+        self.write(self.file("grok"), *(grok("assistant" if number % 2 else "user", text) for number, text in enumerate(said)))
+        self.assertEqual(self.send(), said)
+
+    def by_the_version_before(self, name="offsets.json", **more):
+        """The record of a version that sent turn by turn and read each file to its end, with when it looked at them first."""
+        read = {}
+        for path in self.sessions.glob("*.jsonl"):
+            raw = path.read_bytes()
+            read[str(path)] = [len(raw), len(raw), conversations.Place.mark_of(raw[-4096:]), self.began]
+        conversations.save(self.state / name, {"read": read, **more})
+
+    def test_a_place_the_version_before_left_within_an_exchange_is_judged_from_its_opening(self):
+        for rules, sent in (((), ["notice this", "Fine."]), ((self.NOTICE,), []), (({**self.RELAYED, "text": "^notice"},), [])):
+            for new_file in (True, False):  # the file came after the tool was started, or was there before
+                with self.subTest(rules=rules, new_file=new_file):
+                    (self.sessions / "s-1.jsonl").unlink(missing_ok=True)
+                    self.choose(*rules)
+                    conversations.turn_off()
+                    self.turn_on()
+                    self.began = 0.0 if new_file else self.now
+                    self.now += 60
+                    self.line("notice this")
+                    self.line("Looking.", kind="assistant", stop_reason="tool_use")
+                    self.by_the_version_before()
+                    self.assertEqual(self.send(), [])
+                    self.line("Fine.", kind="assistant")
+                    self.assertEqual(self.send(), sent)
+                    self.assertEqual(self.send(), [])
+
+    def test_a_send_since_a_day_the_version_before_began_starts_over(self):
+        """That version counted turns, and may have read past a question the server does not hold."""
+        self.line("asked")
+        self.began = 0.0
+        made_for = conversations.places_of_send(5.0, None, conversations.settings_here(), conversations.Stream.here(), False, {}, None).made_for
+        self.by_the_version_before("history.json", made_for={name: value for name, value in made_for.items() if name != "exchanges"},
+                                   stayed={str(self.sessions / "s-1.jsonl"): {"rule": 7}})
+        self.line("Told.", kind="assistant")
+        self.assertEqual(self.send(since=5.0), ["asked", "Told."])
+        said = self.told()
+        self.assertIn("starts over", said)
+        self.assertIn("since that day is sent.", said)
+
+    def test_one_message_held_back_keeps_the_whole_exchange(self):
+        folder = {"name": "client", "project": "/clients/acme/", "store": "no"}
+        for rules, first, second, reason in (
+                ((self.NOTICE,), {"text": "notice: go on"}, {}, ("rule", "notice")),
+                ((self.RELAYED, folder), {"text": "relayed: go on", "cwd": "/clients/acme"}, {}, ("folder", "client")),
+                ((folder,), {}, {"cwd": "/clients/acme"}, ("folder", "client")),
+                ((folder,), {}, {"cwd": None}, ("held", None)),
+                ((self.RELAYED, folder), {"text": "relayed: go on", "cwd": None}, {}, ("held", None)),
+                ((), {"at": "2020-01-01T00:00:00.000Z"}, {}, ("begun_earlier", None)),
+                ((), {"at": "no time"}, {}, ("undated", None))):
+            for one, other in ((first, second), (second, first)):
+                with self.subTest(reason, one=one):
+                    (self.sessions / "s-1.jsonl").unlink(missing_ok=True)
+                    self.choose(*rules)
+                    self.line(**{"text": "look at it", **one})
+                    self.line(**{"text": "and at that", **other})
+                    self.line("Fine.", kind="assistant")
+                    self.assertEqual(self.reasons(self.now - 3600), {reason: 1})
+                    self.assertEqual(self.send(since=self.now - 3600), [])
+
+    def test_a_message_from_before_the_start_keeps_the_exchange_it_joined(self):
+        self.line("before")
+        self.turn_on()
+        self.line("after")
+        self.line("To both.", kind="assistant")
+        self.ask("new", "Yes.")
+        self.assertEqual(self.send(), ["new", "Yes."])
+        self.assertIn(self.stayed(1, "begun_earlier"), self.told())
+
+    def test_another_agents_message_holds_nothing_back_by_its_time(self):
+        self.choose(self.RELAYED)
+        self.line("relayed: long ago", at="2020-01-01T00:00:00.000Z")
+        self.ask("and me?", "You too.")
+        self.assertEqual(self.send(since=self.now - 3600), ["and me?", "You too."])
+
+    def test_an_exception_for_a_folder_lets_its_exchange_go(self):
+        public = [{"project": "/clients/acme/public", "speaker": speaker, "store": speaker} for speaker in ("user", "agent")]
+        self.choose(*public, {"project": "/clients/acme/", "store": "no"})
+        self.line("look", cwd="/clients/acme/public")
+        self.line("Looking.", kind="assistant", stop_reason="tool_use", cwd="/clients/acme/private")
+        self.line("Fine.", kind="assistant", cwd="/clients/acme/public")
+        self.both(["look", "Fine."])
+
+    def test_a_rule_on_the_answer_leaves_out_the_answer_alone_and_that_is_counted(self):
+        for rule in ({"name": "own words", "speaker": "agent", "store": "no"}, {"name": "own words", "text": "^Fine", "store": "no"}):
+            self.choose(rule)
+            (self.sessions / "s-1.jsonl").unlink(missing_ok=True)
+            (self.state / "stream.json").unlink(missing_ok=True)
+            self.ask("look", "Fine.")
+            self.both(["look"])
+            found = self.scanned()
+            self.assertEqual((found["left_out"], found["exchanges"][0]["count"], found["exchanges"][0]["turns"]), ([], 1, 1))
+            self.assertEqual(found["answers_left_out"], [{"tool": "claude-code", "folder": "/work/app", "rule": "own words", "count": 1}])
+
+    def test_an_answer_is_one_thing_in_however_many_lines(self):
+        claudes = [claude(content="look"), *(claude("assistant", [{"type": "text", "text": text}], uuid=text, message_id="m-1") for text in ("Secret.", "And more."))]
+        codexes = [codex(text="look"), *(codex("AgentMessage", text, id=text, phase="final_answer") for text in ("Secret.", "And more.")), codex_event("task_complete")]
+        for tool, lines in (("claude-code", claudes), ("codex", codexes)):
+            for rule in (None, "^Secret", "^And"):
+                with self.subTest(tool, rule=rule):
+                    self.settings(sources=[self.source(tool)], rules=[{"name": "secret", "text": rule, "store": "no"}] if rule else [])
+                    for path in (self.file(tool), self.state / "stream.json"):
+                        path.unlink(missing_ok=True)
+                    self.write(self.file(tool), *({**line, "timestamp": self.at()} for line in lines))
+                    self.both(["look"] if rule else ["look", "Secret.", "And more."])
+                    found = self.scanned()
+                    self.assertEqual((found["left_out"], [row["count"] for row in found["answers_left_out"]]), ([], [1] if rule else []))
+
+    def test_what_a_person_types_while_the_agent_works_is_in_the_exchange(self):
+        def work(**queued):
+            for path in (self.sessions / "s-1.jsonl", self.state / "stream.json"):
+                path.unlink(missing_ok=True)
+            self.line("go on")
+            self.line("Going.", kind="assistant", stop_reason="tool_use")
+            self.write(self.sessions / "s-1.jsonl", tool_result(timestamp=self.at()), claude_queued(timestamp=self.at(), **queued))
+            self.line("It is seven.", kind="assistant")
+
+        work(prompt="the secret is seven", uuid="q-1")
+        self.both(["go on", "the secret is seven", "It is seven."])
+        self.choose({"name": "secret", "text": "secret", "store": "no"})
+        work(prompt="the secret is seven", uuid="q-1")
+        self.both([])
+        self.assertEqual(self.reasons(), {("rule", "secret"): 1})
+        work(prompt="the secret task is done", origin="task-notification", mode="task-notification")
+        self.both(["go on", "It is seven."])
+
+    def test_a_codex_answer_belongs_to_what_was_said_before_it_in_the_same_turn(self):
+        self.write(self.file("codex"), *({**line, "timestamp": self.at()} for line in (
+            codex(text="one?", id="i-1"), codex("AgentMessage", "One.", id="i-2", phase="final_answer"),
+            codex(text="two?", id="i-3"), codex("AgentMessage", "Two.", id="i-4", phase="final_answer"))))
+        self.both(["one?", "One.", "two?", "Two."])
+
+    def test_a_file_the_agent_is_still_at_work_on_is_read_again_once_it_grew(self):
+        self.ask("before", "Yes.")
+        self.line("still at it")
+        self.write(self.file("grok"), grok(content="here too"))
+        self.assertEqual(self.send(), ["before", "Yes."])
+        self.assertIn(self.stayed(2, "still_at_work"), self.told())
+        kept = conversations.load(self.state / "offsets.json")
+        self.assertEqual({len(place) for place in kept["read"].values()}, {4})  # as the version before reads them
+        with unittest.mock.patch.object(conversations, "complete_lines", side_effect=AssertionError("a file was read again")):
+            self.assertEqual(self.send(), [])
+        for _ in range(2):  # a send of its own says each time what is not sent
+            self.assertEqual(self.send(since=5.0), ["before", "Yes."] if not _ else [])
+            self.assertIn("still_at_work", self.told())
+        self.line("Done now.", kind="assistant")
+        self.write(self.file("grok"), grok("assistant", "And here."))
+        self.assertCountEqual(self.send(), ["still at it", "Done now.", "here too", "And here."])
+
+    def test_a_command_of_the_app_does_not_make_an_answer_the_persons(self):
+        command = "<command-message>{0}</command-message>\n<command-name>/{0}</command-name>\n<command-args>{1}</command-args>"
+        for lines in ((command.format("cost", ""), "<local-command-stdout>3 cents</local-command-stdout>"),
+                      (command.format("model", "small"), "<local-command-stdout>Set to small</local-command-stdout>"),
+                      ("<bash-input>ls</bash-input>", "<bash-stdout>a file</bash-stdout>")):
+            for text in lines:
+                self.line(text)
+            self.notice("The task is done.")
+        self.assertEqual(self.reasons(), {("not_person", None): 3})
+        review = command.format("review", "the parser")
+        self.line(review)
+        self.line("the text of the command", isMeta=True)
+        self.line("Reviewed.", kind="assistant")
+        self.both([review, "Reviewed."])
+
+    def test_the_lines_of_one_answer_go_together_also_through_two_runs(self):
+        part = lambda text, answer="m-1": self.line(text, kind="assistant", message_id=answer)
+        self.line("two things")
+        part("One.")
+        self.assertEqual(self.send(), ["two things", "One."])
+        part("Two.")
+        self.assertEqual(self.send(), ["two things", "One.", "Two."])  # as one again, of which the server holds the most
+        part("Three.")
+        self.server.answers["two things"] = Outcome.REFUSED
+        self.assertEqual(self.send(), [])
+        part("Nobody asked.", "m-2")
+        self.assertEqual(self.send(), [])
+        self.assertEqual(self.send(since=5.0), ["two things", "One.", "Two.", "Three."])
+        self.choose(self.NOTICE)
+        self.line("notice this")
+        part("Seen.", "m-3")
+        self.assertEqual(self.send(), [])
+        self.assertIn(self.stayed(1, "rule"), self.told())
+        self.line("next")
+        part("Late.", "m-3")
+        part("Yes.", "m-4")
+        self.assertEqual(self.send(), ["next", "Yes."])
+
+    def test_a_stopped_or_failed_exchange_sends_the_persons_words_once_and_alone(self):
+        error = [{"type": "text", "text": "API Error"}]
+        for tool, asked, ends in (("claude-code", claude(content="go"), (stopped(), claude("assistant", error, isApiErrorMessage=True))),
+                                  ("codex", codex(text="go"), (codex_event(), codex_event("task_complete", last_agent_message=None, error={"message": "x"})))):
+            for end in ends:
+                with self.subTest(tool, end=end):
+                    self.settings(sources=[self.source(tool)])
+                    self.file(tool).unlink(missing_ok=True)
+                    (self.state / "stream.json").unlink(missing_ok=True)
+                    now = lambda line: {**line, "timestamp": self.at()}
+                    self.write(self.file(tool), now(asked))
+                    self.assertEqual(self.send(), [])
+                    self.write(self.file(tool), now(end))
+                    self.assertEqual((self.send(), self.send()), (["go"], []))
+                    if tool == "claude-code":  # what follows belongs to the notice
+                        self.write(self.file(tool), now(claude(content="a task is done", origin={"kind": "task-notification"})),
+                                   now(claude("assistant", [{"type": "text", "text": "Noted."}])))
+                    else:
+                        self.write(self.file(tool), now(codex("AgentMessage", "Noted.", phase="final_answer")))
+                    self.assertEqual(self.send(), [])
+                    self.assertEqual(self.send(since=5.0), ["go"])
+                    self.assertEqual(self.reasons(), {("not_person", None): 1})
+
+    def test_what_an_agent_asks_through_a_tool_and_the_reply_stay_out(self):
+        question = [{"type": "tool_use", "name": "AskUserQuestion", "input": {"questions": [{"question": "Which one?"}]}}]
+        reply = [{"type": "tool_result", "content": "The person answered: the first"}]
+        for opening, sent in (({"text": "build it"}, ["build it", "Built."]), ({"text": "a task is done", "isMeta": True}, [])):
+            (self.sessions / "s-1.jsonl").unlink(missing_ok=True)
+            (self.state / "stream.json").unlink(missing_ok=True)
+            self.line(**opening)
+            for line in (claude("assistant", question, stop_reason="tool_use"), claude(content=reply)):
+                self.write(self.sessions / "s-1.jsonl", {**line, "timestamp": self.at()})
+            self.line("Built.", kind="assistant")
+            self.both(sent)
+
+    def test_a_new_answer_to_a_copied_question_stays(self):
+        copied = {"forkedFrom": {"sessionId": "s-0", "messageUuid": "u"}}
+        self.ask("copied", "Copied too.", **copied)
+        self.line("copied and open", **copied)
+        self.line("New.", kind="assistant")
+        self.assertEqual(self.reasons(), {("not_person", None): 1})
+        self.both([])
+        self.line("copied and open again", **copied)
+        self.ask("mine", "Yours.")
+        self.assertEqual(self.send(), ["mine", "Yours."])
+
+    def test_the_exchanges_of_a_turn_file_are_those_of_each_conversation(self):
+        path = self.folder / "export.jsonl"
+        self.choose({"name": "relayed", "text": "^relayed", "store": "agent"})
+        say = lambda conversation, speaker, text: self.write(path, {"conversation": conversation, "id": text, "speaker": speaker, "text": text})
+
+        def run(limit=None):
+            self.assertEqual(conversations.run(None, self.server, limit, 1e9, files=[str(path)]), 0)
+            written, self.server.written = self.server.written, []
+            return written
+
+        for conversation, speaker, text in (("a", "user", "a asks"), ("b", "user", "relayed to b"), ("c", "user", "c asks"), ("b", "agent", "b answers"),
+                                            ("d", "user", "d asks"), ("c", "agent", "c answers"), ("d", "agent", "d answers"), ("c", "agent", "c adds")):
+            say(conversation, speaker, text)
+        self.assertEqual([run(limit=1) for _ in range(5)], [["c asks"], ["c asks", "c answers"], ["d asks"], ["d asks", "d answers"], []])
+        self.assertIn("but for 3 exchanges that stayed here (2 not_person, 1 still_at_work)", self.told())
+        say("a", "agent", "a answers")
+        say("b", "user", "b asks")
+        self.assertEqual((run(), run()), (["a asks", "a answers"], []))
+        say("b", "agent", "b answers too")
+        self.assertEqual(run(), ["b asks", "b answers too"])
+        self.assertIn("but for 2 exchanges that stayed here (2 not_person)", self.told())
+
+    def test_a_session_another_program_wrote_sends_nothing(self):
+        meta = lambda **more: {"type": "session_meta", "payload": {"cwd": "/work/app", "originator": "codex-tui", "source": "cli", **more}}
+        ask, answer = codex(text="go"), codex("AgentMessage", "Gone.", id="i-2", phase="final_answer")
+        parent = meta()  # a subagent's file may hold a copy of its parent's first line
+        said = lambda **more: [claude(content="go", **more), claude("assistant", [{"type": "text", "text": "Gone."}], uuid="u-2", **more)]
+        grok_said = [grok(content="go"), grok("assistant", "Gone.")]
+        for tool, marked, unmarked in (
+                ("claude-code", said(entrypoint="t3-code"), said(entrypoint="cli")), ("claude-code", said(entrypoint="sdk-cli"), said(entrypoint="sdk-ts")),
+                ("codex", [meta(originator="T3 Code"), ask, answer], [meta(), ask, answer]), ("codex", [meta(source="exec"), ask, answer], [meta(source="vscode"), ask, answer]),
+                ("codex", [meta(source={"subagent": {"thread_spawn": {}}}), parent, ask, answer], [meta(source={"custom": "x"}), ask, answer]),
+                ("codex", [meta(source={"subagent": "review"}), ask, answer], [parent, ask, answer]),
+                ("grok", {"session_kind": "headless"}, {"session_kind": "other"}), ("grok", {"session_kind": "headless"}, {}), ("grok", {"session_kind": "headless"}, None)):
+            for lines, sent in ((marked, []), (unmarked, ["go", "Gone."])):
+                with self.subTest(tool, lines=lines):
+                    self.settings(sources=[self.source(tool)], rules=[{"text": "^go", "store": "user"}])
+                    for path in (self.file(tool), self.file("grok").with_name("summary.json"), self.state / "stream.json"):
+                        path.unlink(missing_ok=True)
+                    if tool == "grok" and lines is not None:
+                        self.write(self.file(tool).with_name("summary.json"), lines)
+                    told = grok_said if tool == "grok" else lines
+                    for number, more in enumerate((told, told[-2:])):  # the second is read without the first line of the file
+                        more = json.loads(json.dumps(more).replace('u-', f"u-{number}-"))
+                        self.write(self.file(tool), *(line if tool == "grok" else {**line, "timestamp": self.at()} for line in more))
+                        self.assertEqual(Machine.send(self), sent)
+                    self.assertEqual(self.reasons(None), {} if sent else {("program", None): 2})
+
+    def test_a_codex_turn_goes_by_what_started_it(self):
+        """`codex exec resume` writes into the file of a person's own session."""
+        def turn(number, trigger, *, steered=False):
+            name = f"turn-{number}"
+            said = [codex(text=f"ask {number}", id=f"i-{number}", turn=name), codex("AgentMessage", f"tell {number}", id=f"a-{number}", turn=name, phase="final_answer")]
+            more = [codex(text=f"more {number}", id=f"j-{number}", turn=name), codex("AgentMessage", f"told {number}", id=f"b-{number}", turn=name, phase="final_answer")]
+            return [codex_start(trigger, name), *said, *(more if steered else ()), codex_event("task_complete", name)]
+
+        shell = [codex_start(None, "turn-9"), codex("CommandExecution", turn="turn-9"), codex_event("task_complete", "turn-9")]
+        lines = [codex_folder("/work/app", "session_meta"), *turn(1, "user", steered=True), *turn(2, "exec", steered=True), *shell, *turn(3, None),
+                 *turn(4, "queue"), *turn(5, "one to come"), *turn(6, 7), *turn(7, "user")]
+        persons = ["ask 1", "tell 1", "more 1", "told 1", "ask 3", "tell 3", "ask 7", "tell 7"]
+        for step in (len(lines), 1):  # at once, and with a run after each line, which has to find what started the turn again
+            with self.subTest(step=step):
+                self.server = Taking()
+                for path in (self.file("codex"), self.state / "stream.json"):
+                    path.unlink(missing_ok=True)
+                for at in range(0, len(lines), step):
+                    self.write(self.file("codex"), *({**line, "timestamp": self.at()} for line in lines[at : at + step]))
+                    self.send()
+                self.assertEqual(list(self.server.holds.values()), persons)
+                self.assertEqual(self.reasons(), {("program", None): 5})
+
+    def test_what_a_person_types_in_a_turn_codex_started_for_itself_goes_by_the_session(self):
+        """Such a turn starts without a message, and keeps its trigger when one joins it."""
+        for trigger in ("goal", "daemon_recovery"):
+            for source, sent in (("cli", ["typed", "Told."]), ("exec", [])):
+                with self.subTest(trigger, source=source):
+                    for path in (self.file("codex"), self.state / "stream.json"):
+                        path.unlink(missing_ok=True)
+                    first = codex_folder("/work/app", "session_meta")
+                    first["payload"]["source"] = source
+                    self.write(self.file("codex"), first, *({**line, "timestamp": self.at()} for line in (
+                        codex_start(trigger), codex(text="typed", id="i-1"), codex("AgentMessage", "Told.", id="i-2", phase="final_answer"))))
+                    self.both(sent)
+
+    def test_a_program_that_goes_on_after_a_killed_session_does_not_answer_the_person(self):
+        """A killed Codex leaves the turn open, and `codex exec resume` starts its own."""
+        lines = [codex_start("user"), codex(text="asked", id="i-1"), codex_start("exec", "turn-2"), codex(text="scripted", id="i-2", turn="turn-2"),
+                 codex("AgentMessage", "For the script.", id="i-3", turn="turn-2", phase="final_answer"), codex_event("task_complete", "turn-2")]
+        for step in (len(lines), 1):
+            with self.subTest(step=step):
+                self.server = Taking()
+                for path in (self.file("codex"), self.state / "stream.json"):
+                    path.unlink(missing_ok=True)
+                for at in range(0, len(lines), step):
+                    self.write(self.file("codex"), *({**line, "timestamp": self.at()} for line in lines[at : at + step]))
+                    self.send()
+                self.assertEqual(list(self.server.holds.values()), ["asked"])
+                self.assertEqual(self.reasons(), {("program", None): 1})
+
+    def test_an_exchange_the_person_began_before_the_start_and_went_on_with_is_told(self):
+        day = self.now
+        self.now -= 60
+        self.line("asked before")
+        self.now += 120
+        self.line("and since")
+        self.assertEqual(self.send(since=day), [])
+        self.assertIn("but for 1 exchange that stayed here (1 begun_earlier)", self.told())
+        self.line("To both.", kind="assistant")
+        conversations.preview(day)
+        self.assertIn(self.stayed(1, "begun_earlier"), self.told())
+        for _ in range(2):
+            self.assertEqual(self.send(since=day), [])
+            self.assertIn("but for 1 exchange that stayed here (1 begun_earlier)", self.told())
+        self.assertEqual(self.reasons(day), {("begun_earlier", None): 1})
+        self.assertEqual(self.send(since=5.0), ["asked before", "and since", "To both."])
+
+    def test_an_exchange_the_person_did_not_write_in_since_the_start_is_not_told(self):
+        self.choose(self.RELAYED)
+        self.line("asked before")
+        day = self.now
+        self.now += 60
+        self.line("relayed: hurry")
+        self.line("Done.", kind="assistant")
+        self.assertEqual(self.send(since=day), [])
+        self.assertIn("since that day is sent.", self.told())
+        self.assertEqual(self.reasons(day), {("earlier", None): 1})
+
+    def test_an_answer_from_before_the_start_stays_and_its_question_goes(self):
+        """The times of a turn file may be out of order, and a machine's clock may be set back."""
+        path = self.folder / "export.jsonl"
+        say = lambda speaker, text, at: self.write(path, {"conversation": "a", "id": text, "speaker": speaker, "text": text, "at": at})
+        say("user", "asked", "2026-12-11T09:00:00Z")
+        say("agent", "Told.", "2026-12-10T09:00:00Z")
+        day = conversations.seconds_of("2026-12-11T00:00:00Z")
+        self.assertEqual(conversations.run(day, self.server, None, 1e9, files=[str(path)]), 0)
+        self.line("asked too", at="2026-12-11T00:00:01Z")
+        self.line("Told too.", kind="assistant", at="2026-12-10T23:59:59Z")
+        self.send(since=day)
+        self.assertEqual(self.server.written + list(self.server.holds.values()), ["asked", "asked too"])
+
+    def test_of_several_reasons_the_one_a_folder_does_not_change_is_told(self):
+        """So the number beside a folder that is left out is what would go without that rule."""
+        client = {"cwd": "/clients/acme"}
+        folder = {"name": "client", "project": "/clients/acme/", "store": "no"}
+        self.choose(folder, self.NOTICE, self.RELAYED)
+        self.ask("long ago", "Yes.", "s-1", at="2020-01-01T00:00:00.000Z", **client)
+        self.ask("relayed: go on", "On it.", "s-2", **client)
+        self.line("still at it", "s-3", **client)
+        self.ask("notice this", "Seen.", "s-4", **client)
+        self.ask("no time", "None.", "s-5", at="?", **client)
+        self.line("look here", "s-6", cwd="/work/app")
+        self.line("Fine.", "s-6", kind="assistant", **client)
+        self.ask("and there", "Fine too.", "s-7", **client)
+        day = self.now - 3600
+        found = self.scanned(day)
+        self.assertCountEqual([(row["folder"], row["reason"], row["rule"], row["count"]) for row in found["left_out"]], [
+            ("/clients/acme", "earlier", None, 1), ("/clients/acme", "not_person", None, 1), ("/clients/acme", "still_at_work", None, 1),
+            ("/clients/acme", "rule", "notice", 1), ("/clients/acme", "undated", None, 1), ("/clients/acme", "folder", "client", 2)])
+        self.choose(self.NOTICE, self.RELAYED)
+        self.assertEqual(sum(row["count"] for row in self.scanned(day)["exchanges"]), 2)
 
 
 class Proving(Apps):
@@ -1567,6 +2303,8 @@ class Proving(Apps):
     def setUp(self):
         super().setUp()
         self.settings(sources=[self.source("grok")])
+
+    UNDATED = r"exchanges? stayed: nothing shows"
 
     def rewrite(self, tool, *texts):
         """The app writes its file anew, with these turns."""
@@ -1601,7 +2339,7 @@ class Proving(Apps):
         finished = self.folder / ".grok/sessions/%2Fwork%2Fapp/finished/chat_history.jsonl"
         for damage in (None, "", "[]", "{}", '{"read": []}', '{"read'):
             with self.subTest(damage):
-                self.write(finished, grok(content="finished"))
+                self.say_in("grok", "finished", finished)
                 self.say_in("claude-code", "before")
                 conversations.turn_off()
                 self.now += 60
@@ -1617,11 +2355,11 @@ class Proving(Apps):
                 self.assertEqual(self.send(), ["sent", "new"])  # Claude Code's; the server stores none twice
                 told = self.told()
                 self.assertIn("The record of how far your session files were read is gone.", told)
-                self.assertRegex(told, r"undated: \d+ turns, nothing shows that they were written since then")
+                self.assertRegex(told, self.UNDATED)
                 self.assertEqual(self.send(), [])
                 self.assertNotIn("is gone", self.told())
                 self.say_in("grok", "next")
-                self.write(finished, grok(content="taken up again"))
+                self.say_in("grok", "taken up again", finished)
                 self.assertEqual(self.send(), ["next", "taken up again"])
 
     def test_a_file_written_anew_and_longer_gives_nothing_that_no_time_shows_to_be_new(self):
@@ -1631,7 +2369,7 @@ class Proving(Apps):
             self.rewrite("grok", "first, in more words than it had", "second, as old as it")
             self.told()
             self.assertEqual(self.send(), [], start)
-            self.assertIn("undated: 2 turns", self.told())
+            self.assertIn(self.stayed(2, "undated"), self.told())
             self.say_in("grok", "new")
             self.assertEqual(self.send(), ["new"], start)
 
@@ -1640,7 +2378,7 @@ class Proving(Apps):
         self.say_in("grok", "brought here from elsewhere")
         os.utime(self.file("grok"), (self.now - 3600, self.now - 3600))
         self.assertEqual(self.send(), [])
-        self.assertIn("undated: 1 turns", self.told())
+        self.assertIn(self.stayed(1, "undated"), self.told())
         self.say_in("grok", "new")
         self.assertEqual(self.send(), ["new"])
 
@@ -1668,7 +2406,7 @@ class Proving(Apps):
         self.settings(sources=[self.source("claude-code"), self.source("grok")])
         busy = [self.folder / f".claude/projects/-work-app/busy-{number}.jsonl" for number in range(30)]
         busy_grok = self.folder / ".grok/sessions/%2Fwork%2Fapp/busy/chat_history.jsonl"
-        say = lambda path, text: self.write(path, claude(content=text, uuid=f"{path.name} {text}", timestamp=self.at()))
+        say = lambda path, text: self.write(path, claude(content=text, uuid=f"{path.name} {text}", timestamp=self.at()), stopped(timestamp=self.at()))
         waits = []
 
         def sleep(seconds):
@@ -1678,7 +2416,7 @@ class Proving(Apps):
             self.now += seconds / 2
             if len(waits) == 1:
                 self.say_everywhere("meanwhile")
-                self.write(busy_grok, grok(content="meanwhile, in a file that may be half written"))
+                self.say_in("grok", "meanwhile, in a file that may be half written", busy_grok)
             for path in busy:
                 say(path, f"meanwhile {len(waits)}")
             self.now += seconds / 2
@@ -1694,14 +2432,14 @@ class Proving(Apps):
                     conversations.save(self.state / "offsets.json", {"read": {}})
                 for path in busy:
                     say(path, "before")
-                self.write(busy_grok, grok(content="before"))
+                self.say_in("grok", "before", busy_grok)
                 waits.clear()
                 sent = start() or []  # `turn_on` gives 0
                 self.assertLessEqual(len(waits), 2)  # one to start, and in a send one more for what was still changing
                 self.now += 60
                 sent += self.send()
                 self.assertEqual(sorted(set(sent) - {"meanwhile 2"}), ["meanwhile 1", "meanwhile in claude-code", "meanwhile in grok"])
-                self.assertRegex(self.told(), "undated: [1-9]")
+                self.assertRegex(self.told(), self.UNDATED)
                 self.assertEqual(self.send(), [])
 
     def test_what_is_said_between_the_start_and_the_first_look_at_the_files_is_not_passed_over(self):
@@ -1731,7 +2469,7 @@ class Proving(Apps):
                 self.typing = True
                 self.told()
                 self.assertEqual((start() or []) + self.send(), ["said"])  # Claude Code's
-                self.assertRegex(self.told(), "undated: [1-9]")  # Grok's among them
+                self.assertRegex(self.told(), self.UNDATED)  # Grok's among them
 
     def test_a_file_written_anew_between_two_lines_of_a_send_is_left_to_the_next(self):
         self.turn_on()
@@ -1750,7 +2488,8 @@ class Proving(Apps):
 
     def test_what_a_file_written_anew_holds_stays_when_the_send_is_cut_off(self):
         turns = self.folder / "turns.jsonl"
-        say = lambda text, **more: self.write(turns, {"conversation": "c", "id": text, "speaker": "user", "text": text, **more})
+        say = lambda text, **more: self.write(turns, *({"conversation": "c", "id": f"{speaker} {text}", "speaker": speaker, "text": said, **more}
+                                                       for speaker, said in (("user", text), ("agent", self.GROKS))))
         self.settings(sources=[{"reader": "turns", "files": str(turns)}])
         say("a turn from before " * 30)
         self.turn_on()
@@ -1758,8 +2497,8 @@ class Proving(Apps):
         say("first", at=self.at())
         say("second", at=self.at())
         say("no time")
-        self.assertEqual(self.send(limit=1), ["first"])
-        self.assertEqual(self.send(limit=1), ["second"])
+        self.assertEqual(self.send(limit=2), ["first"])
+        self.assertEqual(self.send(limit=2), ["second"])
         say("written after it")
         self.assertEqual(self.send(), ["written after it"])
 
@@ -1803,7 +2542,7 @@ class Proving(Apps):
         self.say_in("claude-code", "meanwhile")
         self.now += 2 * 86400
         self.assertEqual(self.send(), [])
-        self.assertIn("written earlier: 1 turns", self.told())
+        self.assertIn(self.stayed(1, "earlier"), self.told())
 
     def ahead(self, text, tool="claude-code"):
         """Something said while the clock was 40 minutes ahead. The line and the file have that time."""
@@ -1837,9 +2576,25 @@ class Proving(Apps):
                     start()
                     self.now += later
                     self.assertEqual(self.send(), [])
-                    self.assertRegex(self.told(), "undated: [1-9]")
+                    self.assertRegex(self.told(), self.UNDATED)
                     self.say_in("claude-code", "new")
                     self.assertEqual(self.send(), ["new"])
+
+    def test_a_question_from_before_the_start_with_the_clock_ahead_keeps_the_exchange_open_then(self):
+        self.settings(sources=[self.source("claude-code")])
+        for later in (300, 2700):  # the clock has not reached the time of the line by the next send, or has
+            with self.subTest(later=later):
+                conversations.turn_off()
+                self.now += 86400
+                line = lambda text, kind="user": claude(kind, text if kind == "user" else [{"type": "text", "text": text}], uuid=f"{later} {text}", timestamp=self.at())
+                self.now += 2400
+                self.write(self.file("claude-code"), line("said with the clock ahead"))
+                self.now -= 2400
+                self.write(self.file("claude-code"), {"type": "system"})
+                self.turn_on()
+                self.now += later
+                self.write(self.file("claude-code"), line("and this"), line("To both.", "assistant"))
+                self.assertEqual(self.send(), [])
 
     def test_a_prompt_before_the_first_look_goes_and_a_line_from_before_a_set_back_clock_beside_it_stays(self):
         self.settings(sources=[self.source("claude-code")])
@@ -1859,7 +2614,7 @@ class Proving(Apps):
         self.now += 2700
         self.told()
         self.assertEqual(self.send(), ["said"])
-        self.assertIn("undated: 1 turns", self.told())
+        self.assertIn(self.stayed(1, "undated"), self.told())
 
     def test_a_tool_added_later_has_a_start_of_its_own(self):
         self.turn_on()
@@ -1932,6 +2687,10 @@ class Forking(Apps):
         self.write(path, claude(kind, text if kind == "user" else [{"type": "text", "text": text}], cwd=cwd,
                                 **{"uuid": f"{path.stem} {text}", "sessionId": path.stem, "timestamp": self.at(), **more}))
 
+    def stop(self, path):
+        """The person stops the agent."""
+        self.write(path, stopped(sessionId=path.stem, timestamp=self.at()))
+
     def forked(self, new_ids=True):
         """The app writes the fork: each line under new ids and the last with the time of now, or, as `/branch` does, neither."""
         lines = [json.loads(line) for line in self.original.read_text().splitlines()]
@@ -1953,6 +2712,7 @@ class Forking(Apps):
         self.assertEqual(self.send(), [])
         self.assertIn("'forked': 2", self.told())
         self.line(self.fork, "said in the fork")
+        self.stop(self.fork)
         self.assertEqual(self.send(), ["said in the fork"])
 
     def test_a_send_since_a_day_takes_each_turn_of_a_session_and_its_fork_once(self):
@@ -1962,8 +2722,9 @@ class Forking(Apps):
             self.line(self.original, "asked")
             self.line(self.original, "answered", "assistant")
             self.forked(new_ids)
-            self.line(self.original, "on in the original")
-            self.line(self.fork, "on in the fork")
+            for path, text in ((self.original, "on in the original"), (self.fork, "on in the fork")):
+                self.line(path, text)
+                self.stop(path)
             self.server.given.clear()
             self.assertEqual(sorted(self.send(since=5.0 + new_ids)), ["answered", "asked", "on in the fork", "on in the original"])
             self.assertEqual({write["text"]: write["conversation_id"] for write in self.server.given}, {
@@ -1974,7 +2735,7 @@ class Forking(Apps):
         ask = lambda: self.line(self.original, "asked")
         begin = lambda: self.line(self.original, "began", cwd="/clients/acme")
         self.choose({"project": "/clients/acme/", "store": "no"})
-        for name, before, sent in (("passed since the prompt", (ask, away), ["then"]), ("passed before the prompt", (ask, away, ask), ["answered", "then"]),
+        for name, before, sent in (("passed in this exchange", (ask, away), []), ("passed in the one before", (ask, away, lambda: self.stop(self.original), ask), ["then"]),
                                    ("began there", (begin, ask), [])):
             for sent_between in (False, True):  # the read of what is said begins after the copies, or at the start of the file
                 with self.subTest(name, sent_between=sent_between):
@@ -1988,8 +2749,8 @@ class Forking(Apps):
                     self.forked()
                     if sent_between:
                         self.assertEqual(self.send(), [])
-                    self.line(self.fork, "answered", "assistant")
                     self.line(self.fork, "then")
+                    self.stop(self.fork)
                     self.assertEqual(self.send(), sent)
 
 
@@ -2030,7 +2791,7 @@ class SendingOfItsOwn(Apps):
         self.server.answers["refused"] = Outcome.REFUSED
         self.assertEqual(self.send(since=5.0, limit=2), ["taken"])
         self.assertEqual(self.send(since=5.0), ["last"])
-        self.assertTrue(self.word().startswith(f"{self.ALL}, but for 1 turns that stayed here (1 refused).\n"), self.word())
+        self.assertTrue(self.word().startswith(f"{self.ALL}, but for 1 exchange that stayed here (1 refused).\n"), self.word())
 
     def test_a_record_that_cannot_be_read_is_none_and_the_send_says_that_it_starts_over(self):
         self.say_in("claude-code", "hello")
@@ -2048,7 +2809,8 @@ class SendingOfItsOwn(Apps):
     def test_turn_files_sent_again_under_other_settings_give_what_stayed(self):
         path = self.folder / "export.jsonl"
         for name, folder in (("one", "/work/app"), ("two", "/clients/acme")):
-            self.write(path, {"conversation": "c", "id": name, "speaker": "user", "text": name, "project": folder})
+            self.write(path, *({"conversation": "c", "id": f"{speaker} {name}", "speaker": speaker, "text": text, "project": folder}
+                               for speaker, text in (("user", name), ("agent", f"to {name}"))))
 
         sent = []
         for rules in ([{"project": "/clients/acme/", "store": "no"}],) * 2 + ([],) * 2:
@@ -2056,16 +2818,16 @@ class SendingOfItsOwn(Apps):
             self.assertEqual(conversations.run(None, self.server, None, 1e9, files=[str(path)]), 0)
             sent.append(self.server.written)
             self.server.written = []
-        self.assertEqual(sent, [["one"], [], ["one", "two"], []])
-        self.assertIn("Everything in the turn files is sent, but for 1 turns that stayed here (1 rule).\n", self.said.getvalue())
+        self.assertEqual(sent, [["one", "to one"], [], ["one", "to one", "two", "to two"], []])
+        self.assertIn("Everything in the turn files is sent, but for 1 exchange that stayed here (1 folder).\n", self.said.getvalue())
         self.assertEqual(self.word(), "Everything in the turn files is sent.\n")
 
     def test_a_send_of_turn_files_leaves_the_places_of_the_stream_alone(self):
         path = self.folder / "export.jsonl"
         self.settings(sources=[self.source("claude-code"), {"reader": "turns", "files": str(path)}])
         self.turn_on()
-        self.write(path, {"conversation": "c", "id": "one", "speaker": "user", "text": "one"})
-        self.assertEqual(self.send(), ["one"])
+        self.write(path, *({"conversation": "c", "id": text, "speaker": speaker, "text": text} for speaker, text in (("user", "one"), ("agent", "two"))))
+        self.assertEqual(self.send(), ["one", "two"])
         kept = (self.state / "offsets.json").read_bytes()
         self.assertEqual(conversations.run(None, self.server, None, 1e9, files=[str(path)]), 0)
         self.assertEqual((self.state / "offsets.json").read_bytes(), kept)
@@ -2073,22 +2835,24 @@ class SendingOfItsOwn(Apps):
 
     def test_a_turn_the_server_holds_with_other_content_is_counted_and_not_pointed_to(self):
         answer = "The branch is pushed and its checks pass. " * 6
-        self.write(self.file("claude-code"), claude("assistant", [{"type": "text", "text": answer}], timestamp=self.at()))
+        self.write(self.file("claude-code"), claude(content="push it", uuid="u-0", timestamp=self.at()),
+                   claude("assistant", [{"type": "text", "text": answer}], timestamp=self.at()))
         self.server.answers[answer.strip()] = Outcome.CONFLICT
         self.send(since=5.0)
-        self.assertTrue(self.word().startswith(f"{self.ALL}, but for 1 turns that stayed here (1 conflict).\n"), self.word())
+        self.assertTrue(self.word().startswith(f"{self.ALL}, but for 1 exchange that stayed here (1 conflict).\n"), self.word())
         quoted = self.folder / ".claude/projects/-work-app/s-2.jsonl"
-        self.write(quoted, claude(content=f"it said: {answer}", uuid="u-2", sessionId="s-2", timestamp=self.at()))
+        self.write(quoted, claude(content=f"it said: {answer}", uuid="u-2", sessionId="s-2", timestamp=self.at()), stopped(sessionId="s-2", timestamp=self.at()))
         self.assertEqual(self.send(since=5.0), [f"it said: {answer}".strip()])
 
     def test_an_answer_is_pointed_to_only_where_this_server_and_space_hold_it(self):
         answer = ("The branch is pushed and its checks pass. " * 6).strip()
-        self.write(self.file("claude-code"), claude("assistant", [{"type": "text", "text": answer}], timestamp=self.at()))
+        self.write(self.file("claude-code"), claude(content="push it", uuid="u-0", timestamp=self.at()),
+                   claude("assistant", [{"type": "text", "text": answer}], timestamp=self.at()))
         self.sign_in()
-        self.assertEqual(self.send(since=5.0), [answer])
+        self.assertEqual(self.send(since=5.0), ["push it", answer])
         self.now += 60
         quoted = self.folder / ".claude/projects/-work-app/s-2.jsonl"
-        self.write(quoted, claude(content=f"it said: {answer}", uuid="u-2", sessionId="s-2", timestamp=self.at()))
+        self.write(quoted, claude(content=f"it said: {answer}", uuid="u-2", sessionId="s-2", timestamp=self.at()), stopped(sessionId="s-2", timestamp=self.at()))
         later, whole, pointed = self.now - 30, [f"it said: {answer}"], ["it said: [copy of an answer in claude-code/s-1]"]
         self.assertEqual(self.send(since=later), pointed)
         self.server.space = "s-9"
@@ -2103,7 +2867,7 @@ class SendingOfItsOwn(Apps):
     def test_what_stayed_is_told_again_where_a_full_disk_kept_it_from_being_told(self):
         self.settings(sources=[self.source("claude-code")], unknown_folders="hold")
         self.turn_on()
-        self.write(self.file("claude-code"), claude(cwd=None, timestamp=self.at()))
+        self.write(self.file("claude-code"), claude(cwd=None, timestamp=self.at()), stopped(cwd=None, timestamp=self.at()))
 
         def save(path, value, real=conversations.save):
             if path.name == "answers.json":
@@ -2114,19 +2878,20 @@ class SendingOfItsOwn(Apps):
             self.send()
         self.told()
         self.assertEqual(self.send(), [])
-        self.assertIn("held: 1 turns", self.told())
+        self.assertIn(self.stayed(1, "held"), self.told())
 
     def test_what_stayed_in_a_file_written_anew_is_counted_anew(self):
         self.settings(sources=[self.source("claude-code")], unknown_folders="hold")
-        say = lambda text: self.write(self.file("claude-code"), claude(content=text, uuid=text, cwd=None, timestamp=self.at()))
+        say = lambda text: self.write(self.file("claude-code"), claude(content=text, uuid=text, cwd=None, timestamp=self.at()),
+                                      stopped(cwd=None, timestamp=self.at()))
         say("one of two that stay")
         say("two of two that stay")
         self.assertEqual(self.send(since=5.0), [])
-        self.assertIn("but for 2 turns that stayed here (2 held)", self.word())
+        self.assertIn("but for 2 exchanges that stayed here (2 held)", self.word())
         self.file("claude-code").unlink()
         say("only one")
         self.assertEqual(self.send(since=5.0), [])
-        self.assertIn("but for 1 turns that stayed here (1 held)", self.word())
+        self.assertIn("but for 1 exchange that stayed here (1 held)", self.word())
 
 
 class ChoosingFolders(Machine):
@@ -2146,7 +2911,7 @@ class ChoosingFolders(Machine):
         self.say("somewhere", cwd=None)
         self.say("in the app", cwd="/work/app")
         self.assertEqual(self.send(), ["in the app"])
-        self.assertIn("held: 1 turns", self.said.getvalue())
+        self.assertIn(self.stayed(1, "held"), self.said.getvalue())
 
     def test_without_a_rule_on_folders_or_when_told_so_it_is_sent(self):
         self.say("somewhere", cwd=None)
@@ -2157,16 +2922,17 @@ class ChoosingFolders(Machine):
 
     def test_the_order_of_the_rules_does_not_send_a_relayed_message_of_a_folder_left_out(self):
         self.choose({"text": "^relayed", "store": "agent"}, self.ACME)
-        self.say("relayed at the client", cwd="/clients/acme/app")
-        self.say("relayed in the app", cwd="/work/app", session="s-2")
-        self.assertEqual(self.send(), ["relayed in the app"])
+        for session, folder in (("s-1", "/clients/acme/app"), ("s-2", "/work/app")):
+            self.line("relayed", session, cwd=folder)
+            self.ask(f"look at it in {folder}", "It is fine.", session, cwd=folder)
+        self.assertEqual(self.send(), ["look at it in /work/app", "It is fine."])
 
     def test_a_folder_allowed_after_a_send_goes_with_the_next_since_the_same_day(self):
         self.say("held", cwd=None, session="s-1")
         self.say("at the client", cwd="/clients/acme", session="s-2")
         self.say("in the app", cwd="/work/app", session="s-3")
         self.assertEqual(self.send(since=5.0), ["in the app"])
-        self.assertIn("is sent, but for 2 turns that stayed here (1 held, 1 rule).\n", self.said.getvalue())
+        self.assertIn("is sent, but for 2 exchanges that stayed here (1 folder, 1 held).\n", self.said.getvalue())
         self.assertEqual(self.send(since=5.0), [])
         self.choose(self.ACME, unknown_folders="send")
         self.assertEqual(self.send(since=5.0), ["held", "in the app"])
@@ -2185,7 +2951,7 @@ class ChoosingFolders(Machine):
         self.assertEqual(self.send(since=5.0, ends=75), [])
         self.assertNotIn("Everything", self.said.getvalue())
         self.assertEqual(self.send(since=5.0), ["second"])
-        self.assertIn("is sent, but for 2 turns that stayed here (2 held).\n", self.said.getvalue())
+        self.assertIn("is sent, but for 2 exchanges that stayed here (2 held).\n", self.said.getvalue())
 
     def test_every_choice_in_the_settings_is_one_a_send_since_a_day_holds_for(self):
         stream, base = conversations.Stream.begin(None), conversations.Settings()
@@ -2198,17 +2964,26 @@ class ChoosingFolders(Machine):
         for changed in ({"sources": [{"reader": "grok", "files": "~/g"}]}, {"sources": []}, {"unknown_folders": "hold"}, {"rules": [self.ACME]},
                         {"cut": [{"name": "c", "pattern": "y"}]}, {"redact": [{"kind": "k", "pattern": "z"}]}, {"blocks": [{"find": "(x)", "lines": ["{a}"]}]}):
             self.assertNotEqual(choices(conversations.read_settings(changed)), choices(base), changed)
-        self.assertEqual({field.name for field in dataclasses.fields(base)} | {"since", "undated", "server", "client", "space"}, set(choices(base)))
+        self.assertEqual({field.name for field in dataclasses.fields(base)} | {"since", "undated", "exchanges", "server", "client", "space"}, set(choices(base)))
         written_out = [{"reader": source.reader, "files": source.place.files} for source in conversations.usual_places()]
         self.assertEqual(choices(conversations.read_settings({"sources": written_out})), choices(base))
 
-    def test_an_answer_stays_where_its_session_was_in_a_folder_left_out_since_the_prompt(self):
-        self.say("look at the offer", cwd="/work/app")
-        self.say("on it", cwd="/clients/acme", kind="assistant", stop_reason="tool_use")
-        self.say("the offer says so", cwd="/work/app", kind="assistant")
-        self.say("and now the app", cwd="/work/app")
-        self.say("the app is fine", cwd="/work/app", kind="assistant")
-        self.assertEqual(self.send(), ["look at the offer", "and now the app", "the app is fine"])
+    def test_an_exchange_stays_where_its_session_was_in_a_folder_left_out_on_the_way(self):
+        self.line("look at the offer", cwd="/work/app")
+        self.line("on it", cwd="/clients/acme", kind="assistant", stop_reason="tool_use")
+        self.line("the offer says so", cwd="/work/app", kind="assistant")
+        self.line("and once more", cwd="/work/app")
+        self.line("on it", cwd="/clients/acme", kind="assistant", stop_reason="tool_use")
+        self.write(self.sessions / "s-1.jsonl", stopped(cwd="/work/app", timestamp=self.at()))
+        self.ask("and now the app", "the app is fine", cwd="/work/app")
+        self.assertEqual(self.send(), ["and now the app", "the app is fine"])
+
+    def test_a_rule_by_speaker_on_the_answer_does_not_hide_the_folder_it_was_written_in(self):
+        self.choose({"speaker": "agent", "store": "no"}, {"speaker": "user", "project": "/clients/acme/public", "store": "user"}, self.ACME)
+        for name in ("private", "public"):
+            self.line(f"look at the {name} offer", session=name, cwd="/work/app" if name == "public" else "/clients/acme/public")
+            self.line("the offer says so", session=name, cwd="/work/app" if name == "public" else "/clients/acme/private", kind="assistant")
+        self.assertEqual(self.send(), ["look at the public offer"])
 
     def test_every_turn_stays_where_the_session_started_in_a_folder_left_out(self):
         self.say("hello", cwd="/clients/acme")
@@ -2216,9 +2991,9 @@ class ChoosingFolders(Machine):
         self.assertEqual(self.send(), [])
 
     def test_a_codex_turn_is_in_the_folder_its_own_turn_names(self):
-        prompt = lambda text: {**codex(text=text, id=text), "timestamp": self.at()}
-        self.write(self.folder / "codex" / "a.jsonl", codex_folder("/work/app", "session_meta"), codex_folder("/work/app"), prompt("in the app"),
-                   codex_folder("/clients/acme"), prompt("at the client"), codex_folder("/work/app"), prompt("in the app again"))
+        prompt = lambda text: ({**codex(text=text, id=text), "timestamp": self.at()}, {**codex_event(), "timestamp": self.at()})
+        self.write(self.folder / "codex" / "a.jsonl", codex_folder("/work/app", "session_meta"), codex_folder("/work/app"), *prompt("in the app"),
+                   codex_folder("/clients/acme"), *prompt("at the client"), codex_folder("/work/app"), *prompt("in the app again"))
         self.assertEqual(self.send(), ["in the app", "in the app again"])
 
     def test_a_rule_may_name_the_home_folder_as_sources_do(self):
@@ -2245,49 +3020,51 @@ class ChoosingFolders(Machine):
         lines = (("look at both", "/work/app", "user"), ("Looking.", "/clients/acme", "assistant"),
                  ("<command-name>/cost</command-name>", "/work/app", "user"), ("<local-command-stdout>3 cents</local-command-stdout>", "/work/app", "user"),
                  ("<bash-input>ls</bash-input>", "/work/app", "user"), ("What the offer says.", "/work/app", "assistant"),
-                 ("and now the app", "/work/app", "user"), ("The app is fine.", "/work/app", "assistant"))
+                 ("and now the app", "/work/app", "user"), ("<command-name>/model</command-name><command-args>small</command-args>", "/work/app", "user"),
+                 ("<local-command-stdout>Set to small</local-command-stdout>", "/work/app", "user"), ("The app is fine.", "/work/app", "assistant"))
         for at_once in (True, False):
             sent = []
             for text, cwd, kind in lines:
                 more = {"stop_reason": "tool_use"} if text == "Looking." else {}
-                self.say(text, session=f"s-{at_once}", cwd=cwd, kind=kind, **more)
+                self.line(text, session=f"s-{at_once}", cwd=cwd, kind=kind, **more)
                 sent += [] if at_once else self.send()
             sent += self.send()
-            self.assertEqual(sent, ["look at both", "and now the app", "The app is fine."], at_once)
+            self.assertEqual(sent, ["and now the app", "The app is fine."], at_once)
 
     CLAUDE = [{"type": "summary", "summary": "no folder"}, claude(cwd="/start", uuid="1"),
               claude("assistant", [{"type": "text", "text": "Looking."}], stop_reason="tool_use", cwd="/a", uuid="2"),
               claude(content=[{"type": "tool_result", "content": "x"}], cwd="/b"), claude("assistant", [{"type": "text", "text": "Done."}], cwd="/a", uuid="3"),
               claude(cwd="/c", uuid="4"), claude(isSidechain=True, cwd="/d"), claude(isMeta=True, cwd=None),
               claude("assistant", [{"type": "text", "text": "Done."}], cwd=None, uuid="5"), claude(cwd=None, uuid="6"),
-              claude("assistant", [{"type": "text", "text": "Done."}], cwd="/e", uuid="7")]
+              claude("assistant", [{"type": "text", "text": "Done."}], cwd="/e", uuid="7"), claude(cwd="/e", uuid="8"), stopped(cwd="/f"),
+              claude(cwd="/f", uuid="9"), claude("assistant", [{"type": "text", "text": "Two"}], cwd="/f", uuid="10"),
+              claude("assistant", [{"type": "text", "text": "parts."}], cwd="/f", uuid="11"), claude(cwd="/f", uuid="12")]
+    for part in CLAUDE[-3:-1]:
+        part["message"]["id"] = "m-1"
     CODEX = [codex_folder("/start", "session_meta"), codex_folder("/a"), codex(id="1"), codex_folder("/b"),
-             codex("AgentMessage", "Looking.", "Text", phase="commentary"), codex_folder("/a"), codex("AgentMessage", "Done.", "Text", id="2"),
-             codex(id="3"), codex("AgentMessage", "Done.", "Text", id="4"), codex_folder("/c"), codex("AgentMessage", "Done.", "Text", id="5"),
-             codex(id="6"), codex("AgentMessage", "Done.", "Text", id="7")]
+             codex("AgentMessage", "Looking.", "Text", phase="commentary"), codex_folder("/a"), codex("AgentMessage", "Done.", "Text", id="2", phase="final_answer"),
+             codex_event("task_complete"), codex(id="3"), codex("AgentMessage", "Done.", "Text", id="4", phase="final_answer"), codex_folder("/c"),
+             codex(id="6"), codex_event(), codex_folder("/d"), codex(id="7")]
 
-    def turns(self, reader, path, offset):
-        return [turn for turn, _ in conversations.turns_of(reader(str(path)), offset, collections.Counter()) if turn]
+    def exchanges(self, reader, path, offset):
+        return list(reader(str(path)).exchanges(offset, collections.Counter()))
 
-    def test_a_read_from_any_place_finds_the_folders_a_read_of_the_whole_file_finds(self):
+    def test_a_read_from_any_place_finds_the_exchanges_a_read_of_the_whole_file_finds(self):
         for reader, lines, folders in (
-                (conversations.ClaudeCode, self.CLAUDE, [("/start",), ("/start", "/b", "/a"), ("/start", "/c"), ("/start", "/c", "/d"),
-                                                         ("/start", "/d"), ("/start", "/d", "/e")]),
-                (conversations.Codex, self.CODEX, [("/start", "/a"), ("/start", "/b", "/a"), ("/start", "/a"), ("/start", "/a"),
-                                                   ("/start", "/a", "/c"), ("/start", "/c"), ("/start", "/c")])):
+                (conversations.ClaudeCode, self.CLAUDE, [("/start", "/b", "/a"), ("/start", "/c", "/d"), ("/start", "/d", "/e"), ("/start", "/e", "/f"),
+                                                         ("/start", "/f"), ("/start", "/f")]),
+                (conversations.Codex, self.CODEX, [("/start", "/b", "/a"), ("/start", "/a"), ("/start", "/c"), ("/start", "/d")])):
             path = self.folder / f"{reader.name}.jsonl"
             self.write(path, *lines)
-            whole = self.turns(reader, path, 0)
-            self.assertEqual([turn.folders for turn in whole], folders)
+            whole = self.exchanges(reader, path, 0)
+            self.assertEqual([(exchange.messages + exchange.answer)[-1].turn.folders for exchange in whole], folders)
             written = [json.dumps(line) + "\n" for line in lines]
             for number in range(len(lines) + 1):
                 place = sum(map(len, written[:number]))
-                rest = whole[len(whole) - len(self.turns(reader, path, place)):]
-                self.assertEqual(self.turns(reader, path, place), rest, (reader.name, number))
-                if number < len(lines):  # a place within the line counts it as read
-                    after = place + len(written[number])
-                    self.assertEqual(self.turns(reader, path, place + 5), self.turns(reader, path, after), (reader.name, number))
-            self.assertEqual(self.turns(reader, path, path.stat().st_size), [])
+                rest = [exchange for exchange in whole if exchange.after > place or exchange.ending is conversations.Ending.AT_WORK]
+                found = self.exchanges(reader, path, place)
+                self.assertEqual(found[-len(rest):], rest, (reader.name, number))
+                self.assertLessEqual(len(found), len(rest) + 1)  # the one before may have more lines of its answer to come
 
     def test_a_stream_that_sends_line_by_line_sends_what_one_that_sends_at_once_does(self):
         for number, lines in enumerate((self.CLAUDE, self.CODEX)):
@@ -2302,41 +3079,69 @@ class ChoosingFolders(Machine):
                 self.assertEqual(conversations.run(0.0, bit_by_bit, None, 1e9), 0)
             grown.unlink()
             self.assertTrue(at_once.written)
-            self.assertEqual(bit_by_bit.written, at_once.written)
+            held = [list(dict.fromkeys(json.dumps(given) for given in server.given)) for server in (bit_by_bit, at_once)]
+            self.assertEqual(*held)  # a question that goes again is the same write
 
 
-class Leaving(unittest.TestCase):
-    """`Proxiima.Conversations.turnStays`, replayed against the function every turn goes through.
-    `Proxiima.Conversations.only_what_was_chosen_leaves` says what the table holds."""
+class Ledger(unittest.TestCase):
+    """The decisions of `Proxiima.Conversations`, replayed against the functions every exchange goes
+    through. What the tables hold is proved there: `Proxiima.Conversations.only_what_was_chosen_leaves`,
+    `Proxiima.Conversations.an_answer_leaves_only_with_its_question`,
+    `Proxiima.Conversations.without_the_person_nothing_leaves`,
+    `Proxiima.Conversations.one_message_held_back_keeps_the_exchange`,
+    `Proxiima.Conversations.one_part_held_back_keeps_the_answer` and
+    `Proxiima.Conversations.an_exchange_waits_for_its_end`."""
 
-    VECTORS = Path(__file__).resolve().parents[3] / "crates" / "core" / "tests" / "ledger_vectors.json"
+    VECTORS = json.loads((Path(__file__).resolve().parents[3] / "crates" / "core" / "tests" / "ledger_vectors.json").read_text())
 
-    def rows(self):
-        verdicts = {"leaves": None, "toolNotChosen": Skip.NOT_CHOSEN, "toolNotStarted": Skip.NOT_STARTED, "earlier": Skip.EARLIER,
-                    "excluded": Skip.RULE, "folderUnknown": Skip.HELD, "undated": Skip.UNDATED}
-        for row in json.loads(self.VECTORS.read_text())["Proxiima.Conversations.turnStays"]:
-            tool, moment, excluded, folder_known, unknown, take_undated = row["in"]
-            yield (conversations.Tool(tool), conversations.Moment(moment), excluded, folder_known,
-                   conversations.UnknownFolders(unknown), take_undated), verdicts[row["out"]]
+    def rows(self, decision):
+        for row in self.VECTORS[f"Proxiima.Conversations.{decision}"]:
+            yield row["in"], row["out"]
 
-    def test_the_ledger_and_the_processor_answer_alike_for_every_turn(self):
-        rows = list(self.rows())
-        self.assertEqual(len(rows), 3 * 3 * 2 * 2 * 2 * 2)
+    def held(self, verdict):
+        return None if verdict == "leaves" else conversations.Held(verdict)
+
+    def turns(self):
+        for (tool, moment, excluded, folder_known, unknown, take_undated), verdict in self.rows("turnStays"):
+            yield (conversations.Tool(tool), conversations.Moment(moment), conversations.Excluded(excluded), folder_known,
+                   conversations.UnknownFolders(unknown), take_undated), self.held(verdict)
+
+    def test_what_holds_a_turn_back(self):
+        rows = list(self.turns())
+        self.assertEqual(len(rows), 3 * 3 * 3 * 2 * 2 * 2)
         for given, verdict in rows:
             self.assertIs(conversations.stays(*given), verdict, given)
 
-    def test_a_turn_no_tool_or_no_moment_lets_leave_is_known_to_stay_before_it_is_read(self):
-        for (tool, moment, *more), verdict in self.rows():
-            for early in (conversations.stays(tool), conversations.stays(tool, moment)):
-                self.assertIn(early, (None, verdict), (tool, moment, *more))
+    def test_a_tool_that_lets_no_turn_leave_is_known_before_its_files_are_read(self):
+        for (tool, *more), verdict in self.turns():
+            self.assertIn(conversations.stays(tool), (None, verdict), (tool, *more))
+
+    def test_what_holds_two_turns_back_together(self):
+        rows = list(self.rows("heldTogether"))
+        self.assertEqual(len(rows), 8 * 8)
+        for (one, other), verdict in rows:
+            self.assertIs(conversations.held_together((self.held(one), self.held(other))), self.held(verdict), (one, other))
+
+    def test_what_holds_two_parts_of_an_answer_back_together(self):
+        rows = list(self.rows("answerTogether"))
+        self.assertEqual(len(rows), 8 * 8)
+        for (one, other), verdict in rows:
+            self.assertIs(conversations.answer_together((self.held(one), self.held(other))), self.held(verdict), (one, other))
+
+    def test_what_becomes_of_an_exchange(self):
+        rows = list(self.rows("exchangeStays"))
+        self.assertEqual(len(rows), 3 * 3 * 8 * 8)
+        for (writer, ending, messages, answer), becomes in rows:
+            becomes = conversations.Goes(becomes) if becomes in ("leaves", "leavesWithoutAnswer") else conversations.Held(becomes)
+            self.assertIs(conversations.exchange_stays(conversations.Writer(writer), conversations.Ending(ending), self.held(messages), self.held(answer)),
+                          becomes, (writer, ending, messages, answer))
 
 
 class Moments(unittest.TestCase):
     def test_a_turn_of_the_same_second_goes_by_its_milliseconds_where_it_has_them(self):
         for at, moment in (("00.499Z", "EARLIER"), ("00.500Z", "SINCE"), ("00.501Z", "SINCE"), ("00Z", "SINCE"), ("01Z", "SINCE")):
-            turn = Turn("k", "c", "user", "text", f"1970-01-01T00:01:{at}", None)
-            self.assertIs(conversations.moment_of(turn, 60.5004, placed=True), conversations.Moment[moment], at)
-        self.assertIs(conversations.moment_of(dataclasses.replace(turn, at="1970-01-01T00:00:59Z"), 60.5, placed=True), conversations.Moment.EARLIER)
+            self.assertIs(conversations.moment_of(f"1970-01-01T00:01:{at}", 60.5004, placed=True), conversations.Moment[moment], at)
+        self.assertIs(conversations.moment_of("1970-01-01T00:00:59Z", 60.5, placed=True), conversations.Moment.EARLIER)
 
     def test_a_time_is_read_in_its_own_zone_and_one_of_another_shape_is_none(self):
         for at, seconds in (("1970-01-01T00:01:00Z", 60), ("1970-01-01T00:01:00.900Z", 60.9), ("1970-01-01T00:01:00.0125Z", 60.012), ("1970-01-01T02:01:00+02:00", 60),
@@ -2374,7 +3179,7 @@ class Asking(Machine):
     KEY = "sk-" + "x9" * 12
     LONG = ("The branch is pushed and its checks pass. " * 6).strip()
 
-    def ask(self, *arguments, ends=0):
+    def ask_for(self, *arguments, ends=0):
         """What a command prints, whole, as the one JSON object it is."""
         self.told()
         with unittest.mock.patch.object(sys, "argv", ["conversations.py", *arguments, "--json"]):
@@ -2384,20 +3189,20 @@ class Asking(Machine):
     def files(self):
         return {path.name: path.read_bytes() for path in self.state.iterdir()}
 
-    def test_a_scan_counts_turns_by_tool_and_folder_and_what_stays_by_reason(self):
-        self.settings(sources=[self.claude_code(self.sessions)], rules=[{"project": "/clients/acme/", "store": "no"}])
+    def test_a_scan_counts_exchanges_by_tool_and_folder_and_what_stays_by_reason_and_rule(self):
+        self.settings(sources=[self.claude_code(self.sessions)], rules=[{"name": "client", "project": "/clients/acme/", "store": "no"}])
         self.say("one", cwd="/work/app")
-        self.say(f"two {self.KEY}", cwd="/work/app")
+        self.ask(f"two {self.KEY}", "Done.", cwd="/work/app")
         self.say("three", cwd="/clients/acme", session="s-2")
         self.say("four", cwd=None, session="s-3")
         self.say("five", cwd="/work/app", at="2020-01-01T00:00:00.000Z", session="s-4")
         self.write(self.folder / ".grok/sessions/%2Fwork%2Fapp/5e55-10/chat_history.jsonl", grok())
-        found = self.ask("scan", "--since", "2021-01-01")
-        self.assertEqual(found["turns"], [{"tool": "claude-code", "folder": "/work/app", "speaker": "user", "count": 2}])
+        found = self.ask_for("scan", "--since", "2021-01-01")
+        self.assertEqual(found["exchanges"], [{"tool": "claude-code", "folder": "/work/app", "count": 2, "turns": 3}])
         self.assertCountEqual(found["left_out"], [
-            {"tool": "claude-code", "folder": "/clients/acme", "reason": "rule", "count": 1},
-            {"tool": "claude-code", "folder": None, "reason": "held", "count": 1},
-            {"tool": "claude-code", "folder": "/work/app", "reason": "earlier", "count": 1}])
+            {"tool": "claude-code", "folder": "/clients/acme", "reason": "folder", "rule": "client", "count": 1},
+            {"tool": "claude-code", "folder": None, "reason": "held", "rule": None, "count": 1},
+            {"tool": "claude-code", "folder": "/work/app", "reason": "earlier", "rule": None, "count": 1}])
         self.assertEqual((found["replaced"], found["conversations"]), ({"api-key": 1}, 1))
         self.assertEqual(found["tools"], [
             {"tool": "claude-code", "chosen": True, "read": True, "places": [str(self.sessions / "*.jsonl")], "files": 4},
@@ -2406,20 +3211,19 @@ class Asking(Machine):
 
     def test_a_tool_that_is_not_chosen_is_opened_only_when_it_is_named(self):
         self.settings(sources=[])
-        self.write(self.folder / ".grok/sessions/%2Fwork%2Fapp/5e55-10/chat_history.jsonl", grok())
-        self.assertEqual(self.ask("scan")["turns"], [])
-        named = self.ask("scan", "--tool", "grok")
-        self.assertEqual(named["turns"], [{"tool": "grok", "folder": "/work/app", "speaker": "user", "count": 1}])
+        self.write(self.folder / ".grok/sessions/%2Fwork%2Fapp/5e55-10/chat_history.jsonl", grok(), grok("assistant", "Done."))
+        self.assertEqual(self.ask_for("scan")["exchanges"], [])
+        named = self.ask_for("scan", "--tool", "grok")
+        self.assertEqual(named["exchanges"], [{"tool": "grok", "folder": "/work/app", "count": 1, "turns": 2}])
         self.assertEqual([(tool["tool"], tool["chosen"], tool["read"]) for tool in named["tools"] if tool["read"]], [("grok", False, True)])
 
     def test_prose_and_json_say_the_same(self):
-        self.say(f"use {self.KEY}")
-        self.say("Done.", kind="assistant")
-        found = self.ask("scan")
+        self.ask(f"use {self.KEY}", "Done.")
+        found = self.ask_for("scan")
         self.told()
         conversations.scan(None)
         self.assertEqual(self.said.getvalue(), "\n".join(conversations.scan_lines(found)) + "\n")
-        self.assertIn("conversations 1  projects 1  turns 2 ", self.said.getvalue())
+        self.assertIn("1 exchange, 2 turns", self.said.getvalue())
         self.assertIn("redacted: {'api-key': 1}\n", self.said.getvalue())
 
     def busy_machine(self):
@@ -2429,17 +3233,24 @@ class Asking(Machine):
                       rules=[{"project": "/clients/", "store": "no"}, {"text": "^relayed", "store": "agent"}])
         self.say("before the stream", session="old")
         self.turn_on()
-        self.say(self.LONG, session="builder", kind="assistant")
-        self.say(f"é {self.KEY} was pasted before: {self.LONG} and {self.KEY} after")
-        self.say("<host>be brief</host>relayed by another")
+        self.ask("push it", self.LONG, session="builder")
+        self.line("<host>be brief</host>relayed by another")
+        self.ask(f"é {self.KEY} was pasted before: {self.LONG} and {self.KEY} after", "Seen.")
+        self.ask("<host>be brief</host>relayed by yet another", "To another.")
         self.say('see <note>{"say": "hello"}</note>')
+        self.line("still at work", session="working")
         self.say("for a client", cwd="/clients/acme", session="client")
         self.say("nowhere", cwd=None, session="nowhere")
 
     def assertShows(self, preview, given):
-        """The preview shows what the server was given, turn for turn."""
-        self.assertEqual([{"speaker": turn["speaker"], "conversation_id": turn["conversation"], "text": turn["text"], "observed_at": turn["at"]}
-                          for turn in preview["turns"]], [{k: v for k, v in write.items() if k != "idempotency_key"} for write in given])
+        """The preview shows what the server was given, turn for turn. A batch holds an answer back
+        behind the questions of others, so both go by their time."""
+        shown = [{"speaker": turn["speaker"], "conversation_id": exchange["conversation"], "text": turn["text"], "observed_at": turn["at"]}
+                 for exchange in preview["exchanges"] for turn in exchange["turns"]]
+        given = [{name: value for name, value in write.items() if name != "idempotency_key"} for write in given]
+        for turns in (shown, given):
+            turns.sort(key=lambda turn: turn["observed_at"])
+        self.assertEqual(shown, given)
 
     def test_a_preview_shows_what_the_send_then_sends_and_writes_nothing(self):
         self.busy_machine()
@@ -2447,13 +3258,13 @@ class Asking(Machine):
             for batch in (None, conversations.Batch(items=3, bytes=10**6)):
                 self.server = Taking(batch)
                 before = self.files()
-                shown = self.ask("preview", *day)
+                shown = self.ask_for("preview", *day)
                 self.assertEqual(self.files(), before)
-                self.assertGreater(len(shown["turns"]), 3)
+                self.assertEqual(len(shown["exchanges"]), 3 + bool(day))
                 self.assertEqual(shown["more"], 0)
                 self.send(since=since)
                 self.assertShows(shown, self.server.given)
-                self.assertEqual(self.ask("preview", *day)["turns"], [])
+                self.assertEqual(self.ask_for("preview", *day)["exchanges"], [])
                 for name in self.files():  # as if nothing had been sent, for the next server
                     (self.state / name).write_bytes(before[name]) if name in before else (self.state / name).unlink()
 
@@ -2462,24 +3273,25 @@ class Asking(Machine):
         self.settings(sources=sources, rules=[acme])
         self.say("at the client", cwd="/clients/acme")
         since = conversations.day("2021-01-01")
-        shown = lambda: [turn["text"] for turn in self.ask("preview", "--since", "2021-01-01")["turns"]]
+        shown = lambda: [turn["text"] for exchange in self.ask_for("preview", "--since", "2021-01-01")["exchanges"] for turn in exchange["turns"]]
         self.assertEqual((shown(), self.send(since=since), shown()), ([], [], []))
         self.settings(sources=sources)
         self.assertEqual((shown(), self.send(since=since), shown()), (["at the client"], ["at the client"], []))
 
     def test_a_preview_marks_each_replacement_and_never_shows_what_was_there(self):
         self.busy_machine()
-        shown = self.ask("preview")
-        turn = shown["turns"][1]
+        shown = self.ask_for("preview")
+        turn = shown["exchanges"][1]["turns"][0]
         self.assertEqual([(mark["kind"], turn["text"][mark["start"] : mark["end"]]) for mark in turn["replaced"]], [
             ("api-key", "[redacted:api-key]"), ("copy", "[copy of an answer in claude-code/builder]"), ("api-key", "[redacted:api-key]")])
         self.assertNotIn(self.KEY, self.said.getvalue())
-        self.assertEqual({(row["folder"], row["reason"]) for row in shown["left_out"]}, {("/clients/acme", "rule"), (None, "held")})
+        self.assertEqual({(row["folder"], row["reason"]) for row in shown["left_out"]}, {
+            ("/clients/acme", "folder"), (None, "held"), ("/work/app", "not_person"), ("/work/app", "still_at_work")})
 
     def test_a_preview_says_how_many_more_would_go(self):
         self.busy_machine()
-        shown = self.ask("preview", "--limit", "1")
-        self.assertEqual((len(shown["turns"]), shown["more"]), (1, 3))
+        shown = self.ask_for("preview", "--limit", "1")
+        self.assertEqual((len(shown["exchanges"]), shown["more"]), (1, 2))
 
     def test_a_preview_does_not_start_an_added_tool_but_shows_that_it_starts_now(self):
         self.settings(sources=[])
@@ -2487,46 +3299,46 @@ class Asking(Machine):
         self.say("before it was added")
         self.read_from(self.sessions)
         before = self.files()
-        self.assertEqual(self.ask("preview")["turns"], [])
+        self.assertEqual(self.ask_for("preview")["exchanges"], [])
         self.assertEqual(self.files(), before)
 
     def test_a_preview_of_a_tool_that_is_not_chosen_says_so(self):
         self.settings(sources=[])
-        self.write(self.folder / ".grok/sessions/%2Fwork%2Fapp/5e55-10/chat_history.jsonl", grok())
-        shown = self.ask("preview", "--tool", "grok", "--since", "2021-01-01", "--include-undated")
+        self.write(self.folder / ".grok/sessions/%2Fwork%2Fapp/5e55-10/chat_history.jsonl", grok(), grok("assistant", "Done."))
+        shown = self.ask_for("preview", "--tool", "grok", "--since", "2021-01-01", "--include-undated")
         self.assertEqual(shown["tools"], [{"tool": "grok", "chosen": False}])
-        self.assertEqual([turn["text"] for turn in shown["turns"]], ["fix the build"])
+        self.assertEqual([turn["text"] for turn in shown["exchanges"][0]["turns"]], ["fix the build", "Done."])
         self.assertIn("grok is not chosen", conversations.preview_lines(shown)[0])
 
     def test_with_the_stream_off_a_preview_says_that_and_shows_no_turn(self):
         self.say("hello")
-        shown = self.ask("preview")
-        self.assertEqual((shown["stream"], shown["turns"]), ({"on": False, "since": None}, []))
+        shown = self.ask_for("preview")
+        self.assertEqual((shown["stream"], shown["exchanges"]), ({"on": False, "since": None}, []))
         self.assertIn("The stream is off", "\n".join(conversations.preview_lines(shown)))
-        self.assertEqual(len(self.ask("preview", "--since", "2021-01-01")["turns"]), 1)
+        self.assertEqual(len(self.ask_for("preview", "--since", "2021-01-01")["exchanges"]), 1)
 
     def test_a_refusal_is_an_object_with_its_reason(self):
         for arguments, why in ((("scan", "--tool", "nonesuch"), "nonesuch is not chosen and has no usual place"),
                                (("preview", "--tool", "turns"), "turns is not chosen and has no usual place"),
-                               (("scan", "--since", "soon"), "no day"), (("preview", "--limit", "-1"), "expected|no number"), (("nonesuch",), "invalid choice"),
+                               (("scan", "--since", "soon"), "no day"), (("preview", "--limit", "-1"), "expected|no whole number"), (("nonesuch",), "invalid choice"),
                                (("scan", "--include-undated"), "goes with `--since DAY`"), (("scan", "--file", "x", "--tool", "grok"), "one of the two")):
-            answer = self.ask(*arguments, ends=1)
+            answer = self.ask_for(*arguments, ends=1)
             self.assertEqual(list(answer), ["error"])
             self.assertRegex(answer["error"], why)
         self.settings(rules=7)
         for command in ("scan", "preview"):
-            self.assertEqual(self.ask(command, ends=1), {"error": "settings.json: rules, cut, redact, blocks and sources are lists"})
-        self.assertEqual(self.ask("status")["settings"], {"error": "settings.json: rules, cut, redact, blocks and sources are lists"})
+            self.assertEqual(self.ask_for(command, ends=1), {"error": "settings.json: rules, cut, redact, blocks and sources are lists"})
+        self.assertEqual(self.ask_for("status")["settings"], {"error": "settings.json: rules, cut, redact, blocks and sources are lists"})
 
     def test_a_status_says_where_everything_stands(self):
         self.settings(sources=[self.claude_code(self.sessions)], rules=[{"project": "/clients/", "store": "no"}])
-        self.assertEqual(self.ask("status"), {
+        self.assertEqual(self.ask_for("status"), {
             "server": None, "signed_in": False, "stream": {"on": False, "since": None, "stopped": None},
             "tools": [{"tool": "claude-code", "files": str(self.sessions / "*.jsonl"), "since": None}],
             "settings": {"sources": [self.claude_code(self.sessions)], "rules": [{"name": "/clients/", "project": "/clients/", "store": "no"}],
                          "unknown_folders": "hold", "cut": [], "redact": [], "blocks": []}, "last_send": None})
         self.turn_on()
-        on = self.ask("status")
+        on = self.ask_for("status")
         self.assertEqual((on["server"], on["signed_in"], on["stream"]["on"]), ("https://memory.example/mcp", True, True))
         self.assertEqual(on["tools"][0]["since"], on["stream"]["since"])
         self.assertRegex(on["stream"]["since"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
@@ -2542,7 +3354,7 @@ class Asking(Machine):
         with unittest.mock.patch.object(conversations, "Server", lambda: server), contextlib.suppress(*raises), \
                 conversations.recorded() as record:
             conversations.run(None, conversations.Server(), None, 1e9, record=record)
-        return self.ask("status")["last_send"]
+        return self.ask_for("status")["last_send"]
 
     def test_the_last_background_send_is_kept_as_data_and_told_from_it(self):
         self.turn_on()
@@ -2552,8 +3364,8 @@ class Asking(Machine):
         last = self.background(self.server)
         self.assertEqual((last["sent"], last["waiting"]), ({"written": 1}, 1))
         self.assertEqual(last["failure"], "a turn the server did not take (http 503); it is sent again by the next run")
-        told = "\n".join(conversations.status_lines(self.ask("status")))
-        self.assertIn(f"last background send: {last['at']}\nconversations 1  projects 1  turns 2", told)
+        told = "\n".join(conversations.status_lines(self.ask_for("status")))
+        self.assertIn(f"last background send: {last['at']}\nconversations 1  projects 1  ", told)
         self.assertIn("sent: {'written': 1} in 1 calls\nstopped at a turn the server did not take (http 503)", told)
         last = self.background(self.server)
         self.assertEqual((last["sent"], last["waiting"], last["failure"]), ({"written": 1}, 0, None))
@@ -2567,15 +3379,15 @@ class Asking(Machine):
                 last = self.background(self.server, type(error))
             self.assertRegex(last["failure"], why)
             self.assertIsNotNone(last["ended"])
-            self.assertIn(last["failure"], "\n".join(conversations.status_lines(self.ask("status"))))
+            self.assertIn(last["failure"], "\n".join(conversations.status_lines(self.ask_for("status"))))
 
     def test_a_background_send_that_was_killed_shows_as_one_without_an_end(self):
         conversations.save(self.state / "last-send.json", {"at": "2026-12-11T09:00:00Z", "ended": None, "sent": {}, "waiting": None, "failure": None})
-        self.assertIn("was stopped before it could say why", "\n".join(conversations.status_lines(self.ask("status"))))
+        self.assertIn("was stopped before it could say why", "\n".join(conversations.status_lines(self.ask_for("status"))))
 
     def test_what_an_earlier_version_kept_of_its_last_send_is_still_told(self):
         (self.state / "last-send.log").write_text("2026-12-11T09:00:00Z\nconversations 1  projects 1  turns 2  characters 9\n")
-        status = self.ask("status")
+        status = self.ask_for("status")
         self.assertEqual((status["last_send"]["at"], status["last_send"]["text"]),
                          ("2026-12-11T09:00:00Z", "conversations 1  projects 1  turns 2  characters 9"))
         self.assertIn("last background send: 2026-12-11T09:00:00Z\nconversations 1", "\n".join(conversations.status_lines(status)))
@@ -2583,10 +3395,17 @@ class Asking(Machine):
         self.assertNotIn("text", self.background(self.server))
         self.assertFalse((self.state / "last-send.log").exists())
 
+    def test_the_last_send_of_the_version_before_is_told_without_its_counts(self):
+        conversations.save(self.state / "last-send.json", {"at": "2026-12-11T09:00:00Z", "ended": "2026-12-11T09:00:01Z", "sent": {"written": 2}, "waiting": 0,
+                                                           "failure": None, "turns": [{"tool": "codex", "count": 2}], "left_out": []})
+        status = self.ask_for("status")
+        self.assertEqual(status["last_send"], {"at": "2026-12-11T09:00:00Z", "ended": "2026-12-11T09:00:01Z", "sent": {"written": 2}, "waiting": 0, "failure": None})
+        self.assertIn("{'written': 2}", "\n".join(conversations.status_lines(status)))
+
     def test_the_status_tells_no_list_of_sources_from_an_empty_one(self):
         for settings, told in (({}, "the usual sources"), ({"sources": []}, "0 sources")):
             self.settings(**settings)
-            self.assertIn(told, "\n".join(conversations.status_lines(self.ask("status"))))
+            self.assertIn(told, "\n".join(conversations.status_lines(self.ask_for("status"))))
 
 
 class Hook(unittest.TestCase):
@@ -2605,7 +3424,7 @@ class Hook(unittest.TestCase):
                 self.assertLess(time.monotonic(), patience, "the background send left no record")
                 time.sleep(0.01)
             last = conversations.load(state / "last-send.json")
-            self.assertEqual((last["turns"], last["sent"], last["failure"]), ([], {}, None))
+            self.assertEqual((last["exchanges"], last["sent"], last["failure"]), ([], {}, None))
 
 
 class Files(unittest.TestCase):
@@ -2624,20 +3443,21 @@ class Files(unittest.TestCase):
             Path(path).write_bytes(b"first\nsecond, a longer one\n\r\nlast\n")
             whole = [raw.rstrip(b"\n") for raw, _ in conversations.complete_lines(path, 0)]
             for block in range(1, 40):
-                self.assertEqual(list(conversations.lines_before(path, os.path.getsize(path), block)), whole[::-1], block)
-            self.assertEqual(list(conversations.lines_before(path, 6)), [b"first"])
+                self.assertEqual([raw for raw, _ in conversations.lines_before(path, os.path.getsize(path), block)], whole[::-1], block)
+                for raw, start in conversations.lines_before(path, os.path.getsize(path), block):
+                    self.assertEqual(Path(path).read_bytes()[start : start + len(raw) + 1], raw + b"\n")
+            self.assertEqual(list(conversations.lines_before(path, 6)), [(b"first", 0)])
             self.assertEqual(list(conversations.lines_before(os.path.join(folder, "gone"), 6)), [])
 
-    def test_a_file_yields_its_turns_and_counts_the_rest(self):
+    def test_a_file_yields_its_exchanges_and_counts_the_other_lines(self):
         with tempfile.TemporaryDirectory() as folder:
             path = os.path.join(folder, "s.jsonl")
             with open(path, "w") as file:
                 file.write(json.dumps(claude()) + "\nnot json\n[1]\n" + json.dumps(claude(isMeta=True)) + "\n")
             skipped = collections.Counter()
-            found = list(conversations.turns_of(conversations.ClaudeCode(path), 0, skipped))
-            self.assertEqual([turn.text if turn else None for turn, _ in found], ["fix the build", None, None, None])
+            (found,) = conversations.ClaudeCode(path).exchanges(0, skipped)
+            self.assertEqual(([said.turn.text for said in found.messages], found.ending), (["fix the build"], conversations.Ending.AT_WORK))
             self.assertEqual(skipped, collections.Counter({Skip.MALFORMED: 2, Skip.INJECTED: 1}))
-            self.assertEqual(found[-1][1], os.path.getsize(path))
 
 
 if __name__ == "__main__":

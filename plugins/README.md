@@ -10,7 +10,7 @@ capability, so each CLI's own plugin enable/disable is the opt-in.
 | [`proxiima`](proxiima/) | The [`recall`](proxiima/skills/recall/SKILL.md) skill: find the spaces to read, choose between `core_recall`, `core_search_memories` and `core_think`, read the hits whole, and walk down to the Facts under a conclusion. The [`consolidate`](proxiima/skills/consolidate/SKILL.md) skill: decide what the session established, remember the observations no Fact holds yet, then derive an Abstraction per conclusion. The [`forget`](proxiima/skills/forget/SKILL.md) skill: follow the server's how-to to forget every version of a subject's memories and what was made from them, then derive replacements from what remains |
 | [`proxiima-goals`](proxiima-goals/) | The [`goals`](proxiima-goals/skills/goals/SKILL.md) skill, for agents that work with Goals: frame a goal so its end can be checked, record its motivations and evidence, decompose it, share or publish it only after asking, and mark it achieved with evidence. Opt-in: a separate plugin, so an agent that sets no goals carries none of it |
 | [`proxiima-compaction`](proxiima-compaction/) | After the agent's context is compacted, its next tool call carries a reminder to run `consolidate`. Needs `proxiima` and `python3` |
-| [`proxiima-conversations`](proxiima-conversations/) | Sends what the user typed and what agents answered to Proxiima as conversation turns when a turn ends. The [`conversations`](proxiima-conversations/skills/conversations/SKILL.md) skill sets it up with the user and changes what is sent; the [`learn`](proxiima-conversations/skills/learn/SKILL.md) skill turns stored turns into notes. Opt-in, with a sign-in of its own; see [Conversations](#conversations). Needs `python3` 3.9 or newer on macOS or Linux |
+| [`proxiima-conversations`](proxiima-conversations/) | Sends what the user typed and the answers they got to Proxiima as conversation turns when a turn ends. The [`conversations`](proxiima-conversations/skills/conversations/SKILL.md) skill sets it up with the user and changes what is sent; the [`learn`](proxiima-conversations/skills/learn/SKILL.md) skill turns stored turns into notes. Opt-in, with a sign-in of its own; see [Conversations](#conversations). Needs `python3` 3.9 or newer on macOS or Linux |
 
 The compaction reminder arrives with a tool result because that is the one
 place all three CLIs let a hook speak to the model: Grok's hooks cannot add
@@ -47,17 +47,22 @@ let the skill derive without asking, set `approval_mode = "approve"` under
 [`proxiima-conversations`](proxiima-conversations/) carries a processor,
 [`conversations.py`](proxiima-conversations/skills/conversations/conversations.py).
 It reads the session files Claude Code, Codex and Grok keep on the machine
-and writes each turn once through `core_record_utterance`. Its docstring says
+and writes each turn once through `core_record_utterance` or its batch call. Its docstring says
 what it reads, sends and keeps, and shows every kind of rule. What a person
 decides on:
 
-- **What is sent:** what the person typed and each agent's answer. Tool input
-  and output, thinking, and what an agent said on its way to a tool call are
-  not. Credentials in known formats, and values named as a password, secret,
+- **What is sent:** whole exchanges, what the person typed and the answer they
+  got, once the agent's work on it has ended. An exchange the person did not
+  write in stays, such as an agent's answer to another agent, to a tool or to
+  the app, and so does a session another program ran in the person's place:
+  T3 Code, `claude -p`, `codex exec`, `grok -p` or a subagent. Tool input and
+  output, thinking, and what an agent said on its way to a tool call are not
+  sent. Credentials in known formats, and values named as a password, secret,
   token or key, are replaced by their kind before a turn leaves the machine;
   a password written in prose is not found.
-- **What it looks like first:** `preview` shows the next turns as they
-  would be stored, and where in them something was replaced. It sends
+- **What it looks like first:** `preview` shows the next exchanges as they
+  would be stored, where in them something was replaced, and how many stay,
+  why and by which rule. It sends
   nothing and needs no sign-in. A program gets the same, and the counts of
   `scan` and the state of `status`, as JSON with `--json`.
 - **Where it goes:** the person's own space, as Facts of `core/utterance-v1`.
@@ -75,7 +80,7 @@ decides on:
   (`UserPromptSubmit`) start a send in a process of its own. The hook returns
   at once and adds nothing to the model's context. Each app starts when it is
   chosen: what it wrote before, or while it or the stream was off, is sent
-  only when the person asks for what was written since a day. A turn whose
+  only when the person asks for what was written since a day. An exchange whose
   file gives no time is left out then, unless the person asks for those too,
   and the stream leaves it out where the app wrote its file anew.
 - **Sign-in:** its own, by OAuth device grant (RFC 8628), found through the
@@ -85,18 +90,21 @@ decides on:
   follows no redirect, and refuses a description that is about another
   address than the one the person gave. The sign-in is kept in a file only
   its owner can read.
-- **Which apps and folders:** a `settings.json` lists the apps that are read.
-  Without a list each app is read at its usual place; an empty list means
-  none. Rules there, regular expressions on a turn's text or folder, say
-  which turns are left out, which count as an agent's and what else is
-  replaced. A turn is left out for the folder its session started in and
-  those it was in since the typed prompt, whatever rule by text stands
-  before, and held where a rule names a folder and the app's file does not.
-  No rule is built in.
+- **Which apps and folders:** a `settings.json` lists the apps that are
+  read. Without a list each app is read at its usual place; an empty list
+  means none. Rules there, regular expressions on a turn's text or folder,
+  say what is left out, which messages count as an agent's and what else is
+  replaced. One message left out keeps its whole exchange; a rule by
+  speaker or text on any part of the answer leaves out the answer alone. An
+  exchange is left out for the folder its session started in and those it
+  was in since the exchange opened, whatever rule by text stands before,
+  and held where a rule names a folder and the app's file does not. No rule
+  is built in.
 - **Another agent app** is a `Reader` subclass in the processor: its name,
-  where the app keeps its files, how one line becomes a turn, and which lines
-  name a folder. Whoever turned the stream on without naming apps does not
-  get a new one until they choose it.
+  where the app keeps its files, how one line becomes a turn, which lines
+  name a folder, and what says that the agent's work ended. Whoever turned
+  the stream on without naming apps does not get a new one until they choose
+  it.
 
 Its tests need no CLI and no server:
 
