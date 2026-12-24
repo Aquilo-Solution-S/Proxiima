@@ -55,6 +55,7 @@ impl PayloadProjection for AgentDerivationV1 {
     const KEY_FIELDS: &'static [KeyField<Self>] = &[];
     fn display(&self) -> PayloadDisplay {
         PayloadDisplay {
+            turn: None,
             title: Some(self.title.clone()),
             body: Some(self.body.clone()),
             sketch: Some(self.title.clone()),

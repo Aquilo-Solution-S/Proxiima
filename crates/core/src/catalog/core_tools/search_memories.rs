@@ -22,6 +22,7 @@ use super::citation_of_fact::{FactCitationOutput, fact_citation_output};
 use super::memory::search::{NeighborEdge, neighbor_edges_from_rows};
 use super::memory::util::MAX_TAGS;
 use super::memory_spaces::ResolvedMemorySpace;
+use super::turn::Turn;
 
 const EMBEDDING_PROVIDER_UNAVAILABLE: &str =
     "semantic search unavailable: embedding provider error";
@@ -300,6 +301,10 @@ pub struct SearchMemoryOutput {
     /// offers none, and on another store's hit.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub fields: BTreeMap<String, String>,
+    /// Who said a conversation turn, where, with which tool and when. Absent
+    /// when the memory is no turn, and on another store's hit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<Turn>,
     /// Mode score. Local lexical and semantic searches retain their raw scores;
     /// hybrid and federated relevance searches use reciprocal ranks
     /// (`Proxiima.Search.rankOffset`, k=20), comparable within this result list.
@@ -632,6 +637,7 @@ fn remote_hit_output(
         snippet: hit.snippet,
         title: None,
         fields: BTreeMap::new(),
+        turn: None,
         score: 0.0,
         lexical_score: 0.0,
         similarity_score: 0.0,
@@ -2076,6 +2082,7 @@ fn build_statement_request(
         Vec::new()
     };
     MemorySearchRequest {
+        conversation: None,
         scope: crate::verbs::query::MemorySearchScope::Owners(stmt_owners),
         read_owners: Vec::new(),
         query: prepared.query.clone(),
@@ -2860,7 +2867,7 @@ fn bind_skip(fingerprint: String, skip: u32) -> String {
 /// shortened) text and whether anything was dropped. The truncated string
 /// is a char-boundary prefix, so comparing byte lengths is an O(1) exact
 /// "did we cut" test.
-fn truncate_body(body: &str, max_chars: usize) -> (String, bool) {
+pub(super) fn truncate_body(body: &str, max_chars: usize) -> (String, bool) {
     let truncated: String = body.chars().take(max_chars).collect();
     let did_truncate = truncated.len() < body.len();
     (truncated, did_truncate)
@@ -2951,6 +2958,9 @@ fn ranked_hit(
                 .collect()
         })
         .unwrap_or_default();
+    let turn = payload
+        .and_then(|payload| payload.turn.as_ref())
+        .map(|words| Turn::of(words, row.occurred_at, row.created_at));
     let hydrated = include_body
         .then(|| {
             payload
@@ -2967,6 +2977,7 @@ fn ranked_hit(
         recency_at,
         output: SearchMemoryOutput {
             fields,
+            turn,
             ..search_memory_output(space, row, tags, title, body, body_truncated, citation)
         },
     }
@@ -2997,6 +3008,7 @@ fn search_memory_output(
         snippet: row.snippet,
         title,
         fields: BTreeMap::new(),
+        turn: None,
         score: row.score,
         lexical_score: row.lexical_score,
         similarity_score: row.similarity_score,

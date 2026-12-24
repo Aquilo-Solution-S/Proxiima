@@ -27,6 +27,9 @@ pub struct PayloadDisplay {
     /// Each name once: a hit shows them as one object, which keeps the later
     /// of two values under one name.
     pub fields: Vec<(&'static str, String)>,
+    /// The words of a conversation turn. `None` for every payload that is
+    /// none; only core can build a [`TurnWords`](crate::TurnWords).
+    pub turn: Option<crate::TurnWords>,
 }
 
 /// The longest title a memory carries.

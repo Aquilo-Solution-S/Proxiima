@@ -7,7 +7,7 @@ pub use payloads::{
     GoalChangeKind, GoalChangeV1, GoalNote, GoalRevisionChange, GoalRevisionColumnsError,
     InterpretationConfidence, InterpretationV1, InvalidGoalNote, InvalidInterpretationConfidence,
     InvalidPauseReason, MAX_GOAL_NOTE_CHARS, MAX_GOAL_PAUSE_REASON_CHARS,
-    MisalignedInterpretationSubjects, PauseReason, PendingWork, SaidAt, Speaker,
+    MisalignedInterpretationSubjects, PauseReason, PendingWork, SaidAt, Speaker, TurnWords,
     UNRECORDED_PAUSE_REASON, UploadV1, UtteranceV1, WriteActV1,
 };
 

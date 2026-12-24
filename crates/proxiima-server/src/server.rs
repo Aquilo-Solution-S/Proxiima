@@ -1,8 +1,10 @@
+use std::borrow::Cow;
 use std::sync::Arc;
 
 #[cfg(test)]
 use proxiima_core::AuthPath;
 use proxiima_core::catalog::core_tools::{
+    get_conversation::{ConversationArgs, get_conversation},
     get_graph::{GetGraphArgs, get_graph},
     get_memories::{GetMemoriesArgs, get_memories},
     get_memory::{GetMemoryArgs, get_memory},
@@ -860,6 +862,9 @@ async fn dispatch_resource(
         ParsedResource::Graph(args) => resource_output_value(get_graph(ctx, args).await?),
         ParsedResource::Memory(args) => resource_output_value(get_memory(ctx, args).await?),
         ParsedResource::Memories(args) => resource_output_value(get_memories(ctx, args).await?),
+        ParsedResource::Conversation(args) => {
+            resource_output_value(get_conversation(ctx, args).await?)
+        }
         ParsedResource::MemoryCounts => resource_output_value(memory_counts(ctx).await?),
         ParsedResource::MemoryRetractedGrounds(args) => {
             resource_output_value(retracted_grounds(ctx, args).await?)
@@ -987,6 +992,7 @@ enum ParsedResource {
     Graph(GetGraphArgs),
     Memory(GetMemoryArgs),
     Memories(GetMemoriesArgs),
+    Conversation(ConversationArgs),
     MemoryCounts,
     MemoryRetractedGrounds(RetractedGroundsArgs),
     MemoryImpact(MemoryImpactArgs),
@@ -1006,6 +1012,7 @@ impl ParsedResource {
             Self::Graph(_) => protocol_resource::GRAPH,
             Self::Memory(_) => protocol_resource::MEMORY,
             Self::Memories(_) => protocol_resource::MEMORIES,
+            Self::Conversation(_) => protocol_resource::CONVERSATION,
             Self::MemoryCounts => protocol_resource::MEMORY_COUNTS,
             Self::MemoryRetractedGrounds(_) => protocol_resource::MEMORY_RETRACTED_GROUNDS,
             Self::MemoryImpact(_) => protocol_resource::MEMORY_IMPACT,
@@ -1032,6 +1039,7 @@ mod resource_path {
     pub const TOOLS: &str = core_resource(protocol_resource::TOOLS).path;
     pub const GRAPH: &str = core_resource(protocol_resource::GRAPH).path;
     pub const MEMORIES: &str = core_resource(protocol_resource::MEMORIES).path;
+    pub const CONVERSATION: &str = core_resource(protocol_resource::CONVERSATION).path;
     /// The segment after [`MEMORIES`] that names the counts resource, which
     /// shares its path key; pinned to the contract's template by
     /// `memory_counts_tail_is_the_contract_template`.
@@ -1074,7 +1082,11 @@ fn parse_resource_uri(uri: &str) -> Result<ParsedResource, ResourceUriError> {
     let (path, query) = rest
         .split_once('?')
         .map_or((rest, None), |(path, query)| (path, Some(query)));
-    let query = parse_query(query)?;
+    let decoded = parse_query(query)?;
+    let query: Vec<(&str, &str)> = decoded
+        .iter()
+        .map(|(key, value)| (&**key, &**value))
+        .collect();
 
     match path {
         resource_path::SCHEMAS => Ok(ParsedResource::Schemas(ListSchemasArgs {
@@ -1105,6 +1117,9 @@ fn parse_resource_uri(uri: &str) -> Result<ParsedResource, ResourceUriError> {
             query_args_with_id(None, &query).map(ParsedResource::MemoryRetractedGrounds)
         }
         resource_path::GOALS => query_args_with_id(None, &query).map(ParsedResource::Goals),
+        resource_path::CONVERSATION => {
+            query_args_with_id(None, &query).map(ParsedResource::Conversation)
+        }
         path => parse_id_resource(path, &query),
     }
 }
@@ -1179,7 +1194,12 @@ fn parse_memory_resource_path(
     query_args("memory", rest, query).map(ParsedResource::Memory)
 }
 
-fn parse_query(query: Option<&str>) -> Result<Vec<(&str, &str)>, ResourceUriError> {
+/// One query pair, percent-decoded.
+type QueryPair<'a> = (Cow<'a, str>, Cow<'a, str>);
+
+/// The query's pairs, split on `&` and `=` as written and then percent-decoded
+/// once, so an encoded separator is part of the value that holds it.
+fn parse_query(query: Option<&str>) -> Result<Vec<QueryPair<'_>>, ResourceUriError> {
     let Some(query) = query else {
         return Ok(Vec::new());
     };
@@ -1190,12 +1210,43 @@ fn parse_query(query: Option<&str>) -> Result<Vec<(&str, &str)>, ResourceUriErro
         .split('&')
         .filter(|pair| !pair.is_empty())
         .map(|pair| {
-            pair.split_once('=')
-                .ok_or_else(|| ResourceUriError::MalformedQueryPair {
-                    pair: pair.to_string(),
+            let (key, value) =
+                pair.split_once('=')
+                    .ok_or_else(|| ResourceUriError::MalformedQueryPair {
+                        pair: pair.to_string(),
+                    })?;
+            let decode = |raw| {
+                percent_decode(raw).ok_or_else(|| ResourceUriError::InvalidParam {
+                    param: key.into(),
+                    value: value.to_string(),
+                    expected: "percent-encoded UTF-8 without NUL".into(),
                 })
+            };
+            Ok((decode(key)?, decode(value)?))
         })
         .collect()
+}
+
+/// `raw` with every `%XX` replaced by its byte; `+` stays `+`. `None` for a
+/// `%` without two hex digits, and for bytes that are no UTF-8 or hold NUL,
+/// which no stored text can hold.
+fn percent_decode(raw: &str) -> Option<Cow<'_, str>> {
+    let decoded = if raw.contains('%') {
+        let mut bytes = raw.bytes();
+        let mut out = Vec::with_capacity(raw.len());
+        while let Some(byte) = bytes.next() {
+            if byte != b'%' {
+                out.push(byte);
+                continue;
+            }
+            let mut digit = || char::from(bytes.next()?).to_digit(16);
+            out.push(u8::try_from(digit()? * 16 + digit()?).ok()?);
+        }
+        Cow::Owned(String::from_utf8(out).ok()?)
+    } else {
+        Cow::Borrowed(raw)
+    };
+    (!decoded.contains('\0')).then_some(decoded)
 }
 
 fn query_value<'a>(query: &'a [(&str, &str)], key: &str) -> Option<&'a str> {

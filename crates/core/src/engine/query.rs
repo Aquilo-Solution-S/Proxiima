@@ -739,6 +739,7 @@ mod tests {
             GoalMemoryPins,
             ReferencedGoalHandles,
             Tags,
+            Conversation,
         }
 
         for row in vectors::<Filter>("Proxiima.Query.acceptsExactFilter") {
@@ -760,6 +761,19 @@ mod tests {
                 Filter::Tags => {
                     req.tags = vec!["rust".into()];
                     validate_tag_selector(&req)
+                }
+                // A listing carries this filter, not an ordered entity query.
+                Filter::Conversation => {
+                    let mut search = crate::verbs::query::MemorySearchRequest::conversation(
+                        crate::verbs::query::MemorySearchScope::Readable,
+                        crate::verbs::query::ConversationListing {
+                            conversation_id: "conversation".into(),
+                            from: crate::verbs::query::ConversationFrom::Beginning,
+                        },
+                        1,
+                    );
+                    search.kind = req.entity_kind;
+                    super::super::read_verbs::validate_search_request(&search)
                 }
             };
             assert_eq!(result.is_ok(), row.out);

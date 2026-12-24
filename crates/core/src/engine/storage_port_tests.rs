@@ -12,6 +12,9 @@ pub(crate) type SearchedVectorRecord = (Vec<OwnerId>, Option<Vec<f32>>);
 #[derive(Debug, Default)]
 pub(crate) struct ReadOnlyFake {
     pub(crate) search_rows: Vec<crate::verbs::query::MemorySearchResult>,
+    /// Memories forgotten between a search and its payload read, which then
+    /// has no row for them.
+    pub(crate) forgotten: Vec<crate::MemoryId>,
     /// Refuse every search that reads vectors as a stale route revision, as
     /// storage does once a model move raised an Owner's minimum.
     pub(crate) refuse_vectors: bool,
@@ -193,11 +196,22 @@ impl crate::MemoryReadPort for ReadOnlyFake {
     async fn load_memory_graph_payloads(
         &self,
         _scope: Option<&crate::OwnerScope>,
-        _identities: &[crate::MemoryGraphIdentity],
+        identities: &[crate::MemoryGraphIdentity],
         _schemas: &[crate::read_models::MemorySchemaSpec],
         _include_body: bool,
     ) -> Result<Vec<crate::MemoryGraphPayloadRow>, StorageError> {
-        Ok(Vec::new())
+        Ok(identities
+            .iter()
+            .filter(|identity| !self.forgotten.contains(&identity.memory_id))
+            .map(|identity| crate::MemoryGraphPayloadRow {
+                memory_id: identity.memory_id,
+                tags: None,
+                title: None,
+                body: None,
+                fields: Vec::new(),
+                turn: None,
+            })
+            .collect())
     }
 
     async fn load_sketches(

@@ -40,6 +40,21 @@ pub enum ConversationTool {
 }
 
 impl ConversationTool {
+    /// The tool a conversation ID names: the text before its first `/`,
+    /// where that is a listed tool
+    /// (`Proxiima.Memory.no_prefix_is_unknown`,
+    /// `Proxiima.Memory.unlisted_prefix_is_unknown`).
+    #[must_use]
+    pub fn of_conversation(conversation_id: &str) -> Self {
+        let Some((prefix, _)) = conversation_id.split_once('/') else {
+            return Self::Unknown;
+        };
+        [Self::ClaudeCode, Self::Codex, Self::Grok, Self::T3Code]
+            .into_iter()
+            .find(|tool| tool.name() == Some(prefix))
+            .unwrap_or(Self::Unknown)
+    }
+
     /// The name the senders of its conversations write, or `None` for an
     /// unknown tool.
     #[must_use]
@@ -56,24 +71,32 @@ impl ConversationTool {
 }
 
 impl UtteranceV1 {
-    /// The tool this turn was typed in: the text before the first `/` of its
-    /// conversation ID, where that is a listed tool
-    /// (`Proxiima.Memory.no_prefix_is_unknown`,
-    /// `Proxiima.Memory.unlisted_prefix_is_unknown`).
+    /// The tool this turn was typed in
+    /// ([`ConversationTool::of_conversation`]).
     #[must_use]
     pub fn tool(&self) -> ConversationTool {
-        let Some((prefix, _)) = self.conversation_id.split_once('/') else {
-            return ConversationTool::Unknown;
-        };
-        [
-            ConversationTool::ClaudeCode,
-            ConversationTool::Codex,
-            ConversationTool::Grok,
-            ConversationTool::T3Code,
-        ]
-        .into_iter()
-        .find(|tool| tool.name() == Some(prefix))
-        .unwrap_or(ConversationTool::Unknown)
+        ConversationTool::of_conversation(&self.conversation_id)
+    }
+}
+
+/// Who said a conversation turn, and in which conversation: what the turn's
+/// display offers a read. Only core builds one, from [`UtteranceV1`], so no
+/// host payload can pose as a turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnWords {
+    speaker: Speaker,
+    conversation_id: String,
+}
+
+impl TurnWords {
+    #[must_use]
+    pub const fn speaker(&self) -> &Speaker {
+        &self.speaker
+    }
+
+    #[must_use]
+    pub fn conversation_id(&self) -> &str {
+        &self.conversation_id
     }
 }
 
@@ -155,6 +178,10 @@ impl PayloadProjection for UtteranceV1 {
                 ("speaker", self.speaker.as_str().to_owned()),
                 ("conversation_id", self.conversation_id.clone()),
             ],
+            turn: Some(TurnWords {
+                speaker: self.speaker.clone(),
+                conversation_id: self.conversation_id.clone(),
+            }),
             ..PayloadDisplay::default()
         }
     }

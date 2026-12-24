@@ -372,6 +372,7 @@ fn note_payload(title: &str) -> crate::MemoryGraphPayloadRow {
         title: Some(title.into()),
         body: None,
         fields: Vec::new(),
+        turn: None,
     }
 }
 
@@ -2478,6 +2479,7 @@ mod other_stores {
     fn local_hit() -> SearchMemoryOutput {
         let memory_id = crate::new_memory_uuid(0);
         SearchMemoryOutput {
+            turn: None,
             series: uuid::Uuid::nil(),
             is_current: true,
             memory_id,
@@ -4660,4 +4662,49 @@ async fn a_fully_refused_hybrid_search_pages_as_one_lexical_statement() {
             vec![first, second]
         ]
     );
+}
+
+/// A search and its payload read are two reads of the store.
+#[tokio::test]
+async fn a_memory_forgotten_before_its_payload_is_read_leaves_the_page() {
+    let owner = crate::OwnerId::from(crate::UserId::new(uuid::Uuid::now_v7()));
+    let row = |id: u128| crate::verbs::query::MemorySearchResult {
+        series: uuid::Uuid::from_u128(id),
+        is_current: true,
+        memory_id: MemoryId::new(uuid::Uuid::from_u128(id)),
+        owner_id: owner,
+        writer: crate::WriterAttribution {
+            by: owner.into_inner(),
+            via: None,
+        },
+        kind: crate::verbs::query::EntityKind::Fact,
+        schema_id: crate::SchemaId::new("core/agent-note-v1".into()),
+        created_at: time::OffsetDateTime::UNIX_EPOCH,
+        occurred_at: None,
+        snippet: format!("row {id}"),
+        score: 0.5,
+        lexical_score: 0.5,
+        similarity_score: 0.0,
+    };
+    let read = Arc::new(crate::engine::storage_port_tests::ReadOnlyFake {
+        search_rows: vec![row(1), row(2)],
+        forgotten: vec![MemoryId::new(uuid::Uuid::from_u128(1))],
+        ..Default::default()
+    });
+    let engine = Arc::new(crate::Engine::new_or_panic_for_tests(
+        crate::SpiiceRegistry::new().freeze_or_panic_for_tests(),
+        crate::StoragePorts::rejecting_with_memory_read(read),
+    ));
+    let ctx = crate::test_fixtures::tool_ctx_on(
+        owner,
+        crate::AuthzContext::for_subject(owner.as_user(), crate::AuthPath::HostBearer),
+        engine,
+        SpiiceServices::default(),
+        ToolCaller::new("test", "test", "0"),
+    );
+    let page = <super::SearchMemoriesTool as Tool>::call(ctx, args(SearchMemoriesMode::Lexical))
+        .await
+        .expect("a forgotten hit is no error");
+    let read: Vec<uuid::Uuid> = page.memories.iter().map(|hit| hit.memory_id).collect();
+    assert_eq!(read, [uuid::Uuid::from_u128(2)]);
 }

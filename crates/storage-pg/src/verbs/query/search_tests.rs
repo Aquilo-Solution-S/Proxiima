@@ -827,3 +827,115 @@ fn rendered_band_score_matches_sql_rounding_for_substring_pruning() {
     );
     assert!(0.49_f32 > rendered_max);
 }
+
+async fn forget(pg: &crate::PgStorage, owner: OwnerId, memory: proxiima_core::MemoryId) {
+    let surfaces = proxiima_core::owner_inverse::OwnerSurfaces::for_registry(
+        &proxiima_core::SpiiceRegistry::new().freeze_or_panic_for_tests(),
+    );
+    let mut tx = pg.pool_for_tests().begin().await.unwrap();
+    crate::verbs::forget::forget_memory(
+        &mut tx,
+        &crate::sidecars::core_pg_sidecars(),
+        &surfaces,
+        memory.into_inner(),
+        owner.into_inner(),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+}
+
+/// The rows go between a listing's statement and its admission, in that order
+/// by construction. The page is empty, says there is more, and the listing
+/// goes on at the row after them.
+#[tokio::test]
+async fn a_row_forgotten_during_a_listing_does_not_end_it() {
+    use proxiima_core::verbs::query::{MemorySearchScope, SearchCursor, SearchTimeBasis};
+
+    let (pg, _db) = crate::test_fixtures::fresh_pg("listing_forgotten").await;
+    let frozen = proxiima_core::SpiiceRegistry::new().freeze_or_panic_for_tests();
+    for time_basis in [SearchTimeBasis::Created, SearchTimeBasis::Observed] {
+        let owner = OwnerId::from(proxiima_core::UserId::new(uuid::Uuid::now_v7()));
+        let scope = proxiima_core::test_fixtures::owner_scope_for_tests(&[owner]);
+        let mut written = Vec::new();
+        for title in ["a", "b", "c", "d"] {
+            written.push(
+                crate::test_fixtures::TestNote::new(title, "body")
+                    .create(&pg, owner)
+                    .await
+                    .unwrap()
+                    .memory_id,
+            );
+        }
+        let mut req = MemorySearchRequest::listing(MemorySearchScope::Owner(owner), 2);
+        req.read_owners = vec![owner];
+        req.kind = Some(EntityKind::Fact);
+        req.time_basis = time_basis;
+        let spiices = super::core_search_spiices(&req, frozen.search_projections());
+        let mut tx = crate::owner_scope::begin_owner_transaction(pg.pool_for_tests(), &scope)
+            .await
+            .unwrap();
+
+        let listed = super::list_on_connection(&mut tx, &req, &spiices, 2)
+            .await
+            .unwrap();
+        forget(&pg, owner, written[3]).await;
+        forget(&pg, owner, written[2]).await;
+        let page = super::admit_listed_on_connection(&mut tx, &req, listed, 2)
+            .await
+            .unwrap();
+        assert!(page.results.is_empty(), "{time_basis:?}: {page:?}");
+        assert!(page.has_more, "{time_basis:?}: the listing has not ended");
+        let (recency_at, memory_id) = page.recency_resume_before.expect("where it goes on");
+        assert_eq!(memory_id, written[2], "{time_basis:?}");
+
+        req.after = Some(SearchCursor::Recency {
+            time_basis,
+            recency_at,
+            memory_id,
+            seen: 0,
+        });
+        let next = super::listing_on_connection(&mut tx, &req, &spiices, 2)
+            .await
+            .unwrap();
+        let read: Vec<_> = next.results.iter().map(|row| row.memory_id).collect();
+        assert_eq!(read, [written[1], written[0]], "{time_basis:?}");
+        assert!(!next.has_more, "{time_basis:?}");
+        tx.commit().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_payload_read_leaves_out_a_memory_forgotten_since_its_search() {
+    use proxiima_core::storage_ports::MemoryReadPort as _;
+    use proxiima_core::{AgentNoteV1, FactPayload as _, MemoryGraphIdentity, SchemaVersion};
+
+    let (pg, _db) = crate::test_fixtures::fresh_pg("payload_forgotten").await;
+    let owner = OwnerId::from(proxiima_core::UserId::new(uuid::Uuid::now_v7()));
+    let scope = proxiima_core::test_fixtures::owner_scope_for_tests(&[owner]);
+    let mut identities = Vec::new();
+    for title in ["gone", "kept"] {
+        identities.push(MemoryGraphIdentity {
+            memory_id: crate::test_fixtures::TestNote::new(title, "body")
+                .create(&pg, owner)
+                .await
+                .unwrap()
+                .memory_id,
+            kind: EntityKind::Fact,
+            schema_id: AgentNoteV1::schema_id(),
+        });
+    }
+    let schemas = [proxiima_core::read_models::MemorySchemaSpec::new(
+        EntityKind::Fact,
+        AgentNoteV1::schema_id(),
+        SchemaVersion::new(AgentNoteV1::SCHEMA_VERSION),
+        AgentNoteV1::sidecar_table().map(str::to_owned),
+    )];
+    forget(&pg, owner, identities[0].memory_id).await;
+    let rows = pg
+        .load_memory_graph_payloads(Some(&scope), &identities, &schemas, true)
+        .await
+        .expect("a forgotten memory is no error");
+    let read: Vec<_> = rows.iter().map(|row| row.memory_id).collect();
+    assert_eq!(read, [identities[1].memory_id]);
+}

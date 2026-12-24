@@ -16,6 +16,7 @@
 //!   declared comparable projections from every spiice, independently of ordinal.
 
 use crate::SearchProjectionColumnKind as ColumnKind;
+use crate::catalog::core_tools::get_conversation::ConversationOutput;
 use crate::catalog::core_tools::get_graph::GetGraphOutput;
 use crate::catalog::core_tools::get_memories::GetMemoriesOutput;
 use crate::catalog::core_tools::get_memory::GetMemoryOutput;
@@ -1708,6 +1709,27 @@ const RESOURCES: &[ResourceContract] = &[
             "proxiima_core.owners",
         ],
         answer: ResourceAnswer::of::<GetMemoriesOutput>(),
+    },
+    ResourceContract {
+        uri_template: "proxiima://conversation{?id,space,from,limit,cursor}",
+        path: "conversation",
+        name: "proxiima-conversation",
+        title: "Proxiima Conversation",
+        description: "One conversation's turns in the order they were said, a page at a time. \
+                      `from=<memory>` starts at that turn; `id=<conversation_id>`, with an \
+                      optional `space`, starts at the beginning. Percent-encode `&` and `%` \
+                      in an id. 20 turns a page unless `limit` says otherwise, at most 50; \
+                      follow `next_cursor`.",
+        scope_key: scope::CONVERSATION,
+        is_template: true,
+        read_only: true,
+        reads: &[
+            "proxiima_core.memory",
+            "proxiima_core.memory_head",
+            "proxiima_core.utterance_v1",
+            "proxiima_core.owners",
+        ],
+        answer: ResourceAnswer::of::<ConversationOutput>(),
     },
     ResourceContract {
         uri_template: "proxiima://memory/{id}/impact{?depth,limit,cursor}",

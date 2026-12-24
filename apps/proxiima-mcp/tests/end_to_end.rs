@@ -744,6 +744,52 @@ async fn assert_a_turns_hit_shows_its_fields(
     let output = &batch["result"]["structuredContent"];
     assert_reply_matches_registered_schema(registry, "core_record_utterance_batch", output);
     assert_eq!(output["results"][0]["idempotent_replay"], false);
+    assert_the_conversation_is_served(client, url, session_id, bearer, &turn, &turn_hit["turn"])
+        .await
+}
+
+/// The conversation read is listed as a resource template and answers over
+/// MCP, with the `turn` the turn's hit carried.
+async fn assert_the_conversation_is_served(
+    client: &reqwest::Client,
+    url: &str,
+    session_id: &str,
+    bearer: &str,
+    turn: &serde_json::Value,
+    on_the_hit: &serde_json::Value,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let rpc = |id: u64, method: &str, params: serde_json::Value| {
+        let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        async move { post_rpc(client, url, Some(session_id), bearer, request).await }
+    };
+    let templates = rpc(30, "resources/templates/list", json!({})).await?;
+    assert!(
+        templates["result"]["resourceTemplates"]
+            .as_array()
+            .expect("resource templates")
+            .iter()
+            .any(|template| template["uriTemplate"]
+                == "proxiima://conversation{?id,space,from,limit,cursor}"),
+        "{templates}"
+    );
+    let from = format!(
+        "proxiima://conversation?from={}",
+        turn.as_str().expect("the turn's handle")
+    );
+    let answered = rpc(31, "resources/read", json!({"uri": from})).await?;
+    let text = answered["result"]["contents"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a conversation page: {answered}"));
+    let page: serde_json::Value = serde_json::from_str(text)?;
+    assert_eq!(page["conversation_id"], "schema-check", "{page}");
+    assert_eq!(page["turns"][0]["memory"], *turn, "{page}");
+    assert_eq!(page["turns"][0]["turn"], *on_the_hit, "{page}");
+    assert_eq!(on_the_hit["tool"], serde_json::Value::Null, "{on_the_hit}");
+    assert_eq!(
+        on_the_hit["said_at"],
+        serde_json::Value::Null,
+        "{on_the_hit}"
+    );
     Ok(())
 }
 

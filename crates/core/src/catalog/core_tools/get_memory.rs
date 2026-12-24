@@ -9,6 +9,7 @@ use crate::{MemoryKind, NeighborEdges};
 use crate::{ToolCtx, ToolError};
 
 use super::memory::search::{NeighborEdge, neighbor_edges_from_rows};
+use super::turn::Turn;
 
 /// Which version of the memory's series a read answers with.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
@@ -90,6 +91,10 @@ pub struct GetMemoryOutput {
     pub title: Option<String>,
     pub body: Option<String>,
     pub tags: Vec<String>,
+    /// Who said a conversation turn, where, with which tool and when. Absent
+    /// when the memory is no turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<Turn>,
     pub guided_by: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub neighbor_edges: Option<Vec<NeighborEdge>>,
@@ -208,6 +213,7 @@ pub(super) fn project_remote_memory(
     memory: crate::storage_ports::other_stores::RemoteMemory,
 ) -> GetMemoryOutput {
     let handle = memory.handle.to_string();
+    let turn = Turn::of_remote(&memory);
     GetMemoryOutput {
         handle: handle.clone(),
         memory: handle,
@@ -227,6 +233,7 @@ pub(super) fn project_remote_memory(
         title: memory.title,
         body: Some(memory.body),
         tags: memory.tags,
+        turn,
         guided_by: Vec::new(),
         neighbor_edges: None,
         neighbor_edges_truncated: None,
@@ -249,10 +256,15 @@ pub(super) fn project_memory_snapshot(
     let space = super::memory_spaces::space_key_for_owner(ctx, snapshot.owner);
     let handle = snapshot.memory_id.into_inner().to_string();
     let payload = snapshot_payload_value(snapshot.payload.as_ref())?;
-    let title = snapshot
+    let display = snapshot
         .payload
         .as_ref()
-        .and_then(|payload| payload.display().title);
+        .map(crate::SidecarPayload::display)
+        .unwrap_or_default();
+    let title = display.title;
+    let turn = display
+        .turn
+        .map(|words| Turn::of(&words, snapshot.occurred_at, snapshot.created_at));
     // Storage derived both through the schema's display rule, the one a
     // search hit reports through.
     let body = snapshot.text.clone();
@@ -275,6 +287,7 @@ pub(super) fn project_memory_snapshot(
         title,
         body,
         tags,
+        turn,
         guided_by: snapshot
             .guided_by
             .into_iter()

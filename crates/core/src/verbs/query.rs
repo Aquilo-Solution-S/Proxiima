@@ -279,6 +279,34 @@ pub enum MemorySearchScope {
     Readable,
 }
 
+/// One turn's place in its conversation, in the order said: its occurrence,
+/// then its admission (`Proxiima.Query.AscendingPageKey`,
+/// `Proxiima.Query.conversationPageKeys`,
+/// `Proxiima.Query.conversation_order_breaks_ties`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ConversationPosition {
+    #[serde(with = "time::serde::rfc3339")]
+    pub occurred_at: time::OffsetDateTime,
+    pub memory_id: MemoryId,
+}
+
+/// Where a page of one conversation begins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ConversationFrom {
+    Beginning,
+    /// This turn, then the ones after it.
+    At(ConversationPosition),
+    /// The turns after this one, where the page before ended.
+    After(ConversationPosition),
+}
+
+/// The turns of one conversation, listed oldest first.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ConversationListing {
+    pub conversation_id: String,
+    pub from: ConversationFrom,
+}
+
 /// Memory search. Semantic modes require the engine/tool layer to populate
 /// [`MemorySearchRequest::semantic`] before dispatching to storage.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -331,6 +359,12 @@ pub struct MemorySearchRequest {
     /// listing's first page (no `query`, no `after`) takes one; `0` skips none.
     #[serde(default)]
     pub skip: u32,
+    /// Restricts a listing to the turns of one conversation and reads them in
+    /// the order said, oldest first
+    /// (`Proxiima.Query.ExactFilter.conversation`). Built by
+    /// [`MemorySearchRequest::conversation`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation: Option<ConversationListing>,
     /// The embedded query, for the semantic arm, which reads only its
     /// space's vectors through its width's index. Set by the engine/tool
     /// layer; `None` runs lexical only.
@@ -373,8 +407,26 @@ impl MemorySearchRequest {
             semantic_weight: None,
             after: None,
             skip: 0,
+            conversation: None,
             semantic: None,
             route_revisions: Vec::new(),
+        }
+    }
+
+    /// List one conversation's turns in the order said: Facts of the turns'
+    /// schema, on the observation clock.
+    #[must_use]
+    pub fn conversation(
+        scope: MemorySearchScope,
+        conversation: ConversationListing,
+        limit: u32,
+    ) -> Self {
+        Self {
+            kind: Some(EntityKind::Fact),
+            schema_id: Some(<crate::UtteranceV1 as crate::FactPayload>::schema_id()),
+            time_basis: SearchTimeBasis::Observed,
+            conversation: Some(conversation),
+            ..Self::listing(scope, limit)
         }
     }
 
@@ -445,11 +497,13 @@ pub struct MemorySearchPage {
     pub has_more: bool,
     #[serde(skip)]
     pub candidate_bound: crate::storage_ports::CandidateBound,
-    /// When a bounded recency scan hit its per-owner candidate cap before
-    /// filling the page, the newest `(recency timestamp, memory_id)` boundary through
-    /// which every searched owner was completely examined so callers can emit
-    /// `has_more = true` and resume strictly before this boundary with no
-    /// skipped or duplicated rows.
+    /// The `(recency timestamp, memory_id)` boundary the next page resumes
+    /// past, with no skipped or duplicated rows, where the last returned row
+    /// cannot say it. A listing that has more names its last listed row here,
+    /// as its page can be short of it or empty: a row forgotten during the read
+    /// is left out. A bounded recency scan that hit its per-owner candidate cap
+    /// before filling the page names the newest boundary through which every
+    /// searched owner was completely examined.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recency_resume_before: Option<(time::OffsetDateTime, MemoryId)>,
     /// Each Owner a vector read covered, with its purge epoch read under its

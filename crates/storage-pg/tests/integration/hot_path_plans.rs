@@ -27,12 +27,13 @@ use proxiima_storage_pg::verbs::fact_embeddings::{
     claim_embedding_jobs_sql_for_tests, reclaim_stale_embedding_jobs_sql_for_tests,
 };
 use proxiima_storage_pg::verbs::query::{
-    ancestor_hop_sql_for_tests, descendant_hop_sql_for_tests, explain_owned_head_handle_for_tests,
-    goal_visible_memories_sql_for_tests, inbound_pin_sql_for_tests, memory_page_sql_for_tests,
-    ranked_candidate_sql_for_tests, ranked_projection_sql_for_tests, search_admit_sql_for_tests,
-    search_owners_sql_for_tests, semantic_candidate_admission_sql_for_tests,
-    set_hnsw_search_sql_for_tests, staged_candidate_sql_for_tests, staged_probe_sql_for_tests,
-    substring_candidate_sql_for_tests, substring_sql_for_tests,
+    ancestor_hop_sql_for_tests, conversation_listing_sql_for_tests, descendant_hop_sql_for_tests,
+    explain_owned_head_handle_for_tests, goal_visible_memories_sql_for_tests,
+    inbound_pin_sql_for_tests, memory_page_sql_for_tests, ranked_candidate_sql_for_tests,
+    ranked_projection_sql_for_tests, search_admit_sql_for_tests, search_owners_sql_for_tests,
+    semantic_candidate_admission_sql_for_tests, set_hnsw_search_sql_for_tests,
+    staged_candidate_sql_for_tests, staged_probe_sql_for_tests, substring_candidate_sql_for_tests,
+    substring_sql_for_tests,
 };
 use proxiima_storage_pg::verbs::{
     fresh_backlog_estimate_sql_for_tests, prune_published_sql_for_tests,
@@ -2709,4 +2710,94 @@ async fn every_forget_leg_has_an_index_led_by_its_key() {
     .await;
     let _ = drop_db(&db_name).await;
     result.expect("forget leg index check failed");
+}
+
+/// A page of one conversation is driven by the hash index on its ID, under
+/// the reader's row security, however many turns other conversations hold.
+#[tokio::test]
+async fn a_conversation_page_reads_the_conversation_index() {
+    let db_name = format!("proxiima_test_{}", Uuid::now_v7().simple());
+    if let Err(e) = create_core_db(&db_name).await {
+        panic!("PG required for tests but admin connect failed: {e}");
+    }
+    let url = db_url(&db_name);
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let pg = PgStorage::connect_for_tests(url.clone()).await?;
+        let pool = pg.pool_for_tests();
+        let reader = Uuid::now_v7();
+        create_user(pool, UserId::new(reader)).await?;
+        // Raw INSERTs on purpose: bulk volume. Heads first, then admissions
+        // and their rows in one transaction, as `seed_projection_corpus` does.
+        sqlx::query(
+            "INSERT INTO proxiima_core.memory_head (handle, kind, schema_id, owner_id, t)
+             SELECT uuidv7(), 'fact', 'core/utterance-v1', $1, uuidv7()
+               FROM generate_series(1, $2)",
+        )
+        .bind(reader)
+        .bind(CORPUS_ROWS)
+        .execute(pool)
+        .await?;
+        let mut stamped = pool.begin().await?;
+        sqlx::query(
+            "LOCK TABLE proxiima_core.memory, proxiima_core.goal IN SHARE ROW EXCLUSIVE MODE",
+        )
+        .execute(&mut *stamped)
+        .await?;
+        sqlx::query(
+            "INSERT INTO proxiima_core.memory
+                 (handle, t, kind, owner_id, schema_id, sidecar_tables, occurred_at, \"by\", via)
+             SELECT h.handle, h.t, 'fact', $1, 'core/utterance-v1',
+                    ARRAY['proxiima_core.utterance_v1'], uuid_extract_timestamp(h.t),
+                    '00000000-0000-0000-0000-000000000509'::uuid, NULL
+               FROM proxiima_core.memory_head h
+              WHERE h.owner_id = $1",
+        )
+        .bind(reader)
+        .execute(&mut *stamped)
+        .await?;
+        sqlx::query(
+            "INSERT INTO proxiima_core.utterance_v1 (t, speaker, conversation_id, text)
+             SELECT m.t, 'user',
+                    'conversation ' || (row_number() OVER (ORDER BY m.t)) % 200, 'said'
+               FROM proxiima_core.memory m
+              WHERE m.owner_id = $1",
+        )
+        .bind(reader)
+        .execute(&mut *stamped)
+        .await?;
+        stamped.commit().await?;
+        sqlx::raw_sql(
+            "VACUUM (ANALYZE) proxiima_core.memory_head, proxiima_core.memory,
+                 proxiima_core.utterance_v1",
+        )
+        .execute(pool)
+        .await?;
+
+        let (runtime_url, _) = split_role_urls(&db_name).await?;
+        let mut session = sqlx::PgConnection::connect(&runtime_url).await?;
+        let mut tx = session.begin().await?;
+        bind_reader_scope(&mut tx, reader, None).await?;
+        sqlx::query("SET LOCAL enable_seqscan = off")
+            .execute(&mut *tx)
+            .await?;
+        let plan: serde_json::Value =
+            sqlx::query_scalar(explain_json(conversation_listing_sql_for_tests()))
+                .bind(vec![reader])
+                .bind(vec!["core/utterance-v1"])
+                .bind("conversation 7")
+                .bind(time::OffsetDateTime::UNIX_EPOCH)
+                .bind(Uuid::nil())
+                .fetch_one(&mut *tx)
+                .await?;
+        let plan = plan.to_string();
+        assert!(
+            plan.contains("utterance_v1_conversation_idx"),
+            "the conversation index drives the page: {plan}"
+        );
+        tx.rollback().await?;
+        Ok(())
+    }
+    .await;
+    let _ = drop_db(&db_name).await;
+    result.expect("conversation plan check failed");
 }

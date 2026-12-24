@@ -57,9 +57,9 @@ use proxiima_core::storage_ports::{
     CandidateBound, VectorCandidate, VectorCandidateFilter, VectorCandidatePage,
 };
 use proxiima_core::verbs::query::{
-    EntityKind, MemorySearchPage, MemorySearchRequest, MemorySearchResult, SearchCursor,
-    SearchMode, SearchOrder, SearchTimeBasis, SupersessionStatus, TagMatch, like_pattern,
-    search_page_limit,
+    ConversationFrom, ConversationListing, EntityKind, MemorySearchPage, MemorySearchRequest,
+    MemorySearchResult, SearchCursor, SearchMode, SearchOrder, SearchTimeBasis, SupersessionStatus,
+    TagMatch, like_pattern, search_page_limit,
 };
 use proxiima_core::verbs::schema::{MemorySearchProjection, PayloadKind, RenderBands};
 use proxiima_core::{MemoryId, MemoryKind, OwnerId, SchemaId, StorageError};
@@ -376,6 +376,15 @@ fn core_search_spiices<'a>(
         .collect()
 }
 
+/// The listing statement with its binds so far. It lists each row's admission
+/// id and its time on the requested clock.
+type ListingQuery<'q> = sqlx::query::QueryAs<
+    'q,
+    Postgres,
+    (uuid::Uuid, time::OffsetDateTime),
+    sqlx::postgres::PgArguments,
+>;
+
 /// What a listing narrows on beyond its owners (`$1`) and participating
 /// schemas (`$2`, already narrowed by kind, `schema_id`, tags and
 /// exclusions). Each narrowing is present only when the request asks for it,
@@ -393,6 +402,8 @@ struct ListingNarrowing<'a> {
     tag_specs: Vec<TagSpec>,
     tags: &'a [String],
     tag_match: TagMatch,
+    /// One conversation's turns, oldest first. Only on the observation clock.
+    conversation: Option<&'a ConversationListing>,
 }
 
 impl ListingNarrowing<'_> {
@@ -406,7 +417,7 @@ impl ListingNarrowing<'_> {
             // memory_head lacks the occurrence. Keep head selection independent
             // of the time window, including heads published through a Goal.
             let mut sql = SqlText::new(
-                "SELECT m.t FROM proxiima_core.live_memory m
+                "SELECT m.t, m.occurred_at FROM proxiima_core.live_memory m
                 WHERE m.occurred_at IS NOT NULL AND (m.owner_id = ANY($1::uuid[])
                 OR m.t IN (",
             );
@@ -420,10 +431,16 @@ impl ListingNarrowing<'_> {
             if heads_only {
                 sql.push(" AND (").push(IS_SERIES_HEAD).push(")");
             }
-            sql.push(" ORDER BY m.occurred_at DESC, m.t DESC OFFSET ")
-                .push_u64(skip)
-                .push(" LIMIT ")
-                .push_u64(fetch_limit);
+            // `Proxiima.Query.conversationPageKeys`: a conversation is read
+            // oldest first, every other listing newest first.
+            sql.push(if self.conversation.is_some() {
+                " ORDER BY m.occurred_at, m.t OFFSET "
+            } else {
+                " ORDER BY m.occurred_at DESC, m.t DESC OFFSET "
+            })
+            .push_u64(skip)
+            .push(" LIMIT ")
+            .push_u64(fetch_limit);
             return sql;
         }
         let stream_limit = skip.saturating_add(fetch_limit);
@@ -447,7 +464,7 @@ impl ListingNarrowing<'_> {
         // Each owner's ordered stream is bounded before the merge, using its
         // (owner_id, t DESC) index; Goal publications form a separate stream.
         let mut sql = SqlText::new(
-            "SELECT t FROM ((SELECT page.t FROM proxiima_core.owners o CROSS JOIN LATERAL (SELECT ",
+            "SELECT t, proxiima_core.memory_created_at(t) FROM ((SELECT page.t FROM proxiima_core.owners o CROSS JOIN LATERAL (SELECT ",
         );
         sql.push(alias)
             .push(".t FROM ")
@@ -475,6 +492,40 @@ impl ListingNarrowing<'_> {
         }
         sql.push(" LIMIT ").push_u64(fetch_limit);
         sql
+    }
+
+    /// The values of [`Self::predicates`]'s placeholders after `$2`, in the
+    /// order it renders them.
+    fn bind<'q>(&'q self, mut query: ListingQuery<'q>) -> ListingQuery<'q> {
+        if let Some(since) = self.since {
+            query = query.bind(since);
+        }
+        if let Some(until) = self.until {
+            query = query.bind(until);
+        }
+        if let Some((at, before)) = self.before {
+            if self.time_basis == SearchTimeBasis::Observed {
+                query = query.bind(at);
+            }
+            query = query.bind(before);
+        }
+        if !self.tag_specs.is_empty() {
+            for spec in &self.tag_specs {
+                query = query.bind(&spec.schema_id);
+            }
+            query = query.bind(self.tags);
+        }
+        if let Some(conversation) = self.conversation {
+            query = query.bind(&conversation.conversation_id);
+            if let ConversationFrom::At(position) | ConversationFrom::After(position) =
+                conversation.from
+            {
+                query = query
+                    .bind(position.occurred_at)
+                    .bind(position.memory_id.into_inner());
+            }
+        }
+        query
     }
 
     fn predicates(&self, alias: &'static str) -> SqlText {
@@ -523,6 +574,30 @@ impl ListingNarrowing<'_> {
                 next + self.tag_specs.len() as u64,
                 self.tag_match,
             ));
+            next += self.tag_specs.len() as u64 + 1;
+        }
+        if let Some(conversation) = self.conversation {
+            // The hash index on the conversation ID drives the read, whatever
+            // the ID's length.
+            sql.push(" AND ")
+                .push(alias)
+                .push(".t IN (SELECT u.t FROM proxiima_core.utterance_v1 u WHERE u.conversation_id = $")
+                .push_u64(next)
+                .push(")");
+            let from = match conversation.from {
+                ConversationFrom::Beginning => None,
+                ConversationFrom::At(_) => Some(">="),
+                ConversationFrom::After(_) => Some(">"),
+            };
+            if let Some(op) = from {
+                sql.push(" AND (m.occurred_at, m.t) ")
+                    .push(op)
+                    .push(" ($")
+                    .push_u64(next + 1)
+                    .push(", $")
+                    .push_u64(next + 2)
+                    .push(")");
+            }
         }
         sql
     }
@@ -548,12 +623,50 @@ fn recency_seek(req: &MemorySearchRequest) -> Option<(time::OffsetDateTime, uuid
     }
 }
 
+/// What a listing's first statement found: the page's rows, and where the next
+/// page resumes when it listed more. Admission is a later statement, so a row
+/// forgotten in between leaves the page short, or empty, and never ends the
+/// listing.
+struct Listed {
+    hits: BTreeMap<uuid::Uuid, Hit>,
+    resume: Option<(time::OffsetDateTime, MemoryId)>,
+}
+
 async fn listing_on_connection(
     connection: &mut PgConnection,
     req: &MemorySearchRequest,
     spiices: &[SpiiceScan<'_>],
     limit: u32,
 ) -> Result<MemorySearchPage, StorageError> {
+    let listed = list_on_connection(connection, req, spiices, limit).await?;
+    admit_listed_on_connection(connection, req, listed, limit).await
+}
+
+async fn admit_listed_on_connection(
+    connection: &mut PgConnection,
+    req: &MemorySearchRequest,
+    mut listed: Listed,
+    limit: u32,
+) -> Result<MemorySearchPage, StorageError> {
+    let admitted = admit_hits_on_connection(
+        connection,
+        req,
+        &mut listed.hits,
+        &crate::vector_index::StoreVectors::Local,
+    )
+    .await?;
+    let mut page = page_hits(req, limit, admitted, CandidateBound::Complete, None);
+    page.has_more = listed.resume.is_some();
+    page.recency_resume_before = listed.resume;
+    Ok(page)
+}
+
+async fn list_on_connection(
+    connection: &mut PgConnection,
+    req: &MemorySearchRequest,
+    spiices: &[SpiiceScan<'_>],
+    limit: u32,
+) -> Result<Listed, StorageError> {
     let owner_ids = search_owner_ids(req);
     let participating: Vec<_> = spiices.iter().flat_map(|spiice| &spiice.schemas).collect();
     let schema_ids: Vec<_> = participating
@@ -561,13 +674,10 @@ async fn listing_on_connection(
         .map(|projection| projection.schema_id.as_str())
         .collect();
     if schema_ids.is_empty() {
-        return Ok(page_hits(
-            req,
-            limit,
-            Vec::new(),
-            CandidateBound::Complete,
-            None,
-        ));
+        return Ok(Listed {
+            hits: BTreeMap::new(),
+            resume: None,
+        });
     }
     let mut tag_specs = Vec::new();
     if !req.tags.is_empty() {
@@ -591,39 +701,32 @@ async fn listing_on_connection(
         tag_specs,
         tags: &req.tags,
         tag_match: req.tag_match,
+        conversation: req.conversation.as_ref(),
     };
     let sql = narrowing.statement(
         matches!(req.supersession, SupersessionStatus::HeadsOnly),
         u64::from(req.skip),
         u64::from(limit) + 1,
     );
-    let mut query = sqlx::query_scalar::<_, uuid::Uuid>(sql)
+    let query = sqlx::query_as::<_, (uuid::Uuid, time::OffsetDateTime)>(sql)
         .bind(&owner_ids)
         .bind(&schema_ids);
-    if let Some(since) = narrowing.since {
-        query = query.bind(since);
-    }
-    if let Some(until) = narrowing.until {
-        query = query.bind(until);
-    }
-    if let Some((at, before)) = narrowing.before {
-        if req.time_basis == SearchTimeBasis::Observed {
-            query = query.bind(at);
-        }
-        query = query.bind(before);
-    }
-    if !narrowing.tag_specs.is_empty() {
-        for spec in &narrowing.tag_specs {
-            query = query.bind(&spec.schema_id);
-        }
-        query = query.bind(narrowing.tags);
-    }
-    let mut hits = query
+    let mut rows = narrowing
+        .bind(query)
         .fetch_all(&mut *connection)
         .await
-        .map_err(map_err)?
+        .map_err(map_err)?;
+    // The row past the page says only that there is more.
+    let page_len = usize::try_from(limit).unwrap_or(usize::MAX);
+    let more = rows.len() > page_len;
+    rows.truncate(page_len);
+    let resume = rows
+        .last()
+        .filter(|_| more)
+        .map(|&(t, at)| (at, MemoryId::new(t)));
+    let hits = rows
         .into_iter()
-        .map(|t| {
+        .map(|(t, _)| {
             (
                 t,
                 Hit {
@@ -635,20 +738,7 @@ async fn listing_on_connection(
             )
         })
         .collect();
-    let admitted = admit_hits_on_connection(
-        connection,
-        req,
-        &mut hits,
-        &crate::vector_index::StoreVectors::Local,
-    )
-    .await?;
-    Ok(page_hits(
-        req,
-        limit,
-        admitted,
-        CandidateBound::Complete,
-        None,
-    ))
+    Ok(Listed { hits, resume })
 }
 
 fn payload_kind_matches(requested: Option<EntityKind>, kind: PayloadKind) -> bool {
@@ -3402,6 +3492,10 @@ fn page_hits(
         results.retain(|result| ranks_after_cursor(result, after, req.time_basis));
     }
     match req.order {
+        // `Proxiima.Query.conversationPageKeys`.
+        _ if req.conversation.is_some() => {
+            results.sort_by_key(|result| (result.occurred_at, result.memory_id.into_inner()));
+        }
         SearchOrder::Relevance => results.sort_by(|a, b| {
             b.score
                 .total_cmp(&a.score)
@@ -3631,6 +3725,34 @@ pub fn semantic_candidate_admission_sql_for_tests(
 #[must_use]
 pub fn search_admit_sql_for_tests(heads_only: bool) -> SqlText {
     search_admit_sql(heads_only, SearchTimeBasis::Created)
+}
+
+/// The page of a conversation that resumes after a turn, binding `$1` the
+/// owners, `$2` the schemas, `$3` the conversation, then `$4` and `$5` the
+/// turn's occurrence and admission.
+#[cfg(any(test, feature = "testkit"))]
+#[doc(hidden)]
+#[must_use]
+pub fn conversation_listing_sql_for_tests() -> SqlText {
+    let conversation = ConversationListing {
+        conversation_id: String::new(),
+        from: ConversationFrom::After(proxiima_core::verbs::query::ConversationPosition {
+            occurred_at: time::OffsetDateTime::UNIX_EPOCH,
+            memory_id: MemoryId::new(uuid::Uuid::nil()),
+        }),
+    };
+    ListingNarrowing {
+        kind: kind_literal(Some(EntityKind::Fact)),
+        since: None,
+        until: None,
+        time_basis: SearchTimeBasis::Observed,
+        before: None,
+        tag_specs: Vec::new(),
+        tags: &[],
+        tag_match: TagMatch::default(),
+        conversation: Some(&conversation),
+    }
+    .statement(true, 0, 21)
 }
 
 /// The remote vector filter's Goal-visible memories, binding `$1`, the owners.

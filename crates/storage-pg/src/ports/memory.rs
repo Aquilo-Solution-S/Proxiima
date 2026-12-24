@@ -277,7 +277,9 @@ impl MemoryReadPort for PgStorage {
         schemas: &[MemorySchemaSpec],
         include_body: bool,
     ) -> Result<Vec<MemoryGraphPayloadRow>, StorageError> {
-        let mut tx = crate::owner_scope::begin_owner_transaction(
+        // One snapshot: a memory forgotten during the read is wholly there or
+        // wholly absent, never a row without its payload.
+        let mut tx = crate::owner_scope::begin_owner_snapshot(
             &self.pool,
             crate::owner_scope::require_owner_scope(owner_scope)?,
         )
