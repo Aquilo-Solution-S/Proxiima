@@ -114,6 +114,8 @@ pub(super) async fn plan(
     input: &MigrationInput,
     plan: &MigrationPlan,
 ) -> Result<(), StorageError> {
+    // Refuses a target it cannot store before the first write.
+    let memories = write::memory_writes(registry, program, plan)?;
     for (id, mapping) in &plan.mappings {
         let old = source(input, *id)?;
         for target_id in mapping.targets() {
@@ -126,7 +128,7 @@ pub(super) async fn plan(
                 .execute(&mut **tx).await.map_err(map_err)?;
         }
     }
-    write::targets(registry, program, tx, input, plan).await?;
+    write::targets(registry, program, tx, input, plan, &memories).await?;
     memory_replay(tx, input, plan).await?;
     goal_replay(tx, input, plan).await?;
     publications(tx, input, plan).await?;

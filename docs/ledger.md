@@ -7559,7 +7559,7 @@ stateDiagram-v2
 | noneButNeeded | no | refuse |
 
 - composes fact schema: A Fact schema composes with a registered table, or without a table when nothing it declares needs one; a natural key and a search projection both read the table.
-- fact payload write: A Fact without a table is admitted and its typed fields are not stored; a declared table without a registration refuses the write.
+- fact payload write: A Fact without a table is admitted and its typed fields are not stored; a declared table without a registration refuses the write. A schema evolution gives the same answer for the payload type of each target, before it changes a row of the Owner.
 
 ✓ **composes iff written**: Composition and write give one answer: a Fact schema composes exactly when storage does not refuse its typed payload.
 
@@ -8930,7 +8930,7 @@ stateDiagram-v2
 
 **closure checks** = \[rejectUnresolvedIncomingPins, validateTargetsAndGraph, enforceDeferredDataConstraints, removePermits]: Final validation holds the conversion permits through deferred constraint checks.
 
-**rebuild parts** = \[projections, sketches, embeddingJobsForMappedSpaces, discardObsoleteVectorsAndClaims]: Generated payload state is rebuilt and embedding spaces follow the mapping without carrying old vectors or claims. Host vector publication and this rebuild serialize on the admission tables. A publication that follows the rebuild must still match the live schema before it commits its head.
+**rebuild parts** = \[projections, sketches, embeddingJobsForMappedSpaces, discardObsoleteVectorsAndClaims]: Generated payload state is rebuilt and embedding spaces follow the mapping without carrying old vectors or claims. A memory keeps the search projection of its current schema and no other: the source schema's row goes also where the target has no projection or no table. Host vector publication and this rebuild serialize on the admission tables. A publication that follows the rebuild must still match the live schema before it commits its head.
 
 **retired drain** = \[inventoryRawAdmissionsByAscendingOwnerPages, commitEachOwnerPage, resumeFromRemainingAdmissions]: Retired Fact drain uses raw admissions and resumes at committed page boundaries.
 

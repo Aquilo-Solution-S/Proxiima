@@ -444,7 +444,7 @@ inductive FactPayloadWrite where
   | refuse
   deriving DecidableEq
 
-/-- A Fact without a table is admitted and its typed fields are not stored; a declared table without a registration refuses the write. -/
+/-- A Fact without a table is admitted and its typed fields are not stored; a declared table without a registration refuses the write. A schema evolution gives the same answer for the payload type of each target, before it changes a row of the Owner. -/
 def factPayloadWrite : FactTable → FactPayloadWrite
   | .registered => .writeRow
   | .none => .admitWithoutRow

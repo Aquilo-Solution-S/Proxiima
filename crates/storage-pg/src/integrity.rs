@@ -719,6 +719,37 @@ fn expected_declaration_triggers(
     Ok(declared)
 }
 
+/// The `(relation, trigger)` pairs in `found` that guard a table without a
+/// registration. A registered table can have a surplus trigger too: one that
+/// became owner-pinned keeps its presence trigger and delete guard until
+/// `install_sidecar` runs again.
+fn triggers_of_unused_tables<'a>(
+    found: &[(&'a str, &'a str)],
+    declared: &[(&str, &str)],
+) -> Result<Vec<(&'a str, &'a str)>, StorageError> {
+    // Every registered table declares a trigger on itself.
+    let registered = declared
+        .iter()
+        .map(|(relation, _)| *relation)
+        .filter(|relation| *relation != MEMORY_TABLE)
+        .collect::<Vec<_>>();
+    let presence = registered
+        .iter()
+        .map(|table| presence_trigger_name(table))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(found
+        .iter()
+        .copied()
+        .filter(|(relation, name)| {
+            if *relation == MEMORY_TABLE {
+                !presence.iter().any(|known| known.as_str() == *name)
+            } else {
+                !registered.contains(relation)
+            }
+        })
+        .collect())
+}
+
 /// Every declaration trigger the linked spiices expect, as `pg_trigger` sees
 /// it — and nothing else.
 ///
@@ -806,11 +837,22 @@ pub async fn ensure_declaration_triggers(
         .map(|expected| (expected.relation.as_str(), expected.name.as_str()))
         .collect();
     if found_names != declared_names {
+        let unused = triggers_of_unused_tables(&found_names, &declared_names)?;
+        let way_out = if unused.is_empty() {
+            String::new()
+        } else {
+            format!(
+                ". No registered schema uses the table that {unused:?} guard. If a schema \
+                 evolution left it, add a migration after that step: drop the \
+                 memory_declares_ trigger on {MEMORY_TABLE}, drop the table, and delete its row \
+                 from proxiima_core.spiice_surface"
+            )
+        };
         return Err(StorageError::Internal(format!(
             "declaration triggers in the database do not match the registered memory sidecars: \
              registered {declared_names:?}, found {found_names:?}; apply migrations before \
              boot, and give every registered memory sidecar the triggers \
-             `proxiima_storage_pg::integrity`'s generators emit for it"
+             `proxiima_storage_pg::integrity`'s generators emit for it{way_out}"
         )));
     }
 
@@ -1015,7 +1057,33 @@ pub(crate) fn missing_stamped_rows_sql(
 
 #[cfg(test)]
 mod tests {
-    use super::{declaration_trigger, expected_declaration_triggers};
+    use super::{
+        MEMORY_TABLE, declaration_trigger, expected_declaration_triggers, triggers_of_unused_tables,
+    };
+
+    /// `pinned_v1` became owner-pinned and kept the two triggers only an
+    /// unpinned table declares; `left_v1` has no registration.
+    #[test]
+    fn only_a_table_without_a_registration_is_named_as_unused() {
+        let declared = [
+            ("s.pinned_v1", "pinned_v1_declared_by_memory"),
+            ("s.pinned_v1", "pinned_v1_declared_by_memory_on_update"),
+        ];
+        let left = [
+            (MEMORY_TABLE, "memory_declares_s_left_v1"),
+            ("s.left_v1", "left_v1_declared_by_memory"),
+        ];
+        let mut found = declared.to_vec();
+        found.extend([
+            (MEMORY_TABLE, "memory_declares_s_pinned_v1"),
+            ("s.pinned_v1", "pinned_v1_declared_by_memory_on_delete"),
+        ]);
+        found.extend(left);
+        assert_eq!(
+            triggers_of_unused_tables(&found, &declared).unwrap(),
+            left.to_vec()
+        );
+    }
 
     #[test]
     fn retired_sidecars_keep_their_historical_integrity_triggers() {

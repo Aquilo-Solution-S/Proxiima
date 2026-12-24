@@ -8,8 +8,8 @@ use std::sync::Arc;
 use proxiima_core::spiice::SchemaEvolution;
 use proxiima_core::verbs::schema::PayloadKind;
 use proxiima_core::{
-    AbstractionPayload, FactPayload, GoalId, GoalPayload, PerspectivePayload, SchemaVersion,
-    SidecarPayload, StorageError,
+    AbstractionPayload, FactPayload, GoalId, GoalPayload, PerspectivePayload, PgIdent,
+    SchemaVersion, SidecarPayload, StorageError,
 };
 use sqlx::{PgConnection, Postgres, Transaction};
 
@@ -128,6 +128,8 @@ pub struct PgSchemaEvolution {
     pub(super) declaration: &'static SchemaEvolution,
     pub(super) schemas: PgMigrationSchemas,
     pub(super) transform: SchemaMigrationFn,
+    /// The projection table the spiice's contract declares, read at freeze.
+    pub(super) projection_table: Option<&'static str>,
 }
 
 type FrozenEvolutionSet = (
@@ -146,17 +148,18 @@ impl PgSchemaEvolution {
             declaration,
             schemas,
             transform,
+            projection_table: None,
         }
     }
 }
 
 pub(super) fn freeze_evolutions(
     registry: &proxiima_core::SpiiceRegistryFrozen,
-    programs: HashMap<&'static str, PgSchemaEvolution>,
+    mut programs: HashMap<&'static str, PgSchemaEvolution>,
 ) -> Result<FrozenEvolutionSet, StorageError> {
     let declarations: Vec<_> = registry.evolutions().iter().map(|decl| **decl).collect();
     for declaration in &declarations {
-        let program = programs.get(declaration.id).ok_or_else(|| {
+        let program = programs.get_mut(declaration.id).ok_or_else(|| {
             refused(format!(
                 "schema evolution {} has no executable migration",
                 declaration.id
@@ -169,6 +172,12 @@ pub(super) fn freeze_evolutions(
             )));
         }
         execute::check_codecs(declaration, &program.schemas)?;
+        // A step stays inside one spiice, so its first source names it.
+        program.projection_table = declaration
+            .sources
+            .first()
+            .and_then(|source| registry.spiice_contract(source.id.spiice))
+            .and_then(|contract| contract.projection.table());
     }
     if let Some(id) = programs
         .keys()
@@ -240,6 +249,19 @@ impl PgSidecarRegistryFrozen {
     ) -> Result<(), StorageError> {
         execute::finish(self, transaction).await
     }
+}
+
+/// Whether `table` is there at this point of the run. The migration that
+/// creates or drops it can stand on either side of a step.
+async fn table_exists(
+    tx: &mut Transaction<'_, Postgres>,
+    table: &PgIdent,
+) -> Result<bool, StorageError> {
+    sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+        .bind(table.as_str())
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(crate::error::map_err)
 }
 
 fn refused(message: impl Into<String>) -> StorageError {

@@ -146,6 +146,9 @@ macro_rules! fact_impl {
         }
     }
 }
+// Behind `fact_impl!`, which it uses.
+#[path = "schema_evolution_pg/projection.rs"]
+mod projection;
 fact_impl!(
     FactV1,
     "evolution-test/fact-v1",
