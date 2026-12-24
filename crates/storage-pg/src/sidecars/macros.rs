@@ -128,7 +128,7 @@ macro_rules! pg_sidecar_cast {
 
 /// Per-column SELECT expression for the batch read. Enum-typed columns are a
 /// PG enum on the read side, so they must be cast back to `text` (aliased to
-/// the field name) for the `String`-typed `FromRow` decode; all other kinds
+/// the column name) for the `String`-typed `FromRow` decode; all other kinds
 /// select the bare column.
 #[macro_export]
 macro_rules! pg_sidecar_select_col {
@@ -544,8 +544,11 @@ macro_rules! __sidecar_fork_policy {
 /// - `owner_pinned: true` or `owner: follows`: optional, for a table with an
 ///   `owner_id` column. See "Build a spiice" in the guide.
 /// - `fork: copy`: optional. It allows an independent copy of the memory.
-/// - `fields`: one `field => column: (kind)` for each field. Use the same name
-///   for the field and the column. The macro does not check this.
+/// - `fields`: one `field => column: (kind)` for each field. The macro writes
+///   the field to that column and reads it from there, so the two names can
+///   differ. The column name goes into SQL without quotes, so PostgreSQL
+///   ignores its case. A `KeyField`, a search column, a tag column and an
+///   embedding column name the column too, not the field.
 ///
 /// # Column kinds
 ///
@@ -777,7 +780,7 @@ macro_rules! pg_sidecar {
 
         // Written out, not `#[derive(sqlx::FromRow)]`: the derive expands to
         // absolute `sqlx` paths a spiice depending only on `proxiima` cannot
-        // resolve. Decodes each field by its own name, as the derive does.
+        // resolve.
         impl<'r> $crate::__private::sqlx::FromRow<'r, $crate::__private::sqlx::postgres::PgRow>
             for $row_ty
         {
@@ -790,9 +793,10 @@ macro_rules! pg_sidecar {
                         ::std::stringify!($key_column),
                     )?,
                     $(
+                        // PostgreSQL names the result column in lower case.
                         $field: $crate::__private::sqlx::Row::try_get(
                             row,
-                            ::std::stringify!($field),
+                            ::std::stringify!($column).to_ascii_lowercase().as_str(),
                         )?,
                     )+
                 })
