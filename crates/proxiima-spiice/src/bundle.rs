@@ -314,26 +314,28 @@ mod tests {
     mod retired {
         use crate::{
             CounterRule, EraseRule, ExportRule, ForgetRule, KeyShape, RetiredFactContract,
-            SchemaRef, SpiiceContract, Surface, TransferRule,
+            RetiredSidecar, SchemaRef, SpiiceContract, Surface, TransferRule,
         };
 
         static CONTRACT: SpiiceContract = SpiiceContract {
             retired_facts: &[RetiredFactContract {
                 id: SchemaRef::new("proxiima-test-retired", "removed", 1),
-                sidecar: Surface {
-                    table: "proxiima_test_retired.removed_v1",
-                    key: KeyShape::MemoryT { column: "old_t" },
-                    owner_column: None,
-                    erase: EraseRule::ByKey,
-                    transfer: TransferRule::StaysOnKey,
-                    export: ExportRule::Rows,
-                    import: proxiima_core::spiice::ImportRule::Taken,
-                    forget: ForgetRule::DumpThenDelete,
-                    lexical_language_column: None,
-                    counter: CounterRule::Counted("sidecar_rows"),
-                    completeness: None,
-                },
-                inverse_surfaces: &[],
+                sidecar: Some(RetiredSidecar {
+                    surface: Surface {
+                        table: "proxiima_test_retired.removed_v1",
+                        key: KeyShape::MemoryT { column: "old_t" },
+                        owner_column: None,
+                        erase: EraseRule::ByKey,
+                        transfer: TransferRule::StaysOnKey,
+                        export: ExportRule::Rows,
+                        import: proxiima_core::spiice::ImportRule::Taken,
+                        forget: ForgetRule::DumpThenDelete,
+                        lexical_language_column: None,
+                        counter: CounterRule::Counted("sidecar_rows"),
+                        completeness: None,
+                    },
+                    inverse_surfaces: &[],
+                }),
             }],
             ..super::empty_contract("proxiima-test-retired", 8)
         };

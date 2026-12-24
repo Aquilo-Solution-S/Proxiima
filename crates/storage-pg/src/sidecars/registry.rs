@@ -299,10 +299,7 @@ impl PgSidecarRegistry {
         self.check_keep_is_owner_pinned(registry)?;
         self.check_memory_key_against_contracts(registry)?;
         self.attach_projections(registry)?;
-        let retired_facts = registry
-            .retired_facts()
-            .map(super::PgRetiredFactSidecar::from_contract)
-            .collect::<Result<Vec<_>, _>>()?;
+        let (retired_schema_ids, retired_facts) = super::retired::from_registry(registry)?;
         let spiice_schema_names: Arc<[String]> = proxiima_core::composed_schema_names(registry)
             .into_iter()
             .filter(|schema| schema != "proxiima_core")
@@ -323,6 +320,7 @@ impl PgSidecarRegistry {
                 .into(),
             evolutions,
             evolution_programs,
+            retired_schema_ids: retired_schema_ids.into(),
             retired_facts: retired_facts.into(),
             entries: Arc::new(self.entries),
             facts_without_table: Arc::new(facts_without_table),

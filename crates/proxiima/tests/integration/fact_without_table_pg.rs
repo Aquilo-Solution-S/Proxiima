@@ -1,5 +1,6 @@
 //! A Fact schema that declares no table, from `spiice_bundle!` to the erase
-//! of its owner: composed, started, written, read, forgotten, erased.
+//! of its owner: composed, started, written, read, forgotten, erased. And
+//! retired by its schema alone.
 
 use std::sync::Arc;
 
@@ -8,12 +9,13 @@ use proxiima::spiice::{
 };
 use proxiima::{
     AccessError, BuiltProxiima, OwnerDropProofPort, OwnerEraseOutcome, Proxiima, ServedSurface,
+    SpiiceApp,
 };
 use proxiima_core::publication::{PublicationConfig, PublicationSource};
 use proxiima_core::read_models::MemorySnapshot;
 use proxiima_core::spiice::{
-    EmbeddingRecipe, ProjectionDecl, Provenance, SchemaContract, SchemaRef, SearchProjectionDecl,
-    SpiiceContract, TransferRule,
+    EmbeddingRecipe, ProjectionDecl, Provenance, RetiredFactContract, SchemaContract, SchemaRef,
+    SearchProjectionDecl, SpiiceContract, TransferRule,
 };
 use proxiima_core::storage_ports::other_stores::ReadAt;
 use proxiima_core::test_fixtures::tool_ctx_on;
@@ -130,6 +132,33 @@ proxiima::spiice_app! {
     title = "Fact without a table",
 }
 
+/// The next release of the spiice: `announced` is retired and `quiet` stays.
+mod retiring {
+    use super::*;
+
+    static CONTRACT: SpiiceContract = SpiiceContract {
+        retired_facts: &[RetiredFactContract {
+            id: SchemaRef::new("tableless", "announced", 1),
+            sidecar: None,
+        }],
+        schemas: &[tableless("quiet")],
+        ..super::CONTRACT
+    };
+
+    proxiima::spiice::spiice_bundle! {
+        bundle = RetiringSpiice,
+        name = "tableless",
+        facts_without_table = [QuietV1],
+        contract = &CONTRACT,
+    }
+
+    proxiima::spiice_app! {
+        bundle = RetiringSpiice,
+        id = "tableless-test",
+        title = "Fact without a table",
+    }
+}
+
 /// The erased person of a test left the installation.
 #[derive(Debug)]
 struct Dropped(UserId);
@@ -160,8 +189,12 @@ async fn rows_of(pool: &sqlx::PgPool, owner: OwnerId) -> (i64, i64, i64, i64) {
 }
 
 /// The host of `owner`, started on the migrated `db`.
-async fn start(db: &SplitRoleDb, user: UserId, owner: OwnerId) -> BuiltProxiima {
-    Proxiima::<TablelessSpiice>::app()
+async fn start<A: SpiiceApp + 'static>(
+    db: &SplitRoleDb,
+    user: UserId,
+    owner: OwnerId,
+) -> BuiltProxiima {
+    Proxiima::<A>::app()
         .configure(|b| {
             b.database_url(db.runtime_url())
                 .store_number(0)
@@ -217,7 +250,7 @@ async fn lives_without_a_table<const LISTENABLE: bool>(database: &str) {
 
     let user = UserId::new(Uuid::now_v7());
     let owner = OwnerId::from(user);
-    let built = start(&db, user, owner).await;
+    let built = start::<TablelessSpiice>(&db, user, owner).await;
     let authz = proxiima_core::test_fixtures::authenticated_context(AuthzContext::single_owner(
         &owner,
         AuthPath::HostBearer,
@@ -318,4 +351,61 @@ async fn a_listenable_fact_without_a_table_is_written_read_and_erased() {
 #[tokio::test]
 async fn a_plain_fact_without_a_table_is_written_read_and_erased() {
     lives_without_a_table::<false>("proxiima_tableless_quiet").await;
+}
+
+/// `Proxiima.SchemaEvolution.retiredFactStart`, `neverHadOne`.
+#[tokio::test]
+async fn a_fact_without_a_table_is_retired_by_its_schema_alone() {
+    let db = clone_split_core_db("proxiima_tableless_retired")
+        .await
+        .expect("PG required");
+    migrated_app::migrate_app::<TablelessSpiice>(db.platform_url()).await;
+    let admin = sqlx::PgPool::connect(&db.admin_url())
+        .await
+        .expect("admin pool");
+
+    let user = UserId::new(Uuid::now_v7());
+    let owner = OwnerId::from(user);
+    let built = start::<TablelessSpiice>(&db, user, owner).await;
+    let authz = proxiima_core::test_fixtures::authenticated_context(AuthzContext::single_owner(
+        &owner,
+        AuthPath::HostBearer,
+    ));
+    let engine = built.host().engine();
+    let mut announced = Vec::new();
+    for _ in 0..2 {
+        let run = AnnouncedV1 {
+            run_id: Uuid::now_v7(),
+        };
+        let written = engine
+            .ingest_fact(&authz, proxiima::FactWrite::new(owner, "test/runs", &run))
+            .await
+            .expect("an announced run is written");
+        announced.push(written.memory_id);
+    }
+    let run = QuietV1 {
+        run_id: Uuid::now_v7(),
+    };
+    let quiet = engine
+        .ingest_fact(&authz, proxiima::FactWrite::new(owner, "test/runs", &run))
+        .await
+        .expect("a quiet run is written")
+        .memory_id;
+    engine
+        .forget_memory(&authz, owner, announced[1])
+        .await
+        .expect("one announced run is forgotten");
+    let (memories, content, _, events) = rows_of(&admin, owner).await;
+    assert_eq!((memories, content), (3, 3));
+    assert!(events > 0, "an announced run has an event to erase");
+    built.shutdown().await;
+
+    let built = start::<retiring::RetiringSpiice>(&db, user, owner).await;
+    let (memories, content, _, events) = rows_of(&admin, owner).await;
+    assert_eq!((memories, content, events), (1, 1, 0));
+    let kept = read_back(built.host().engine(), &authz, quiet)
+        .await
+        .expect("the other schema's Fact stays");
+    assert_eq!(kept.schema_id, QuietV1::schema_id());
+    built.shutdown().await;
 }

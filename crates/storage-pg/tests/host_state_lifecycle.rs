@@ -10,7 +10,8 @@ use proxiima_core::owner_inverse::{
 };
 use proxiima_core::spiice::{
     CounterRule, EraseRule, ExportRule, ForgetRule, KeyShape, ProjectionDecl, RetiredFactContract,
-    SchemaRef, SpiiceContract, SpiiceDescriptor, SpiiceProvenance, Surface, TransferRule,
+    RetiredSidecar, SchemaRef, SpiiceContract, SpiiceDescriptor, SpiiceProvenance, Surface,
+    TransferRule,
 };
 use proxiima_core::storage_ports::publication::{
     PublicationOriginEligibility, PublicationOriginEligibilityPort,
@@ -161,20 +162,22 @@ static RETIRED_CONTRACT: SpiiceContract = SpiiceContract {
     state_surfaces: &[],
     retired_facts: &[RetiredFactContract {
         id: SchemaRef::new(RETIRED_SPIICE, "removed", 1),
-        sidecar: Surface {
-            table: RETIRED_TABLE,
-            key: KeyShape::MemoryT { column: "memory_t" },
-            owner_column: Some("owner_id"),
-            transfer: TransferRule::Follow,
-            erase: EraseRule::ByKey,
-            export: ExportRule::Rows,
-            import: proxiima_core::spiice::ImportRule::Taken,
-            forget: ForgetRule::DumpThenDelete,
-            lexical_language_column: None,
-            counter: CounterRule::Counted("sidecar_rows"),
-            completeness: None,
-        },
-        inverse_surfaces: &[],
+        sidecar: Some(RetiredSidecar {
+            surface: Surface {
+                table: RETIRED_TABLE,
+                key: KeyShape::MemoryT { column: "memory_t" },
+                owner_column: Some("owner_id"),
+                transfer: TransferRule::Follow,
+                erase: EraseRule::ByKey,
+                export: ExportRule::Rows,
+                import: proxiima_core::spiice::ImportRule::Taken,
+                forget: ForgetRule::DumpThenDelete,
+                lexical_language_column: None,
+                counter: CounterRule::Counted("sidecar_rows"),
+                completeness: None,
+            },
+            inverse_surfaces: &[],
+        }),
     }],
     ..CONTRACT
 };

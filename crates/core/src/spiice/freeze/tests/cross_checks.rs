@@ -998,7 +998,7 @@ fn freeze_refuses_an_owned_erase_without_an_owner_column() {
 #[test]
 fn freeze_refuses_an_owner_column_that_is_no_identifier() {
     use super::fixtures::{contract, state_surface};
-    use crate::spiice::contract::retired_fact_fixture;
+    use crate::spiice::contract::{retired_fact_fixture, retired_sidecar_fixture};
     use crate::spiice::{EraseRule, ExportRule, KeyShape, RetiredFactContract, Surface};
 
     const ACTIVE: Surface = state_surface(
@@ -1012,15 +1012,19 @@ fn freeze_refuses_an_owner_column_that_is_no_identifier() {
             owner_column: Some(column),
             ..ACTIVE
         };
-        let mut retired = retired_fact_fixture();
-        retired.sidecar.owner_column = Some(column);
+        let mut sidecar = retired_sidecar_fixture();
+        sidecar.surface.owner_column = Some(column);
+        let retired = RetiredFactContract {
+            sidecar: Some(sidecar),
+            ..retired_fact_fixture()
+        };
         for (table, state, retirements) in [
             (
                 active.table,
                 vec![active],
                 Vec::<RetiredFactContract>::new(),
             ),
-            (retired.sidecar.table, Vec::new(), vec![retired]),
+            (sidecar.surface.table, Vec::new(), vec![retired]),
         ] {
             let mut declared = contract(7, &[], &[], &[]);
             declared.state_surfaces = Box::leak(state.into_boxed_slice());

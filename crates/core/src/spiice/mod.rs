@@ -47,9 +47,9 @@ pub use contract::{
     ExportRule, ForgetLeg, ForgetRule, HostStateEraseDisposition, ImportRule, KeyShape,
     LanguagePolicy, PROJECTION_MEMORY_COLUMN, PROJECTION_MEMORY_FK, PROJECTION_TABLE_NAME,
     ProjectionDecl, ProjectionSpec, Provenance, RankSource, Rebuild, RecallSearch,
-    ResolvedEmbedUnit, ResourceAnswer, ResourceContract, RetiredFactContract, SLOT_DEFAULT,
-    SchemaContract, SchemaRef, SearchProjectionDecl, SpiiceContract, SubstringArm, Surface,
-    TS_RANK_NORMALIZATION_LOG_LENGTH_SCALE, TS_RANK_NORMALIZATION_NONE,
+    ResolvedEmbedUnit, ResourceAnswer, ResourceContract, RetiredFactContract, RetiredSidecar,
+    SLOT_DEFAULT, SchemaContract, SchemaRef, SearchProjectionDecl, SpiiceContract, SubstringArm,
+    Surface, TS_RANK_NORMALIZATION_LOG_LENGTH_SCALE, TS_RANK_NORMALIZATION_NONE,
     TS_RANK_NORMALIZATION_SCALE, TSVECTOR_WEIGHT_CLASSES, ToolContract, TransferLeg, TransferRule,
     WEIGHT_UNIFORM, WeightedField,
 };

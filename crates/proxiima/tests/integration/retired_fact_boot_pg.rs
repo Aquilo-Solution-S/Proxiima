@@ -14,7 +14,9 @@ use proxiima::spiice::{
     SpiiceServices, SpiiceWorker, SpiiceWorkerContext, Surface, TransferRule,
 };
 use proxiima::{AppContext, AppInfo, Proxiima, ServedSurface, SpiiceApp};
-use proxiima_core::spiice::{HostStateEraseDisposition, RetiredFactContract, SchemaRef};
+use proxiima_core::spiice::{
+    HostStateEraseDisposition, RetiredFactContract, RetiredSidecar, SchemaRef,
+};
 use proxiima_core::storage_ports::{
     HostStateEraseReceipt, HostStateEraseRequest, HostStateEraseScope, HostStateEraseTableCount,
     HostStateExportReceipt, HostStateExportRequest, HostStateParticipantId, HostStateReply,
@@ -79,8 +81,10 @@ static CONTRACT: SpiiceContract = SpiiceContract {
     schemas: &[],
     retired_facts: &[RetiredFactContract {
         id: SchemaRef::new(SPIICE, "removed", 1),
-        sidecar: SIDECAR,
-        inverse_surfaces: &[],
+        sidecar: Some(RetiredSidecar {
+            surface: SIDECAR,
+            inverse_surfaces: &[],
+        }),
     }],
     state_surfaces: &[HOST_SURFACE],
     scopes: &[],
@@ -120,6 +124,39 @@ impl SpiiceBundle for BootApp {
         Vec::new()
     }
 }
+/// The same retirement, written as if the Fact never had a table.
+mod omitting {
+    use super::*;
+
+    static CONTRACT: SpiiceContract = SpiiceContract {
+        retired_facts: &[RetiredFactContract {
+            id: SchemaRef::new(SPIICE, "removed", 1),
+            sidecar: None,
+        }],
+        ..super::CONTRACT
+    };
+
+    proxiima::spiice::proxiima_spiice! {
+        name = "test-boot-retired",
+        contract = &CONTRACT,
+    }
+
+    pub struct OmittingApp;
+    impl SpiiceBundle for OmittingApp {
+        fn register(registry: &mut SpiiceRegistry) -> Result<(), SpiiceRegistryError> {
+            register(registry)
+        }
+        fn migrators() -> Vec<NamedMigrator> {
+            Vec::new()
+        }
+    }
+    impl SpiiceApp for OmittingApp {
+        fn app_info() -> AppInfo {
+            BootApp::app_info()
+        }
+    }
+}
+
 impl SpiiceApp for BootApp {
     fn app_info() -> AppInfo {
         AppInfo {
@@ -392,8 +429,11 @@ impl Fixture {
             db,
         }
     }
-    fn app(&self, probe: &Probe, skip: bool) -> Proxiima<'static, App> {
-        let app = Proxiima::<App>::app().configure(|b| {
+    fn app(&self, probe: &Probe) -> Proxiima<'static, App> {
+        self.host(probe)
+    }
+    fn host<A: SpiiceApp + 'static>(&self, probe: &Probe) -> Proxiima<'static, A> {
+        Proxiima::<A>::app().configure(|b| {
             b.database_url(self.db.runtime_url())
                 .platform_database_url(self.db.platform_url())
                 .store_number(0)
@@ -403,9 +443,7 @@ impl Fixture {
                 .pg_pool_config(example_engine::engine_pool_config())
                 .services(SpiiceServices::with(probe.clone()))
                 .host_state_participant(Arc::new(probe.clone()))
-        });
-        let _ = skip;
-        app
+        })
     }
     async fn seed(
         &self,
@@ -497,14 +535,14 @@ async fn build_drains_bounded_pages_and_forgotten_versions_before_returning_or_s
     );
     let probe = Probe::default();
     probe.0.remaining.store(ids.len(), Ordering::SeqCst);
-    let built = fixture.app(&probe, false).build().await.unwrap();
+    let built = fixture.app(&probe).build().await.unwrap();
     fixture.assert_drained(&ids).await;
     assert_eq!(probe.0.calls.load(Ordering::SeqCst), ids.len());
     assert_eq!(probe.0.workers.load(Ordering::SeqCst), 1);
     built.shutdown().await;
     // A fresh empty store is an ordinary no-op; no completion ledger is needed.
     let again = Probe::default();
-    let built = fixture.app(&again, false).build().await.unwrap();
+    let built = fixture.app(&again).build().await.unwrap();
     assert_eq!(again.0.calls.load(Ordering::SeqCst), 0);
     built.shutdown().await;
     fixture.pool.close().await;
@@ -538,12 +576,7 @@ async fn run_with_out_of_band_migrations_uses_validated_split_role_pools_before_
         .await
         .unwrap();
     let mut tasks = JoinSet::new();
-    tasks.spawn(
-        fixture
-            .app(&probe, true)
-            .configure(|b| b.mcp_bind(address))
-            .run(),
-    );
+    tasks.spawn(fixture.app(&probe).configure(|b| b.mcp_bind(address)).run());
     tokio::time::timeout(PATIENCE, async {
         tokio::select! {
             () = probe.0.entered.notified() => {},
@@ -584,7 +617,7 @@ async fn callback_failure_rolls_back_its_page_and_restart_derives_only_the_remai
         .0
         .fail_call
         .store(MAX_ERASE_SERIES_PER_CALL + 1, Ordering::SeqCst);
-    let error = fixture.app(&failed, true).build().await.unwrap_err();
+    let error = fixture.app(&failed).build().await.unwrap_err();
     let proxiima::ProxiimaError::Engine(source) = &error else {
         panic!("expected a typed engine failure, got {error:?}");
     };
@@ -605,7 +638,7 @@ async fn callback_failure_rolls_back_its_page_and_restart_derives_only_the_remai
         .0
         .remaining
         .store(expected.len(), Ordering::SeqCst);
-    let built = fixture.app(&restarted, true).build().await.unwrap();
+    let built = fixture.app(&restarted).build().await.unwrap();
     assert_eq!(*restarted.0.selections.lock().unwrap(), vec![expected]);
     fixture.assert_drained(&ids).await;
     built.shutdown().await;
@@ -629,7 +662,7 @@ async fn concurrent_boots_serialize_at_the_existing_lifecycle_fence() {
         .await
         .unwrap();
     let mut tasks = JoinSet::new();
-    let first_task = tasks.spawn(fixture.app(&first, true).build());
+    let first_task = tasks.spawn(fixture.app(&first).build());
     tokio::time::timeout(PATIENCE, async {
         tokio::select! {
             () = first.0.entered.notified() => {},
@@ -638,7 +671,7 @@ async fn concurrent_boots_serialize_at_the_existing_lifecycle_fence() {
     })
     .await
     .unwrap();
-    let second_task = tasks.spawn(fixture.app(&second, true).build());
+    let second_task = tasks.spawn(fixture.app(&second).build());
     tokio::time::timeout(PATIENCE, async {
         loop {
             let waiting: bool = sqlx::query_scalar("WITH k AS (SELECT hashtextextended($1, 0) AS key)
@@ -668,5 +701,34 @@ async fn concurrent_boots_serialize_at_the_existing_lifecycle_fence() {
     );
     first_built.shutdown().await;
     second_built.shutdown().await;
+    fixture.pool.close().await;
+}
+
+/// `Proxiima.SchemaEvolution.retiredFactStart`, `leftOut`:
+/// `Proxiima.SchemaEvolution.retiredFact_drains_iff_complete`.
+#[tokio::test]
+async fn a_retirement_that_leaves_out_the_stamped_table_does_not_start() {
+    let fixture = Fixture::new().await;
+    let ids = fixture.seed(fixture.owner, 1, 2, true).await;
+    let probe = Probe::default();
+    let error = fixture
+        .host::<(omitting::OmittingApp, ExampleSpiice)>(&probe)
+        .build()
+        .await
+        .expect_err("the stamped table is not named");
+    let message = error.to_string();
+    assert!(message.contains(TABLE), "{message}");
+    // The cause that keeps the table comes before the one that drops it.
+    let named = message.find("name it in `RetiredFactContract::sidecar`");
+    let dropped = message.find("If a schema evolution left it");
+    assert!(named.is_some() && named < dropped, "{message}");
+    for kept in [
+        "do not drop it while it holds rows",
+        "Otherwise keep the table",
+    ] {
+        assert!(message.contains(kept), "{kept} is missing in: {message}");
+    }
+    assert_eq!(probe.0.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.footprint(&ids).await, (2, 2, 2, 4));
     fixture.pool.close().await;
 }

@@ -31,6 +31,9 @@ pub struct PgSidecarRegistryFrozen {
     pub(super) entries: Arc<HashMap<PgSidecarKey, PgSidecarEntry>>,
     /// The composed Fact schemas that declare no table of their own.
     pub(super) facts_without_table: Arc<HashSet<PgSidecarKey>>,
+    /// Every retired Fact schema, with a table or without one.
+    pub(super) retired_schema_ids: Arc<[proxiima_core::SchemaId]>,
+    /// The retired Facts that name a table.
     pub(super) retired_facts: Arc<[super::PgRetiredFactSidecar]>,
     pub(super) spiice_schema_names: Arc<[String]>,
     pub(super) search_definitions: SearchDefinitions,
@@ -63,7 +66,8 @@ impl PgSidecarRegistryFrozen {
                 .then(|| entry.key.clone())
         })
     }
-    /// Inverse-only metadata; these declarations grant no active PG sidecar capability.
+    /// Inverse-only metadata of the retired Facts that name a table; it grants
+    /// no active PG sidecar capability.
     #[must_use]
     pub fn retired_fact_sidecars(&self) -> &[super::PgRetiredFactSidecar] {
         &self.retired_facts
@@ -86,9 +90,9 @@ impl PgSidecarRegistryFrozen {
     pub fn ensure_schema_restorable(&self, schema_id: &str) -> Result<(), StorageError> {
         // `Proxiima.ForgetRestore.restoreAdmission`.
         if self
-            .retired_facts
+            .retired_schema_ids
             .iter()
-            .any(|retired| retired.key().schema_id.as_str() == schema_id)
+            .any(|retired| retired.as_str() == schema_id)
         {
             return Err(StorageError::ConstraintViolation(format!(
                 "retired Fact schema {schema_id} cannot be restored"
@@ -344,6 +348,7 @@ impl PgSidecarRegistryFrozen {
         Self {
             entries: Arc::new(entries),
             facts_without_table: self.facts_without_table.clone(),
+            retired_schema_ids: self.retired_schema_ids.clone(),
             retired_facts: self.retired_facts.clone(),
             spiice_schema_names: self.spiice_schema_names.clone(),
             search_definitions: self.search_definitions.clone(),
