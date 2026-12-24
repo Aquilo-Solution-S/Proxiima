@@ -5,7 +5,7 @@ use proxiima_core::count_u64;
 use std::collections::BTreeSet;
 
 use proxiima_core::owner_inverse::OwnerSurfaces;
-use proxiima_core::spiice::{EraseLeg, ForgetLeg, KeyShape};
+use proxiima_core::spiice::ForgetLeg;
 use proxiima_core::{
     ColdObjectStore, ObjectCallDeadline, ObjectStoreId, OwnerId, PgIdent, PurgeDeleted, SqlText,
     StorageError,
@@ -948,7 +948,7 @@ async fn delete_memory_dependents(
         }
     }
     legs.extend(surfaces.generated_forget_legs());
-    legs.extend(erase_kept_memory_legs(surfaces));
+    legs.extend(erase_kept_version_legs(surfaces));
     run_forget_legs(tx, legs, t).await
 }
 
@@ -989,31 +989,21 @@ async fn run_forget_legs(
     Ok(())
 }
 
-/// The surfaces [`erase_memory`] deletes with a hand-written statement of
-/// its own, because each needs an owner predicate or an ordering the
-/// generated `DELETE ... WHERE <key> = $1` does not carry.
-const ERASE_MEMORY_EXPLICIT: &[&str] = &["proxiima_core.memory", "proxiima_core.ingest_keys"];
+/// The kept surfaces [`erase_memory`] deletes with a hand-written statement,
+/// placed or scoped as the generated `DELETE ... WHERE <key> = $1` cannot be.
+const ERASE_MEMORY_EXPLICIT: &[&str] = &[
+    "proxiima_core.ingest_keys",
+    "proxiima_core.publication_outbox",
+];
 
-/// Every memory-keyed surface a forget KEEPS (its rows outlive a forget) and
-/// owner erase deletes by key, minus the ones [`erase_memory`] deletes
-/// explicitly. A hard erase of one admission owes these rows the same
-/// delete owner erase gives them, and reading the set off the declarations
-/// means a newly declared kept surface is reached without a named leg
-/// (`memory_external_origin`, #478).
-fn erase_kept_memory_legs(surfaces: &OwnerSurfaces) -> Vec<(&'static str, &'static str)> {
-    surfaces
-        .surfaces()
-        .iter()
-        .filter_map(|surface| {
-            let EraseLeg::Keyed(KeyShape::MemoryT { column }) = surfaces.erase_leg(surface.table)
-            else {
-                return None;
-            };
-            (matches!(surfaces.forget_leg(surface.table), ForgetLeg::Kept { .. })
-                && !ERASE_MEMORY_EXPLICIT.contains(&surface.table))
-            .then_some((surface.table, column))
-        })
-        .collect()
+/// Every surface a forget KEEPS that the erase of one version deletes by key,
+/// minus the ones [`erase_memory`] deletes explicitly. Reading the set off the
+/// declarations means a newly declared kept surface is reached without a named
+/// leg (`memory_external_origin`, #478).
+fn erase_kept_version_legs(surfaces: &OwnerSurfaces) -> Vec<(&'static str, &'static str)> {
+    let mut legs = surfaces.generated_version_erase_legs();
+    legs.retain(|(table, _)| !ERASE_MEMORY_EXPLICIT.contains(table));
+    legs
 }
 
 /// The one statement a forget leg runs, over the forgotten `t`.
@@ -2113,49 +2103,60 @@ mod tests {
 
 #[cfg(test)]
 mod erase_kept_partition_tests {
-    use super::{ERASE_MEMORY_EXPLICIT, erase_kept_memory_legs};
+    use super::{ERASE_MEMORY_EXPLICIT, erase_kept_version_legs};
     use proxiima_core::owner_inverse::OwnerSurfaces;
-    use proxiima_core::spiice::{EraseLeg, ForgetLeg, KeyShape};
+    use proxiima_core::spiice::{EraseRule, ForgetLeg, KeyShape};
 
-    /// The hard erase of one admission reaches every memory-keyed surface a
-    /// forget keeps: either by a named statement of its own or by the
-    /// generated set, never both and never neither.
+    /// The hard erase of one admission reaches every surface of the core
+    /// contract that a memory or an entity keys and a forget keeps: by a named
+    /// statement of its own, by the generated set, or by a cascade. Never two of
+    /// the first two, never none. Only the erase witness stays
+    /// (`Proxiima.ErasureExport.an_erased_version_takes_its_entity_keyed_rows`).
     #[test]
-    fn explicit_and_generated_sets_partition_every_kept_memory_keyed_surface() {
+    fn explicit_and_generated_sets_partition_every_kept_version_keyed_surface() {
         let surfaces = OwnerSurfaces::for_registry(
             &proxiima_core::SpiiceRegistry::new().freeze_or_panic_for_tests(),
         );
-        let generated: Vec<&str> = erase_kept_memory_legs(&surfaces)
+        let generated: Vec<&str> = erase_kept_version_legs(&surfaces)
             .into_iter()
             .map(|(table, _)| table)
             .collect();
-        let kept_keyed: Vec<&str> = surfaces
-            .surfaces()
-            .iter()
-            .filter(|surface| {
-                matches!(
-                    surfaces.erase_leg(surface.table),
-                    EraseLeg::Keyed(KeyShape::MemoryT { .. })
-                ) && matches!(surfaces.forget_leg(surface.table), ForgetLeg::Kept { .. })
-            })
-            .map(|surface| surface.table)
-            .collect();
-        for table in &kept_keyed {
-            let explicit = ERASE_MEMORY_EXPLICIT.contains(table);
+        let mut kept = Vec::new();
+        for surface in surfaces.surfaces() {
+            let version_keyed = matches!(
+                surface.key,
+                KeyShape::MemoryT { .. } | KeyShape::EntityT { .. }
+            );
+            if !version_keyed
+                || !matches!(surfaces.forget_leg(surface.table), ForgetLeg::Kept { .. })
+                || matches!(
+                    surface.erase,
+                    EraseRule::Never { .. } | EraseRule::Cascade { .. }
+                )
+            {
+                continue;
+            }
+            let table = surface.table;
             assert!(
-                explicit != generated.contains(table),
+                ERASE_MEMORY_EXPLICIT.contains(&table) != generated.contains(&table),
                 "{table} must be reached by exactly one of the explicit and generated sets"
             );
+            kept.push(table);
         }
         for table in &generated {
             assert!(
-                kept_keyed.contains(table),
-                "{table} is not a kept memory-keyed surface"
+                kept.contains(table),
+                "{table} is not a kept version-keyed surface"
             );
         }
-        assert!(
-            generated.contains(&"proxiima_core.memory_external_origin"),
-            "the other-store origins are reached by the generated set: {generated:?}"
-        );
+        for table in [
+            "proxiima_core.memory_external_origin",
+            "proxiima_core.sketch",
+        ] {
+            assert!(
+                generated.contains(&table),
+                "{table} is reached by the generated set: {generated:?}"
+            );
+        }
     }
 }

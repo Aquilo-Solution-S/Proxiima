@@ -3383,6 +3383,12 @@ stateDiagram-v2
 - retained
 - unreachable
 
+**Version key**: What a surface's rows are keyed on, as the erase of one version reads it.
+
+- memory
+- entity
+- other
+
 **Transfer declaration**: The policy and key evidence used to derive a transfer leg.
 
 - follow
@@ -3768,6 +3774,23 @@ stateDiagram-v2
 
 - classify erase: A keyed erase needs a single selected home or a bespoke leg and an owned erase needs an owner column or a bespoke leg, while generated owner erase narrows by source only for source-attributable surfaces.
 
+| forget keeps | owner erases by key | version key | version erase deletes kept |
+| --- | --- | --- | --- |
+| yes | yes | memory | yes |
+| yes | yes | entity | yes |
+| yes | yes | other | no |
+| yes | no | memory | no |
+| yes | no | entity | no |
+| yes | no | other | no |
+| no | yes | memory | no |
+| no | yes | entity | no |
+| no | yes | other | no |
+| no | no | memory | no |
+| no | no | entity | no |
+| no | no | other | no |
+
+- version erase deletes kept: The erase of one version also deletes rows a forget kept: those of a surface that an owner erase deletes by key, keyed by a memory or an entity version.
+
 | transfer declaration | classify transfer |
 | --- | --- |
 | follow (yes, yes) | bespoke |
@@ -3916,6 +3939,10 @@ stateDiagram-v2
 ✓ **an owned erase without an owner column is unreachable**: #909: without an owner column, an owned erase that no bespoke leg claims has no leg.
 
 `∀ (sourceAttributed : Bool), Proxiima.ErasureExport.classifyErase (Proxiima.ErasureExport.EraseDeclaration.owned false sourceAttributed false) = Proxiima.ErasureExport.EraseLeg.unreachable`
+
+✓ **an erased version takes its entity keyed rows**: A key that may also name a goal does not spare an erased memory's kept rows.
+
+`Proxiima.ErasureExport.versionEraseDeletesKept true true Proxiima.ErasureExport.VersionKey.entity = true`
 
 ✓ **stores follows its rules**: `stores` is the three rules it lists, not a fourth: a named pin is kept as `admitSource` keeps it, a copied one where `pinAdmissionWitness` asks for the captured pin it holds, and an imported one unless `importEndpoint` refuses it.
 

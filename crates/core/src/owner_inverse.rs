@@ -28,8 +28,8 @@ pub use import::{
 };
 
 use crate::spiice::{
-    CounterRule, EraseLeg, ExportRule, ForgetLeg, HostStateEraseDisposition, SchemaRef, Surface,
-    TransferLeg, TransferRule,
+    CounterRule, EraseLeg, EraseRule, ExportRule, ForgetLeg, HostStateEraseDisposition, KeyShape,
+    SchemaRef, Surface, TransferLeg, TransferRule,
 };
 use crate::storage_ports::StateSurfaceName;
 use crate::{AuthProvenance, GroupId, OwnerId, SourceId, UserId};
@@ -415,6 +415,30 @@ impl OwnerSurfaces {
         // Stable: every other leg keeps its table order.
         legs.sort_by_key(|(table, _)| *table != EMBEDDING_JOBS_TABLE);
         legs
+    }
+
+    /// Every surface whose rows a forget keeps and the erase of one version
+    /// deletes by key, in table order, paired with that key column.
+    ///
+    /// Read off the declarations, so the next kept surface is reached without
+    /// being named. A key that may name a goal counts too: the `t` of a
+    /// version matches no goal.
+    #[must_use]
+    pub fn generated_version_erase_legs(&self) -> Vec<(&'static str, &'static str)> {
+        // `Proxiima.ErasureExport.versionEraseDeletesKept`.
+        self.surfaces
+            .iter()
+            .filter(|surface| {
+                matches!(self.forget_leg(surface.table), ForgetLeg::Kept { .. })
+                    && matches!(surface.erase, EraseRule::ByKey)
+            })
+            .filter_map(|surface| match surface.key {
+                KeyShape::MemoryT { column } | KeyShape::EntityT { column } => {
+                    Some((surface.table, column))
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     /// Every surface a transfer moves with a GENERATED statement, in table

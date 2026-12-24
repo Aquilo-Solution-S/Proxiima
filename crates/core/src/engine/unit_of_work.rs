@@ -1666,9 +1666,9 @@ impl<'a> UnitOfWork<'a> {
     /// forgotten, and every series with a row referencing the set through a
     /// foreign key joins it: a reference to erased data is erased with it.
     /// The effect per version is the physical erase the owner erase runs —
-    /// sidecars, embeddings, heads, captured publications, the erase witness
-    /// — and a cited blob goes with its last citer. Blob objects are enqueued
-    /// here and destroyed after [`Self::commit`].
+    /// sidecars, sketches, embeddings, heads, captured publications, the erase
+    /// witness — and a cited blob goes with its last citer. Blob objects are
+    /// enqueued here and destroyed after [`Self::commit`].
     ///
     /// Admission, all before the first delete:
     /// - `spiice_id` names a registered spiice other than core, and every

@@ -8,6 +8,8 @@
 
 use crate::example_engine;
 
+use std::collections::BTreeMap;
+
 use example_engine::{ExampleEngine, next_millisecond};
 use proxiima::host::{
     AgreedCommand, HostStateCommand, HostStateHandler, HostStatePayloadOwners,
@@ -15,15 +17,21 @@ use proxiima::host::{
 };
 use proxiima::spiice::{
     EraseMode, MAX_ERASE_SERIES_PER_CALL, MAX_ERASE_VERSIONS_PER_CALL, SeriesEraseError,
-    SeriesEraseReceipt, SeriesEraseRefusalKind, SeriesSelection, SidecarAtom,
+    SeriesEraseReceipt, SeriesEraseRefusalKind, SeriesSelection, SidecarAtom, SpiiceBundle,
 };
 use proxiima::{HostStateOutcome, HostStateParticipantId, PgHostStateSession};
+use proxiima_core::owner_inverse::OwnerSurfaces;
+use proxiima_core::spiice::KeyShape;
+use proxiima_core::verbs::goal_write::{
+    GoalAuthorship, GoalCreateRequest, GoalTopologyWrite, IdempotencyKey,
+};
 use proxiima_core::{
     AbstractionPayload, AgentNoteV1, AuthPath, AuthzContext, DerivationIdentity, DerivedMemory,
     Engine, ErrorCode, FactPayload, FactWrite, GroupId, InputContractId, MemoryId, MemoryTarget,
-    OperatorId, OwnerId, Role, SchemaId, SeriesHandle, UserId,
+    OperatorId, OwnerId, PgIdent, Role, SchemaId, SeriesHandle, SimpleTextGoalV1, SpiiceRegistry,
+    SqlText, UserId,
 };
-use proxiima_example::{DigestV1, NoteV1, SPIICE_ID, StampV1};
+use proxiima_example::{DigestV1, ExampleSpiice, NoteV1, SPIICE_ID, StampV1};
 use proxiima_storage_pg::test_fixtures;
 use uuid::Uuid;
 
@@ -442,6 +450,39 @@ async fn footprint(pool: &sqlx::PgPool, ts: &[MemoryId]) -> [i64; 5] {
     [memory, forgotten, note, ingest_keys, witnesses]
 }
 
+/// The rows each table holds for these versions, over every surface a
+/// contract keys on a memory or an entity `t`, so a new one is counted without
+/// being named here. A table with none is absent.
+async fn held(pool: &sqlx::PgPool, ts: &[Uuid]) -> BTreeMap<&'static str, i64> {
+    let mut registry = SpiiceRegistry::new();
+    ExampleSpiice::register(&mut registry).expect("the example spiice registers");
+    let surfaces = OwnerSurfaces::for_registry(&registry.freeze_or_panic_for_tests());
+    let mut held = BTreeMap::new();
+    for surface in surfaces.surfaces() {
+        let (KeyShape::MemoryT { column } | KeyShape::EntityT { column }) = surface.key else {
+            continue;
+        };
+        let mut sql = SqlText::new("SELECT count(*) FROM ");
+        sql.push_ident(&PgIdent::table(surface.table).expect("a declared table"))
+            .push(" WHERE ")
+            .push_ident(&PgIdent::column(column).expect("a declared column"))
+            .push(" = ANY($1)");
+        let rows: i64 = sqlx::query_scalar(sql)
+            .bind(ts)
+            .fetch_one(pool)
+            .await
+            .expect("surface census");
+        if rows > 0 {
+            held.insert(surface.table, rows);
+        }
+    }
+    held
+}
+
+fn uuids(ts: &[MemoryId]) -> Vec<Uuid> {
+    ts.iter().map(|t| t.into_inner()).collect()
+}
+
 async fn erase(
     engine: &Engine,
     authz: &AuthzContext,
@@ -556,6 +597,110 @@ async fn one_id_erases_its_whole_series_and_everything_hanging_off_it() {
             again.series_erased, 0,
             "re-erasing an erased series is a no-op"
         );
+        Ok(())
+    })
+    .await;
+}
+
+/// After an erase no declared table holds a row of the erased versions, live
+/// or forgotten, but the erase witness. The rows of another series, of another
+/// owner and of a goal stay.
+#[tokio::test]
+async fn a_series_erase_leaves_nothing_of_its_versions_but_the_witness() {
+    run(async |h| {
+        let (owner, authz) = personal();
+        let notebook_id = h.notebook(&owner).await;
+        let v1 = ingest(&h.engine, &authz, owner, &note(notebook_id, "a1"), None).await;
+        let handle = handle_of(&h.pool, v1).await;
+        let v2 = ingest(
+            &h.engine,
+            &authz,
+            owner,
+            &note(notebook_id, "a2"),
+            Some(handle),
+        )
+        .await;
+        let other = ingest(&h.engine, &authz, owner, &note(notebook_id, "b1"), None).await;
+        let digest = h
+            .engine
+            .derive_memory(
+                &authz,
+                DerivedMemory::abstraction(
+                    MemoryTarget::Series(SeriesHandle::new(Uuid::now_v7())),
+                    owner,
+                    "digest of b1",
+                    DigestV1 {
+                        notebook_id,
+                        summary: "digest of b1".to_owned(),
+                    },
+                    [other],
+                    DerivationIdentity::new(
+                        OperatorId::new(Uuid::now_v7()),
+                        InputContractId::new(Uuid::now_v7()),
+                    ),
+                )?,
+            )
+            .await?
+            .memory_id;
+        let goal = h
+            .engine
+            .create_goal(
+                &authz,
+                GoalCreateRequest {
+                    owner,
+                    topology: GoalTopologyWrite::new(Vec::new(), Vec::new(), Vec::new())?,
+                    title: "kept goal".into(),
+                    text: "a goal outlives a series erase".into(),
+                    payload: SimpleTextGoalV1 {},
+                    request_id: IdempotencyKey::new("kept-goal")?,
+                    authorship: GoalAuthorship::User,
+                    author_self_perspective_id: None,
+                },
+            )
+            .await?
+            .goal_id;
+        let (other_owner, other_authz) = personal();
+        let other_notebook = h.notebook(&other_owner).await;
+        let theirs = ingest(
+            &h.engine,
+            &other_authz,
+            other_owner,
+            &note(other_notebook, "c1"),
+            None,
+        )
+        .await;
+        h.engine.forget_memory(&authz, owner, v1).await?;
+
+        let erased = uuids(&[v1, v2, digest]);
+        let kept = [other.into_inner(), goal.into_inner(), theirs.into_inner()];
+        let before = held(&h.pool, &erased).await;
+        for table in [
+            "proxiima_core.ingest_keys",
+            "proxiima_core.memory",
+            "proxiima_core.sketch",
+            "proxiima_example.digest_v1",
+            "proxiima_example.note_v1",
+        ] {
+            assert!(before.contains_key(table), "{table} is seeded: {before:?}");
+        }
+        assert_eq!(before["proxiima_core.sketch"], 3);
+        let kept_before = held(&h.pool, &kept).await;
+        assert_eq!(kept_before["proxiima_core.sketch"], 3);
+
+        erase(
+            &h.engine,
+            &authz,
+            owner,
+            SeriesSelection::Ids(vec![v2, digest]),
+            EraseMode::Erase,
+        )
+        .await?;
+
+        assert_eq!(
+            held(&h.pool, &erased).await,
+            BTreeMap::from([("proxiima_core.erased_pin_target", 3)])
+        );
+        assert_eq!(held(&h.pool, &kept).await, kept_before);
         Ok(())
     })
     .await;
@@ -1054,7 +1199,10 @@ async fn the_host_erases_under_system_authority_with_the_same_scope_rules() {
             .await?;
         unit.commit().await?;
         assert_eq!(receipt.versions, vec![fact]);
-        assert_eq!(footprint(&pool, &[fact]).await, [0, 0, 0, 0, 1]);
+        assert_eq!(
+            held(&pool, &[fact.into_inner()]).await,
+            BTreeMap::from([("proxiima_core.erased_pin_target", 1)])
+        );
         assert_eq!(footprint(&pool, &[core_note]).await[0], 1);
         Ok(())
     }
