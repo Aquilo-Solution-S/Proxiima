@@ -2,8 +2,7 @@
 
 use proxiima_core::verbs::query::{PinStar, SurroundingPin};
 use proxiima_core::{
-    EntityRef, GoalId, MemoryId, MemoryPinField, OwnerId, PinShape, PinTargetKind, SqlText,
-    StorageError,
+    EntityRef, GoalId, MemoryId, MemoryPinField, OwnerId, PinTargetKind, SqlText, StorageError,
 };
 use sqlx::PgConnection;
 
@@ -101,7 +100,6 @@ fn surrounding_pins_sql(star: PinStar) -> SqlText {
         if !outgoing && incoming.is_none() {
             continue;
         }
-        let column = field.spec().column;
         let mut branch = SqlText::new("SELECT m.t AS source, p.target, false AS source_goal, ");
         branch
             .push(if field.target() == PinTargetKind::Goal {
@@ -110,22 +108,15 @@ fn surrounding_pins_sql(star: PinStar) -> SqlText {
                 "false"
             })
             .push(" AS target_goal, '")
-            .push(column)
+            .push(field.spec().column)
             .push(
                 "'::text AS field, NULL::uuid AS declared_by \
                  FROM proxiima_core.live_memory m CROSS JOIN LATERAL unnest(",
             )
             .push_text(&pin_fields::pin_ids("m.", field))
-            .push(") AS p(target) WHERE m.owner_id = ANY($2::uuid[]) AND (");
-        append_candidates(
-            &mut branch,
-            "m.",
-            column,
-            field.spec().shape,
-            outgoing,
-            incoming,
-        );
-        branch.push(") AND (");
+            .push(") AS p(target) WHERE m.owner_id = ANY($2::uuid[]) AND ")
+            .push(IS_CANDIDATE)
+            .push(" AND (");
         append_incidence(&mut branch, PinTargetKind::Memory, outgoing, incoming);
         branch.push(")");
         branches.push(branch);
@@ -136,12 +127,13 @@ fn surrounding_pins_sql(star: PinStar) -> SqlText {
             "SELECT m.t AS source, p.memory AS target, false AS source_goal, false AS target_goal, \
              p.edge_kind AS field, NULL::uuid AS declared_by FROM proxiima_core.live_memory m \
              JOIN proxiima_core.memory_external_origin p ON p.t = m.t \
-             WHERE m.owner_id = ANY($2::uuid[]) AND (",
+             WHERE m.owner_id = ANY($2::uuid[]) \
+             AND (p.t = $1 OR p.memory = $1) AND (p.t = $1 OR ",
         );
-        // The external-origin table's target column is named `memory`.
-        branch.push("m.t = $1 OR (p.memory = $1 AND ");
+        // The table's target column is named `memory`. The first condition
+        // names `p` alone, so only its matches are joined to their memories.
         append_heads(&mut branch, PinTargetKind::Memory);
-        branch.push("))");
+        branch.push(")");
         branches.push(branch);
     }
 
@@ -170,21 +162,14 @@ fn surrounding_pins_sql(star: PinStar) -> SqlText {
             )
             .push(column)
             .push(") AS p(target) WHERE g.owner_id = ANY($2::uuid[]) AND (");
-        append_candidates(
-            &mut branch,
-            "g.",
-            column,
-            PinShape::Array,
-            outgoing,
-            incoming,
-        );
+        append_goal_candidates(&mut branch, column, outgoing, incoming);
         branch.push(") AND (");
         append_incidence(&mut branch, PinTargetKind::Goal, outgoing, incoming);
         branch.push(")");
         branches.push(branch);
     }
-    let mut sql =
-        SqlText::new("SELECT source, target, source_goal, target_goal, field, declared_by FROM (");
+    let mut sql = memory_candidates(endpoint_kind, named);
+    sql.push("SELECT source, target, source_goal, target_goal, field, declared_by FROM (");
     for (index, branch) in branches.iter().enumerate() {
         if index > 0 {
             sql.push(" UNION ALL ");
@@ -235,28 +220,42 @@ fn goal_evidence_branch(endpoint_kind: PinTargetKind) -> SqlText {
     }
 }
 
-/// The rows that can hold a pin of the star: the star's own row where
-/// `outgoing`, and the rows whose `column` names one of the `incoming` versions.
-fn append_candidates(
+/// Whether `m` is one of [`memory_candidates`].
+const IS_CANDIDATE: &str = "m.t = ANY((SELECT ids FROM memory_candidates)::uuid[])";
+
+/// The memories that can hold a pin of the star: the star itself where it is
+/// one, and those that name one of the versions `named`. Row-level security
+/// keeps `&&` on `memory` from the pin indexes, because the operator is not
+/// leakproof, so `proxiima_core.memories_naming` looks them up. The branches
+/// read them by id, and there the read policy decides what is shown.
+fn memory_candidates(endpoint_kind: PinTargetKind, named: &'static str) -> SqlText {
+    let mut sql = SqlText::new("WITH memory_candidates(ids) AS MATERIALIZED (SELECT ");
+    if endpoint_kind == PinTargetKind::Memory {
+        sql.push("$1::uuid || ");
+    }
+    sql.push("ARRAY(SELECT proxiima_core.memories_naming(")
+        .push(named)
+        .push("))) ");
+    sql
+}
+
+/// The Goals that can hold a pin of the star in the array `column`: the
+/// star's own row where `outgoing`, and those that name one of the `incoming`
+/// versions.
+fn append_goal_candidates(
     sql: &mut SqlText,
-    row: &'static str,
     column: &'static str,
-    shape: PinShape,
     outgoing: bool,
     incoming: Option<&'static str>,
 ) {
     if outgoing {
-        sql.push(row).push("t = $1");
+        sql.push("g.t = $1");
     }
     if let Some(versions) = incoming {
         if outgoing {
             sql.push(" OR ");
         }
-        sql.push(row).push(column);
-        match shape {
-            PinShape::Array => sql.push(" && ").push(versions),
-            PinShape::Scalar => sql.push(" = ANY(").push(versions).push(")"),
-        };
+        sql.push("g.").push(column).push(" && ").push(versions);
     }
 }
 

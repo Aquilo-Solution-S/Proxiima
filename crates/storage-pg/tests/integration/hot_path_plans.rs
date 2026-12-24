@@ -205,7 +205,7 @@ fn predicates(node: &serde_json::Value) -> String {
 
 /// The `Index Cond` of the first scan of `index` in an
 /// `EXPLAIN (FORMAT JSON)` tree, or `None` when the plan never reaches it.
-pub(super) fn gin_index_cond(plan: &serde_json::Value, index: &str) -> Option<String> {
+fn gin_index_cond(plan: &serde_json::Value, index: &str) -> Option<String> {
     match plan {
         serde_json::Value::Array(items) => {
             items.iter().find_map(|item| gin_index_cond(item, index))
@@ -1157,7 +1157,7 @@ const NEIGHBOUR_MATCHES: i32 = 4_000;
 const BOUNDED_ADMISSION_READS: i64 = 2_000;
 
 /// Rows the transaction has read from `memory` and `memory_head` so far.
-async fn memory_tuples_read(tx: &mut sqlx::PgConnection) -> Result<i64, sqlx::Error> {
+pub(super) async fn memory_tuples_read(tx: &mut sqlx::PgConnection) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT COALESCE(sum(seq_tup_read + COALESCE(idx_tup_fetch, 0)), 0)::bigint
            FROM pg_stat_xact_user_tables

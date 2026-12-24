@@ -4990,6 +4990,39 @@ AS $function$
     )
 $function$;
 REVOKE ALL ON FUNCTION proxiima_core.goal_children_open(uuid) FROM PUBLIC;
+
+-- The memories that name any of `targets` in a pin column and that the caller
+-- may read. Under row-level security the caller itself cannot use the pin
+-- indexes for this, because the array operators are not leakproof. This role
+-- reads every memory, so the conditions of the read policy on `memory` are
+-- repeated here, `Proxiima.Goals.changeFactRead` among them: a direct call must
+-- not show an id that the policy hides. Hidden memories that name a target are
+-- read and then rejected, so the duration grows with their number, while the
+-- answer does not show them. For many targets PostgreSQL expects a large part
+-- of the store to match and would read the whole table, so sequential scans are
+-- off.
+CREATE OR REPLACE FUNCTION proxiima_core.memories_naming(targets uuid[])
+RETURNS SETOF uuid
+LANGUAGE sql STABLE SECURITY DEFINER
+SET search_path TO 'pg_catalog', 'pg_temp'
+SET enable_seqscan TO off
+AS $function$
+    SELECT m.t
+      FROM proxiima_core.live_memory m
+     WHERE ((m.origins && $1::uuid[] OR m.refs && $1::uuid[] OR m.reads && $1::uuid[]
+             OR m.forked_from=ANY($1::uuid[]))
+         OR (m.goal_refs && $1::uuid[] OR m.guided_by && $1::uuid[]))
+       AND ((m.owner_id = ANY((SELECT COALESCE(NULLIF(current_setting('app.owner', true), '')::uuid[], '{}'))::uuid[])
+             AND m.owner_id = ANY(CASE m.kind
+                 WHEN 'fact' THEN (SELECT COALESCE(NULLIF(current_setting('app.owner', true), '')::uuid[], '{}'))
+                 WHEN 'abstraction' THEN (SELECT COALESCE(NULLIF(current_setting('app.read_abstraction', true), '')::uuid[], '{}'))
+                 WHEN 'perspective' THEN (SELECT COALESCE(NULLIF(current_setting('app.read_perspective', true), '')::uuid[], '{}')) END))
+         OR m.t IN (SELECT visible.memory_t FROM proxiima_core.goal_visible_memory_ids() visible))
+       AND (m.schema_id <> 'core/goal-change-v1'
+         OR m.owner_id = ANY((SELECT COALESCE(NULLIF(current_setting('app.read_goal', true), '')::uuid[], '{}'))::uuid[]))
+$function$;
+REVOKE ALL ON FUNCTION proxiima_core.memories_naming(uuid[]) FROM PUBLIC;
+
 GRANT EXECUTE ON FUNCTION proxiima_core.goal_grants_held(),
     proxiima_core.goal_memory_read_routes(),
     proxiima_core.goal_visible_memory_ids(), proxiima_core.goal_visible_memory_heads(),
