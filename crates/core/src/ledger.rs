@@ -1041,6 +1041,14 @@ macro_rules! ledger {
     (Proxiima.Query.maxRemoteReadsPerStore) => {
         8
     };
+    // Default size of a page of one conversation.
+    (Proxiima.Query.conversationPageDefault) => {
+        20
+    };
+    // Ceiling for a page of one conversation.
+    (Proxiima.Query.conversationPageMax) => {
+        50
+    };
     // Initial version of the fingerprinted cursor envelope.
     (Proxiima.Query.cursorVersion) => {
         1

@@ -8342,6 +8342,16 @@ stateDiagram-v2
 - created
 - observed
 
+**Ascending page key**: A page's ordered keys are compared oldest first.
+
+- occurredAt
+- admissionId
+
+**Conversation start**: Where a read of one conversation starts. A turn names its own conversation and owner, so no caller can pair a turn with another conversation.
+
+- beginning
+- turn
+
 **Cursor encoding**: The two wire encodings of a cursor envelope.
 
 - json
@@ -8379,12 +8389,13 @@ stateDiagram-v2
 - perspective
 - goal
 
-**Exact filter**: A nonempty exact filter selects Goal handles, evidence or motivation pins, Fact references to Goals, or tags.
+**Exact filter**: A nonempty exact filter selects Goal handles, evidence or motivation pins, Fact references to Goals, tags, or the turns of one conversation.
 
 - goalHandles
 - goalMemoryPins
 - referencedGoalHandles
 - tags
+- conversation
 
 **Id stream**: The two row streams an exact-id read can name.
 
@@ -8463,6 +8474,12 @@ stateDiagram-v2
 **max remote reads per store** = 8: The maximum concurrent origin reads per store in a batch.
 
 **goal page keys** = \[seriesHandle, admissionId]: The Goal keyset puts its stable series handle before the version ID.
+
+**conversation page keys** = \[occurredAt, admissionId]: One conversation is read in the order said: by occurrence, then by admission.
+
+**conversation page default** = 20: Default size of a page of one conversation.
+
+**conversation page max** = 50: Ceiling for a page of one conversation.
 
 **cursor encoding** = \[json, unpaddedBase64Url]: Serialize the envelope as JSON and encode its bytes as unpadded base64url.
 
@@ -8588,6 +8605,19 @@ stateDiagram-v2
 
 - search recency keys: A recency search resumes by the selected timestamp and then by admission ID.
 
+| conversation start | owner readable | turn readable | conversation admitted |
+| --- | --- | --- | --- |
+| beginning | yes | yes | yes |
+| beginning | yes | no | yes |
+| beginning | no | yes | no |
+| beginning | no | no | no |
+| turn | yes | yes | yes |
+| turn | yes | no | no |
+| turn | no | yes | no |
+| turn | no | no | no |
+
+- conversation admitted: What admits the read is the owner's read gate, for either start. A read from a turn reads that turn first. That a Goal shows a turn to a reader admits that turn and not the conversation around it.
+
 | cursor input | cursor binding |
 | --- | --- |
 | resultFilter | fingerprint |
@@ -8635,6 +8665,11 @@ stateDiagram-v2
 | tags | abstraction | yes |
 | tags | perspective | yes |
 | tags | goal | no |
+| conversation | mixed | no |
+| conversation | fact | yes |
+| conversation | abstraction | no |
+| conversation | perspective | no |
+| conversation | goal | no |
 
 - accepts exact filter: Nonempty exact filters are accepted only on a stream that implements them.
 
@@ -8774,6 +8809,22 @@ stateDiagram-v2
 ✓ **search recency breaks ties**: Both clocks break timestamp ties by exact admission, including batched imports.
 
 `∀ (basis : Proxiima.Query.SearchTimeBasis), ∃ stamp, Proxiima.Query.searchRecencyKeys basis = [stamp, Proxiima.Query.DescendingPageKey.admissionId]`
+
+✓ **conversation order breaks ties**: Turns said at one instant, as the parts of one long turn are, are read in the order they were admitted.
+
+`Proxiima.Query.conversationPageKeys = [Proxiima.Query.AscendingPageKey.occurredAt, Proxiima.Query.AscendingPageKey.admissionId]`
+
+✓ **a shown turn does not open its conversation**: A turn the caller may read, in a space they may not, does not open its conversation.
+
+`∀ (start : Proxiima.Query.ConversationStart), Proxiima.Query.conversationAdmitted start false true = false`
+
+✓ **a read from a turn needs the turn**: A read from a turn the caller may not read is refused, though its space is theirs to read.
+
+`∀ (ownerReadable : Bool), Proxiima.Query.conversationAdmitted Proxiima.Query.ConversationStart.turn ownerReadable false = false`
+
+✓ **a conversation selects only facts**: A conversation holds turns, which are Facts, so its filter cannot widen to another stream.
+
+`∀ (s : Proxiima.Query.Stream), Proxiima.Query.acceptsExactFilter Proxiima.Query.ExactFilter.conversation s = true ↔ s = Proxiima.Query.Stream.fact`
 
 ✓ **goal memory pins select only goals**: An evidence or motivation lookup cannot widen to memories or a mixed stream.
 
