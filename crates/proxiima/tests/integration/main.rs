@@ -55,6 +55,7 @@ pub mod owner_rls_boot_pg;
 pub mod owner_rls_installer_pg;
 pub mod owner_rls_table_pg;
 pub mod pending_migrations_pg;
+pub mod pg_sidecar_columns_pg;
 pub mod pg_sidecar_facade;
 pub mod public_api_tiers;
 pub mod publication_boot_pg;
