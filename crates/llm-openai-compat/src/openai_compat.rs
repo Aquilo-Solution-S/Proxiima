@@ -11,6 +11,7 @@ use proxiima_core::embedding::{
     LlmError, MIN_EMBED_INPUT_CAP_CHARS,
 };
 use proxiima_core::models::EmbedCaps;
+use proxiima_core::net::error_causes;
 use serde::{Deserialize, Serialize};
 
 use crate::{build_client, embedding_endpoint};
@@ -158,7 +159,7 @@ impl OpenAiCompatEmbeddingTransport {
                 "embedding request timeout must be greater than zero".into(),
             ));
         }
-        let client = build_client(config.timeout)?;
+        let client = build_client(&endpoint, config.timeout)?;
         Ok(Self {
             config,
             client,
@@ -645,7 +646,7 @@ impl OpenAiCompatEmbeddingClient {
         let mut resp = req.send().await.map_err(|error| {
             SendFailure::Unusable(LlmError::retryable(format!(
                 "HTTP send: {}",
-                error.without_url()
+                error_causes(&error.without_url())
             )))
         })?;
 

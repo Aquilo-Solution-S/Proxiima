@@ -42,6 +42,7 @@ use proxiima_core::embedding::{
     EmbeddingRouter, LlmError, QueryInstruction, QueryInstructions, QueryTask,
 };
 use proxiima_core::models::EmbedCaps;
+use proxiima_core::net::error_causes;
 use proxiima_core::{EndpointUrlPolicy, OwnerId, PlaintextHosts, validate_endpoint_url_for_hosts};
 use proxiima_llm_openai_compat::{
     OpenAiCompatConfig, OpenAiCompatEmbeddingClient, OpenAiCompatEmbeddingTransport,
@@ -49,6 +50,7 @@ use proxiima_llm_openai_compat::{
 use serde::Deserialize;
 
 use crate::ProxiimaError;
+use crate::http_client::endpoint_client;
 
 /// How long a route answer is reused before the gateway is asked again.
 pub const EMBEDDING_ROUTE_CACHE_TTL: Duration = Duration::from_secs(proxiima_core::ledger!(
@@ -289,13 +291,18 @@ impl EmbeddingRouterClient {
             )));
         }
         let max_in_flight_lookups = config.max_in_flight_lookups;
-        let http = reqwest::Client::builder()
-            .timeout(config.timeout)
-            // A route answer decides where memory content goes: a redirect
-            // would let another host decide it.
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|err| ProxiimaError::Config(format!("embedding router client: {err}")))?;
+        let http = endpoint_client(
+            "embedding router",
+            &route_url,
+            "install root certificates",
+            || {
+                reqwest::Client::builder()
+                    .timeout(config.timeout)
+                    // A route answer decides where memory content goes: a
+                    // redirect would let another host decide it.
+                    .redirect(reqwest::redirect::Policy::none())
+            },
+        )?;
         let embed_transport = OpenAiCompatEmbeddingTransport::new(
             OpenAiCompatConfig::new(config.base_url.clone(), config.bearer_token.clone())
                 .with_timeout(config.timeout)
@@ -957,10 +964,9 @@ impl Inner {
             request = request.bearer_auth(token);
         }
         let body = tokio::time::timeout_at(deadline, async {
-            let mut response = request
-                .send()
-                .await
-                .map_err(|err| refused(format!("HTTP send: {}", err.without_url())))?;
+            let mut response = request.send().await.map_err(|err| {
+                refused(format!("HTTP send: {}", error_causes(&err.without_url())))
+            })?;
             let status = response.status();
             if status.is_redirection() {
                 return Err(refused(format!("{status}: redirects are refused")));

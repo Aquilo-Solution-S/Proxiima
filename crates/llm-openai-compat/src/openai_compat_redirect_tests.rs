@@ -200,12 +200,12 @@ fn client_for_hosts(
             .with_plaintext_hosts(hosts.clone()),
     )
     .expect("loopback embedding endpoint");
-    client.client = crate::build_http_client(
+    client.client = crate::build_http_client(&client.endpoint, || {
         reqwest::Client::builder()
             .timeout(Duration::from_secs(5))
             .no_proxy()
-            .resolve("redirect.example", server.addr),
-    )
+            .resolve("redirect.example", server.addr)
+    })
     .expect("build test client with production redirect policy");
     client
 }
@@ -417,11 +417,11 @@ async fn successful_http_response_with_overflow_is_retryable() {
         OpenAiCompatConfig::new(format!("http://{addr}/v1"), None),
     )
     .expect("loopback embedding endpoint");
-    client.client = crate::build_http_client(
+    client.client = crate::build_http_client(&client.endpoint, || {
         reqwest::Client::builder()
             .timeout(Duration::from_secs(5))
-            .no_proxy(),
-    )
+            .no_proxy()
+    })
     .expect("test client with production response handling");
     let result = client.embed("test text").await;
     let request = request_task.await.expect("request captured");
@@ -725,11 +725,11 @@ async fn loopback_redirects_are_refused() {
             OpenAiCompatConfig::new(format!("http://{source_addr}/v1"), None),
         )
         .expect("provider stub endpoint");
-        client.client = crate::build_http_client(
+        client.client = crate::build_http_client(&client.endpoint, || {
             reqwest::Client::builder()
                 .timeout(Duration::from_millis(500))
-                .no_proxy(),
-        )
+                .no_proxy()
+        })
         .expect("production redirect policy");
         let result = client.embed("private memory text").await;
         task.await.expect("provider responded");

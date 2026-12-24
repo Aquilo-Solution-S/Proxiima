@@ -6,6 +6,8 @@ use proxiima_core::embedding::{
     MIN_EMBED_INPUT_CAP_CHARS,
 };
 use proxiima_core::models::EmbedCaps;
+#[cfg(target_os = "linux")]
+use proxiima_core::test_fixtures::without_root_certificates;
 
 fn decode_vectors(
     data: serde_json::Value,
@@ -627,4 +629,77 @@ fn retry_after_missing_or_invalid_is_absent() {
         super::retry_after_delay(&headers, SystemTime::UNIX_EPOCH),
         None
     );
+}
+
+fn client_at(url: &str) -> Result<super::OpenAiCompatEmbeddingClient, LlmError> {
+    super::OpenAiCompatEmbeddingClient::new(
+        "test-embed",
+        EmbedCaps::new(2, false),
+        super::OpenAiCompatConfig::new(url, None),
+    )
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn without_root_certificates_an_https_embedding_endpoint_is_refused_with_the_cause() {
+    without_root_certificates(
+        module_path!(),
+        "without_root_certificates_an_https_embedding_endpoint_is_refused_with_the_cause",
+        || {
+            let error = client_at("https://user:hunter2@localhost/v1?key=sesame")
+                .expect_err("nothing to verify the endpoint with")
+                .to_string();
+            assert!(error.contains("No CA certificates"), "{error}");
+            assert!(error.contains("install root certificates"), "{error}");
+            assert!(!error.contains("hunter2"), "{error}");
+            assert!(!error.contains("sesame"), "{error}");
+        },
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn without_root_certificates_an_http_embedding_endpoint_starts() {
+    without_root_certificates(
+        module_path!(),
+        "without_root_certificates_an_http_embedding_endpoint_starts",
+        || {
+            client_at("http://127.0.0.1:9090/v1").expect("plaintext needs no certificate");
+        },
+    );
+}
+
+/// A server that answers a TLS hello in plaintext: the error must say what
+/// TLS met, which "error sending request" does not.
+#[tokio::test]
+async fn a_failed_embedding_request_names_the_cause() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        let mut buffer = [0; 4096];
+        let _ = stream.read(&mut buffer).await.expect("hello");
+        stream
+            .write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+            .await
+            .expect("answer");
+        // Hold the connection, so the client reads the answer and not a reset.
+        while stream.read(&mut buffer).await.is_ok_and(|read| read > 0) {}
+    });
+
+    let error = client_at(&format!("https://user:hunter2@{addr}/v1?key=sesame"))
+        .expect("embedding client")
+        .embed("test text")
+        .await
+        .expect_err("not a TLS server")
+        .to_string();
+    server.abort();
+
+    assert!(error.contains("received corrupt message"), "{error}");
+    assert!(!error.contains("hunter2"), "{error}");
+    assert!(!error.contains("sesame"), "{error}");
 }

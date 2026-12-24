@@ -581,3 +581,33 @@ fn other_value(setting: &proxiima_core::Setting, default: &str) -> String {
         | SettingKind::Choice => format!("{default}-other"),
     }
 }
+
+/// Run `body` as on a host without root certificates. The environment chooses
+/// the roots, and only a fresh process may change it, so the test named `test`
+/// runs itself again as a child whose certificate paths name nothing. `module`
+/// is the caller's `module_path!()`. Linux only: elsewhere the platform chooses
+/// the roots.
+///
+/// # Panics
+///
+/// Panics if the child does not run exactly that test, or if it fails.
+#[cfg(target_os = "linux")]
+pub fn without_root_certificates(module: &str, test: &str, body: impl FnOnce()) {
+    const NO_ROOTS: &str = "/nonexistent/no-root-certificates";
+    if std::env::var_os("SSL_CERT_FILE").is_some_and(|file| file == NO_ROOTS) {
+        return body();
+    }
+    let (_, module) = module.split_once("::").expect("a crate path");
+    let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args(["--exact", &format!("{module}::{test}"), "--nocapture"])
+        .env("SSL_CERT_FILE", NO_ROOTS)
+        .env("SSL_CERT_DIR", NO_ROOTS)
+        .output()
+        .expect("child test");
+    let out = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && out.contains("1 passed"),
+        "{out}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

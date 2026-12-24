@@ -14,6 +14,8 @@ use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls;
 
 use proxiima_core::PlaintextHosts;
+#[cfg(target_os = "linux")]
+use proxiima_core::test_fixtures::without_root_certificates;
 
 use super::{CONTENT_TYPE, DELIVERY_COUNT_HEADER, HttpIntake, MAX_REASON_CHARS, classify};
 
@@ -505,33 +507,11 @@ async fn an_endless_rejection_body_is_read_only_to_the_reason_bound() {
     assert!(detail.chars().all(|c| c == 'x'), "{detail}");
 }
 
-/// The system roots are chosen by the environment, which only a fresh process
-/// may change. So each test below runs itself again as a child without them.
-#[cfg(target_os = "linux")]
-fn without_root_certificates(test: &str, body: impl FnOnce()) {
-    const NO_ROOTS: &str = "/nonexistent/no-root-certificates";
-    if std::env::var_os("SSL_CERT_FILE").is_some_and(|file| file == NO_ROOTS) {
-        return body();
-    }
-    let (_, module) = module_path!().split_once("::").expect("a crate path");
-    let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
-        .args(["--exact", &format!("{module}::{test}"), "--nocapture"])
-        .env("SSL_CERT_FILE", NO_ROOTS)
-        .env("SSL_CERT_DIR", NO_ROOTS)
-        .output()
-        .expect("child test");
-    let out = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        output.status.success() && out.contains("1 passed"),
-        "{out}{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
 #[cfg(target_os = "linux")]
 #[test]
 fn without_root_certificates_an_https_receiver_is_refused_with_the_cause() {
     without_root_certificates(
+        module_path!(),
         "without_root_certificates_an_https_receiver_is_refused_with_the_cause",
         || {
             let error = HttpIntake::new(
@@ -563,13 +543,39 @@ fn without_root_certificates_an_https_receiver_is_refused_with_the_cause() {
 #[cfg(target_os = "linux")]
 #[test]
 fn without_root_certificates_an_http_receiver_starts() {
-    without_root_certificates("without_root_certificates_an_http_receiver_starts", || {
-        HttpIntake::new(
-            "http://127.0.0.1:9090/events",
-            None,
-            None,
-            &PlaintextHosts::none(),
-        )
-        .expect("plaintext needs no certificate");
-    });
+    without_root_certificates(
+        module_path!(),
+        "without_root_certificates_an_http_receiver_starts",
+        || {
+            HttpIntake::new(
+                "http://127.0.0.1:9090/events",
+                None,
+                None,
+                &PlaintextHosts::none(),
+            )
+            .expect("plaintext needs no certificate");
+        },
+    );
+}
+
+/// A receiver whose certificate the client does not trust: the error must say
+/// so, and `reqwest`'s own text, "error sending request", does not.
+#[tokio::test]
+async fn a_failed_delivery_names_the_cause_and_no_credential() {
+    let receiver = Receiver::start(&Ca::new(), &[]).await;
+    let files = Files::new(&Ca::new());
+    let url = receiver.url.replace("https://", "https://user:hunter2@") + "?key=sesame";
+    let intake = HttpIntake::new(&url, None, Some(&files.ca()), &PlaintextHosts::none())
+        .expect("sink builds");
+
+    let error = intake
+        .accept(&event(1))
+        .await
+        .expect_err("an untrusted receiver gets no event")
+        .message;
+
+    assert!(error.contains("invalid peer certificate"), "{error}");
+    assert!(!error.contains("hunter2"), "{error}");
+    assert!(!error.contains("sesame"), "{error}");
+    assert!(receiver.seen().is_empty());
 }

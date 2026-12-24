@@ -144,6 +144,7 @@ mod export_archive;
 mod features;
 mod health;
 pub mod host;
+mod http_client;
 mod in_process_outbox;
 mod mcp_edge;
 mod metrics;
