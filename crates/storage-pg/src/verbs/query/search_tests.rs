@@ -829,12 +829,21 @@ fn rendered_band_score_matches_sql_rounding_for_substring_pruning() {
 }
 
 async fn forget(pg: &crate::PgStorage, owner: OwnerId, memory: proxiima_core::MemoryId) {
+    let mut tx = pg.pool_for_tests().begin().await.unwrap();
+    forget_on(&mut tx, owner, memory).await;
+    tx.commit().await.unwrap();
+}
+
+async fn forget_on(
+    tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+    owner: OwnerId,
+    memory: proxiima_core::MemoryId,
+) {
     let surfaces = proxiima_core::owner_inverse::OwnerSurfaces::for_registry(
         &proxiima_core::SpiiceRegistry::new().freeze_or_panic_for_tests(),
     );
-    let mut tx = pg.pool_for_tests().begin().await.unwrap();
     crate::verbs::forget::forget_memory(
-        &mut tx,
+        tx,
         &crate::sidecars::core_pg_sidecars(),
         &surfaces,
         memory.into_inner(),
@@ -842,7 +851,6 @@ async fn forget(pg: &crate::PgStorage, owner: OwnerId, memory: proxiima_core::Me
     )
     .await
     .unwrap();
-    tx.commit().await.unwrap();
 }
 
 /// The rows go between a listing's statement and its admission, in that order
@@ -938,4 +946,75 @@ async fn a_payload_read_leaves_out_a_memory_forgotten_since_its_search() {
         .expect("a forgotten memory is no error");
     let read: Vec<_> = rows.iter().map(|row| row.memory_id).collect();
     assert_eq!(read, [identities[1].memory_id]);
+}
+
+/// The memory goes between the payload read's first statement and its read of
+/// the note table: a lock on that table holds the read there until the
+/// forgetting has committed. One snapshot shows the memory whole.
+#[tokio::test]
+async fn a_memory_forgotten_during_its_payload_read_is_read_whole() {
+    use proxiima_core::storage_ports::MemoryReadPort as _;
+    use proxiima_core::{AgentNoteV1, FactPayload as _, MemoryGraphIdentity, SchemaVersion};
+
+    let (pg, _db) = crate::test_fixtures::fresh_pg("payload_snapshot").await;
+    let owner = OwnerId::from(proxiima_core::UserId::new(uuid::Uuid::now_v7()));
+    let scope = proxiima_core::test_fixtures::owner_scope_for_tests(&[owner]);
+    let memory_id = crate::test_fixtures::TestNote::new("going", "body")
+        .create(&pg, owner)
+        .await
+        .unwrap()
+        .memory_id;
+    let identities = [MemoryGraphIdentity {
+        memory_id,
+        kind: EntityKind::Fact,
+        schema_id: AgentNoteV1::schema_id(),
+    }];
+    let schemas = [proxiima_core::read_models::MemorySchemaSpec::new(
+        EntityKind::Fact,
+        AgentNoteV1::schema_id(),
+        SchemaVersion::new(AgentNoteV1::SCHEMA_VERSION),
+        AgentNoteV1::sidecar_table().map(str::to_owned),
+    )];
+
+    let mut forgetting = pg.pool_for_tests().begin().await.unwrap();
+    sqlx::query("LOCK TABLE proxiima_core.agent_note_v1 IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *forgetting)
+        .await
+        .unwrap();
+    let forget_while_read_waits = async {
+        // Other tests' databases carry the same table under the same OID.
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM pg_locks l JOIN pg_database d ON d.oid = l.database
+              WHERE d.datname = current_database() AND NOT l.granted
+                AND l.relation = 'proxiima_core.agent_note_v1'::regclass)",
+        )
+        .fetch_one(pg.pool_for_tests())
+        .await
+        .unwrap()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        forget_on(&mut forgetting, owner, memory_id).await;
+        forgetting.commit().await.unwrap();
+    };
+    let (read, ()) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::join!(
+            pg.load_memory_graph_payloads(Some(&scope), &identities, &schemas, true),
+            forget_while_read_waits,
+        )
+    })
+    .await
+    .expect("the payload read reaches the note table");
+
+    let rows = read.expect("a memory forgotten during the read is no error");
+    let [row] = rows.as_slice() else {
+        panic!("the memory was there when the read began: {rows:?}")
+    };
+    assert_eq!(row.memory_id, memory_id);
+    assert_eq!(row.title.as_deref(), Some("going"));
+    let after = pg
+        .load_memory_graph_payloads(Some(&scope), &identities, &schemas, true)
+        .await
+        .unwrap();
+    assert!(after.is_empty(), "it was forgotten: {after:?}");
 }
