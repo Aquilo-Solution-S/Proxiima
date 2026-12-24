@@ -26,7 +26,7 @@ use crate::verbs::own_erase::{
 use crate::verbs::query::SidecarAtom;
 use crate::{
     DerivedMemoryOutcome, EntityKind, FactPayload, GoalPayload, MemoryId, OwnerId, SchemaId,
-    SidecarPayload,
+    SidecarPayload, UtteranceV1,
 };
 
 /// One typed observation addressed to an explicit destination owner.
@@ -523,7 +523,9 @@ impl Engine {
     /// host's retention schedule runs with nobody in the loop, so there is no
     /// user to hold Admin and no tool to declare itself destructive. The
     /// spiice-scope rules are the ordinary unit's: one owner, the named
-    /// spiice's own schemas. Every cognitive write on it is refused.
+    /// spiice's own schemas. It alone may also name `core`, to erase
+    /// conversation turns by id, by conversation, or by age beside the
+    /// conversations it keeps. Every cognitive write on it is refused.
     ///
     /// # Errors
     /// Returns a forbidden error when `authority` belongs to another engine
@@ -1664,15 +1666,22 @@ impl<'a> UnitOfWork<'a> {
     ///
     /// Every selected admission is expanded to its whole series, live and
     /// forgotten, and every series with a row referencing the set through a
-    /// foreign key joins it: a reference to erased data is erased with it.
+    /// foreign key joins it: a reference to erased data is erased with it. A
+    /// joined series is held to the same scope as a selected one, so a row of
+    /// another spiice's schema refuses the erase, and a row of any schema but
+    /// the turns' refuses the erase of a conversation turn.
     /// The effect per version is the physical erase the owner erase runs —
     /// sidecars, sketches, embeddings, heads, captured publications, the erase
     /// witness — and a cited blob goes with its last citer. Blob objects are
     /// enqueued here and destroyed after [`Self::commit`].
     ///
     /// Admission, all before the first delete:
-    /// - `spiice_id` names a registered spiice other than core, and every
-    ///   erased series is one of its Fact, Abstraction or Perspective schemas;
+    /// - `spiice_id` names a registered spiice, and every erased series is one
+    ///   of its Fact, Abstraction or Perspective schemas. `core` is admitted
+    ///   only under the host's system authority, and reaches only its
+    ///   conversation turns ([`crate::UtteranceV1`]): by `Ids`, by
+    ///   `SidecarEquals` on `conversation_id`, or by
+    ///   `ConversationTurnsBefore`;
     /// - every version and every referencing row belongs to `owner`;
     /// - Admin on `owner` ([`Engine::unit_of_work`]) or the host's system
     ///   authority ([`Engine::system_unit_of_work`]);
@@ -1875,13 +1884,12 @@ impl UnitOfWork<'_> {
                     format!("{spiice_id} is not a registered spiice"),
                 )
             })?;
-        // `Proxiima.ErasureExport.seriesScope`.
-        if contract.ordinal == crate::spiice::contract::CORE_ORDINAL {
-            return Err(ProtocolError::forbidden(
-                "core schemas are erased only by the owner and source-scope erases",
-            )
-            .into());
-        }
+        let own_schemas =
+            erasable_schemas(&self.authorization, contract, selection).ok_or_else(|| {
+                ProtocolError::forbidden(
+                    "core schemas are erased only by the owner and source-scope erases",
+                )
+            })?;
         // The calling action's own effect, stamped by the registration's
         // call wrapper, and a tool the named spiice's contract lists — so a
         // destructive tool of one spiice cannot erase another's series.
@@ -1900,7 +1908,6 @@ impl UnitOfWork<'_> {
             ))
             .into());
         }
-        let own_schemas = own_memory_schemas(contract);
         if let SeriesSelection::Ids(ids) = selection
             && ids.len() > MAX_ERASE_VERSIONS_PER_CALL
         {
@@ -1913,17 +1920,18 @@ impl UnitOfWork<'_> {
             }));
         }
         if let Some(schema) = selection.schema()
-            && !own_schemas.iter().any(|own| own == schema.as_str())
+            && !own_schemas.iter().any(|own| own == schema)
         {
             return Err(SeriesEraseError::Refused(SeriesEraseRefusal {
                 kind: SeriesEraseRefusalKind::ForeignSchema,
-                offending: vec![format!("schema={}", schema.as_str())],
+                offending: vec![format!("schema={schema}")],
             }));
         }
         let sidecar_table = match selection {
             SeriesSelection::Ids(_)
             | SeriesSelection::AdmittedBefore { .. }
-            | SeriesSelection::OccurredBefore { .. } => None,
+            | SeriesSelection::OccurredBefore { .. }
+            | SeriesSelection::ConversationTurnsBefore { .. } => None,
             SeriesSelection::SidecarEquals { predicates, .. } if predicates.is_empty() => {
                 return Err(ProtocolError::invalid_argument(
                     "selection",
@@ -1971,6 +1979,29 @@ async fn authorize_series_erase(
     let permit = permit.into_owner_write();
     engine.validate_write_permit(&permit)?;
     Ok(permit)
+}
+
+/// The schemas of `contract` a unit of this authority may erase series of
+/// with this selection, or `None` where it may erase none. Whether the unit
+/// may erase at all is [`authorize_series_erase`]'s answer.
+// `Proxiima.ErasureExport.admitSeriesSchema`, `Proxiima.ErasureExport.admitTurnErase`.
+fn erasable_schemas(
+    authorization: &UnitAuthorization<'_>,
+    contract: &crate::SpiiceContract,
+    selection: &SeriesSelection,
+) -> Option<Vec<String>> {
+    match (contract.is_core(), authorization) {
+        (false, _) => Some(own_memory_schemas(contract)),
+        (true, UnitAuthorization::System(_)) => selection
+            .names_conversation_turns()
+            .then(|| vec![UtteranceV1::SCHEMA_ID.to_owned()]),
+        (
+            true,
+            UnitAuthorization::Ordinary(_)
+            | UnitAuthorization::HostState { .. }
+            | UnitAuthorization::GoalWork { .. },
+        ) => None,
+    }
 }
 
 /// The Fact, Abstraction and Perspective schema ids a spiice declares:
@@ -2351,6 +2382,177 @@ pub(crate) mod tests {
         assert!(err.to_string().contains("different engine"));
         assert_eq!(issuer_begins.load(Ordering::SeqCst), 0);
         assert_eq!(foreign_begins.load(Ordering::SeqCst), 0);
+    }
+
+    #[derive(Clone, Copy, serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    enum EraseRoute {
+        OwnerAdmin,
+        System,
+        HostState,
+        GoalWork,
+    }
+
+    /// Whose schema the erase names (`Proxiima.ErasureExport.SeriesSchema`).
+    #[derive(Clone, Copy, serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    enum ErasedSchema {
+        Spiice,
+        ConversationTurn,
+        OtherCore,
+    }
+
+    /// How it says which turns it means (`Proxiima.ErasureExport.TurnSelection`).
+    #[derive(Clone, Copy, serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    enum ErasedTurns {
+        Ids,
+        OneConversation,
+        AgeKeepingConversations,
+        Age,
+        OtherValue,
+    }
+
+    /// The calls the ledger decides on, each with its answer.
+    fn ledger_erase_calls() -> Vec<(
+        EraseRoute,
+        &'static str,
+        crate::verbs::own_erase::SeriesSelection,
+        bool,
+    )> {
+        use super::{UtteranceV1, own_memory_schemas};
+        use crate::FactPayload as _;
+        use crate::verbs::own_erase::SeriesSelection;
+        use crate::verbs::query::SidecarAtom;
+
+        #[derive(serde::Deserialize)]
+        struct Vector<In> {
+            #[serde(rename = "in")]
+            input: In,
+            out: bool,
+        }
+
+        fn equals(schema: &str, column: &str) -> SeriesSelection {
+            SeriesSelection::SidecarEquals {
+                schema: crate::SchemaId::new(schema.to_owned()),
+                predicates: vec![(column.to_owned(), SidecarAtom::Text("harbour".into()))],
+            }
+        }
+
+        fn by_age(schema: &str) -> Vec<SeriesSelection> {
+            let schema = crate::SchemaId::new(schema.to_owned());
+            let cutoff = time::OffsetDateTime::now_utc();
+            vec![
+                SeriesSelection::AdmittedBefore {
+                    schema: schema.clone(),
+                    cutoff,
+                },
+                SeriesSelection::OccurredBefore {
+                    schema: schema.clone(),
+                    cutoff,
+                },
+                SeriesSelection::DeclaredBefore {
+                    schema,
+                    column: "said_at".into(),
+                    cutoff,
+                },
+            ]
+        }
+
+        let ids = || SeriesSelection::Ids(vec![crate::MemoryId::new(uuid::Uuid::now_v7())]);
+        let turn = UtteranceV1::SCHEMA_ID;
+        let vectors: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/ledger_vectors.json"))
+                .expect("ledger vectors are valid JSON");
+        let schemas: Vec<Vector<(EraseRoute, ErasedSchema)>> =
+            serde_json::from_value(vectors["Proxiima.ErasureExport.admitSeriesSchema"].clone())
+                .expect("the ledger emits the schemas open to each route");
+        let turns: Vec<Vector<(EraseRoute, ErasedTurns)>> =
+            serde_json::from_value(vectors["Proxiima.ErasureExport.admitTurnErase"].clone())
+                .expect("the ledger emits the turn selections open to each route");
+        assert_eq!((schemas.len(), turns.len()), (12, 20));
+
+        let mut calls = Vec::new();
+        for Vector { input, out } in schemas {
+            let (route, schema) = input;
+            match schema {
+                ErasedSchema::Spiice => {
+                    calls.push((route, HOST_STATE_TEST_CONTRACT.spiice_id, ids(), out));
+                }
+                ErasedSchema::ConversationTurn => calls.push((route, "core", ids(), out)),
+                ErasedSchema::OtherCore => {
+                    for other in own_memory_schemas(&crate::spiice::SPIICE_0) {
+                        if other != turn {
+                            calls.push((route, "core", equals(&other, "conversation_id"), out));
+                            let aged = by_age(&other).into_iter();
+                            calls.extend(aged.map(|selection| (route, "core", selection, out)));
+                        }
+                    }
+                }
+            }
+        }
+        for Vector { input, out } in turns {
+            let (route, selection) = input;
+            let selections = match selection {
+                ErasedTurns::Ids => vec![ids()],
+                ErasedTurns::OneConversation => vec![equals(turn, "conversation_id")],
+                ErasedTurns::AgeKeepingConversations => {
+                    vec![SeriesSelection::ConversationTurnsBefore {
+                        cutoff: time::OffsetDateTime::now_utc(),
+                        kept_conversations: Vec::new(),
+                    }]
+                }
+                ErasedTurns::Age => by_age(turn),
+                ErasedTurns::OtherValue => vec![equals(turn, "speaker")],
+            };
+            calls.extend(
+                selections
+                    .into_iter()
+                    .map(|made| (route, "core", made, out)),
+            );
+        }
+        calls
+    }
+
+    /// Replays `Proxiima.ErasureExport.admitSeriesSchema` and
+    /// `Proxiima.ErasureExport.admitTurnErase` on the call itself: an admitted
+    /// erase begins its session and a refused one does not
+    /// (`Proxiima.ErasureExport.only_the_host_erases_a_core_series_and_only_a_turn`,
+    /// `Proxiima.ErasureExport.a_spiice_series_follows_the_erase_authority`,
+    /// `Proxiima.ErasureExport.no_turn_is_erased_by_age_alone`,
+    /// `Proxiima.ErasureExport.the_host_says_which_turns_it_erases`).
+    #[tokio::test]
+    async fn a_series_erase_reaches_what_the_ledger_opens_to_its_authority() {
+        use super::UnitAuthorization;
+        use crate::verbs::own_erase::EraseMode;
+        use crate::{AuthPath, AuthzContext};
+
+        let begins = Arc::new(AtomicUsize::new(0));
+        let (engine, system) = engine(begins.clone());
+        let owner = OwnerId::from(UserId::new(uuid::Uuid::now_v7()));
+        let authz = AuthzContext::single_owner(&owner, AuthPath::HostBearer);
+        for (route, spiice, selection, out) in ledger_erase_calls() {
+            let mut unit = engine.unit_of_work(&authz).await.expect("a unit opens");
+            unit.authorization = match route {
+                EraseRoute::OwnerAdmin => UnitAuthorization::Ordinary(&authz),
+                EraseRoute::System => UnitAuthorization::System(&system),
+                EraseRoute::HostState => UnitAuthorization::HostState {
+                    owner,
+                    descriptor: DESCRIPTOR,
+                },
+                EraseRoute::GoalWork => UnitAuthorization::GoalWork {
+                    authz: &authz,
+                    owner,
+                    goal: crate::GoalId::new(uuid::Uuid::now_v7()),
+                },
+            };
+            begins.store(0, Ordering::SeqCst);
+            let called = format!("{spiice} {selection:?}");
+            unit.erase_own_series(spiice, owner, selection, EraseMode::DryRun)
+                .await
+                .expect_err("the begin spy opens no session");
+            assert_eq!(begins.load(Ordering::SeqCst) == 1, out, "{called}");
+        }
     }
 
     #[tokio::test]

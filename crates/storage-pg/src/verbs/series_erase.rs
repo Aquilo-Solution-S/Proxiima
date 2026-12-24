@@ -13,7 +13,7 @@ use proxiima_core::verbs::own_erase::{
     SeriesEraseOutcome, SeriesEraseRefusal, SeriesEraseRefusalKind, SeriesEraseReport,
     SeriesEraseRequest, SeriesEraseSelection, SeriesSelection,
 };
-use proxiima_core::{MemoryId, OwnerId, SqlText, StorageError};
+use proxiima_core::{FactPayload as _, MemoryId, OwnerId, SqlText, StorageError, UtteranceV1};
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
@@ -317,7 +317,7 @@ WITH own AS (
 ), versions AS (
     SELECT m.handle, m.t, m.occurred_at FROM proxiima_core.memory_including_forgotten m JOIN own USING (handle)
 ), newest AS (
-    SELECT DISTINCT ON (handle) t, occurred_at FROM versions ORDER BY handle, t DESC
+    SELECT DISTINCT ON (handle) handle, t, occurred_at FROM versions ORDER BY handle, t DESC
 )
 "
     };
@@ -343,6 +343,22 @@ const OCCURRED_BEFORE_SQL: &str = concat!(
     "SELECT t FROM newest
  WHERE COALESCE(occurred_at < $3, t < $4)
  ORDER BY COALESCE(occurred_at, proxiima_core.memory_created_at(t)), t
+ LIMIT $5"
+);
+
+/// The conversation turns that [`OCCURRED_BEFORE_SQL`] ages, without a series
+/// that has any version, live or forgotten, in a kept conversation. One
+/// statement reads the ages and the kept conversations.
+const CONVERSATION_TURNS_BEFORE_SQL: &str = concat!(
+    newest_versions_cte!(),
+    "SELECT n.t FROM newest n
+ WHERE n.occurred_at < $3
+   AND NOT EXISTS (
+       SELECT 1 FROM versions v
+         JOIN proxiima_core.utterance_v1 said ON said.t = v.t
+         JOIN unnest($4::text[]) AS kept (conversation_id) USING (conversation_id)
+        WHERE v.handle = n.handle)
+ ORDER BY n.occurred_at, n.t
  LIMIT $5"
 );
 
@@ -516,6 +532,23 @@ async fn resolve_footprint(
             )
             .await?
         }
+        SeriesSelection::ConversationTurnsBefore {
+            cutoff,
+            kept_conversations,
+        } => sqlx::query_scalar(CONVERSATION_TURNS_BEFORE_SQL)
+            .bind(owner_id)
+            .bind(UtteranceV1::SCHEMA_ID)
+            .bind(*cutoff)
+            .bind(kept_conversations)
+            .bind(limit)
+            // Planned anew at every call. The generic plan a prepared
+            // statement moves to after five calls knows neither how long the
+            // list is nor how much of the store the owner holds, and compares
+            // every turn with every kept one.
+            .persistent(false)
+            .fetch_all(tx.as_mut())
+            .await
+            .map_err(map_err)?,
         SeriesSelection::DeclaredBefore {
             schema,
             column,
@@ -957,12 +990,15 @@ fn count(n: usize) -> u64 {
 mod tests {
     use std::collections::BTreeMap;
 
-    use proxiima_core::{OwnerId, UserId};
+    use proxiima_core::verbs::own_erase::{
+        EraseMode, SeriesEraseRequest, SeriesEraseSelection, SeriesSelection,
+    };
+    use proxiima_core::{FactPayload as _, OwnerId, SchemaId, UserId, UtteranceV1};
     use uuid::Uuid;
 
     use super::{
         Footprint, OCCURRED_BEFORE_SQL, Version, erase_order, memory_uuid_floor, over,
-        page_or_refusal,
+        page_or_refusal, resolve_footprint,
     };
     use crate::test_fixtures::{create_content, create_user, fresh_pg, writer};
 
@@ -1157,6 +1193,51 @@ mod tests {
             .await
             .expect("the next page of mixed-clock series");
         assert_eq!(seeds, [old_fact, derived, tied_fact]);
+    }
+
+    /// The selection that joins a list of kept conversations leaves no
+    /// prepared statement on its connection, so no later call can run a
+    /// generic plan of it. The other selection by age does leave one, which
+    /// shows that the search finds them.
+    #[tokio::test]
+    async fn the_kept_conversations_are_planned_at_every_call() {
+        let (pg, _database) = fresh_pg("kept_conversations_plan").await;
+        let mut tx = pg.pool_for_tests().begin().await.expect("a transaction");
+        let cutoff = time::OffsetDateTime::now_utc();
+        let turns = UtteranceV1::SCHEMA_ID;
+        for selection in [
+            SeriesSelection::ConversationTurnsBefore {
+                cutoff,
+                kept_conversations: vec!["harbour".into()],
+            },
+            SeriesSelection::OccurredBefore {
+                schema: SchemaId::new(turns.into()),
+                cutoff,
+            },
+        ] {
+            let request = SeriesEraseRequest {
+                own_schemas: &[turns.to_owned()],
+                selection: SeriesEraseSelection::Own(&selection),
+                sidecar_table: None,
+                max_series: 1,
+                max_versions: 1,
+                mode: EraseMode::DryRun,
+            };
+            let sidecars = crate::core_pg_sidecars();
+            resolve_footprint(&mut tx, &sidecars, &[], Uuid::now_v7(), &request)
+                .await
+                .expect("the selection runs")
+                .expect("an empty store refuses nothing");
+        }
+        let prepared: Vec<bool> = sqlx::query_scalar(
+            "SELECT statement LIKE '%kept (conversation_id)%'
+               FROM pg_catalog.pg_prepared_statements
+              WHERE statement LIKE 'WITH own AS%'",
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .expect("the connection's prepared statements");
+        assert_eq!(prepared, [false], "only the other selection is prepared");
     }
 
     #[test]

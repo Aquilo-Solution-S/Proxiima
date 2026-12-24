@@ -21,6 +21,7 @@ pub mod delegated_authority_pg;
 pub mod derived_supersession_pg;
 pub mod detached_ingest_pg;
 pub mod embedding_router_http;
+pub mod erase_conversation_turns_pg;
 pub mod erase_own_series_pg;
 pub mod facade_goalwrite_surface;
 pub mod facade_graph_surface_pg;

@@ -17,6 +17,9 @@ struct GateArgs {
     /// Ask with nothing selected.
     #[serde(default)]
     empty: bool,
+    /// Ask for core's conversation turns.
+    #[serde(default)]
+    core: bool,
 }
 
 #[derive(Debug, serde::Serialize, schemars::JsonSchema)]
@@ -30,6 +33,7 @@ fn some_series() -> SeriesSelection {
 /// Both tools call the verb the same way; only their declarations
 /// differ.
 fn erase_from(ctx: ToolCtx, args: &GateArgs) -> BoxFuture<'static, Result<GateOutput, ToolError>> {
+    let spiice = if args.core { "core" } else { GATE_SPIICE };
     let selection = if args.empty {
         SeriesSelection::Ids(Vec::new())
     } else {
@@ -41,7 +45,7 @@ fn erase_from(ctx: ToolCtx, args: &GateArgs) -> BoxFuture<'static, Result<GateOu
             .unit_of_work(ctx.authz())
             .await
             .map_err(ToolError::from)?;
-        unit.erase_own_series(GATE_SPIICE, ctx.owner(), selection, EraseMode::DryRun)
+        unit.erase_own_series(spiice, ctx.owner(), selection, EraseMode::DryRun)
             .await
             .map_err(|err: SeriesEraseError| {
                 ToolError::from(crate::error::ProtocolError::from(err))
@@ -126,7 +130,13 @@ impl Tool for MixedTool {
     type Output = GateOutput;
 
     fn call(ctx: ToolCtx, _: MixedArgs) -> BoxFuture<'static, Result<GateOutput, ToolError>> {
-        erase_from(ctx, &GateArgs { empty: false })
+        erase_from(
+            ctx,
+            &GateArgs {
+                empty: false,
+                core: false,
+            },
+        )
     }
 }
 
@@ -251,6 +261,26 @@ async fn only_a_tool_declared_destructive_reaches_the_erase() {
         1,
         "the erase reached storage"
     );
+}
+
+/// A tool that may erase its own spiice's series reaches no series of core,
+/// whose turns only the host erases.
+#[tokio::test]
+async fn a_destructive_tool_erases_no_core_series() {
+    let begins = Arc::new(AtomicUsize::new(0));
+    let engine = engine(begins.clone());
+    let refused = call_with(
+        &engine,
+        "gate_fixture_wipe",
+        serde_json::json!({ "core": true }),
+    )
+    .await
+    .expect_err("a tool erases no core series");
+    assert!(
+        refused.contains("core schemas are erased only by"),
+        "{refused}"
+    );
+    assert_eq!(begins.load(Ordering::SeqCst), 0, "refused before storage");
 }
 
 /// The gate reads the dispatched action's own effect, not the

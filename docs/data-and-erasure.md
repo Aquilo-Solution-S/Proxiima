@@ -185,6 +185,41 @@ owner, and a typed `SeriesSelection`. Admin or host system authority is required
 From a tool, the dispatched action must declare a destructive effect and belong
 to the spiice contract.
 
+Core's schemas are closed to it with one exception
+([`Proxiima.ErasureExport.admitSeriesSchema`](ledger.md#erasure-and-export)).
+Under the host's system authority the caller may give `core` as the spiice and
+erase the conversation turns (`core/utterance-v1`) it names
+([`Proxiima.ErasureExport.admitTurnErase`](ledger.md#erasure-and-export)):
+turns by id, one conversation in one owner's space with `SidecarEquals` on
+`conversation_id`, or, with `ConversationTurnsBefore`, what was said before a
+cutoff except in the `kept_conversations` it lists. The list must hold every
+conversation the host records for its own use and still needs. A turn with any
+version in a kept conversation stays whole. The selections that age any schema
+(`OccurredBefore`, `AdmittedBefore`, `DeclaredBefore`) are refused for core, to
+the host too, so a retention sweep that treats every schema alike erases no
+turn. No erase call of a tool or of a role in the space reaches turns, and
+every other core schema is refused to the host too.
+
+The text of an erased turn is gone with every version, forgotten ones too, its
+search entry, its embeddings and its sketch. Each part of an answer that a
+client stored in several writes is a turn of its own with the same
+`conversation_id` and time, so a selection by age or by conversation takes them
+all. A memory derived from an erased turn stays, as for every erased ground.
+The erase also removes the turn's request key, so a client that sends the turn
+again stores it again.
+
+A turn that a client stored with a pointer in place of an earlier answer is a
+turn of its own conversation: it stays when the answer is erased, with the
+pointer and the rest of its own text. A copy that was stored whole in another
+conversation stays too, and a backup keeps what it holds until it expires.
+
+A memory of another schema whose row references a turn through a `no_action`
+foreign key holds the turn: the erase is refused and does not take the memory
+along. An id list is refused whole. A selection by age or by conversation first
+commits the turns before the referenced one and then refuses at every call, so
+the turns after it stay as well. Erase the referring memory under its own
+spiice first, or keep its conversation out of the selection by age.
+
 Selections can name explicit admissions, admission-time cutoffs, a memory's
 own clock (`OccurredBefore`: a Fact's `occurred_at`, else the admission time),
 typed sidecar predicates, or a declared timestamp column. A cutoff selects a
@@ -240,7 +275,11 @@ its system authority; for each, the host erases that owner's series of that
 schema with `OccurredBefore` at `now - keep_days`, so a backfilled event ages
 by when it happened. A row is the consent: honor any hold in the host before
 calling the inverse. In its own store the host calls
-`Engine::system_unit_of_work` and `erase_own_series` in process.
+`Engine::system_unit_of_work` and `erase_own_series` in process, naming the
+spiice that declares the schema. A row for a core schema is stored, and
+`OccurredBefore` is refused for it. For a `core/utterance-v1` row the host
+calls `ConversationTurnsBefore` under `core` with the same cutoff and the
+conversations it keeps; until it does, the row has no effect.
 
 Another store it reaches through that store's stock host:
 `POST /retention/erase` (`RETENTION_ERASE_PATH`) with
@@ -252,7 +291,8 @@ host then erases under its own system authority, page by page until no series
 remains, and answers the summed receipt. An ordinary caller, a forwarded call
 without the vouch (the forwarder's role is below admin and never erases), and
 a vouch it does not know are refused before anything is read, and so is a
-cutoff later than the stock host's clock.
+cutoff later than the stock host's clock. A core schema is refused with 403,
+conversation turns too: the route has no place for the conversations to keep.
 
 ### A removed person
 
