@@ -1141,6 +1141,18 @@ macro_rules! ledger {
     (Proxiima.Search.listingPageSizeMax) => {
         1000
     };
+    // The most conversation turns a search answers apart from the memories.
+    (Proxiima.Search.conversationHitsMax) => {
+        8
+    };
+    // The most conversation turns a recall answers apart from its sketches.
+    (Proxiima.Search.recallConversationsMax) => {
+        3
+    };
+    // Turns read for each one shown, so that copies are merged before the list is cut.
+    (Proxiima.Search.copiesReadPerHit) => {
+        4
+    };
     // The maximum number of search space selectors before deduplication.
     (Proxiima.Search.spacesMax) => {
         16

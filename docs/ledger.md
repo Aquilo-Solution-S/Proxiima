@@ -9415,6 +9415,21 @@ stateDiagram-v2
 - question
 - occupied
 
+**Turn place**: Where a search answers the conversation turns it matches.
+
+- memories: Among the memories, paged with them.
+- conversations: Apart from the memories, on the first page alone.
+- absent: The request's own filters leave no turn, or its first page answered them.
+
+**Said order**: How the time a turn was said compares with another turn's.
+
+- later
+- sameInstant
+- earlier
+- otherUnknown: Only this turn's time is known.
+- unknown: Only the other turn's time is known.
+- bothUnknown
+
 **Recall declaration**: What a schema's search declaration says about recall's question search.
 
 - noSurface: No search surface: no search reads it.
@@ -9752,6 +9767,171 @@ stateDiagram-v2
 
 - recall goal source: Free slots accept any recalled head. Only a supplied Perspective can displace the last question match.
 
+| ranked | named | admitted | continuation | turn place |
+| --- | --- | --- | --- | --- |
+| yes | yes | yes | yes | memories |
+| yes | yes | yes | no | memories |
+| yes | yes | no | yes | absent |
+| yes | yes | no | no | absent |
+| yes | no | yes | yes | absent |
+| yes | no | yes | no | conversations |
+| yes | no | no | yes | absent |
+| yes | no | no | no | absent |
+| no | yes | yes | yes | memories |
+| no | yes | yes | no | memories |
+| no | yes | no | yes | absent |
+| no | yes | no | no | absent |
+| no | no | yes | yes | memories |
+| no | no | yes | no | memories |
+| no | no | no | yes | absent |
+| no | no | no | no | absent |
+
+- turn place: Turns stand apart from the memories in a search that has a query and does not name their schema, and a listing keeps them; `admitted` says that another schema, an exclusion, another kind or a tag does not leave them out.
+
+| same owner | same tool | other conversation | same speaker | same text | both times known | same instant | same message |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| yes | yes | yes | yes | yes | yes | yes | yes |
+| yes | yes | yes | yes | yes | yes | no | no |
+| yes | yes | yes | yes | yes | no | yes | no |
+| yes | yes | yes | yes | yes | no | no | no |
+| yes | yes | yes | yes | no | yes | yes | no |
+| yes | yes | yes | yes | no | yes | no | no |
+| yes | yes | yes | yes | no | no | yes | no |
+| yes | yes | yes | yes | no | no | no | no |
+| yes | yes | yes | no | yes | yes | yes | no |
+| yes | yes | yes | no | yes | yes | no | no |
+| yes | yes | yes | no | yes | no | yes | no |
+| yes | yes | yes | no | yes | no | no | no |
+| yes | yes | yes | no | no | yes | yes | no |
+| yes | yes | yes | no | no | yes | no | no |
+| yes | yes | yes | no | no | no | yes | no |
+| yes | yes | yes | no | no | no | no | no |
+| yes | yes | no | yes | yes | yes | yes | no |
+| yes | yes | no | yes | yes | yes | no | no |
+| yes | yes | no | yes | yes | no | yes | no |
+| yes | yes | no | yes | yes | no | no | no |
+| yes | yes | no | yes | no | yes | yes | no |
+| yes | yes | no | yes | no | yes | no | no |
+| yes | yes | no | yes | no | no | yes | no |
+| yes | yes | no | yes | no | no | no | no |
+| yes | yes | no | no | yes | yes | yes | no |
+| yes | yes | no | no | yes | yes | no | no |
+| yes | yes | no | no | yes | no | yes | no |
+| yes | yes | no | no | yes | no | no | no |
+| yes | yes | no | no | no | yes | yes | no |
+| yes | yes | no | no | no | yes | no | no |
+| yes | yes | no | no | no | no | yes | no |
+| yes | yes | no | no | no | no | no | no |
+| yes | no | yes | yes | yes | yes | yes | no |
+| yes | no | yes | yes | yes | yes | no | no |
+| yes | no | yes | yes | yes | no | yes | no |
+| yes | no | yes | yes | yes | no | no | no |
+| yes | no | yes | yes | no | yes | yes | no |
+| yes | no | yes | yes | no | yes | no | no |
+| yes | no | yes | yes | no | no | yes | no |
+| yes | no | yes | yes | no | no | no | no |
+| yes | no | yes | no | yes | yes | yes | no |
+| yes | no | yes | no | yes | yes | no | no |
+| yes | no | yes | no | yes | no | yes | no |
+| yes | no | yes | no | yes | no | no | no |
+| yes | no | yes | no | no | yes | yes | no |
+| yes | no | yes | no | no | yes | no | no |
+| yes | no | yes | no | no | no | yes | no |
+| yes | no | yes | no | no | no | no | no |
+| yes | no | no | yes | yes | yes | yes | no |
+| yes | no | no | yes | yes | yes | no | no |
+| yes | no | no | yes | yes | no | yes | no |
+| yes | no | no | yes | yes | no | no | no |
+| yes | no | no | yes | no | yes | yes | no |
+| yes | no | no | yes | no | yes | no | no |
+| yes | no | no | yes | no | no | yes | no |
+| yes | no | no | yes | no | no | no | no |
+| yes | no | no | no | yes | yes | yes | no |
+| yes | no | no | no | yes | yes | no | no |
+| yes | no | no | no | yes | no | yes | no |
+| yes | no | no | no | yes | no | no | no |
+| yes | no | no | no | no | yes | yes | no |
+| yes | no | no | no | no | yes | no | no |
+| yes | no | no | no | no | no | yes | no |
+| yes | no | no | no | no | no | no | no |
+| no | yes | yes | yes | yes | yes | yes | no |
+| no | yes | yes | yes | yes | yes | no | no |
+| no | yes | yes | yes | yes | no | yes | no |
+| no | yes | yes | yes | yes | no | no | no |
+| no | yes | yes | yes | no | yes | yes | no |
+| no | yes | yes | yes | no | yes | no | no |
+| no | yes | yes | yes | no | no | yes | no |
+| no | yes | yes | yes | no | no | no | no |
+| no | yes | yes | no | yes | yes | yes | no |
+| no | yes | yes | no | yes | yes | no | no |
+| no | yes | yes | no | yes | no | yes | no |
+| no | yes | yes | no | yes | no | no | no |
+| no | yes | yes | no | no | yes | yes | no |
+| no | yes | yes | no | no | yes | no | no |
+| no | yes | yes | no | no | no | yes | no |
+| no | yes | yes | no | no | no | no | no |
+| no | yes | no | yes | yes | yes | yes | no |
+| no | yes | no | yes | yes | yes | no | no |
+| no | yes | no | yes | yes | no | yes | no |
+| no | yes | no | yes | yes | no | no | no |
+| no | yes | no | yes | no | yes | yes | no |
+| no | yes | no | yes | no | yes | no | no |
+| no | yes | no | yes | no | no | yes | no |
+| no | yes | no | yes | no | no | no | no |
+| no | yes | no | no | yes | yes | yes | no |
+| no | yes | no | no | yes | yes | no | no |
+| no | yes | no | no | yes | no | yes | no |
+| no | yes | no | no | yes | no | no | no |
+| no | yes | no | no | no | yes | yes | no |
+| no | yes | no | no | no | yes | no | no |
+| no | yes | no | no | no | no | yes | no |
+| no | yes | no | no | no | no | no | no |
+| no | no | yes | yes | yes | yes | yes | no |
+| no | no | yes | yes | yes | yes | no | no |
+| no | no | yes | yes | yes | no | yes | no |
+| no | no | yes | yes | yes | no | no | no |
+| no | no | yes | yes | no | yes | yes | no |
+| no | no | yes | yes | no | yes | no | no |
+| no | no | yes | yes | no | no | yes | no |
+| no | no | yes | yes | no | no | no | no |
+| no | no | yes | no | yes | yes | yes | no |
+| no | no | yes | no | yes | yes | no | no |
+| no | no | yes | no | yes | no | yes | no |
+| no | no | yes | no | yes | no | no | no |
+| no | no | yes | no | no | yes | yes | no |
+| no | no | yes | no | no | yes | no | no |
+| no | no | yes | no | no | no | yes | no |
+| no | no | yes | no | no | no | no | no |
+| no | no | no | yes | yes | yes | yes | no |
+| no | no | no | yes | yes | yes | no | no |
+| no | no | no | yes | yes | no | yes | no |
+| no | no | no | yes | yes | no | no | no |
+| no | no | no | yes | no | yes | yes | no |
+| no | no | no | yes | no | yes | no | no |
+| no | no | no | yes | no | no | yes | no |
+| no | no | no | yes | no | no | no | no |
+| no | no | no | no | yes | yes | yes | no |
+| no | no | no | no | yes | yes | no | no |
+| no | no | no | no | yes | no | yes | no |
+| no | no | no | no | yes | no | no | no |
+| no | no | no | no | no | yes | yes | no |
+| no | no | no | no | no | yes | no | no |
+| no | no | no | no | no | no | yes | no |
+| no | no | no | no | no | no | no | no |
+
+- same message: Two stored turns are one message, as a forked conversation leaves them, only when they agree in all of this and lie in two conversations; two unknown tools are not the same tool.
+
+| said order | stands before |
+| --- | --- |
+| later | yes |
+| sameInstant | yes |
+| earlier | no |
+| otherUnknown | yes |
+| unknown | no |
+| bothUnknown | yes |
+
+- stands before: Recall shows the turns it found newest first and those without a known time last; two that may each stand before the other keep their relevance order.
+
 | recall declaration | question reads schema |
 | --- | --- |
 | noSurface | no |
@@ -9795,6 +9975,42 @@ stateDiagram-v2
 ✓ **protected recall slot**: A supplied subject or a cue-touch Perspective never yields its slot to a Goal.
 
 `∀ (explicitSubject : Bool), Proxiima.Query.recallGoalSource Proxiima.Query.RecallGoalSlot.occupied explicitSubject = false`
+
+✓ **ranked turn never takes a note place**: A search with a query that does not name the turns never answers one among the memories.
+
+`∀ (admitted continuation : Bool), Proxiima.Query.turnPlace true false admitted continuation ≠ Proxiima.Query.TurnPlace.memories`
+
+✓ **first page never drops turns**: A first page answers every turn its filters admit somewhere.
+
+`∀ (ranked named : Bool), Proxiima.Query.turnPlace ranked named true false ≠ Proxiima.Query.TurnPlace.absent`
+
+✓ **listing keeps turns**: A listing keeps its turns on every page, so it stays the exhaustive read of a time window.
+
+`∀ (named continuation : Bool), Proxiima.Query.turnPlace false named true continuation = Proxiima.Query.TurnPlace.memories`
+
+✓ **one conversation keeps both**: Two turns of one conversation both stay, whatever their words and times.
+
+`∀ (owner tool speaker text known instant : Bool), Proxiima.Query.sameMessage owner tool false speaker text known instant = false`
+
+✓ **another time keeps both**: The same words at another time are another remark.
+
+`∀ (owner tool other speaker text known : Bool), Proxiima.Query.sameMessage owner tool other speaker text known false = false`
+
+✓ **unknown time keeps both**: Turns without a known time are never taken for one message.
+
+`∀ (owner tool other speaker text instant : Bool), Proxiima.Query.sameMessage owner tool other speaker text false instant = false`
+
+✓ **unknown tool keeps both**: Turns of an unknown tool, or of two tools, are never taken for one message.
+
+`∀ (owner other speaker text known instant : Bool), Proxiima.Query.sameMessage owner false other speaker text known instant = false`
+
+✓ **another owner keeps both**: Turns of two owners are never taken for one message.
+
+`∀ (tool other speaker text known instant : Bool), Proxiima.Query.sameMessage false tool other speaker text known instant = false`
+
+✓ **later word stands first**: Among the turns a recall shows, a later word never stands below an earlier one.
+
+`Proxiima.Query.standsBefore Proxiima.Query.SaidOrder.later = true ∧ Proxiima.Query.standsBefore Proxiima.Query.SaidOrder.earlier = false`
 
 ## Repository
 
@@ -10449,6 +10665,12 @@ a search takes, never what it answers.
 
 **listing page size max** = 1000: The maximum number of memories in one page of a queryless recency listing.
 
+**conversation hits max** = 8: The most conversation turns a search answers apart from the memories.
+
+**recall conversations max** = 3: The most conversation turns a recall answers apart from its sketches.
+
+**copies read per hit** = 4: Turns read for each one shown, so that copies are merged before the list is cut.
+
 **spaces max** = 16: The maximum number of search space selectors before deduplication.
 
 **lane concurrency** = 8: The most per-space route lookups, query embeddings and vector statements one search runs at once.
@@ -10662,6 +10884,14 @@ stateDiagram-v2
   s1 --> s1 : unknown
 ```
 
+| turn place | turn vector |
+| --- | --- |
+| memories | participating |
+| conversations | excluded |
+| absent | excluded |
+
+- turn vector: How the statement for the memories sees the turns' schema.
+
 | language policy | language stamp |
 | --- | --- |
 | perRow | rowConfig |
@@ -10835,6 +11065,10 @@ stateDiagram-v2
 ✓ **excluded schema never ranked**: Excluded schemas never spend a vector slot, even when the kind matches.
 
 `∀ (kindEligible : Bool), Proxiima.Search.vectorSchemaEligible kindEligible Proxiima.Search.VectorSchema.excluded = false`
+
+✓ **ranked turn spends no candidate**: Turns that stand apart spend no candidate place of the memories, so the number of stored turns cannot move a note.
+
+`∀ (kindEligible admitted continuation : Bool), Proxiima.Search.vectorSchemaEligible kindEligible (Proxiima.Search.turnVector (Proxiima.Query.turnPlace true false admitted continuation)) = false`
 
 ✓ **excluded kind never ranked**: An unlabelled vector cannot bypass a known kind mismatch.
 
@@ -12919,6 +13153,42 @@ Causa — Schema evolution
 ✓ **heartbeat before idle** (axioms: `propext`, `Quot.sound`): A positive idle timeout strictly above the progress floor admits a heartbeat before the deadline.
 
 `∀ (idle floor cadence : Nat), floor < idle → max floor (min cadence (idle / 2)) < idle`
+
+Causa — Turns shown once
+
+- Definition **place turn**: Put a turn with the first message all of whose turns it copies, or let it start one.
+
+- Definition **merge copies**: The messages of a page, each with every turn that stores it, in the order their best turn came.
+
+✓ **place perm** (axioms: `propext`)
+
+`∀ {α : Type} (same : α → α → Bool) (x : α) (groups : List (List α)), (Causa.placeTurn same x groups).flatten.Perm (x :: groups.flatten)`
+
+✓ **merge is a rearrangement** (axioms: `propext`): Merging loses no turn and invents none: the messages hold the page's turns, each once.
+
+`∀ {α : Type} (same : α → α → Bool) (page : List α), (Causa.mergeCopies same page).flatten.Perm page`
+
+- Definition **copies**: Every turn of a message is the same message as each turn that joined after it.
+
+✓ **place keeps copies** (axioms: `propext`, `Quot.sound`)
+
+`∀ {α : Type} (same : α → α → Bool) (x : α) (groups : List (List α)), (∀ (g : List α), g ∈ groups → Causa.Copies same g) → ∀ (g : List α), g ∈ Causa.placeTurn same x groups → Causa.Copies same g`
+
+✓ **groups hold only copies** (axioms: `propext`, `Quot.sound`): A message holds only copies of one another, in whatever order the page came.
+
+`∀ {α : Type} (same : α → α → Bool) (page g : List α), g ∈ Causa.mergeCopies same page → Causa.Copies same g`
+
+- Definition **shown turn**: The turn that stands for its copies is the one stored first, by admission.
+
+✓ **shown is stored first** (axioms: `propext`, `Quot.sound`): No copy was stored before the turn that stands for them.
+
+`∀ (first : Nat) (copies : List Nat), Causa.shownTurn first copies ≤ first ∧ ∀ (c : Nat), c ∈ copies → Causa.shownTurn first copies ≤ c`
+
+- Definition **same**: `Proxiima.Query.sameMessage` over the likeness of two turns.
+
+✓ **one conversation never shares a message** (axioms: `propext`, `Quot.sound`): Two turns of one conversation never stand in one message, in whatever order the page came.
+
+`∀ {α : Type} (like : α → α → Causa.Likeness) (page g : List α), g ∈ Causa.mergeCopies (fun a b => (like a b).same) page → List.Pairwise (fun a b => (like a b).otherConversation = true) g`
 
 ## Host-index leases and revision-fenced metadata
 

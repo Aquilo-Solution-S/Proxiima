@@ -494,6 +494,94 @@ theorem protected_recall_slot (explicitSubject : Bool) :
     recallGoalSource .occupied explicitSubject = false := by
   cases explicitSubject <;> rfl
 
+/-- Where a search answers the conversation turns it matches. -/
+inductive TurnPlace where
+  /-- Among the memories, paged with them. -/
+  | memories
+  /-- Apart from the memories, on the first page alone. -/
+  | conversations
+  /-- The request's own filters leave no turn, or its first page answered them. -/
+  | absent
+  deriving DecidableEq
+
+/-- Turns stand apart from the memories in a search that has a query and does not name their schema, and a listing keeps them; `admitted` says that another schema, an exclusion, another kind or a tag does not leave them out. -/
+def turnPlace : (ranked : Bool) → (named : Bool) → (admitted : Bool) → (continuation : Bool) → TurnPlace
+  | true, true, true, true | true, true, true, false
+  | false, true, true, true | false, true, true, false
+  | false, false, true, true | false, false, true, false => .memories
+  | true, false, true, false => .conversations
+  | true, false, true, true
+  | true, true, false, true | true, true, false, false
+  | true, false, false, true | true, false, false, false
+  | false, true, false, true | false, true, false, false
+  | false, false, false, true | false, false, false, false => .absent
+
+/-- A search with a query that does not name the turns never answers one among the memories. -/
+theorem ranked_turn_never_takes_a_note_place (admitted continuation : Bool) :
+    turnPlace true false admitted continuation ≠ .memories := by
+  cases admitted <;> cases continuation <;> decide
+
+/-- A first page answers every turn its filters admit somewhere. -/
+theorem first_page_never_drops_turns (ranked named : Bool) :
+    turnPlace ranked named true false ≠ .absent := by
+  cases ranked <;> cases named <;> decide
+
+/-- A listing keeps its turns on every page, so it stays the exhaustive read of a time window. -/
+theorem listing_keeps_turns (named continuation : Bool) :
+    turnPlace false named true continuation = .memories := by
+  cases named <;> cases continuation <;> decide
+
+/-- Two stored turns are one message, as a forked conversation leaves them, only when they agree in all of this and lie in two conversations; two unknown tools are not the same tool. -/
+def sameMessage (sameOwner sameTool otherConversation sameSpeaker sameText bothTimesKnown sameInstant : Bool) : Bool :=
+  match sameOwner with
+  | true => sameTool && otherConversation && sameSpeaker && sameText && bothTimesKnown && sameInstant
+  | false => false
+
+/-- Two turns of one conversation both stay, whatever their words and times. -/
+theorem one_conversation_keeps_both (owner tool speaker text known instant : Bool) :
+    sameMessage owner tool false speaker text known instant = false := by
+  cases owner <;> simp [sameMessage]
+
+/-- The same words at another time are another remark. -/
+theorem another_time_keeps_both (owner tool other speaker text known : Bool) :
+    sameMessage owner tool other speaker text known false = false := by
+  cases owner <;> simp [sameMessage]
+
+/-- Turns without a known time are never taken for one message. -/
+theorem unknown_time_keeps_both (owner tool other speaker text instant : Bool) :
+    sameMessage owner tool other speaker text false instant = false := by
+  cases owner <;> simp [sameMessage]
+
+/-- Turns of an unknown tool, or of two tools, are never taken for one message. -/
+theorem unknown_tool_keeps_both (owner other speaker text known instant : Bool) :
+    sameMessage owner false other speaker text known instant = false := by
+  cases owner <;> simp [sameMessage]
+
+/-- Turns of two owners are never taken for one message. -/
+theorem another_owner_keeps_both (tool other speaker text known instant : Bool) :
+    sameMessage false tool other speaker text known instant = false := rfl
+
+/-- How the time a turn was said compares with another turn's. -/
+inductive SaidOrder where
+  | later
+  | sameInstant
+  | earlier
+  /-- Only this turn's time is known. -/
+  | otherUnknown
+  /-- Only the other turn's time is known. -/
+  | unknown
+  | bothUnknown
+  deriving DecidableEq
+
+/-- Recall shows the turns it found newest first and those without a known time last; two that may each stand before the other keep their relevance order. -/
+def standsBefore : SaidOrder → Bool
+  | .later | .sameInstant | .otherUnknown | .bothUnknown => true
+  | .earlier | .unknown => false
+
+/-- Among the turns a recall shows, a later word never stands below an earlier one. -/
+theorem later_word_stands_first :
+    standsBefore .later = true ∧ standsBefore .earlier = false := by decide
+
 /-- What a schema's search declaration says about recall's question search. -/
 inductive RecallDeclaration where
   /-- No search surface: no search reads it. -/
