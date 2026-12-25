@@ -99,7 +99,7 @@ See [`Proxiima.Transport`](ledger.md#transport) for listener and MCP defaults.
 | PROXIIMA_S3_FORCE_PATH_STYLE | S3 path-style switch | path-style endpoint | boolean | `false` |
 | PROXIIMA_S3_UPLOAD_TTL_SECONDS | upload URL lifetime, at most 604800 seconds (7 days) | cited blob uploads | seconds | `900` |
 | PROXIIMA_S3_MAX_BLOB_BYTES | cited blob size ceiling in bytes | S3 blob storage | integer | `104857600` |
-| PROXIIMA_TOOL_PROFILE | served-surface profile: `memory` (fail-closed) or `full` (adds owner transfer and membership changes); every profile serves the declared reads | deployment commands plus mandatory reads | choice | `memory` |
+| PROXIIMA_TOOL_PROFILE | served-surface profile: `memory` (fail-closed) or `full` (adds owner transfer, sharing a decision and membership changes); every profile serves the declared reads | deployment commands plus mandatory reads | choice | `memory` |
 | PROXIIMA_TOOL_ALLOW | canonical tool ids added to the profile | extend deployment commands | comma-separated list |  |
 | PROXIIMA_TOOL_DENY | canonical tool ids removed from the profile | narrow commands; mandatory reads cannot be denied | comma-separated list |  |
 | PROXIIMA_EMBED_ROUTER_URL | embedding gateway that names each Owner's model at `/embeddings/route` and embeds at `/embeddings`; replaces the single-model settings and reads `PROXIIMA_EMBED_API_KEY` as its bearer | a model per Owner | URL |  |

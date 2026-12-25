@@ -903,6 +903,10 @@ fn tool_profile_resolver_builds_deployment_scope() {
         protocol_tool::CORE_FORGET,
         protocol_tool::CORE_RESTORE,
         protocol_action::CORE_GOAL_SET,
+        protocol_action::CORE_SHARE_PREVIEW,
+        protocol_action::CORE_SHARE_SHARE,
+        protocol_action::CORE_SHARE_GIVE,
+        protocol_action::CORE_SHARE_TAKE_BACK,
         "test-spiice_register_notebook",
         "test-spiice_emit_request",
     ]));
@@ -946,6 +950,9 @@ fn tool_profile_resolver_builds_deployment_scope() {
         (protocol_action::CORE_MEMBERSHIP_REMOVE_MEMBER, false),
         (protocol_tool::CORE_LIST_MEMBERS, false),
         (protocol_action::CORE_TRANSFER_TO_OWNER, false),
+        (protocol_action::CORE_SHARE_SHARE, false),
+        (protocol_action::CORE_SHARE_GIVE, false),
+        (protocol_action::CORE_SHARE_TAKE_BACK, true),
     ] {
         assert_eq!(configured(&memory, &key(name)), expected, "memory: {name}");
     }
@@ -973,6 +980,33 @@ fn tool_profile_resolver_builds_deployment_scope() {
     .expect("overridden memory profile");
     assert!(!configured(&overridden, &key(protocol_resource::MEMORY)));
     assert!(configured(&overridden, &key("test-spiice_emit_request")));
+}
+
+/// The guide of the default profile teaches a person's agent to take a
+/// sentence back and not to share, which only the full profile serves.
+#[test]
+fn share_actions_are_taught_where_they_are_served() {
+    let registered = registered_tool_ids().expect("registered ids");
+    for (profile, taught) in [
+        (None, ["take_back"].as_slice()),
+        (
+            Some(protocol_profile::FULL),
+            &["share", "give", "take_back"],
+        ),
+    ] {
+        let served =
+            resolve_served_surface(profile, None, None, &registered).expect("a served surface");
+        let mut admitted = admitted(&frozen_registry(), &served);
+        assert!(admitted.contains(protocol_action::CORE_SHARE_PREVIEW));
+        admitted.insert(protocol_tool::CORE_SHARE.to_owned());
+        let keys: BTreeSet<&str> = admitted.iter().map(String::as_str).collect();
+        let guide = proxiima::host::how_to_markdown(&keys, &keys);
+        for action in ["share", "give", "take_back"] {
+            let named = guide.contains(&format!("`{action}`"));
+            assert_eq!(named, taught.contains(&action), "{profile:?}: {action}");
+        }
+        assert_eq!(guide.contains("Hand a decision"), taught.len() > 1);
+    }
 }
 
 #[test]

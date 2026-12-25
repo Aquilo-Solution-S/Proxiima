@@ -52,6 +52,8 @@ struct Surface {
     remember: bool,
     decide: bool,
     share: bool,
+    share_give: bool,
+    share_take_back: bool,
     record_utterance: bool,
     record_utterance_batch: bool,
     derive: bool,
@@ -89,12 +91,15 @@ impl Surface {
         let has_tool = |id: &str| advertised_tools.contains(id);
         // An action counts only with its tool: the tool's id is what the texts name.
         let has_goal_action = |key: &str| has_tool(CoreGoalTool::NAME) && has_tool(key);
+        let has_share_action = |key: &str| has_tool(CoreShareTool::NAME) && has_tool(key);
         let has_resource = |id: &str| advertised_resources.contains(id);
         Self {
             how_to: has_resource(protocol_resource::HOW_TO),
             remember: has_tool(RememberTool::NAME),
             decide: has_tool(DecideTool::NAME),
-            share: has_tool(CoreShareTool::NAME),
+            share: has_share_action(protocol_action::CORE_SHARE_SHARE),
+            share_give: has_share_action(protocol_action::CORE_SHARE_GIVE),
+            share_take_back: has_share_action(protocol_action::CORE_SHARE_TAKE_BACK),
             record_utterance: has_tool(RecordUtteranceTool::NAME),
             record_utterance_batch: has_tool(RecordUtteranceBatchTool::NAME),
             derive: has_tool(DeriveTool::NAME),
@@ -460,6 +465,10 @@ fn push_capture_table(out: &mut String, s: Surface) {
         out.push_str(
             "| Hand a decision to a group | `core_share`, after the user ticked its sentences |\n",
         );
+    } else if s.share_take_back {
+        out.push_str(
+            "| Take a sentence of the user back from a group | `core_share` `take_back` |\n",
+        );
     }
     if s.derive {
         out.push_str(
@@ -562,6 +571,17 @@ fn push_deciding(out: &mut String, s: Surface) {
 
 fn push_sharing(out: &mut String, s: Surface) {
     if !s.share {
+        if s.share_take_back {
+            out.push_str("## Taking a sentence back\n\n");
+            out.push_str(
+                "A decision the user shared shows a group the sentences they gave. `core_share` \
+                 `take_back` removes one from every version, and always works.",
+            );
+            if s.why {
+                out.push_str(" `proxiima://memory/{id}/why` names their sentences.");
+            }
+            out.push_str("\n\n");
+        }
         return;
     }
     out.push_str("## Sharing a decision\n\n");
@@ -574,10 +594,21 @@ fn push_sharing(out: &mut String, s: Surface) {
          2. Show the user every sentence and let them choose. Never choose for them.\n\
          3. `share` with the group they saw in `to` and exactly the ids they ticked in `give`; \
          `[]` gives none.\n\n\
-         - **A question and its answer** go together.\n\
-         - **Later:** `give` adds one sentence, `take_back` removes one from every version. \
-         Taking back always works.\n\
-         - **A private correction** becomes the group's next version. On `head_moved` show the \
+         - **A question and its answer** go together.\n",
+    );
+    out.push_str(match (s.share_give, s.share_take_back) {
+        (true, true) => {
+            "- **Later:** `give` adds one sentence, `take_back` removes one from every version. \
+             Taking back always works.\n"
+        }
+        (true, false) => "- **Later:** `give` adds one sentence.\n",
+        (false, true) => {
+            "- **Later:** `take_back` removes one sentence from every version, and always works.\n"
+        }
+        (false, false) => "",
+    });
+    out.push_str(
+        "- **A private correction** becomes the group's next version. On `head_moved` show the \
          user the newer statement first, then name it in `over`.\n\n",
     );
 }
@@ -1445,6 +1476,38 @@ mod tests {
         assert!(build_instructions(&tools, &resources).contains(HOW_TO_URI));
         resources.remove(protocol_resource::HOW_TO);
         assert!(!build_instructions(&tools, &resources).contains(HOW_TO_URI));
+    }
+
+    /// A caller who can take a sentence back and not share one is told of the
+    /// one and not of the other.
+    #[test]
+    fn share_guide_names_the_served_actions_alone() {
+        let resources = full_resource_set();
+        for (served, named) in [
+            (
+                &["share", "give", "take_back"][..],
+                &["`share`", "`give` adds", "`take_back`"][..],
+            ),
+            (&["share", "give"], &["`share`", "`give` adds"]),
+            (&["share", "take_back"], &["`share`", "`take_back`"]),
+            (&["take_back"], &["`take_back`"]),
+            (&[], &[]),
+        ] {
+            let mut tools = whole_surface();
+            tools.retain(|key| {
+                key.strip_prefix("core_share:")
+                    .is_none_or(|action| action == "preview" || served.contains(&action))
+            });
+            let guide = how_to_markdown(&tools, &resources);
+            for text in ["`share`", "`give` adds", "`take_back`"] {
+                assert_eq!(
+                    guide.contains(text),
+                    named.contains(&text),
+                    "{served:?}: {text}"
+                );
+            }
+            assert_eq!(guide.contains("`core_share`"), !served.is_empty());
+        }
     }
 
     /// A `memory`-style profile that keeps authoring + retrieval but, for the
