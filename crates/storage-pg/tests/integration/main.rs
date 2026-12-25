@@ -6,6 +6,7 @@ pub mod access_probes;
 pub mod authorized_fact_refs;
 pub mod citation_of_fact;
 pub mod coarse_pin_lock;
+pub mod decision_sentences;
 pub mod declared_scope_fence;
 pub mod display_body_fallback;
 pub mod end_to_end_walk;

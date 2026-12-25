@@ -26,6 +26,7 @@ use crate::catalog::core_tools::list_schemas::{GetSchemaOutput, ListSchemasOutpu
 use crate::catalog::core_tools::list_substrate_tools::ListSubstrateToolsOutput;
 use crate::catalog::core_tools::memory_counts::MemoryCountsOutput;
 use crate::catalog::core_tools::memory_impact::MemoryImpactOutput;
+use crate::catalog::core_tools::memory_why::MemoryWhyOutput;
 use crate::catalog::core_tools::retracted_grounds::RetractedGroundsOutput;
 use crate::catalog::core_tools::walk_memory_lineage::WalkMemoryLineageOutput;
 use crate::protocol::resource as scope;
@@ -247,6 +248,111 @@ const AGENT_NOTE_V1: SchemaContract = SchemaContract {
         )),
     )],
     natural_key_columns: crate::NaturalKeyDeclaration::of::<crate::AgentNoteV1>(),
+};
+
+/// A decision is found by its statement and by the sentences its space may
+/// read: `given_text` holds the words of the filled rows and nothing else
+/// (`Proxiima.Decisions.foundByWords`). Its vector is made of the statement
+/// alone.
+const DECISION_V1: SchemaContract = SchemaContract {
+    id: SchemaRef::new(SPIICE_ID, "decision", 1),
+    kind: PayloadKind::Fact,
+    sidecar_table: Some("proxiima_core.decision_v1"),
+    search: SearchProjectionDecl::Projected {
+        fields: &[
+            WeightedField {
+                column: "statement",
+                kind: ColumnKind::Text,
+                weight: WEIGHT_UNIFORM,
+            },
+            WeightedField {
+                column: "given_text",
+                kind: ColumnKind::SearchOnlyText,
+                weight: WEIGHT_UNIFORM,
+            },
+        ],
+        tag_column: None,
+        language: LanguagePolicy::PerRow {
+            column: "lexical_language",
+        },
+        bands: BANDS,
+        substring: SubstringArm::MemoryFirstNestedLoop,
+        recall: RecallSearch::Searched,
+    },
+    embedding: EmbeddingRecipe::Units(&[EmbedUnit::stored("embed_text", SLOT_DEFAULT)]),
+    transfer: TransferRule::StaysOnKey,
+    provenance: Provenance::None,
+    surfaces: &[
+        memory_sidecar(
+            "proxiima_core.decision_v1",
+            None,
+            Some(t_fkey("proxiima_core.decision_v1", "decision_v1_t_fkey")),
+        ),
+        // What every reader of the memory gets, the audience of a Goal
+        // included. No memory is stamped with this table, so the erase of a
+        // version finds the row by its key
+        // (`Proxiima.ErasureExport.versionEraseDeletesKept`).
+        Surface {
+            forget: ForgetRule::Keep {
+                why: "a forgotten decision can be restored with what it says",
+            },
+            ..memory_sidecar(
+                "proxiima_core.decision_statement",
+                None,
+                Some(t_fkey(
+                    "proxiima_core.decision_statement",
+                    "decision_statement_t_fkey",
+                )),
+            )
+        },
+        // The sentence as the decision's space has it. A move out of a
+        // personal space blanks the row in the transaction that moves it
+        // (`Proxiima.Decisions.afterMove`).
+        Surface {
+            table: "proxiima_core.decision_sentence",
+            key: KeyShape::MemoryT { column: "t" },
+            owner_column: Some("owner_id"),
+            transfer: TransferRule::Follow,
+            erase: EraseRule::ByKey,
+            export: ExportRule::Rows,
+            import: ImportRule::Taken,
+            forget: ForgetRule::Keep {
+                why: "a later version still rests on a sentence a forgotten version introduced",
+            },
+            lexical_language_column: None,
+            counter: CounterRule::Counted("decision_sentences"),
+            completeness: Some(t_fkey(
+                "proxiima_core.decision_sentence",
+                "decision_sentence_t_fkey",
+            )),
+        },
+        Surface {
+            table: "proxiima_core.decision_sentence_original",
+            key: KeyShape::Custom(&["t", "slot"]),
+            owner_column: Some("owner_id"),
+            transfer: TransferRule::RetainAtSource {
+                why: "the original belongs to the person who said the sentence, wherever \
+                      the decision goes",
+            },
+            erase: EraseRule::ByOwner,
+            export: ExportRule::Rows,
+            import: ImportRule::TakenWithVersion {
+                column: "t",
+                why: "a person's export carries their originals of a decision a group \
+                      holds, without the decision",
+            },
+            forget: ForgetRule::Keep {
+                why: "the original stays with its sentence, which a later version may rest on",
+            },
+            lexical_language_column: None,
+            counter: CounterRule::Counted("decision_sentence_originals"),
+            completeness: Some(t_fkey(
+                "proxiima_core.decision_sentence_original",
+                "decision_sentence_original_sentence_fkey",
+            )),
+        },
+    ],
+    natural_key_columns: crate::NaturalKeyDeclaration::EMPTY,
 };
 
 /// Utterances are a search surface with core's band set, and recall's
@@ -1575,6 +1681,9 @@ const TOOLS: &[ToolContract] = &[
         wire_name: tool::CORE_REMEMBER,
     },
     ToolContract {
+        wire_name: tool::CORE_DECIDE,
+    },
+    ToolContract {
         wire_name: tool::CORE_EPISODE_COMMIT,
     },
     ToolContract {
@@ -1624,8 +1733,7 @@ const TOOLS: &[ToolContract] = &[
     },
 ];
 
-/// The twelve `proxiima://` resources. Ten handler modules; `list_schemas`
-/// and `goal_reads` back two each. A palette built from tools alone denies
+/// The `proxiima://` resources. A palette built from tools alone denies
 /// every one of these reads, which is why they are contract entries rather
 /// than a separate const.
 const RESOURCES: &[ResourceContract] = &[
@@ -1748,6 +1856,28 @@ const RESOURCES: &[ResourceContract] = &[
             "proxiima_core.owners",
         ],
         answer: ResourceAnswer::of::<MemoryImpactOutput>(),
+    },
+    ResourceContract {
+        uri_template: "proxiima://memory/{id}/why",
+        path: "memory",
+        name: "proxiima-memory-why",
+        title: "Proxiima Memory Why",
+        description: "Read why an exact memory version holds: the sentences a decision rests on, the version it replaced, and the memories and current Goals that came of it. Answers for every local memory; one that is no decision has no sentences.",
+        scope_key: scope::MEMORY_WHY,
+        is_template: true,
+        read_only: true,
+        reads: &[
+            "proxiima_core.memory",
+            "proxiima_core.memory_head",
+            "proxiima_core.decision_v1",
+            "proxiima_core.decision_statement",
+            "proxiima_core.decision_sentence",
+            "proxiima_core.decision_sentence_original",
+            "proxiima_core.goal",
+            "proxiima_core.goal_head",
+            "proxiima_core.owners",
+        ],
+        answer: ResourceAnswer::of::<MemoryWhyOutput>(),
     },
     ResourceContract {
         uri_template: "proxiima://memory/{id}/lineage{?direction,depth,limit,cursor,edges}",
@@ -1895,6 +2025,7 @@ const BESPOKE_ERASE_LEGS: &[&str] = &[
     "proxiima_core.blob",
     "proxiima_core.blob_uploads",
     "proxiima_core.content",
+    "proxiima_core.decision_sentence_original",
     "proxiima_core.delegated_authority_grants",
     "proxiima_core.embedding_heads",
     "proxiima_core.embedding_jobs",
@@ -1944,9 +2075,8 @@ const BESPOKE_TRANSFER_LEGS: &[&str] = &[
     "proxiima_core.publication_counter",
 ];
 
-/// Core's contract. Thirteen schema registrations over twelve distinct schema
-/// ids (`core/agent-derivation-v1` registers as both Abstraction and
-/// Perspective), fifteen tools, twelve resources.
+/// Core's contract. `core/agent-derivation-v1` registers twice, as
+/// Abstraction and as Perspective.
 pub const SPIICE_0: SpiiceContract = SpiiceContract {
     retired_facts: &[],
     spiice_id: SPIICE_ID,
@@ -1955,6 +2085,7 @@ pub const SPIICE_0: SpiiceContract = SpiiceContract {
         WRITE_ACT_V1,
         GOAL_CHANGE_V1,
         AGENT_NOTE_V1,
+        DECISION_V1,
         UTTERANCE_V1,
         UPLOAD_V1,
         AGENT_DERIVATION_V1_A,

@@ -124,9 +124,19 @@ impl Env {
         subject: OwnerId,
         role: Role,
     ) -> TestResult<ResolvedAuthz> {
+        self.stored_in(subject, self.owner, role).await
+    }
+
+    /// `subject`'s authority with `role` on `group`, its membership stored.
+    pub(super) async fn stored_in(
+        &self,
+        subject: OwnerId,
+        group: OwnerId,
+        role: Role,
+    ) -> TestResult<ResolvedAuthz> {
         super::stored(
             self.split_db.name(),
-            space_authz(subject, vec![subject, self.owner], role),
+            space_authz(subject, vec![subject, group], role),
         )
         .await
     }
@@ -286,6 +296,11 @@ impl Env {
         .await
     }
 
+    /// A pool of the role the host runs as, which row security binds.
+    pub(super) async fn runtime(&self) -> TestResult<sqlx::PgPool> {
+        Ok(sqlx::PgPool::connect(self.split_db.runtime_url()).await?)
+    }
+
     pub(super) async fn admin(&self) -> TestResult<sqlx::PgPool> {
         Ok(sqlx::PgPool::connect(&db_url(self.split_db.name())).await?)
     }
@@ -333,10 +348,14 @@ impl Env {
         self.built.host().engine()
     }
 
+    pub(super) fn system_authority(&self) -> &proxiima_core::SystemAuthority {
+        self.built.system_authority()
+    }
+
     /// A System context this runtime's witness sealed.
     pub(super) fn system(&self) -> proxiima_core::AuthzContext {
         proxiima_core::AuthzContext::for_system(
-            self.built.system_authority(),
+            self.system_authority(),
             proxiima_core::OwnerRoles::empty_for_subject(proxiima_core::UserId::new(
                 uuid::Uuid::now_v7(),
             )),

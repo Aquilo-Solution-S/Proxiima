@@ -355,7 +355,7 @@ async fn the_owner_content_routes_count_erase_and_keep_the_person() {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(
             sorted_keys(&body),
-            vec!["cited_files", "decision", "memories", "owner"]
+            vec!["cited_files", "decision", "memories", "owner", "sentences"]
         );
         assert_eq!(body["owner"], person.to_string());
         assert_eq!(
@@ -468,7 +468,7 @@ async fn the_owner_content_routes_count_erase_and_keep_the_person() {
 }
 
 /// Logical content read semantics and purge debt reporting:
-/// - An unseen owner answers 200 `{owner, memories: 0, cited_files: 0, decision}`,
+/// - An unseen owner answers 200 `{owner, memories: 0, cited_files: 0, sentences: 0, decision}`,
 ///   never 404.
 /// - Counts are logical: memories and `cited_files` are 0 right after `"erased"`
 ///   even while `objects_pending` is true; purge debt and uncited uploads are
@@ -491,7 +491,7 @@ async fn the_owner_content_read_handles_unseen_owners_goals_only_and_pending_pur
         assert_eq!(status, StatusCode::OK, "unseen owner read: {body}");
         assert_eq!(
             sorted_keys(&body),
-            vec!["cited_files", "decision", "memories", "owner"]
+            vec!["cited_files", "decision", "memories", "owner", "sentences"]
         );
         assert_eq!(body["owner"], stranger.to_string());
         assert_eq!(body["memories"], 0);
@@ -592,7 +592,7 @@ async fn the_owner_content_read_handles_unseen_owners_goals_only_and_pending_pur
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(
             sorted_keys(&body),
-            vec!["cited_files", "decision", "memories", "owner"]
+            vec!["cited_files", "decision", "memories", "owner", "sentences"]
         );
         assert_eq!(
             body["memories"], 0,

@@ -158,6 +158,7 @@ fn the_core_contract_declares_its_projected_sidecars() {
         vec![
             "proxiima_core.agent_derivation_v1",
             "proxiima_core.agent_note_v1",
+            "proxiima_core.decision_v1",
             "proxiima_core.interpretation_v1",
             "proxiima_core.upload_v1",
             "proxiima_core.utterance_v1",

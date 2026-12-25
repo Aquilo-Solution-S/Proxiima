@@ -700,6 +700,22 @@ fn memory_impact_binds_its_own_scope_and_rejects_malformed_selectors() {
 }
 
 #[test]
+fn memory_why_binds_its_own_scope_and_takes_no_selector() {
+    let uri = format!("proxiima://memory/{MEMORY}/why");
+    assert_eq!(
+        parse_resource_uri(&uri).unwrap().scope_key(),
+        protocol_resource::MEMORY_WHY
+    );
+    assert!(parse_resource_uri(&format!("{uri}?limit=2")).is_err());
+    for path in ["/why", "one/two/why", "one/why/more"] {
+        assert!(
+            parse_resource_uri(&format!("proxiima://memory/{path}")).is_err(),
+            "{path}"
+        );
+    }
+}
+
+#[test]
 fn goal_surroundings_resource_parses_defaults_and_pagination() {
     let parsed = parse_resource_uri(&format!("proxiima://goal/{MEMORY}/surroundings"))
         .expect("Goal surroundings resource");

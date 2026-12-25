@@ -1525,7 +1525,7 @@ impl AuthzContext {
     /// the context the host authenticated.
     ///
     /// Additive like [`Self::with_publication_extensions`]: a second call
-    /// merges, and there is no call that clears the set.
+    /// merges, and no public call clears the set.
     ///
     /// # Errors
     ///
@@ -1534,6 +1534,14 @@ impl AuthzContext {
     /// passes [`crate::ReadSet::MAX_PINS`].
     pub fn with_read_set(self, reads: crate::ReadSet) -> Result<Self, crate::ReadSetError> {
         self.bind_read_set(reads, ReadSetPolicy::Strict)
+    }
+
+    /// This context without the memories the session read, for a write that
+    /// keeps no read. The row of a decision tells nobody what the caller had
+    /// read.
+    pub(crate) fn without_read_set(mut self) -> Self {
+        self.read_set = BoundReadSet::default();
+        self
     }
 
     /// Bind a held write's frozen read set on the host-authenticated context.

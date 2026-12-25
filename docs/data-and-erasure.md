@@ -25,6 +25,19 @@ selects a source object within one owner, never a global content hash.
 | Owner export | Return the declared exportable surfaces under host authority |
 | Owner import | Read an owner export back into a store, history intact, or refuse it by name with nothing written |
 
+The sentences of a decision (`core_decide`) are kept twice. One row follows
+the decision to its next owner, and the original stays with the person who
+recorded it, together with the turn and the conversation it came from. A
+decision that leaves a personal space, by a transfer or a group move, leaves
+its sentences behind: the rows that follow it are blanked in the same
+transaction, and its new readers learn only how many there are. A decision
+that leaves a group keeps the sentences the group had. A person's erase
+deletes their originals, also those of a decision a group holds, and the
+decision itself stays with the group. The erase of a group deletes the
+decisions it holds together with their originals. Forgetting or erasing a
+conversation turn changes no decision: the words it quotes from the turn stay
+in its sentences. See [`Proxiima.Decisions`](ledger.md#decisions).
+
 Forget is not hard deletion. The memory row, its sidecar rows and its sketch
 stay in Postgres marked `forgotten_at`; reads hide them, and their search
 projection and embeddings are deleted (a [host vector index](host-integration.md#vector-index)
@@ -204,7 +217,9 @@ The text of an erased turn is gone with every version, forgotten ones too, its
 search entry, its embeddings and its sketch. Each part of an answer that a
 client stored in several writes is a turn of its own with the same
 `conversation_id` and time, so a selection by age or by conversation takes them
-all. A memory derived from an erased turn stays, as for every erased ground.
+all. A memory derived from an erased turn stays, as for every erased ground. A
+decision stays too, with the sentences it quotes from the turn, the ID of the
+conversation and the ID of the erased turn.
 The erase also removes the turn's request key, so a client that sends the turn
 again stores it again.
 
@@ -358,14 +373,15 @@ serves two routes under the same verified forwarded credential carrying
 (`Proxiima.ErasureExport.admitVouchedRoute`):
 
 - `GET /owner/content` (`OWNER_CONTENT_PATH`) answers `200` with
-  `{owner, memories, cited_files, decision}`: the logical counts of the
+  `{owner, memories, cited_files, sentences, decision}`: the logical counts of the
   person's own-space content in this store — every memory and Goal version owned
-  by the person, of every kind and schema, forgotten versions included, and the
-  distinct files those memories cite — paired with an opaque `decision` string
+  by the person, of every kind and schema, forgotten versions included, the
+  distinct files those memories cite, and their original sentences of decisions,
+  also of a decision a group holds — paired with an opaque `decision` string
   bound to this store number and owner that encodes the store's count of owner
   moves read in the same database snapshot.
   Uncited uploads, memories the person wrote into another owner's space, and
-  pending external purge debt are not counted, so both counts reach `0` right
+  pending external purge debt are not counted, so every count reaches `0` right
   after an `"erased"` outcome even while `objects_pending` is `true`. An owner
   the store has never held answers `200` with zero counts and a bound `decision`
   carrying the store's current move count.
@@ -477,6 +493,8 @@ order of past commits nor that a store wrote them.
 Each surface declares what an import does with it beside its export rule
 (`ImportRule`):
 - taken, with the owner bound where the export omits it;
+- taken with its version, and left out and counted where the stream holds no
+  such version, as the originals of a decision a group holds are;
 - left out and counted in the receipt, as authority rows are;
 - refused by name, when the stream holds rows the import cannot write.
 

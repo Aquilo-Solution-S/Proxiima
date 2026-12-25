@@ -373,7 +373,7 @@ fn search_text_expr(
             sql.push(", ");
         }
         match kind {
-            SearchProjectionColumnKind::Text => {
+            SearchProjectionColumnKind::Text | SearchProjectionColumnKind::SearchOnlyText => {
                 sql.push("NULLIF(c.").push_ident(&column).push(", '')");
             }
             SearchProjectionColumnKind::TextArray => {
@@ -670,7 +670,8 @@ pub fn projection_tables(contracts: &[&'static SpiiceContract]) -> Vec<String> {
     tables
 }
 
-/// The snippet expression the search verb joins back to the sidecar for.
+/// The snippet expression the search verb joins back to the sidecar for: the
+/// searched text without its [`SearchProjectionColumnKind::SearchOnlyText`].
 ///
 /// The projection carries no snippet. Search ranks on the projection
 /// alone and joins the owning sidecar for the surviving top-k rows only, so
@@ -681,8 +682,14 @@ pub fn projection_tables(contracts: &[&'static SpiiceContract]) -> Vec<String> {
 ///
 /// `StorageError::Internal` for an invalid column identifier.
 pub(crate) fn snippet_sql(projection: &MemorySearchProjection) -> Result<SqlText, StorageError> {
+    let shown = projection
+        .fields
+        .iter()
+        .filter(|field| field.kind != SearchProjectionColumnKind::SearchOnlyText)
+        .map(|field| (field.column.as_str(), field.kind))
+        .collect::<Vec<_>>();
     let mut sql = SqlText::new("left(");
-    sql.push_text(&sidecar_text_sql(projection)?)
+    sql.push_text(&search_text_expr(&shown)?)
         .push(", ")
         .push_u64(SNIPPET_BYTES)
         .push(")");
@@ -691,9 +698,8 @@ pub(crate) fn snippet_sql(projection: &MemorySearchProjection) -> Result<SqlText
 
 /// The joined sidecar text for one projected schema, over alias `c`.
 ///
-/// The same expression the vector is built from, so the snippet, the
-/// substring arm and the stored vector cannot disagree about what a row's
-/// searchable text is.
+/// The same expression the vector is built from, so the substring arm and
+/// the stored vector cannot disagree about what a row's searchable text is.
 ///
 /// # Errors
 ///
