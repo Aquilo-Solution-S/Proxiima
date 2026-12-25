@@ -1,9 +1,10 @@
 //! Spiice-scoped erase — typed surface only.
 //!
 //! [`crate::UnitOfWork::erase_own_series`] hard-erases whole series of ONE
-//! spiice's own memory schemas, or of core's conversation turns for the host,
-//! under ONE owner (docs/data-and-erasure.md erase). The storage body lives in
-//! `proxiima-storage-pg`.
+//! spiice's own memory schemas, and
+//! [`crate::UnitOfWork::erase_conversation_turns`] core's conversation turns
+//! for the host, each under ONE owner (docs/data-and-erasure.md erase). The
+//! storage body lives in `proxiima-storage-pg`.
 
 use crate::error::ProtocolError;
 use crate::verbs::query::SidecarAtom;
@@ -25,7 +26,49 @@ pub const MAX_ERASE_SERIES_PER_CALL: usize = crate::ledger!(Proxiima.ErasureExpo
 pub const MAX_ERASE_VERSIONS_PER_CALL: usize =
     crate::ledger!(Proxiima.ErasureExport.maxEraseVersions);
 
-/// What one [`crate::UnitOfWork::erase_own_series`] call selects.
+/// The most shared decisions one page of [`crate::Engine::given_words_of`]
+/// names, and the most sentences one call of
+/// [`crate::Engine::take_back_given_words`] starts from.
+pub const GIVEN_WORDS_PAGE: usize = crate::ledger!(Proxiima.Decisions.givenWordsPage);
+
+/// What becomes of the words another space was given when the person who said
+/// them deletes the conversation.
+// `Proxiima.ErasureExport.GivenWords`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GivenWords {
+    /// The space keeps what it was given.
+    Leave,
+    /// The host took them back first. A page refuses with
+    /// [`SeriesEraseRefusalKind::GivenWordsRemain`] while another space still
+    /// holds words that go with it.
+    TakeBack,
+}
+
+/// Why the host erases conversation turns, which decides what becomes of the
+/// sentences decisions keep from them. The host says it with every erase, and
+/// nothing is guessed from the selection.
+// `Proxiima.ErasureExport.EraseCause`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EraseCause {
+    /// The time the person set for the turns ran out. Decisions keep their
+    /// sentences (`Proxiima.Decisions.ageing_out_keeps_every_sentence`).
+    Aged,
+    /// The person deleted what was said. Its sentences go out of the person's
+    /// decisions (`Proxiima.Decisions.a_deleted_conversation_leaves_no_word`).
+    PersonDeleted { given: GivenWords },
+}
+
+/// The conversation a selection names, and how far.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NamedConversation<'a> {
+    pub conversation_id: &'a str,
+    /// The id the selection stops at, itself left out. `None` names all of
+    /// the conversation.
+    pub until: Option<MemoryId>,
+}
+
+/// What one [`crate::UnitOfWork::erase_own_series`] or
+/// [`crate::UnitOfWork::erase_conversation_turns`] call selects.
 ///
 /// Every selected admission is expanded to its WHOLE series, live and forgotten:
 /// the erase never prunes a series' history. Every variant but `Ids` means
@@ -118,6 +161,37 @@ impl SeriesSelection {
         }
     }
 
+    /// The one conversation the selection names, or `None` where it names
+    /// turns, an age, or only some turns of a conversation. The noted
+    /// sentences of a decision, which stand in no turn, go with it
+    /// (`Proxiima.Decisions.ConversationNamed`).
+    #[must_use]
+    pub fn conversation(&self) -> Option<NamedConversation<'_>> {
+        match self {
+            Self::SidecarEquals { schema, predicates }
+                if schema.as_str() == crate::UtteranceV1::SCHEMA_ID =>
+            {
+                match predicates.as_slice() {
+                    [(column, SidecarAtom::Text(conversation_id))]
+                        if column == "conversation_id" =>
+                    {
+                        Some(NamedConversation {
+                            conversation_id,
+                            until: None,
+                        })
+                    }
+                    _ => None,
+                }
+            }
+            Self::Ids(_)
+            | Self::SidecarEquals { .. }
+            | Self::AdmittedBefore { .. }
+            | Self::DeclaredBefore { .. }
+            | Self::OccurredBefore { .. }
+            | Self::ConversationTurnsBefore { .. } => None,
+        }
+    }
+
     /// Whether a host may erase core series this way: conversation turns,
     /// and only when it names them, their conversation, or what it keeps. An
     /// id says its schema only in the store, which refuses any but a turn's.
@@ -197,6 +271,11 @@ pub enum SeriesEraseRefusalKind {
     /// series that reference one another. A paged selection is otherwise
     /// never refused for its size, and is refused before the first page.
     OverCap,
+    /// Another space still holds words that go with this page, and the
+    /// person chose [`GivenWords::TakeBack`]. `offending` names the
+    /// decisions. Take the words back and repeat the page.
+    /// `Proxiima.Decisions.a_page_refuses_while_given_words_remain`.
+    GivenWordsRemain,
 }
 
 impl SeriesEraseRefusalKind {
@@ -209,6 +288,9 @@ impl SeriesEraseRefusalKind {
                 "selection is referenced from a table that is not a memory sidecar"
             }
             Self::OverCap => "selection exceeds the per-call erase cap",
+            Self::GivenWordsRemain => {
+                "given_words_remain: another space still holds sentences of the deleted conversation"
+            }
         }
     }
 }
@@ -265,7 +347,8 @@ impl From<SeriesEraseError> for ProtocolError {
                 SeriesEraseRefusalKind::CrossOwner => Self::forbidden(refusal.to_string()),
                 SeriesEraseRefusalKind::ForeignSchema
                 | SeriesEraseRefusalKind::UnerasableReference
-                | SeriesEraseRefusalKind::OverCap => {
+                | SeriesEraseRefusalKind::OverCap
+                | SeriesEraseRefusalKind::GivenWordsRemain => {
                     Self::invalid_argument("selection", refusal.to_string())
                 }
             },
@@ -282,8 +365,64 @@ impl From<SeriesEraseError> for ProtocolError {
 #[derive(Debug, Clone, Copy)]
 pub enum SeriesEraseSelection<'a> {
     Own(&'a SeriesSelection),
+    /// Core's conversation turns, which are erased for a stated cause.
+    ConversationTurns(&'a SeriesSelection, EraseCause),
     /// All series of a frozen retired Fact, with no clock or retention row.
     RetiredSchema(&'a SchemaId),
+}
+
+impl SeriesEraseSelection<'_> {
+    /// Whether it is an id list without an id, which erases nothing.
+    pub(crate) fn is_empty(&self) -> bool {
+        match self {
+            Self::Own(SeriesSelection::Ids(ids))
+            | Self::ConversationTurns(SeriesSelection::Ids(ids), _) => ids.is_empty(),
+            Self::Own(_) | Self::ConversationTurns(..) | Self::RetiredSchema(_) => false,
+        }
+    }
+}
+
+/// A selection of conversation turns the engine admitted
+/// (`Proxiima.ErasureExport.admitTurnErase`).
+#[derive(Debug, Clone, Copy)]
+pub struct TurnSelection<'a> {
+    pub selection: &'a SeriesSelection,
+    /// Set for [`SeriesSelection::SidecarEquals`], as in
+    /// [`SeriesEraseRequest`].
+    pub sidecar_table: Option<&'a str>,
+}
+
+/// One decision another space holds with words of the conversation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedDecision {
+    pub series: crate::SeriesHandle,
+    /// The newest version the person wrote a sentence of the conversation
+    /// into. A later version of somebody else is not named here.
+    pub handle: MemoryId,
+    /// The statement of that version.
+    pub statement: String,
+    /// The space that holds the decision. The store keeps no names of spaces.
+    pub held_by: OwnerId,
+    /// How many sentences of the conversation it was given.
+    pub sentences: u64,
+}
+
+/// One page of [`crate::Engine::given_words_of`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GivenWordsPage {
+    /// By series, ascending.
+    pub decisions: Vec<SharedDecision>,
+    /// What to pass as `after` for the next page, or `None` on the last one.
+    pub next: Option<crate::SeriesHandle>,
+}
+
+/// What one call of [`crate::Engine::take_back_given_words`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GivenWordsTaken {
+    /// How many sentences other spaces no longer hold through this call.
+    pub sentences: usize,
+    /// Whether more were given: call again with the same selection.
+    pub more_remaining: bool,
 }
 
 /// The backend half of one erase: what the engine resolved and authorized.
@@ -327,7 +466,7 @@ pub enum SeriesEraseOutcome {
 
 #[cfg(test)]
 mod tests {
-    use super::{SeriesEraseError, SeriesEraseRefusal, SeriesEraseRefusalKind};
+    use super::{SeriesEraseError, SeriesEraseRefusal, SeriesEraseRefusalKind, SeriesSelection};
     use crate::error::{ErrorCode, ProtocolError};
 
     #[test]
@@ -349,5 +488,37 @@ mod tests {
         })
         .into();
         assert_eq!(over.code, ErrorCode::InvalidArgument);
+    }
+
+    /// Only a selection of the whole conversation names it. One that narrows
+    /// the conversation, or reads the column of another schema, does not.
+    #[test]
+    fn erase_cause_only_a_whole_conversation_is_named() {
+        use crate::FactPayload as _;
+        use crate::verbs::query::SidecarAtom;
+        let equals = |schema: &str, columns: &[(&str, &str)]| SeriesSelection::SidecarEquals {
+            schema: crate::SchemaId::new(schema.to_owned()),
+            predicates: columns
+                .iter()
+                .map(|(column, value)| ((*column).into(), SidecarAtom::Text((*value).into())))
+                .collect(),
+        };
+        let turn = crate::UtteranceV1::SCHEMA_ID;
+        let harbour = ("conversation_id", "harbour");
+        let whole = equals(turn, &[harbour]);
+        let named = whole.conversation().expect("the conversation");
+        assert_eq!((named.conversation_id, named.until), ("harbour", None));
+        for other in [
+            equals(turn, &[harbour, ("speaker", "user")]),
+            equals(turn, &[harbour, ("conversation_id", "mill")]),
+            equals("example/turn-v1", &[harbour]),
+            SeriesSelection::Ids(Vec::new()),
+            SeriesSelection::ConversationTurnsBefore {
+                cutoff: time::OffsetDateTime::now_utc(),
+                kept_conversations: Vec::new(),
+            },
+        ] {
+            assert_eq!(other.conversation(), None, "{other:?}");
+        }
     }
 }

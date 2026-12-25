@@ -3599,6 +3599,55 @@ stateDiagram-v2
 - answerAlone
 - neither
 
+**Sentence turn**: The stored turn of a sentence, seen from one page of an erase.
+
+- onThisPage: The page erases the turn.
+- stands: The turn still stands in the person's space after the page.
+- gone: The turn that proved the words no longer stands there. It may have aged out before.
+- noTurn: The sentence is noted: no stored turn holds it.
+
+**Conversation named**: What the selection of an erase says about the conversation a sentence was said in. A bound is a memory id. It is compared with the id of the turn, or with the id of the version a noted sentence was first noted in.
+
+- notNamed: The selection names turns or an age, and no conversation of this sentence.
+- whole: All of the conversation.
+- belowBound: The conversation up to a bound, and the id is below it.
+- fromBoundOn: The conversation up to a bound, and the id is the bound or a later one.
+
+**Sentence end**: What a page of an erase of turns does with one sentence of the person.
+
+- keep
+- clear: The original becomes the mark of a deleted sentence, and the row in the person's own space holds nothing.
+- clearOriginalAlone: The original becomes the mark and keeps its place (`keepsPlace`). The row another space holds stays as that space was given it.
+- refuseGivenWordsRemain: The whole page refuses with `given_words_remain` and names the decision.
+
+**Words kept in**: Where the person's store holds the words of a sentence.
+
+- original
+- ownRow: The row that follows the decision, while the decision is in the person's space.
+- searchedText: The text a search reads, which every version that lists the sentence has of its own.
+- searchedTextOfForgottenVersion
+- searchEntry
+
+**Deletion step**: The steps of one page that carries out a person's deletion.
+
+- holdOwnerFence: The person's owner fence, exclusive. A new decision and a move of one out of their space take it too, so neither runs beside the page. A take back holds the fence of the space that has the decision instead, and meets the page at the originals.
+- lockOriginals: The originals, in the order of their ids. Whoever fills or blanks a group's row locks the original first, in the same order, so the two wait for each other and never cross.
+- readGiven: Whether another space holds the words now, which refuses the page before anything is deleted.
+- clearWords
+- eraseTurns
+
+**Words held by**: Who holds the words of one sentence that goes with the conversation, the person's own copies or a group's.
+
+- both
+- person
+- group
+- nobody
+
+**Deletion call**: The two calls of a deletion that takes the words back, each repeated until nothing is left for it. Each page of either is a commit of its own, so the host can stop after any.
+
+- takeBackGivenWords
+- eraseTurns
+
 **sentence max** = 8: The most sentences one version of a decision rests on, the kept ones included.
 
 **sentence max chars** = 1000: The longest sentence in characters.
@@ -3610,6 +3659,12 @@ stateDiagram-v2
 **short forms** = "approx ca etc vs dr mr mrs ms prof st fr hr nr bzw evtl ggf inkl max min usw tel str": The words after which a full stop is no sure end, in lower case and with a space between two.
 
 **decide order** = \[readTurns, holdOwnerFence, holdTurns, writeSentences]: Steps of a decision's write, in order. All but the first are one transaction.
+
+**given words page** = 100: The most shared decisions one page of `given_words_of` names, and the most sentences one page of `take_back_given_words` starts from.
+
+**cleared words** = \[original, ownRow, searchedText, searchedTextOfForgottenVersion, searchEntry]: What a deletion clears, all in the commit that erases the turn.
+
+**deletion order** = \[holdOwnerFence, lockOriginals, readGiven, clearWords, eraseTurns]: Deletion steps, in order, all in one transaction.
 
 | end mark | text after | ends unit |
 | --- | --- | --- |
@@ -3812,6 +3867,104 @@ stateDiagram-v2
 
 - after take back: What the group has left. The answers of a question go with it, in the same transaction.
 
+| sentence turn | conversation named | goes with page |
+| --- | --- | --- |
+| onThisPage | notNamed | yes |
+| onThisPage | whole | yes |
+| onThisPage | belowBound | yes |
+| onThisPage | fromBoundOn | yes |
+| stands | notNamed | no |
+| stands | whole | no |
+| stands | belowBound | no |
+| stands | fromBoundOn | no |
+| gone | notNamed | no |
+| gone | whole | yes |
+| gone | belowBound | yes |
+| gone | fromBoundOn | no |
+| noTurn | notNamed | no |
+| noTurn | whole | yes |
+| noTurn | belowBound | yes |
+| noTurn | fromBoundOn | no |
+
+- goes with page: Whether a sentence goes when the person deletes what the selection names. The time it was shared plays no part.
+
+| question goes | answer goes | goes with question |
+| --- | --- | --- |
+| yes | yes | yes |
+| yes | no | yes |
+| no | yes | yes |
+| no | no | no |
+
+- goes with question: An answer goes with its question, by the link between the two and not by its own turn.
+
+| erase cause | original | goes | given elsewhere | erase page |
+| --- | --- | --- | --- | --- |
+| aged | held | yes | yes | keep |
+| aged | held | yes | no | keep |
+| aged | held | no | yes | keep |
+| aged | held | no | no | keep |
+| aged | deleted | yes | yes | keep |
+| aged | deleted | yes | no | keep |
+| aged | deleted | no | yes | keep |
+| aged | deleted | no | no | keep |
+| personDeleted (leave) | held | yes | yes | clearOriginalAlone |
+| personDeleted (leave) | held | yes | no | clear |
+| personDeleted (leave) | held | no | yes | keep |
+| personDeleted (leave) | held | no | no | keep |
+| personDeleted (leave) | deleted | yes | yes | keep |
+| personDeleted (leave) | deleted | yes | no | keep |
+| personDeleted (leave) | deleted | no | yes | keep |
+| personDeleted (leave) | deleted | no | no | keep |
+| personDeleted (takeBack) | held | yes | yes | refuseGivenWordsRemain |
+| personDeleted (takeBack) | held | yes | no | clear |
+| personDeleted (takeBack) | held | no | yes | keep |
+| personDeleted (takeBack) | held | no | no | keep |
+| personDeleted (takeBack) | deleted | yes | yes | keep |
+| personDeleted (takeBack) | deleted | yes | no | keep |
+| personDeleted (takeBack) | deleted | no | yes | keep |
+| personDeleted (takeBack) | deleted | no | no | keep |
+
+- erase page: What the page does, by the cause the host states, the original, whether the sentence goes with the page (`goesWithPage`, `goesWithQuestion`), and whether another space holds its words.
+
+| sentence end | sentence | row after erase |
+| --- | --- | --- |
+| keep | filled | filled |
+| keep | blank | blank |
+| clear | filled | blank |
+| clear | blank | blank |
+| clearOriginalAlone | filled | filled |
+| clearOriginalAlone | blank | blank |
+| refuseGivenWordsRemain | filled | filled |
+| refuseGivenWordsRemain | blank | blank |
+
+- row after erase: What the row that follows the decision holds after the page.
+
+| original | goes | given elsewhere | named beforehand |
+| --- | --- | --- | --- |
+| held | yes | yes | yes |
+| held | yes | no | no |
+| held | no | yes | no |
+| held | no | no | no |
+| deleted | yes | yes | no |
+| deleted | yes | no | no |
+| deleted | no | yes | no |
+| deleted | no | no | no |
+
+- named beforehand: Whether `given_words_of` counts a sentence and `take_back_given_words` takes it back, before anything is erased.
+
+| deletion call | words held by | held after call |
+| --- | --- | --- |
+| takeBackGivenWords | both | person |
+| takeBackGivenWords | person | person |
+| takeBackGivenWords | group | group |
+| takeBackGivenWords | nobody | nobody |
+| eraseTurns | both | both |
+| eraseTurns | person | nobody |
+| eraseTurns | group | group |
+| eraseTurns | nobody | nobody |
+
+- held after call: Who holds the words after a call reached the sentence. An erase that finds them with a group too refuses and changes nothing. The read names no sentence the person deleted before, so the group keeps what it was left then.
+
 ✓ **doubt only joins**: A full stop ends a unit only where a sure mark would, so doubt can join sentences and never cut one.
 
 `∀ (word : Proxiima.Decisions.WordBefore) (after : Proxiima.Decisions.TextAfter), Proxiima.Decisions.endsUnit (Proxiima.Decisions.EndMark.fullStop word) after = true → Proxiima.Decisions.endsUnit Proxiima.Decisions.EndMark.sure after = true`
@@ -3907,6 +4060,86 @@ stateDiagram-v2
 ✓ **a question taken back takes its answers**: No take back leaves the group a "yes" without what it answers.
 
 `∀ (withdrawn : Proxiima.Decisions.Withdrawn) (had : Proxiima.Decisions.Exchange), Proxiima.Decisions.afterTakeBack withdrawn had ≠ Proxiima.Decisions.Exchange.answerAlone`
+
+✓ **a proven sentence follows its turn**: A proven sentence goes exactly in the commit that erases its turn, whatever the selection.
+
+`∀ (named : Proxiima.Decisions.ConversationNamed), Proxiima.Decisions.goesWithPage Proxiima.Decisions.SentenceTurn.onThisPage named = true ∧ Proxiima.Decisions.goesWithPage Proxiima.Decisions.SentenceTurn.stands named = false`
+
+✓ **a noted sentence goes below the bound**: A noted sentence goes with its conversation, up to the bound where there is one.
+
+`∀ (named : Proxiima.Decisions.ConversationNamed), Proxiima.Decisions.goesWithPage Proxiima.Decisions.SentenceTurn.noTurn named = true ↔ named = Proxiima.Decisions.ConversationNamed.whole ∨ named = Proxiima.Decisions.ConversationNamed.belowBound`
+
+✓ **an aged out turn leaves no sentence behind**: A sentence whose turn aged out before is not forgotten when the person deletes the conversation later.
+
+`Proxiima.Decisions.goesWithPage Proxiima.Decisions.SentenceTurn.gone Proxiima.Decisions.ConversationNamed.whole = true`
+
+✓ **a gone turn counts as none**: A sentence whose turn no longer stands goes as a noted one does, with its conversation and up to the bound.
+
+`∀ (named : Proxiima.Decisions.ConversationNamed), Proxiima.Decisions.goesWithPage Proxiima.Decisions.SentenceTurn.gone named = Proxiima.Decisions.goesWithPage Proxiima.Decisions.SentenceTurn.noTurn named`
+
+✓ **a cleared question clears its answers**: No commit leaves an answer without its question, also when the two turns are erased on different pages.
+
+`∀ (questionGoes answerGoes : Bool), (Proxiima.Decisions.keepsAnswer (!questionGoes) !Proxiima.Decisions.goesWithQuestion questionGoes answerGoes) = true`
+
+✓ **an answer alone follows its own turn**: An answer whose question stays goes when its own turn does, and not before.
+
+`∀ (answerGoes : Bool), Proxiima.Decisions.goesWithQuestion false answerGoes = answerGoes`
+
+✓ **ageing out keeps every sentence**: A decision keeps its sentences when their turns age out.
+
+`∀ (original : Proxiima.Decisions.Original) (goes givenElsewhere : Bool), Proxiima.Decisions.erasePage Proxiima.ErasureExport.EraseCause.aged original goes givenElsewhere = Proxiima.Decisions.SentenceEnd.keep`
+
+✓ **a deleted conversation leaves no word**: When the person deletes the conversation, no page keeps a sentence that goes with it.
+
+`∀ (words : Proxiima.ErasureExport.GivenWords) (givenElsewhere : Bool), Proxiima.Decisions.erasePage (Proxiima.ErasureExport.EraseCause.personDeleted words) Proxiima.Decisions.Original.held true givenElsewhere ≠ Proxiima.Decisions.SentenceEnd.keep`
+
+✓ **what does not go stays**: A page leaves every sentence alone that does not go with it.
+
+`∀ (cause : Proxiima.ErasureExport.EraseCause) (original : Proxiima.Decisions.Original) (givenElsewhere : Bool), Proxiima.Decisions.erasePage cause original false givenElsewhere = Proxiima.Decisions.SentenceEnd.keep`
+
+✓ **a page refuses while given words remain**: A page refuses exactly when the person wants the words back and another space still holds some that go.
+
+`∀ (cause : Proxiima.ErasureExport.EraseCause) (original : Proxiima.Decisions.Original) (goes givenElsewhere : Bool), Proxiima.Decisions.erasePage cause original goes givenElsewhere = Proxiima.Decisions.SentenceEnd.refuseGivenWordsRemain ↔ cause = Proxiima.ErasureExport.EraseCause.personDeleted Proxiima.ErasureExport.GivenWords.takeBack ∧ original = Proxiima.Decisions.Original.held ∧ goes = true ∧ givenElsewhere = true`
+
+✓ **a page leaves a place only beside given words**: A page that cleared the original leaves its place exactly where it left the words to another space, so the order stays there. The place tells the person, and nobody else, the time and the turn.
+
+`∀ (words : Proxiima.ErasureExport.GivenWords) (givenElsewhere : Bool), Proxiima.Decisions.erasePage (Proxiima.ErasureExport.EraseCause.personDeleted words) Proxiima.Decisions.Original.held true givenElsewhere ≠ Proxiima.Decisions.SentenceEnd.refuseGivenWordsRemain → (Proxiima.Decisions.keepsPlace Proxiima.Decisions.Original.deleted givenElsewhere = true ↔ Proxiima.Decisions.erasePage (Proxiima.ErasureExport.EraseCause.personDeleted words) Proxiima.Decisions.Original.held true givenElsewhere = Proxiima.Decisions.SentenceEnd.clearOriginalAlone)`
+
+✓ **an erase leaves the given words**: No erase of a person's turns changes what a space that was given a sentence reads.
+
+`∀ (cause : Proxiima.ErasureExport.EraseCause) (original : Proxiima.Decisions.Original) (goes : Bool), Proxiima.Decisions.rowAfterErase (Proxiima.Decisions.erasePage cause original goes true) Proxiima.Decisions.Sentence.filled = Proxiima.Decisions.Sentence.filled`
+
+✓ **a deletion blanks the persons own row**: A deletion blanks the row in the person's own space, whatever they chose for the words a group was given.
+
+`∀ (words : Proxiima.ErasureExport.GivenWords) (row : Proxiima.Decisions.Sentence), Proxiima.Decisions.rowAfterErase (Proxiima.Decisions.erasePage (Proxiima.ErasureExport.EraseCause.personDeleted words) Proxiima.Decisions.Original.held true false) row = Proxiima.Decisions.Sentence.blank`
+
+✓ **no erase fills a row**: No erase brings words into a row that held none.
+
+`∀ (did : Proxiima.Decisions.SentenceEnd), Proxiima.Decisions.rowAfterErase did Proxiima.Decisions.Sentence.blank = Proxiima.Decisions.Sentence.blank`
+
+✓ **a repeated erase changes no sentence**: The host repeats an erase after a restore or a lost reply, and the repeat finds nothing to do.
+
+`∀ (words : Proxiima.ErasureExport.GivenWords) (goes givenElsewhere : Bool), Proxiima.Decisions.erasePage (Proxiima.ErasureExport.EraseCause.personDeleted words) Proxiima.Decisions.Original.deleted goes givenElsewhere = Proxiima.Decisions.SentenceEnd.keep`
+
+✓ **the read names what would refuse**: The read names exactly the words that would make an erase refuse, so a host that takes back what it read is refused only for a sentence given since.
+
+`∀ (original : Proxiima.Decisions.Original) (goes givenElsewhere : Bool), Proxiima.Decisions.namedBeforehand original goes givenElsewhere = true ↔ Proxiima.Decisions.erasePage (Proxiima.ErasureExport.EraseCause.personDeleted Proxiima.ErasureExport.GivenWords.takeBack) original goes givenElsewhere = Proxiima.Decisions.SentenceEnd.refuseGivenWordsRemain`
+
+✓ **the calls follow the read and the page**: The two calls do what the read names and what a page answers: words are taken back where the read counts them, the erase holds where the page refuses, and it clears where the page clears.
+
+`(Proxiima.Decisions.namedBeforehand Proxiima.Decisions.Original.held true true = true ∧ Proxiima.Decisions.heldAfterCall Proxiima.Decisions.DeletionCall.takeBackGivenWords Proxiima.Decisions.WordsHeldBy.both = Proxiima.Decisions.WordsHeldBy.person) ∧ (Proxiima.Decisions.erasePage (Proxiima.ErasureExport.EraseCause.personDeleted Proxiima.ErasureExport.GivenWords.takeBack) Proxiima.Decisions.Original.held true true = Proxiima.Decisions.SentenceEnd.refuseGivenWordsRemain ∧ Proxiima.Decisions.heldAfterCall Proxiima.Decisions.DeletionCall.eraseTurns Proxiima.Decisions.WordsHeldBy.both = Proxiima.Decisions.WordsHeldBy.both) ∧ Proxiima.Decisions.erasePage (Proxiima.ErasureExport.EraseCause.personDeleted Proxiima.ErasureExport.GivenWords.takeBack) Proxiima.Decisions.Original.held true false = Proxiima.Decisions.SentenceEnd.clear ∧ Proxiima.Decisions.heldAfterCall Proxiima.Decisions.DeletionCall.eraseTurns Proxiima.Decisions.WordsHeldBy.person = Proxiima.Decisions.WordsHeldBy.nobody`
+
+✓ **a call with nothing to do changes nothing**: A call changes nothing where it has nothing to do: words the person left with a group before stay there, deleted ones stay deleted, and a take back leaves the person their own copy.
+
+`∀ (call : Proxiima.Decisions.DeletionCall), Proxiima.Decisions.heldAfterCall call Proxiima.Decisions.WordsHeldBy.group = Proxiima.Decisions.WordsHeldBy.group ∧ Proxiima.Decisions.heldAfterCall call Proxiima.Decisions.WordsHeldBy.nobody = Proxiima.Decisions.WordsHeldBy.nobody ∧ Proxiima.Decisions.heldAfterCall Proxiima.Decisions.DeletionCall.takeBackGivenWords Proxiima.Decisions.WordsHeldBy.person = Proxiima.Decisions.WordsHeldBy.person`
+
+✓ **no stop leaves the words with the group**: No call leaves the words with the group alone, where the person could no longer name them. So the host can stop after any call, or make them in the wrong order, and still take back what is left.
+
+`∀ (call : Proxiima.Decisions.DeletionCall) (held : Proxiima.Decisions.WordsHeldBy), held ≠ Proxiima.Decisions.WordsHeldBy.group → Proxiima.Decisions.heldAfterCall call held ≠ Proxiima.Decisions.WordsHeldBy.group`
+
+✓ **a deletion takes the words back**: Take back and then erase leave the words with nobody, from wherever an earlier attempt stopped.
+
+`∀ (held : Proxiima.Decisions.WordsHeldBy), held ≠ Proxiima.Decisions.WordsHeldBy.group → Proxiima.Decisions.heldAfterCall Proxiima.Decisions.DeletionCall.eraseTurns (Proxiima.Decisions.heldAfterCall Proxiima.Decisions.DeletionCall.takeBackGivenWords held) = Proxiima.Decisions.WordsHeldBy.nobody`
 
 ## Edges
 
@@ -5030,6 +5263,16 @@ stateDiagram-v2
 - ageKeepingConversations: The turns said before a cutoff, beside a list of the conversations to keep.
 - age: The turns before a cutoff, as any schema's series are aged, with no word on what to keep.
 - otherValue: The turns that share a value other than their conversation.
+
+**Given words**: What the person wants to become of the words another space was given, when they delete the conversation the words were said in.
+
+- leave: The space keeps what it was given.
+- takeBack: The words were taken back first, and the erase refuses while any remain (`Proxiima.Decisions.erasePage`).
+
+**Erase cause**: Why the host erases conversation turns. The host says it with every erase of turns, and nothing is guessed from the selection: a retention row and a person can name the same turns.
+
+- aged: The time the person set for the turns ran out.
+- personDeleted: The person deleted what was said.
 
 **Series scope check**: The required parts of scoped erase admission.
 
@@ -12941,6 +13184,14 @@ Causa — Decisions: the quote of a sentence, over the rule of `Proxiima.Decisio
 ✓ **a transfer withholds before it commits** (axioms: none): A transfer withholds the sentences of a decision right after it moved the series, before it checks the roles and commits.
 
 `List.idxOf Proxiima.OwnerAuthority.TransferStep.withholdSentences Proxiima.OwnerAuthority.transferOrder = List.idxOf Proxiima.OwnerAuthority.TransferStep.moveSeries Proxiima.OwnerAuthority.transferOrder + 1`
+
+✓ **a deletion reads the given words under its locks** (axioms: none): A page reads what other spaces were given only once the originals are locked, and deletes nothing before it has read it. A share that commits first is seen, and one that comes later waits.
+
+`List.takeWhile (fun x => decide (x ≠ Proxiima.Decisions.DeletionStep.clearWords)) Proxiima.Decisions.deletionOrder = [Proxiima.Decisions.DeletionStep.holdOwnerFence, Proxiima.Decisions.DeletionStep.lockOriginals, Proxiima.Decisions.DeletionStep.readGiven]`
+
+✓ **no copy outlives a deletion** (axioms: `propext`): A deleted sentence is in no version of a decision of the person, a forgotten one included, and no search finds it.
+
+`∀ (place : Proxiima.Decisions.WordsKeptIn), place ∈ Proxiima.Decisions.clearedWords`
 
 ✓ **a decision checks its turns under the fence** (axioms: none): A decision looks again whether its turns stand once it holds the fence, and before it writes a word. A deletion that committed first is seen, and one that comes later finds the decision.
 

@@ -146,8 +146,9 @@ pub use verbs::idempotency::{
     ContentFingerprint, KeyConflict, KeyScope, KeyVerdict, RequestKey, judge,
 };
 pub use verbs::own_erase::{
-    EraseMode, MAX_ERASE_SERIES_PER_CALL, MAX_ERASE_VERSIONS_PER_CALL, SeriesEraseError,
-    SeriesEraseReceipt, SeriesEraseRefusal, SeriesEraseRefusalKind, SeriesSelection,
+    EraseCause, EraseMode, GIVEN_WORDS_PAGE, GivenWords, GivenWordsPage, GivenWordsTaken,
+    MAX_ERASE_SERIES_PER_CALL, MAX_ERASE_VERSIONS_PER_CALL, SeriesEraseError, SeriesEraseReceipt,
+    SeriesEraseRefusal, SeriesEraseRefusalKind, SeriesSelection, SharedDecision,
 };
 pub use verbs::*;
 

@@ -206,11 +206,14 @@ pub use proxiima_core::verbs::goal_write::{
     GoalTransitionKind, GoalWriteBuildError, GoalWriteOutcome, IdempotencyKey, MAX_GOAL_TEXT_CHARS,
     MAX_GOAL_TITLE_CHARS, SystemOrigin,
 };
-/// Spiice-scoped erase for the host's retention schedule: open a unit with
-/// `Engine::system_unit_of_work` and call [`UnitOfWork::erase_own_series`].
+/// Erases for the host's retention schedule and a person's deletions: open a
+/// unit with `Engine::system_unit_of_work` and call
+/// [`UnitOfWork::erase_own_series`] for a spiice's series or
+/// [`UnitOfWork::erase_conversation_turns`] for conversation turns.
 pub use proxiima_core::verbs::own_erase::{
-    EraseMode, MAX_ERASE_SERIES_PER_CALL, MAX_ERASE_VERSIONS_PER_CALL, SeriesEraseError,
-    SeriesEraseReceipt, SeriesEraseRefusal, SeriesEraseRefusalKind, SeriesSelection,
+    EraseCause, EraseMode, GIVEN_WORDS_PAGE, GivenWords, GivenWordsPage, GivenWordsTaken,
+    MAX_ERASE_SERIES_PER_CALL, MAX_ERASE_VERSIONS_PER_CALL, SeriesEraseError, SeriesEraseReceipt,
+    SeriesEraseRefusal, SeriesEraseRefusalKind, SeriesSelection, SharedDecision,
 };
 pub use proxiima_core::{
     DerivationIdentity, DerivedMemory, DerivedMemoryOutcome, MemoryTarget, RevisedVersion,

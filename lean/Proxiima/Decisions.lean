@@ -1,4 +1,5 @@
 import Proxiima.Edges
+import Proxiima.ErasureExport
 import Proxiima.Memory
 import Proxiima.OwnerAuthority
 import Proxiima.Search
@@ -452,5 +453,256 @@ def afterTakeBack : Withdrawn → Exchange → Exchange
 theorem a_question_taken_back_takes_its_answers (withdrawn : Withdrawn) (had : Exchange) :
     afterTakeBack withdrawn had ≠ .answerAlone := by
   cases withdrawn <;> cases had <;> decide
+
+/-- The most shared decisions one page of `given_words_of` names, and the most sentences one page of `take_back_given_words` starts from. -/
+def givenWordsPage : Nat := 100
+
+/-- The stored turn of a sentence, seen from one page of an erase. -/
+inductive SentenceTurn where
+  /-- The page erases the turn. -/
+  | onThisPage
+  /-- The turn still stands in the person's space after the page. -/
+  | stands
+  /-- The turn that proved the words no longer stands there. It may have aged out before. -/
+  | gone
+  /-- The sentence is noted: no stored turn holds it. -/
+  | noTurn
+  deriving DecidableEq
+
+/-- What the selection of an erase says about the conversation a sentence was said in. A bound is a memory id. It is compared with the id of the turn, or with the id of the version a noted sentence was first noted in. -/
+inductive ConversationNamed where
+  /-- The selection names turns or an age, and no conversation of this sentence. -/
+  | notNamed
+  /-- All of the conversation. -/
+  | whole
+  /-- The conversation up to a bound, and the id is below it. -/
+  | belowBound
+  /-- The conversation up to a bound, and the id is the bound or a later one. -/
+  | fromBoundOn
+  deriving DecidableEq
+
+/-- Whether a sentence goes when the person deletes what the selection names. The time it was shared plays no part. -/
+def goesWithPage : SentenceTurn → ConversationNamed → Bool
+  | .onThisPage, .notNamed | .onThisPage, .whole | .onThisPage, .belowBound
+  | .onThisPage, .fromBoundOn => true
+  | .stands, .notNamed | .stands, .whole | .stands, .belowBound | .stands, .fromBoundOn => false
+  | .gone, .whole | .gone, .belowBound | .noTurn, .whole | .noTurn, .belowBound => true
+  | .gone, .notNamed | .gone, .fromBoundOn | .noTurn, .notNamed | .noTurn, .fromBoundOn => false
+
+/-- A proven sentence goes exactly in the commit that erases its turn, whatever the selection. -/
+theorem a_proven_sentence_follows_its_turn (named : ConversationNamed) :
+    goesWithPage .onThisPage named = true ∧ goesWithPage .stands named = false := by
+  cases named <;> decide
+
+/-- A noted sentence goes with its conversation, up to the bound where there is one. -/
+theorem a_noted_sentence_goes_below_the_bound (named : ConversationNamed) :
+    goesWithPage .noTurn named = true ↔ named = .whole ∨ named = .belowBound := by
+  cases named <;> decide
+
+/-- A sentence whose turn aged out before is not forgotten when the person deletes the conversation later. -/
+theorem an_aged_out_turn_leaves_no_sentence_behind : goesWithPage .gone .whole = true := rfl
+
+/-- A sentence whose turn no longer stands goes as a noted one does, with its conversation and up to the bound. -/
+theorem a_gone_turn_counts_as_none (named : ConversationNamed) :
+    goesWithPage .gone named = goesWithPage .noTurn named := by
+  cases named <;> rfl
+
+/-- An answer goes with its question, by the link between the two and not by its own turn. -/
+def goesWithQuestion : (questionGoes answerGoes : Bool) → Bool
+  | true, true | true, false | false, true => true
+  | false, false => false
+
+/-- No commit leaves an answer without its question, also when the two turns are erased on different pages. -/
+theorem a_cleared_question_clears_its_answers (questionGoes answerGoes : Bool) :
+    keepsAnswer (!questionGoes) (!goesWithQuestion questionGoes answerGoes) = true := by
+  cases questionGoes <;> cases answerGoes <;> rfl
+
+/-- An answer whose question stays goes when its own turn does, and not before. -/
+theorem an_answer_alone_follows_its_own_turn (answerGoes : Bool) :
+    goesWithQuestion false answerGoes = answerGoes := by
+  cases answerGoes <;> rfl
+
+/-- What a page of an erase of turns does with one sentence of the person. -/
+inductive SentenceEnd where
+  | keep
+  /-- The original becomes the mark of a deleted sentence, and the row in the person's own space holds nothing. -/
+  | clear
+  /-- The original becomes the mark and keeps its place (`keepsPlace`). The row another space holds stays as that space was given it. -/
+  | clearOriginalAlone
+  /-- The whole page refuses with `given_words_remain` and names the decision. -/
+  | refuseGivenWordsRemain
+  deriving DecidableEq
+
+/-- What the page does, by the cause the host states, the original, whether the sentence goes with the page (`goesWithPage`, `goesWithQuestion`), and whether another space holds its words. -/
+def erasePage : Proxiima.ErasureExport.EraseCause → Original → (goes givenElsewhere : Bool) → SentenceEnd
+  | .aged, .held, true, true | .aged, .held, true, false | .aged, .held, false, true
+  | .aged, .held, false, false | .aged, .deleted, true, true | .aged, .deleted, true, false
+  | .aged, .deleted, false, true | .aged, .deleted, false, false => .keep
+  | .personDeleted .leave, .held, true, false | .personDeleted .takeBack, .held, true, false => .clear
+  | .personDeleted .leave, .held, true, true => .clearOriginalAlone
+  | .personDeleted .takeBack, .held, true, true => .refuseGivenWordsRemain
+  | .personDeleted .leave, .held, false, true | .personDeleted .leave, .held, false, false
+  | .personDeleted .leave, .deleted, true, true | .personDeleted .leave, .deleted, true, false
+  | .personDeleted .leave, .deleted, false, true | .personDeleted .leave, .deleted, false, false
+  | .personDeleted .takeBack, .held, false, true | .personDeleted .takeBack, .held, false, false
+  | .personDeleted .takeBack, .deleted, true, true | .personDeleted .takeBack, .deleted, true, false
+  | .personDeleted .takeBack, .deleted, false, true
+  | .personDeleted .takeBack, .deleted, false, false => .keep
+
+/-- A decision keeps its sentences when their turns age out. -/
+theorem ageing_out_keeps_every_sentence (original : Original) (goes givenElsewhere : Bool) :
+    erasePage .aged original goes givenElsewhere = .keep := by
+  cases original <;> cases goes <;> cases givenElsewhere <;> rfl
+
+/-- When the person deletes the conversation, no page keeps a sentence that goes with it. -/
+theorem a_deleted_conversation_leaves_no_word (words : Proxiima.ErasureExport.GivenWords)
+    (givenElsewhere : Bool) :
+    erasePage (.personDeleted words) .held true givenElsewhere ≠ .keep := by
+  cases words <;> cases givenElsewhere <;> decide
+
+/-- A page leaves every sentence alone that does not go with it. -/
+theorem what_does_not_go_stays (cause : Proxiima.ErasureExport.EraseCause)
+    (original : Original) (givenElsewhere : Bool) :
+    erasePage cause original false givenElsewhere = .keep := by
+  cases cause with
+  | aged => cases original <;> cases givenElsewhere <;> rfl
+  | personDeleted words => cases words <;> cases original <;> cases givenElsewhere <;> rfl
+
+/-- A page refuses exactly when the person wants the words back and another space still holds some that go. -/
+theorem a_page_refuses_while_given_words_remain (cause : Proxiima.ErasureExport.EraseCause)
+    (original : Original) (goes givenElsewhere : Bool) :
+    erasePage cause original goes givenElsewhere = .refuseGivenWordsRemain ↔
+      cause = .personDeleted .takeBack ∧ original = .held ∧ goes = true ∧ givenElsewhere = true := by
+  cases cause with
+  | aged => cases original <;> cases goes <;> cases givenElsewhere <;> decide
+  | personDeleted words =>
+    cases words <;> cases original <;> cases goes <;> cases givenElsewhere <;> decide
+
+/-- A page that cleared the original leaves its place exactly where it left the words to another space, so the order stays there. The place tells the person, and nobody else, the time and the turn. -/
+theorem a_page_leaves_a_place_only_beside_given_words (words : Proxiima.ErasureExport.GivenWords)
+    (givenElsewhere : Bool)
+    (passed : erasePage (.personDeleted words) .held true givenElsewhere ≠ .refuseGivenWordsRemain) :
+    keepsPlace .deleted givenElsewhere = true ↔
+      erasePage (.personDeleted words) .held true givenElsewhere = .clearOriginalAlone := by
+  cases words <;> cases givenElsewhere <;> first | exact absurd rfl passed | decide
+
+/-- What the row that follows the decision holds after the page. -/
+def rowAfterErase : SentenceEnd → Sentence → Sentence
+  | .keep, .filled | .clearOriginalAlone, .filled | .refuseGivenWordsRemain, .filled => .filled
+  | .keep, .blank | .clearOriginalAlone, .blank | .refuseGivenWordsRemain, .blank
+  | .clear, .filled | .clear, .blank => .blank
+
+/-- No erase of a person's turns changes what a space that was given a sentence reads. -/
+theorem an_erase_leaves_the_given_words (cause : Proxiima.ErasureExport.EraseCause)
+    (original : Original) (goes : Bool) :
+    rowAfterErase (erasePage cause original goes true) .filled = .filled := by
+  cases cause with
+  | aged => cases original <;> cases goes <;> rfl
+  | personDeleted words => cases words <;> cases original <;> cases goes <;> rfl
+
+/-- A deletion blanks the row in the person's own space, whatever they chose for the words a group was given. -/
+theorem a_deletion_blanks_the_persons_own_row (words : Proxiima.ErasureExport.GivenWords)
+    (row : Sentence) :
+    rowAfterErase (erasePage (.personDeleted words) .held true false) row = .blank := by
+  cases words <;> cases row <;> rfl
+
+/-- No erase brings words into a row that held none. -/
+theorem no_erase_fills_a_row (did : SentenceEnd) : rowAfterErase did .blank = .blank := by
+  cases did <;> rfl
+
+/-- The host repeats an erase after a restore or a lost reply, and the repeat finds nothing to do. -/
+theorem a_repeated_erase_changes_no_sentence (words : Proxiima.ErasureExport.GivenWords)
+    (goes givenElsewhere : Bool) :
+    erasePage (.personDeleted words) .deleted goes givenElsewhere = .keep := by
+  cases words <;> cases goes <;> cases givenElsewhere <;> rfl
+
+/-- Whether `given_words_of` counts a sentence and `take_back_given_words` takes it back, before anything is erased. -/
+def namedBeforehand : Original → (goes givenElsewhere : Bool) → Bool
+  | .held, true, true => true
+  | .held, true, false | .held, false, true | .held, false, false
+  | .deleted, true, true | .deleted, true, false | .deleted, false, true
+  | .deleted, false, false => false
+
+/-- The read names exactly the words that would make an erase refuse, so a host that takes back what it read is refused only for a sentence given since. -/
+theorem the_read_names_what_would_refuse (original : Original) (goes givenElsewhere : Bool) :
+    namedBeforehand original goes givenElsewhere = true ↔
+      erasePage (.personDeleted .takeBack) original goes givenElsewhere = .refuseGivenWordsRemain := by
+  cases original <;> cases goes <;> cases givenElsewhere <;> decide
+
+/-- Where the person's store holds the words of a sentence. -/
+inductive WordsKeptIn where
+  | original
+  /-- The row that follows the decision, while the decision is in the person's space. -/
+  | ownRow
+  /-- The text a search reads, which every version that lists the sentence has of its own. -/
+  | searchedText
+  | searchedTextOfForgottenVersion
+  | searchEntry
+  deriving DecidableEq
+
+/-- What a deletion clears, all in the commit that erases the turn. -/
+def clearedWords : List WordsKeptIn :=
+  [.original, .ownRow, .searchedText, .searchedTextOfForgottenVersion, .searchEntry]
+
+/-- The steps of one page that carries out a person's deletion. -/
+inductive DeletionStep where
+  /-- The person's owner fence, exclusive. A new decision and a move of one out of their space take it too, so neither runs beside the page. A take back holds the fence of the space that has the decision instead, and meets the page at the originals. -/
+  | holdOwnerFence
+  /-- The originals, in the order of their ids. Whoever fills or blanks a group's row locks the original first, in the same order, so the two wait for each other and never cross. -/
+  | lockOriginals
+  /-- Whether another space holds the words now, which refuses the page before anything is deleted. -/
+  | readGiven
+  | clearWords
+  | eraseTurns
+  deriving DecidableEq
+
+/-- Deletion steps, in order, all in one transaction. -/
+def deletionOrder : List DeletionStep :=
+  [.holdOwnerFence, .lockOriginals, .readGiven, .clearWords, .eraseTurns]
+
+/-- Who holds the words of one sentence that goes with the conversation, the person's own copies or a group's. -/
+inductive WordsHeldBy where
+  | both
+  | person
+  | group
+  | nobody
+  deriving DecidableEq
+
+/-- The two calls of a deletion that takes the words back, each repeated until nothing is left for it. Each page of either is a commit of its own, so the host can stop after any. -/
+inductive DeletionCall where
+  | takeBackGivenWords
+  | eraseTurns
+  deriving DecidableEq
+
+/-- Who holds the words after a call reached the sentence. An erase that finds them with a group too refuses and changes nothing. The read names no sentence the person deleted before, so the group keeps what it was left then. -/
+def heldAfterCall : DeletionCall → WordsHeldBy → WordsHeldBy
+  | .takeBackGivenWords, .both | .takeBackGivenWords, .person => .person
+  | .eraseTurns, .both => .both
+  | .takeBackGivenWords, .group | .eraseTurns, .group => .group
+  | .takeBackGivenWords, .nobody | .eraseTurns, .person | .eraseTurns, .nobody => .nobody
+
+/-- The two calls do what the read names and what a page answers: words are taken back where the read counts them, the erase holds where the page refuses, and it clears where the page clears. -/
+theorem the_calls_follow_the_read_and_the_page :
+    (namedBeforehand .held true true = true ∧ heldAfterCall .takeBackGivenWords .both = .person) ∧
+      (erasePage (.personDeleted .takeBack) .held true true = .refuseGivenWordsRemain ∧
+        heldAfterCall .eraseTurns .both = .both) ∧
+      (erasePage (.personDeleted .takeBack) .held true false = .clear ∧
+        heldAfterCall .eraseTurns .person = .nobody) := by decide
+
+/-- A call changes nothing where it has nothing to do: words the person left with a group before stay there, deleted ones stay deleted, and a take back leaves the person their own copy. -/
+theorem a_call_with_nothing_to_do_changes_nothing (call : DeletionCall) :
+    heldAfterCall call .group = .group ∧ heldAfterCall call .nobody = .nobody ∧
+      heldAfterCall .takeBackGivenWords .person = .person := by
+  cases call <;> decide
+
+/-- No call leaves the words with the group alone, where the person could no longer name them. So the host can stop after any call, or make them in the wrong order, and still take back what is left. -/
+theorem no_stop_leaves_the_words_with_the_group (call : DeletionCall) (held : WordsHeldBy)
+    (reachable : held ≠ .group) : heldAfterCall call held ≠ .group := by
+  cases call <;> cases held <;> first | exact absurd rfl reachable | decide
+
+/-- Take back and then erase leave the words with nobody, from wherever an earlier attempt stopped. -/
+theorem a_deletion_takes_the_words_back (held : WordsHeldBy) (reachable : held ≠ .group) :
+    heldAfterCall .eraseTurns (heldAfterCall .takeBackGivenWords held) = .nobody := by
+  cases held <;> first | exact absurd rfl reachable | decide
 
 end Proxiima.Decisions

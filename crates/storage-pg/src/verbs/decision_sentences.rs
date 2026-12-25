@@ -68,7 +68,7 @@ macro_rules! given_text {
         )
     };
 }
-pub(crate) use {blank_words, given_text};
+pub(crate) use {blank, blank_words, given, given_text};
 
 /// The named sentences `$1` of the sayer `$2` with the answers of every
 /// question among them, as the start of a statement. A question and its

@@ -17,6 +17,15 @@ open Proxiima.OwnerAuthority in
 theorem a_transfer_withholds_before_it_commits :
     transferOrder.idxOf .withholdSentences = transferOrder.idxOf .moveSeries + 1 := by decide
 
+/-- A page reads what other spaces were given only once the originals are locked, and deletes nothing before it has read it. A share that commits first is seen, and one that comes later waits. -/
+theorem a_deletion_reads_the_given_words_under_its_locks :
+    deletionOrder.takeWhile (· ≠ .clearWords) = [.holdOwnerFence, .lockOriginals, .readGiven] := by
+  decide
+
+/-- A deleted sentence is in no version of a decision of the person, a forgotten one included, and no search finds it. -/
+theorem no_copy_outlives_a_deletion (place : WordsKeptIn) : place ∈ clearedWords := by
+  cases place <;> decide
+
 /-- A decision looks again whether its turns stand once it holds the fence, and before it writes a word. A deletion that committed first is seen, and one that comes later finds the decision. -/
 theorem a_decision_checks_its_turns_under_the_fence :
     decideOrder.takeWhile (· ≠ .writeSentences) = [.readTurns, .holdOwnerFence, .holdTurns] := by

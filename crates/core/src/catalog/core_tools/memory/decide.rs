@@ -10,7 +10,10 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::super::memory_spaces::own_space_to_write;
-use super::util::{fingerprint_revised_version, parse_idempotency_key, parse_revised_version};
+use super::util::{
+    fingerprint_revised_version, parse_conversation_id, parse_idempotency_key,
+    parse_revised_version,
+};
 use crate::catalog::{OmittedSpace, Replay, ToolEffect, validate_trimmed_len};
 use crate::error::{ErrorCode, ProtocolError};
 use crate::memory::quote::{AnchorRefusal, around_anchor, as_whole_units, normalized};
@@ -346,7 +349,11 @@ impl Item {
                     .ok_or_else(|| invalid("has no words"))?
                     .to_owned(),
                 speaker,
-                conversation_id,
+                conversation_id: conversation_id
+                    .as_deref()
+                    .map(parse_conversation_id)
+                    .transpose()?
+                    .map(str::to_owned),
             },
             RestsOn {
                 said: None,

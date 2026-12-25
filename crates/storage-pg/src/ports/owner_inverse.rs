@@ -207,4 +207,42 @@ impl OwnerInversePort for PgStorage {
         tx.rollback().await.map_err(crate::error::map_err)?;
         Ok(outcome)
     }
+
+    async fn given_words(
+        &self,
+        owner: OwnerId,
+        turns: &proxiima_core::verbs::own_erase::TurnSelection<'_>,
+        after: Option<proxiima_core::SeriesHandle>,
+    ) -> Result<proxiima_core::GivenWordsPage, StorageError> {
+        let mut tx = self.platform_scope.begin().await?;
+        let page = verbs::series_erase::sentences::given_words(
+            &mut tx,
+            &self.sidecars,
+            owner,
+            turns,
+            after,
+        )
+        .await?;
+        tx.rollback().await.map_err(crate::error::map_err)?;
+        Ok(page)
+    }
+
+    async fn given_sentences(
+        &self,
+        owner: OwnerId,
+        turns: &proxiima_core::verbs::own_erase::TurnSelection<'_>,
+        limit: usize,
+    ) -> Result<Vec<uuid::Uuid>, StorageError> {
+        let mut tx = self.platform_scope.begin().await?;
+        let given = verbs::series_erase::sentences::given_sentences(
+            &mut tx,
+            &self.sidecars,
+            owner,
+            turns,
+            limit,
+        )
+        .await?;
+        tx.rollback().await.map_err(crate::error::map_err)?;
+        Ok(given)
+    }
 }

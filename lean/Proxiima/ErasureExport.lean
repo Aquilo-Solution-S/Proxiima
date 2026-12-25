@@ -262,6 +262,22 @@ theorem the_host_says_which_turns_it_erases (route : SeriesAuthority) (selection
       (selection = .ids ∨ selection = .oneConversation ∨ selection = .ageKeepingConversations) := by
   cases route <;> cases selection <;> simp [admitTurnErase]
 
+/-- What the person wants to become of the words another space was given, when they delete the conversation the words were said in. -/
+inductive GivenWords where
+  /-- The space keeps what it was given. -/
+  | leave
+  /-- The words were taken back first, and the erase refuses while any remain (`Proxiima.Decisions.erasePage`). -/
+  | takeBack
+  deriving DecidableEq
+
+/-- Why the host erases conversation turns. The host says it with every erase of turns, and nothing is guessed from the selection: a retention row and a person can name the same turns. -/
+inductive EraseCause where
+  /-- The time the person set for the turns ran out. -/
+  | aged
+  /-- The person deleted what was said. -/
+  | personDeleted (words : GivenWords)
+  deriving DecidableEq
+
 /-- The required parts of scoped erase admission. -/
 inductive SeriesScopeCheck where
   | oneOwner
