@@ -1771,6 +1771,7 @@ impl proxiima::spiice::AuthorizationHook for TierAuthzHook {
                 ..
             }
             | proxiima::spiice::AuthzOperation::EntityTransfer { .. }
+            | proxiima::spiice::AuthzOperation::DecisionShare { .. }
             | proxiima::spiice::AuthzOperation::GroupMoveToPersonal
             | proxiima::spiice::AuthzOperation::GoalCollaboration { .. } => Ok(()),
             proxiima::spiice::AuthzOperation::Membership {

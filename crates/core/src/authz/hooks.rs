@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::fmt::Debug;
 use std::ops::Deref;
 
+use crate::MemoryId;
 use crate::MemoryKind;
 use crate::access::{EntityId, Relation};
 use crate::authz::AuthzContext;
@@ -97,6 +98,17 @@ pub enum AuthzOperation {
     /// There is no share: an owner transfer is the only cross-owner move,
     /// and the series leaves the source owner's view entirely.
     EntityTransfer { entity: EntityId, to_owner: OwnerId },
+    /// A person hands a decision from their own space to the group `to_owner`,
+    /// with the sentences of theirs that `give` names and no other. Asked
+    /// too when they give the group one more sentence later, with the
+    /// sentences they give then. A hook that vetoes [`Self::EntityTransfer`]
+    /// out of a personal space decides this as well: the decision leaves the
+    /// space the same way. Taking a sentence back asks nothing.
+    DecisionShare {
+        decision: MemoryId,
+        to_owner: OwnerId,
+        give: Vec<uuid::Uuid>,
+    },
     /// Every memory of the resolved owner, a group, moving into the
     /// subject's own personal space. The move then asks [`Self::EntityTransfer`]
     /// for every version it would take, so a hook that vetoes one memory's

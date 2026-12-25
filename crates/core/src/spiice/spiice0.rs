@@ -1724,6 +1724,9 @@ const TOOLS: &[ToolContract] = &[
         wire_name: tool::CORE_TRANSFER,
     },
     ToolContract {
+        wire_name: tool::CORE_SHARE,
+    },
+    ToolContract {
         wire_name: tool::CORE_UPLOAD,
     },
     ToolContract {

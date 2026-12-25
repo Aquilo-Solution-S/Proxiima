@@ -3,12 +3,14 @@
 
 use std::sync::Arc;
 
-use proxiima_core::GroupId;
 use proxiima_core::{
     AuthError, AuthPath, Authenticator, AuthzContext, Credentials, OwnerId, UserId,
 };
 
 use super::*;
+
+#[path = "share.rs"]
+mod share;
 
 const DECIDE: &str = "core_decide";
 const TURN: &str = "At nine there were forty people outside. It was cold.";
@@ -16,8 +18,8 @@ const QUEUE: &str = "At nine there were forty people outside.";
 /// What the instructions say of a decision where nobody can record one.
 const REMEMBER_A_DECISION: &str = "a preference, a decision, or a fact";
 
-/// The host's own sign-in: the bearer names a person and the one group it is
-/// confined to.
+/// The host's own sign-in: the bearer names a person and the one space it is
+/// confined to, a group or the person's own.
 struct Confined;
 
 #[async_trait::async_trait]
@@ -25,17 +27,14 @@ impl Authenticator for Confined {
     async fn authenticate(&self, credentials: &Credentials) -> Result<AuthzContext, AuthError> {
         let Credentials::Bearer(token) = credentials;
         let ids: Vec<Uuid> = token.split('.').filter_map(|id| id.parse().ok()).collect();
-        let [person, group] = ids[..] else {
+        let [person, space] = ids[..] else {
             return Err(AuthError::InvalidCredentials);
         };
-        let group = OwnerId::from(GroupId::new(group));
-        AuthzContext::for_subject_with_role(
-            UserId::new(person),
-            [(group, proxiima::Role::admin())],
-            AuthPath::HostBearer,
-        )
-        .narrowed_to_owner(group)
-        .ok_or(AuthError::InvalidCredentials)
+        let (own, space) = (OwnerId::new(person), OwnerId::new(space));
+        let elsewhere = (space != own).then_some((space, proxiima::Role::admin()));
+        AuthzContext::for_subject_with_role(UserId::new(person), elsewhere, AuthPath::HostBearer)
+            .narrowed_to_owner(space)
+            .ok_or(AuthError::InvalidCredentials)
     }
 }
 

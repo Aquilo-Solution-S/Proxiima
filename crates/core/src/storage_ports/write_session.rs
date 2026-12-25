@@ -5,6 +5,7 @@ use crate::storage_ports::{
     HostStateParticipantDescriptor, HostStateReply, HostStateRequest, HostStateWritePermit,
     OwnerWritePermit,
 };
+use crate::verbs::decision::{CorrectionJoin, ShareOutcome};
 use crate::verbs::fact_ingest::{AuthorizedFactWrite, FactIngestOutcome};
 use crate::verbs::goal_write::{
     CreateGoalAtomicRequest, GoalReplayOutcome, GoalReplayRequest, GoalWriteOutcome,
@@ -312,6 +313,34 @@ pub trait WriteSession: Send {
         let _ = (permit, request);
         Err(StorageError::Unavailable(
             "this backend has no spiice-scoped erase".into(),
+        ))
+    }
+
+    /// Finish the share of a private correction whose next version this
+    /// session already ingested into the group's series: the sentences it
+    /// introduced and their originals belong to that version from now on, the
+    /// group has exactly the caller's sentences `join` names, and the private
+    /// series is for the session's [`Self::erase_series`] to erase
+    /// (`Proxiima.Decisions.joinOrder`).
+    ///
+    /// Only valid on a session from
+    /// [`WriteSessionFactory::begin_series_erase`], with a permit the engine
+    /// authorized to share with the group. Anything but
+    /// [`ShareOutcome::Shared`] leaves the session to be dropped.
+    ///
+    /// # Errors
+    ///
+    /// `Unavailable` from a backend that does not implement it, which then
+    /// refuses every share of a correction; storage faults, `Retryable`
+    /// included.
+    async fn join_correction(
+        &mut self,
+        permit: &OwnerWritePermit,
+        join: CorrectionJoin<'_>,
+    ) -> Result<ShareOutcome, StorageError> {
+        let _ = (permit, join);
+        Err(StorageError::Unavailable(
+            "this backend joins no corrections".into(),
         ))
     }
 

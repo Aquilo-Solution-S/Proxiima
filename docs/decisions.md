@@ -96,6 +96,21 @@ bounded short because it is a bearer.
 [`Proxiima.Identity`](ledger.md#identity) keeps authorship history independent
 of current access. See [requests, sessions, and workers](concepts.md#requests-sessions-and-workers).
 
+### A shared decision shows its versions and withholds sentences
+
+A person who shares a decision withholds words, not the fact that they decided.
+The group sees who wrote each version, with which app and when, as it does for
+every memory, and how many sentences each version rests on. A decision with
+several versions so shows which of them a withheld sentence came with. It was
+said or noted by then, and a sentence noted in that version was noted at its
+time. Of the sentence itself the group learns no words, speaker, tool or
+conversation, not when it was said, and not where it stands among the others.
+[`Proxiima.Decisions`](ledger.md#decisions) holds the rules.
+
+Hiding which version it came with would need a second list of sentences for
+each version, and would protect nothing: a decision with a single version shows
+as much.
+
 ## The catalog is the contract
 
 Each capability is one tool action or resource. MCP and REST are two views of

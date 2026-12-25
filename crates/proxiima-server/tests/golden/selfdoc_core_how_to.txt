@@ -40,6 +40,7 @@ In multi-space hosts, call `core_memory_spaces` before durable memory writes. Us
 |---|---|
 | Record an observation / something that happened / a fact you learned | `core_remember` → Fact |
 | Record a decision the user made | `core_decide` → Fact, with the exact sentences it rests on |
+| Hand a decision to a group | `core_share`, after the user ticked its sentences |
 | Derive a conclusion from Facts or prior Abstractions | `core_derive` kind=**Abstraction**, `source_handles`=a nonempty set of Facts and/or Abstractions |
 | Record or update a stance / self-model ("how I see X", "who I am") | `core_derive` kind=**Perspective**, `source_handles`=Abstractions |
 | **Relate / connect memories** | derive an Abstraction/Perspective over them — there is no connect verb |
@@ -60,6 +61,18 @@ When the user decides something, call `core_decide` in the same turn, without as
 - **A changed mind** names the earlier decision in `supersedes`. Its sentences are kept unless `drop` lists them.
 - **A decision a group holds** is corrected in your own space. The group sees nothing of it.
 - **A refusal** writes nothing and names the item to mend. When `too_many_sentences` counts kept sentences you cannot read, write a new decision without `supersedes`.
+
+## Sharing a decision
+
+A decision stays in the user's own space until they share it. The group then reads the statement and only the sentences the user ticked. It also sees who wrote each version, with which app and when, and how many sentences each version has.
+
+1. `core_share` `preview` shows the sentences and what stands in the way. Without `to` it lists the groups.
+2. Show the user every sentence and let them choose. Never choose for them.
+3. `share` with the group they saw in `to` and exactly the ids they ticked in `give`; `[]` gives none.
+
+- **A question and its answer** go together.
+- **Later:** `give` adds one sentence, `take_back` removes one from every version. Taking back always works.
+- **A private correction** becomes the group's next version. On `head_moved` show the user the newer statement first, then name it in `over`.
 
 ## Edge kinds
 

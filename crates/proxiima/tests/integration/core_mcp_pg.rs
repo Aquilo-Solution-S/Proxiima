@@ -128,6 +128,9 @@ mod read_veto;
 #[path = "core_mcp_pg/decisions.rs"]
 mod decisions;
 
+#[path = "core_mcp_pg/shares.rs"]
+mod shares;
+
 #[path = "core_mcp_pg/idempotency_rule.rs"]
 mod idempotency_rule;
 mod utterance_batch;
@@ -544,6 +547,7 @@ impl SpiiceApp for MarkApp {
 
 impl SpiiceBundle for AgentMemoryApp {
     fn register(registry: &mut SpiiceRegistry) -> Result<(), proxiima_core::SpiiceRegistryError> {
+        registry.add_authorization_hook(Arc::new(shares::ShareHook));
         registry.try_add_cited_object_schema::<TestCitedObject>()?;
         Ok(())
     }

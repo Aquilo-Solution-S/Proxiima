@@ -3,6 +3,7 @@
 
 mod access_admin;
 mod builder;
+mod decision_share;
 mod embeddings;
 pub(crate) mod errors;
 mod given_words;
@@ -37,6 +38,9 @@ use crate::verbs::schema::SpiiceRegistryFrozen;
 
 pub use crate::storage_ports::{GoalWorkCommand, HostStateCommand, HostStateOutcome};
 pub use access_admin::{GroupMemberPage, PreparedGroupMove};
+pub(crate) use decision_share::{
+    CorrectionShared, NewVersion, OpenGroup, ShareAct, ShareHeld, Sharer,
+};
 pub use embeddings::{
     EmbeddingDrainOutcome, reconcile_routed_owners, reconcile_routed_owners_until,
 };
@@ -48,6 +52,7 @@ pub use memory_authoring::{
     DerivationIdentity, DerivedMemory, DerivedMemoryOutcome, MemoryTarget, RevisedVersion,
     SeriesHandle,
 };
+pub(crate) use pipeline::Look;
 pub use pipeline::WritePermit;
 pub(crate) use read_verbs::{AuthorizedSearchOwner, SearchReadError};
 pub use read_verbs::{

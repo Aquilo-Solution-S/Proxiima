@@ -14,38 +14,43 @@ use proxiima_core::{
 };
 use serde_json::{Value, json};
 
-mod erase_cause;
+pub(super) mod erase_cause;
 
-type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+pub(super) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-const DECIDE: &str = "core_decide";
-const QUEUE: &str = "At nine there were forty people outside.";
-const FIFTEEN: &str = "Make it 15.";
-const SLOTS: &str = "Pickup slots are 15 minutes";
-const CONVERSATION: &str = "codex/7f3a";
-const ORIGINALS: &str = "SELECT count(*) FROM proxiima_core.decision_sentence_original";
+pub(super) const DECIDE: &str = "core_decide";
+pub(super) const QUEUE: &str = "At nine there were forty people outside.";
+pub(super) const FIFTEEN: &str = "Make it 15.";
+pub(super) const SLOTS: &str = "Pickup slots are 15 minutes";
+pub(super) const CONVERSATION: &str = "codex/7f3a";
+pub(super) const ORIGINALS: &str = "SELECT count(*) FROM proxiima_core.decision_sentence_original";
 
 /// A person with a space of their own, a group they run and a colleague.
-struct Shop {
-    env: Env,
-    person: OwnerId,
-    me: ResolvedAuthz,
-    group: OwnerId,
-    colleague: OwnerId,
-    theirs: ResolvedAuthz,
+pub(super) struct Shop {
+    pub(super) env: Env,
+    pub(super) person: OwnerId,
+    pub(super) me: ResolvedAuthz,
+    pub(super) group: OwnerId,
+    pub(super) colleague: OwnerId,
+    pub(super) theirs: ResolvedAuthz,
 }
 
-fn someone() -> OwnerId {
+pub(super) fn someone() -> OwnerId {
     OwnerId::from(UserId::new(Uuid::now_v7()))
 }
 
 impl Shop {
-    async fn new(prefix: &str) -> TestResult<Self> {
+    pub(super) async fn new(prefix: &str) -> TestResult<Self> {
+        Self::with_roles(prefix, Role::admin(), Role::admin()).await
+    }
+
+    /// A shop whose person and colleague hold these roles in the group.
+    pub(super) async fn with_roles(prefix: &str, mine: Role, others: Role) -> TestResult<Self> {
         let env = Env::erasable(prefix).await?;
         let (person, colleague) = (env.owner, someone());
         let group = OwnerId::from(GroupId::new(Uuid::now_v7()));
-        let me = env.stored_in(person, group, Role::admin()).await?;
-        let theirs = env.stored_in(colleague, group, Role::admin()).await?;
+        let me = env.stored_in(person, group, mine).await?;
+        let theirs = env.stored_in(colleague, group, others).await?;
         Ok(Self {
             env,
             person,
@@ -56,14 +61,14 @@ impl Shop {
         })
     }
 
-    async fn call(&self, tool: &str, args: Value) -> TestResult<Value> {
+    pub(super) async fn call(&self, tool: &str, args: Value) -> TestResult<Value> {
         Ok(self
             .env
             .call_as_member(self.person, &self.me, tool, args)
             .await?)
     }
 
-    async fn colleague_calls(&self, tool: &str, args: Value) -> TestResult<Value> {
+    pub(super) async fn colleague_calls(&self, tool: &str, args: Value) -> TestResult<Value> {
         Ok(self
             .env
             .call_as_member(self.colleague, &self.theirs, tool, args)
@@ -71,11 +76,11 @@ impl Shop {
     }
 
     /// Store a turn of the conversation at minute `minute` and name it.
-    async fn turn(&self, speaker: &str, minute: u8, text: &str) -> TestResult<String> {
+    pub(super) async fn turn(&self, speaker: &str, minute: u8, text: &str) -> TestResult<String> {
         self.turn_as(&self.me, speaker, minute, text).await
     }
 
-    async fn turn_as(
+    pub(super) async fn turn_as(
         &self,
         authz: &ResolvedAuthz,
         speaker: &str,
@@ -99,7 +104,7 @@ impl Shop {
         )
     }
 
-    async fn why(&self, decision: &str) -> TestResult<Value> {
+    pub(super) async fn why(&self, decision: &str) -> TestResult<Value> {
         Ok(self
             .env
             .read_as_member(
@@ -110,7 +115,7 @@ impl Shop {
             .await?)
     }
 
-    async fn colleague_why(&self, decision: &str) -> TestResult<Value> {
+    pub(super) async fn colleague_why(&self, decision: &str) -> TestResult<Value> {
         Ok(self
             .env
             .read_as_member(
@@ -123,7 +128,7 @@ impl Shop {
 
     /// A decision with one proven and one noted sentence, and the turn of the
     /// proven one.
-    async fn slots(&self) -> TestResult<(Value, String)> {
+    pub(super) async fn slots(&self) -> TestResult<(Value, String)> {
         let turn = self
             .turn("user", 1, &format!("{QUEUE} It was cold."))
             .await?;
@@ -139,7 +144,7 @@ impl Shop {
         Ok((made, turn))
     }
 
-    async fn give_to_group(&self, decision: &str) -> TestResult {
+    pub(super) async fn give_to_group(&self, decision: &str) -> TestResult {
         self.call(
             "core_transfer",
             json!({"action": "transfer_to_owner", "entity": decision,
@@ -150,7 +155,7 @@ impl Shop {
     }
 
     /// What the search of `reader` finds among decisions.
-    async fn found(
+    pub(super) async fn found(
         &self,
         (reader, authz): (OwnerId, &ResolvedAuthz),
         query: &str,
@@ -174,7 +179,7 @@ impl Shop {
 
     /// What a host's search over everything `authz` reads, Goal publications
     /// included, finds by the words of [`QUEUE`].
-    async fn found_by_words(&self, authz: &ResolvedAuthz) -> TestResult<Vec<String>> {
+    pub(super) async fn found_by_words(&self, authz: &ResolvedAuthz) -> TestResult<Vec<String>> {
         let request = SearchReadRequest {
             search: MemorySearchRequest::matching(
                 MemorySearchScope::Readable,
@@ -194,7 +199,7 @@ impl Shop {
     }
 
     /// Everything the export of `owner` says.
-    async fn export(&self, owner: OwnerId) -> TestResult<String> {
+    pub(super) async fn export(&self, owner: OwnerId) -> TestResult<String> {
         let target = if owner == self.group {
             OwnerExportTarget::GroupOwner {
                 group_id: self.group.as_group(),
@@ -214,7 +219,7 @@ impl Shop {
 
     /// Every row of the decision tables that `owner` holds, as text, with the
     /// searched projection.
-    async fn rows(&self, owner: OwnerId) -> TestResult<String> {
+    pub(super) async fn rows(&self, owner: OwnerId) -> TestResult<String> {
         let admin = self.env.admin().await?;
         let rows: Vec<String> = sqlx::query_scalar(
             "SELECT to_jsonb(s)::text FROM proxiima_core.decision_sentence s WHERE owner_id = $1
@@ -233,7 +238,7 @@ impl Shop {
     }
 
     /// Leave the mark of a deleted sentence in both rows of `slot`.
-    async fn delete_sentence(&self, slot: &str) -> TestResult {
+    pub(super) async fn delete_sentence(&self, slot: &str) -> TestResult {
         let admin = self.env.admin().await?;
         for statement in [
             "UPDATE proxiima_core.decision_sentence
@@ -316,7 +321,7 @@ impl Shop {
     }
 
     /// The version the sentence was first noted in.
-    async fn noted_in(&self, slot: &str) -> TestResult<String> {
+    pub(super) async fn noted_in(&self, slot: &str) -> TestResult<String> {
         let admin = self.env.admin().await?;
         let version: Uuid = sqlx::query_scalar(
             "SELECT noted_in FROM proxiima_core.decision_sentence_original WHERE slot = $1",
@@ -329,7 +334,7 @@ impl Shop {
     }
 
     /// Every row about decisions that the row policies show `authz`, as text.
-    async fn rows_under_policies(&self, authz: &ResolvedAuthz) -> TestResult<String> {
+    pub(super) async fn rows_under_policies(&self, authz: &ResolvedAuthz) -> TestResult<String> {
         let runtime = self.env.runtime().await?;
         let scope = authz.owner_scope().ok_or("a sealed scope")?;
         let mut tx = proxiima_storage_pg::begin_owner_transaction(&runtime, scope).await?;
@@ -349,7 +354,7 @@ impl Shop {
     }
 
     /// Publish `memories` to a Goal and name a guest who reads them there.
-    async fn publish(&self, memories: &[&str]) -> TestResult<OwnerId> {
+    pub(super) async fn publish(&self, memories: &[&str]) -> TestResult<OwnerId> {
         let target = self
             .env
             .interpret("The queue is too long", memories[0])
@@ -380,14 +385,14 @@ impl Shop {
     }
 
     /// The proof a sentence of the person gets in a decision of its own.
-    async fn proof_of(&self, sentence: Value) -> TestResult<Value> {
+    pub(super) async fn proof_of(&self, sentence: Value) -> TestResult<Value> {
         let made = self
             .call(DECIDE, json!({"statement": SLOTS, "rests_on": [sentence]}))
             .await?;
         Ok(made["sentences"][0]["proof"].clone())
     }
 
-    async fn count(&self, sql: &'static str) -> TestResult<i64> {
+    pub(super) async fn count(&self, sql: &'static str) -> TestResult<i64> {
         let admin = self.env.admin().await?;
         let count = sqlx::query_scalar(sql).fetch_one(&admin).await?;
         admin.close().await;
@@ -395,7 +400,7 @@ impl Shop {
     }
 }
 
-fn texts(why: &Value) -> Vec<&str> {
+pub(super) fn texts(why: &Value) -> Vec<&str> {
     why["sentences"]["items"]
         .as_array()
         .into_iter()
@@ -404,7 +409,7 @@ fn texts(why: &Value) -> Vec<&str> {
         .collect()
 }
 
-fn slot(made: &Value, at: usize) -> String {
+pub(super) fn slot(made: &Value, at: usize) -> String {
     made["sentences"][at]["sentence"]
         .as_str()
         .unwrap()

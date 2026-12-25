@@ -64,7 +64,8 @@ const OUTPUT_SCHEMA_URL: &str = "https://proxiima.test/core-fact-output.json";
 /// 35,436 when `core_search_memories` and `core_recall` say that turns stand in
 /// `conversations` and that an answer names their tool and day where known.
 /// 37,589 when `core_decide` arrived.
-const TOOLS_LIST_BUDGET: usize = 37_589;
+/// 39,405 when `core_share` arrived.
+const TOOLS_LIST_BUDGET: usize = 39_405;
 
 #[test]
 fn an_explicit_object_root_constrains_every_union_branch() {
@@ -922,6 +923,43 @@ async fn assert_a_decision_is_served_with_its_why(
         json!([[stored, "proven", null], ["Keep them all.", "noted", null]]),
         "{why}"
     );
+
+    // Nobody shares into the one space this caller has, and the answers of
+    // `core_share` have the shape its schema gives.
+    let sentence = &why["sentences"]["items"][0]["sentence"];
+    let unknown = Uuid::now_v7();
+    for (id, args, told) in [
+        (
+            33,
+            json!({"action": "preview", "decision": decision}),
+            json!("no_write_role"),
+        ),
+        (
+            34,
+            json!({"action": "share", "decision": decision, "to": unknown, "give": [sentence]}),
+            json!("no_write_role"),
+        ),
+        (
+            35,
+            json!({"action": "give", "decision": decision, "sentence": sentence}),
+            json!("not_shared"),
+        ),
+        (
+            36,
+            json!({"action": "take_back", "decision": decision, "sentence": sentence}),
+            json!(null),
+        ),
+    ] {
+        let answer = request(
+            id,
+            "tools/call",
+            json!({"name": "core_share", "arguments": args}),
+        )
+        .await?;
+        let output = &answer["result"]["structuredContent"];
+        assert_reply_matches_registered_schema(registry, "core_share", output);
+        assert_eq!(output["refusals"][0]["code"], told, "{answer}");
+    }
     Ok(())
 }
 

@@ -4,11 +4,11 @@ use crate::OwnerId;
 use crate::access::EntityId;
 use crate::authz::{
     AuthProvenance, AuthzContext, AuthzInput, AuthzOperation, AuthzOutcome, EngineAuthority,
-    ShownContext, SystemHold,
+    EngineOperationAuthority, ShownContext, SystemHold,
 };
 use crate::error::ProtocolError;
 use crate::storage::StorageError;
-use crate::storage_ports::{OwnerWritePermit, WriteAuthority};
+use crate::storage_ports::{OwnerWritePermit, Receives, WriteAuthority};
 use crate::verbs::idempotency::KeySpace;
 
 use super::Engine;
@@ -25,12 +25,14 @@ pub struct WritePermit {
 }
 
 impl WritePermit {
-    pub(in crate::engine) fn authorize_transfer_to(
+    pub(in crate::engine) fn authorize_destination(
         &mut self,
         destination: OwnerId,
+        receives: Receives,
         authz: &AuthzContext,
     ) {
-        self.owner_write.authorize_transfer_to(destination, authz);
+        self.owner_write
+            .authorize_destination(destination, receives, authz);
     }
 
     #[must_use]
@@ -279,6 +281,17 @@ impl Engine {
             authority.redeemed_phase(),
             allows,
         )?;
+        self.mint_permit(&authority, resolved, need)
+    }
+
+    /// The permit of an owner a gate of this module admitted.
+    fn mint_permit(
+        &self,
+        authority: &EngineOperationAuthority<'_>,
+        resolved: OwnerId,
+        need: WriteAuthority,
+    ) -> Result<WritePermit, ProtocolError> {
+        let authz = authority.authz();
         let owner_write = if authority.redeemed_phase() {
             let expires_at = authz.expires_at().ok_or_else(|| {
                 ProtocolError::forbidden("delegated worker phase has no finite expiry")
@@ -298,6 +311,63 @@ impl Engine {
             owner_write,
             key_space: KeySpace::of(authz.system_hold(&self.system_authority_binding)),
         })
+    }
+
+    /// The permit for the words the caller said themselves, in the own space
+    /// of the person the request acts for. No role in the space that has the
+    /// words and no host veto stands between a person and them
+    /// (`Proxiima.Decisions.the_sayers_take_back_is_never_refused`).
+    pub(in crate::engine) fn own_words_permit(
+        &self,
+        authz: &AuthzContext,
+    ) -> Result<OwnerWritePermit, ProtocolError> {
+        // `Proxiima.Decisions.takeBackAnswer`,
+        // `Proxiima.Decisions.no_own_space_takes_nothing_back`.
+        let own = authz
+            .own_space()
+            .filter(|own| own.is_writable())
+            .ok_or_else(|| ProtocolError::forbidden("requires write on the caller's own space"))?;
+        self.permit_on(
+            authz,
+            own.owner(),
+            WriteAuthority::Memory(crate::MemoryKind::Fact),
+        )
+    }
+
+    /// The permit for `need` on `owner`, which the caller has gated.
+    pub(in crate::engine) fn permit_on(
+        &self,
+        authz: &AuthzContext,
+        owner: OwnerId,
+        need: WriteAuthority,
+    ) -> Result<OwnerWritePermit, ProtocolError> {
+        let authority = self.operation_authority(authz)?;
+        if let Some(refused) =
+            self.system_seal_refusal(authz, &AuthzOperation::OwnerAdmin, Naming::Committed)
+        {
+            return Err(refused);
+        }
+        self.mint_permit(&authority, owner, need)
+            .map(WritePermit::into_owner_write)
+    }
+
+    /// The gate for `operation` on `owner`, saying apart what refused it.
+    pub(in crate::engine) fn look_at_gate(
+        &self,
+        authz: &AuthzContext,
+        owner: &OwnerId,
+        operation: AuthzOperation,
+        look: Look,
+    ) -> Result<OwnerId, GateRefusal> {
+        let redeemed = self
+            .operation_authority(authz)
+            .map_err(GateRefusal::Raw)?
+            .redeemed_phase();
+        let gated = (operation, Naming::Committed);
+        match look {
+            Look::Preview => self.gate_decision(authz, owner, gated, redeemed, allows),
+            Look::Act => self.observed_gate(authz, owner, gated, redeemed, allows),
+        }
     }
 
     /// Read gate for one owner: the rule for `kind`. Returns the resolved
@@ -330,10 +400,23 @@ impl Engine {
         &self,
         authz: &AuthzContext,
         owner: &OwnerId,
-        (operation, naming): (AuthzOperation, Naming),
+        gated: (AuthzOperation, Naming),
         redeemed_phase: bool,
         admits: Admits,
     ) -> Result<OwnerId, ProtocolError> {
+        self.observed_gate(authz, owner, gated, redeemed_phase, admits)
+            .map_err(GateRefusal::into_error)
+    }
+
+    /// [`Self::gate`], saying apart what refused.
+    fn observed_gate(
+        &self,
+        authz: &AuthzContext,
+        owner: &OwnerId,
+        (operation, naming): (AuthzOperation, Naming),
+        redeemed_phase: bool,
+        admits: Admits,
+    ) -> Result<OwnerId, GateRefusal> {
         let decision = self.gate_decision(
             authz,
             owner,
@@ -344,7 +427,7 @@ impl Engine {
         let shown = authz.shown();
         let (resolved, outcome) = match &decision {
             Ok(resolved) => (resolved, AuthzOutcome::Allowed),
-            Err(GateRefusal::Raw(_)) => return decision.map_err(GateRefusal::into_error),
+            Err(GateRefusal::Raw(_)) => return decision,
             Err(GateRefusal::Observed {
                 resolved, outcome, ..
             }) => (resolved, *outcome),
@@ -356,7 +439,7 @@ impl Engine {
             operation,
         };
         self.registry.run_authorization_observers(&input, outcome);
-        decision.map_err(GateRefusal::into_error)
+        decision
     }
 
     /// What [`Self::gate`] decides, observed by no one: a read that says
@@ -474,6 +557,7 @@ impl Engine {
             AuthzOperation::OwnerAdmin
             | AuthzOperation::Membership { .. }
             | AuthzOperation::EntityTransfer { .. }
+            | AuthzOperation::DecisionShare { .. }
             | AuthzOperation::GroupMoveToPersonal
             | AuthzOperation::GoalCollaboration { .. } => match hold {
                 Some(SystemHold::Witness) => return None,
@@ -750,6 +834,14 @@ impl Engine {
     }
 }
 
+/// Whether a decision is only shown to the caller or acted on. The host's
+/// observers are told of an act alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Look {
+    Preview,
+    Act,
+}
+
 /// Selects the effect gate for a resolved owner.
 type Admits = fn(&AuthzContext, &OwnerId, &AuthzOperation) -> bool;
 
@@ -765,7 +857,7 @@ pub(in crate::engine) enum GateRefusal {
 }
 
 impl GateRefusal {
-    fn into_error(self) -> ProtocolError {
+    pub(in crate::engine) fn into_error(self) -> ProtocolError {
         match self {
             Self::Raw(error) | Self::Observed { error, .. } => error,
         }
@@ -781,6 +873,7 @@ fn allows(authz: &AuthzContext, owner: &OwnerId, operation: &AuthzOperation) -> 
         AuthzOperation::OwnerAdmin => authz.may_administer(owner),
         AuthzOperation::Membership { .. }
         | AuthzOperation::EntityTransfer { .. }
+        | AuthzOperation::DecisionShare { .. }
         | AuthzOperation::GroupMoveToPersonal
         | AuthzOperation::GoalCollaboration { .. } => false,
     }
@@ -795,6 +888,7 @@ fn denied(operation: &AuthzOperation) -> ProtocolError {
         AuthzOperation::OwnerAdmin
         | AuthzOperation::Membership { .. }
         | AuthzOperation::EntityTransfer { .. }
+        | AuthzOperation::DecisionShare { .. }
         | AuthzOperation::GroupMoveToPersonal
         | AuthzOperation::GoalCollaboration { .. } => "requires admin on this owner".to_owned(),
     })

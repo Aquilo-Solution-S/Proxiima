@@ -1,5 +1,5 @@
 use crate::MemoryKind;
-use crate::access::{EntityId, Relation};
+use crate::access::{EntityId, Relation, Role};
 use crate::authz::{
     AuthProvenance, AuthzContext, AuthzInput, AuthzOperation, AuthzOutcome, AuthzVeto,
     MembershipChange,
@@ -10,7 +10,7 @@ use crate::spiice::TransferRule;
 use crate::storage::StorageError;
 use crate::storage_ports::{
     GroupMoveCounts, GroupMovePermit, MembershipEndpointAuthority, MembershipMemberAuthority,
-    MembershipWritePermit,
+    MembershipWritePermit, Receives,
 };
 use crate::{GroupId, MemoryId, OwnerId, UserId};
 
@@ -544,7 +544,7 @@ impl Engine {
             ));
         }
 
-        permit.authorize_transfer_to(to_owner, authz);
+        permit.authorize_destination(to_owner, Receives::Transfer, authz);
 
         // Report a same-owner destination only after both sides authorize, since it reveals the entity's home.
         if current_owner == to_owner {
@@ -683,31 +683,45 @@ impl Engine {
         authz: &AuthzContext,
         to_owner: &OwnerId,
     ) -> Result<(), ProtocolError> {
-        let refused = || ProtocolError::forbidden("requires manage on this owner");
+        let consents = self
+            .stored_group_roles(authz)
+            .await?
+            .into_iter()
+            .any(|(group, role)| group == *to_owner && role.administers() && role.manages());
+        if consents {
+            Ok(())
+        } else {
+            Err(ProtocolError::forbidden("requires manage on this owner"))
+        }
+    }
+
+    /// The caller's stored Group memberships, for a consent the request's
+    /// roles do not carry (`Proxiima.OwnerAuthority.destinationRoute`). A
+    /// delegated or forwarded context has none: its grant is its ceiling.
+    pub(in crate::engine) async fn stored_group_roles(
+        &self,
+        authz: &AuthzContext,
+    ) -> Result<Vec<(OwnerId, Role)>, ProtocolError> {
         // Delegated grants decode with `manage = false`; stored membership cannot supply that bit.
         if authz.auth_path() == AuthProvenance::Delegated
             || authz.verified_forwarded_owner().is_some()
         {
-            return Err(refused());
+            return Ok(Vec::new());
         }
         let subject = authz.subject();
-        let memberships = self
+        Ok(self
             .storage()
             .access_admin
             .owner_access_read
             .resolve_membership(authz.owner_scope(), &OwnerId::from(subject))
             .await
-            .map_err(|err| storage_error("resolve_membership", &err))?;
-        let consents = memberships.iter().any(|row| {
-            if OwnerId::from(row.group) != *to_owner {
-                return false;
-            }
-            row.role.administers() && row.role.manages()
-        });
-        if consents { Ok(()) } else { Err(refused()) }
+            .map_err(|err| storage_error("resolve_membership", &err))?
+            .into_iter()
+            .map(|row| (OwnerId::from(row.group), row.role))
+            .collect())
     }
 
-    fn veto_and_observe_access_admin(
+    pub(in crate::engine) fn veto_and_observe_access_admin(
         &self,
         authz: &AuthzContext,
         requested: &OwnerId,

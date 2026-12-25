@@ -2,7 +2,13 @@
 //! one that follows the decision is blanked here, and the search text of every
 //! decision that lists it follows.
 
-use proxiima_core::{MemoryId, OwnerId, StorageError, StorageRule};
+use std::collections::BTreeSet;
+
+use proxiima_core::verbs::decision::{
+    CorrectionJoin, GiveOutcome, GiveRefused, Given, GivenChange, Original, SentenceRow,
+    ShareFacts, ShareOutcome, may_give,
+};
+use proxiima_core::{DecisionV1, FactPayload, MemoryId, OwnerId, StorageError, StorageRule};
 use sqlx::{PgConnection, Postgres, Transaction};
 use uuid::Uuid;
 
@@ -52,7 +58,8 @@ macro_rules! given {
 
 /// The words of the filled sentences among `$slots` in the space `$owner`,
 /// for text search alone (`Proxiima.Decisions.foundByWords`). They stand by the
-/// places of their originals, since the numbers start again in each version.
+/// places of their originals, since the numbers of a private decision start
+/// again in each version.
 macro_rules! given_text {
     ($slots:literal, $owner:literal) => {
         concat!(
@@ -69,6 +76,57 @@ macro_rules! given_text {
     };
 }
 pub(crate) use {blank, blank_words, given, given_text};
+
+/// The sentences `$which` (`$1`) with their places, as the start of a statement
+/// that ends in [`by_place!`]. The original has the place, from the write of
+/// the sentence on (`Proxiima.Decisions.placedBy`), and nothing changes it
+/// while anybody has the words (`Proxiima.Decisions.keepsPlace`,
+/// `Causa.Decisions.no_act_changes_a_place`).
+///
+/// Only the erase of its sayer takes the original and leaves the words. Such a
+/// sentence stands directly behind the given one it was numbered behind
+/// (`Causa.Decisions.a_row_without_a_place_keeps_its_order`). [`number`] counts
+/// the given rows of one space together, so their numbers can be compared. The
+/// versions `$2` were counted in the space they came from, apart from the
+/// others. So the given sentences of one space keep their order for everybody.
+/// Beside one that another space holds, or one that the reader withholds from
+/// the space, such a sentence may stand on another side than it did.
+macro_rules! with_places {
+    ($which:literal) => {
+        concat!(
+            "WITH known AS (
+                 SELECT s.t, s.slot, s.owner_id, s.words IS NOT NULL AS given,
+                        s.\"position\" AS number, o.place, o.given AS counted,
+                        s.t = ANY($2::uuid[]) AS arrived
+                   FROM proxiima_core.decision_sentence s
+                   LEFT JOIN proxiima_core.decision_sentence_original o
+                     ON o.t = s.t AND o.slot = s.slot
+                  WHERE ",
+            $which,
+            "), placed AS (
+                 SELECT t, slot, given, place, slot AS behind, 0 AS number
+                   FROM known WHERE place IS NOT NULL
+                 UNION ALL
+                 SELECT k.t, k.slot, k.given, front.place, front.slot, k.number
+                   FROM known k
+                   LEFT JOIN LATERAL (
+                        SELECT f.place, f.slot FROM known f
+                         WHERE f.counted AND f.number BETWEEN 1 AND k.number
+                           AND f.owner_id = k.owner_id AND f.arrived = k.arrived
+                         ORDER BY f.number DESC LIMIT 1) front ON true
+                  WHERE k.place IS NULL
+             ) "
+        )
+    };
+}
+
+/// The order said, of the rows of [`with_places!`]. Two sentences with one
+/// place stand by their slots.
+macro_rules! by_place {
+    () => {
+        "ORDER BY place NULLS FIRST, behind NULLS FIRST, number, slot"
+    };
+}
 
 /// The named sentences `$1` of the sayer `$2` with the answers of every
 /// question among them, as the start of a statement. A question and its
@@ -119,7 +177,11 @@ pub(crate) async fn hold_originals(
 /// (`Proxiima.Decisions.afterArrival`, `Proxiima.Decisions.Arrival`,
 /// `Proxiima.Decisions.a_deleted_sentence_never_comes_back`,
 /// `Proxiima.Decisions.an_arrival_takes_nothing_else`). The rows of the
-/// sentences are in `to` already, and both spaces are held exclusively.
+/// sentences are in `to` already, and both spaces are held exclusively, so
+/// nobody adds a version meanwhile. Every decision that shares a sentence with
+/// one that moved is settled again, where it left and where it arrives: it is
+/// found by the words its space has now
+/// (`Proxiima.Decisions.a_found_word_is_a_shown_word`).
 pub(crate) async fn withhold_moved(
     tx: &mut Transaction<'_, Postgres>,
     from: Uuid,
@@ -171,16 +233,12 @@ pub(crate) async fn withhold_moved(
     .execute(&mut **tx)
     .await
     .map_err(map_err)?;
-    let listed: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT DISTINCT unnest(sentences) FROM proxiima_core.decision_statement
-          WHERE t = ANY($1::uuid[])",
-    )
-    .bind(versions)
-    .fetch_all(&mut **tx)
-    .await
-    .map_err(map_err)?;
+    let changed = listed_by(tx, versions).await?;
     for space in [from, to] {
-        write_search_text(tx, space, &listed).await?;
+        let series = beside(tx, space, versions).await?;
+        let settled = versions_of(tx, &series, space).await?;
+        hold_originals(tx, &settled).await?;
+        settle(tx, space, &settled, versions, &changed).await?;
     }
     Ok(())
 }
@@ -278,13 +336,7 @@ pub(crate) async fn hold_listed_by(
     tx: &mut Transaction<'_, Postgres>,
     decision: MemoryId,
 ) -> Result<(), StorageError> {
-    let listed: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT unnest(sentences) FROM proxiima_core.decision_statement WHERE t = $1",
-    )
-    .bind(decision.into_inner())
-    .fetch_all(&mut **tx)
-    .await
-    .map_err(map_err)?;
+    let listed = listed_by(tx, &[decision.into_inner()]).await?;
     hold_listed(tx, decision, &listed).await
 }
 
@@ -301,10 +353,107 @@ pub(crate) async fn introduced_by(
         .map_err(map_err)
 }
 
-/// One decision, held so that no version of it is written, moved or erased
-/// until the transaction ends.
-#[derive(PartialEq, Eq)]
-struct HeldDecision {
+/// Number the given sentences that `versions` introduced, in the order said. A
+/// number counts the given ones alone, so it tells nobody where a withheld one
+/// stands (`Causa.Decisions.a_withheld_sentence_moves_no_number`).
+/// The numbers go on over all of them, for a version also lists sentences an
+/// earlier one introduced. `arrived` are those that came from another space
+/// just now.
+async fn number(
+    tx: &mut Transaction<'_, Postgres>,
+    versions: &[Uuid],
+    arrived: &[Uuid],
+) -> Result<(), StorageError> {
+    sqlx::query(concat!(
+        with_places!("s.t = ANY($1::uuid[])"),
+        ", numbered AS (
+             SELECT t, slot, row_number() OVER (",
+        by_place!(),
+        ") AS number
+               FROM placed WHERE given
+         )
+         UPDATE proxiima_core.decision_sentence s SET \"position\" = n.number
+           FROM numbered n
+          WHERE s.t = n.t AND s.slot = n.slot AND s.words IS NOT NULL"
+    ))
+    .bind(versions)
+    .bind(arrived)
+    .execute(&mut **tx)
+    .await
+    .map_err(map_err)?;
+    Ok(())
+}
+
+/// Put the sentences a reader has words of first, in the order said
+/// (`Causa.Decisions.every_read_is_in_the_order_said`). The rows a reader gets
+/// do not tell it: the place is with the sayer, and a number says nothing about
+/// a sentence that another space holds. `rows` were read as the reader may
+/// read them, and nothing but their order comes back.
+pub(crate) async fn put_in_order(
+    platform: &PgPlatformScope,
+    rows: &mut [SentenceRow],
+) -> Result<(), StorageError> {
+    let shown: Vec<Uuid> = rows
+        .iter()
+        .filter(|row| row.shown().words().is_some())
+        .map(|row| row.slot)
+        .collect();
+    let line = if shown.len() > 1 {
+        let mut tx = platform.begin().await?;
+        let line: Vec<Uuid> = sqlx::query_scalar(concat!(
+            with_places!("s.slot = ANY($1::uuid[])"),
+            "SELECT slot FROM placed ",
+            by_place!()
+        ))
+        .bind(&shown)
+        .bind(Vec::<Uuid>::new())
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_err)?;
+        tx.rollback().await.map_err(map_err)?;
+        line
+    } else {
+        shown
+    };
+    let place = |row: &SentenceRow| line.iter().position(|slot| *slot == row.slot);
+    // One that was erased since its row was read stands with the unread ones.
+    rows.sort_by_key(|row| (place(row).unwrap_or(line.len()), row.slot));
+    Ok(())
+}
+
+/// Number `versions` again, all in `space` and closed under [`beside`], and
+/// bring the search text of those that list one of `changed` up to what their
+/// sentences say now. The other texts stand: new numbers turn no two sentences
+/// of them round.
+async fn settle(
+    tx: &mut Transaction<'_, Postgres>,
+    space: Uuid,
+    versions: &[Uuid],
+    arrived: &[Uuid],
+    changed: &[Uuid],
+) -> Result<(), StorageError> {
+    number(tx, versions, arrived).await?;
+    write_search_text(tx, space, changed).await
+}
+
+/// The sentences that `versions` rest on.
+async fn listed_by(
+    tx: &mut Transaction<'_, Postgres>,
+    versions: &[Uuid],
+) -> Result<Vec<Uuid>, StorageError> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT unnest(sentences) FROM proxiima_core.decision_statement
+          WHERE t = ANY($1::uuid[])",
+    )
+    .bind(versions)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(map_err)
+}
+
+/// One decision and the space that holds it.
+#[derive(Debug, PartialEq, Eq)]
+struct Decision {
     handle: Uuid,
     holder: Uuid,
 }
@@ -312,12 +461,14 @@ struct HeldDecision {
 /// Take back `sentences` that `sayer` said: their words leave every version
 /// of every decision that lists them, forgotten versions included, and the
 /// search text. The originals stay with the sayer. The answers of a question
-/// go with it (`Proxiima.Decisions.afterTakeBack`). Answers every sentence
+/// go with it (`Proxiima.Decisions.afterTakeBack`,
+/// `Proxiima.Decisions.a_take_back_removes_what_it_names`). Answers every sentence
 /// this call cleared.
 ///
 /// It asks for no role and refuses no sentence: one that was never given,
 /// that somebody else said or whose decision is gone is passed over
 /// (`Proxiima.Decisions.takeBack`,
+/// `Proxiima.Decisions.all_that_was_given_is_cleared`,
 /// `Proxiima.Decisions.the_sayers_take_back_is_never_refused`,
 /// `Proxiima.Decisions.only_the_sayer_takes_back`).
 ///
@@ -344,15 +495,15 @@ pub(crate) async fn take_back(
             let Some(decision) = next_given(&mut tx, sayer, sentences).await? else {
                 return Ok(None);
             };
-            match hold(&mut tx, &decision).await {
+            let versions = match hold(&mut tx, &decision).await {
                 // Its holder was erased meanwhile, and the decision with it.
                 Err(StorageError::Refused {
                     rule: StorageRule::OwnerRemoved,
                     ..
                 }) => return Ok(Some((decision, Vec::new()))),
                 held => held?,
-            }
-            let page = clear(&mut tx, sayer, sentences, &decision).await?;
+            };
+            let page = clear(&mut tx, sayer, sentences, &decision, &versions).await?;
             // No cap is asked: a take back adds nothing.
             tx.commit().await.map_err(map_err)?;
             Ok(Some((decision, page)))
@@ -382,7 +533,7 @@ async fn next_given(
     tx: &mut Transaction<'_, Postgres>,
     sayer: OwnerId,
     sentences: &[Uuid],
-) -> Result<Option<HeldDecision>, StorageError> {
+) -> Result<Option<Decision>, StorageError> {
     let found: Option<(Uuid, Uuid)> = sqlx::query_as(concat!(
         with_taken!(),
         "SELECT m.handle, m.owner_id
@@ -397,38 +548,108 @@ async fn next_given(
     .fetch_optional(&mut **tx)
     .await
     .map_err(map_err)?;
-    Ok(found.map(|(handle, holder)| HeldDecision { handle, holder }))
+    Ok(found.map(|(handle, holder)| Decision { handle, holder }))
 }
 
 /// The locks of an append, in its order: the holder's fence, then the series.
+/// As [`hold_series`].
 async fn hold(
     tx: &mut Transaction<'_, Postgres>,
-    decision: &HeldDecision,
-) -> Result<(), StorageError> {
+    decision: &Decision,
+) -> Result<Vec<Uuid>, StorageError> {
     let holder = OwnerId::new(decision.holder);
     crate::access::fences::lock_owner_fence_shared_tx(tx, &holder).await?;
-    super::forget::lock_memory_handles_tx(tx, &[decision.handle]).await
+    hold_series(tx, decision).await
 }
 
-/// Clear the named sentences of one held decision and the answers of the
-/// named questions. Clears nothing when the decision moved to another holder
-/// before it was held; the caller then finds it there.
+/// Hold `decision` with every other decision of its space that shares a
+/// sentence with it, as a correction does that an admin moved there: no version
+/// of them is written, moved or erased until the transaction ends. Answers
+/// their versions, forgotten ones included, with the originals of their
+/// sentences held; none when the decision moved to another holder before. The
+/// caller holds the fence of the space, so no other decision comes to list
+/// them.
+async fn hold_series(
+    tx: &mut Transaction<'_, Postgres>,
+    decision: &Decision,
+) -> Result<Vec<Uuid>, StorageError> {
+    let own = versions_of(tx, &[decision.handle], decision.holder).await?;
+    let mut series = beside(tx, decision.holder, &own).await?;
+    series.push(decision.handle);
+    super::forget::lock_memory_handles_tx(tx, &series).await?;
+    let versions = versions_of(tx, &series, decision.holder).await?;
+    hold_originals(tx, &versions).await?;
+    // Then the rows, in the order in which a decision written beside holds the
+    // ones it lists ([`hold_listed`]): the two wait for each other and never
+    // cross.
+    sqlx::query(
+        "SELECT 1 FROM proxiima_core.decision_sentence
+          WHERE t = ANY($1::uuid[]) ORDER BY slot FOR UPDATE",
+    )
+    .bind(&versions)
+    .execute(&mut **tx)
+    .await
+    .map_err(map_err)?;
+    Ok(versions)
+}
+
+/// The decisions in `space` that share a sentence with one of `versions`, or
+/// with a decision that does: those whose rows are numbered together.
+async fn beside(
+    tx: &mut Transaction<'_, Postgres>,
+    space: Uuid,
+    versions: &[Uuid],
+) -> Result<Vec<Uuid>, StorageError> {
+    sqlx::query_scalar(
+        "WITH RECURSIVE listed AS MATERIALIZED (
+             SELECT m.handle, unnest(d.sentences) AS slot
+               FROM proxiima_core.decision_statement d
+               JOIN proxiima_core.memory_including_forgotten m ON m.t = d.t
+              WHERE m.owner_id = $2
+         ), near AS (
+             SELECT handle FROM listed
+              WHERE slot IN (SELECT unnest(sentences) FROM proxiima_core.decision_statement
+                              WHERE t = ANY($1::uuid[]))
+             UNION
+             SELECT other.handle FROM near
+               JOIN listed mine ON mine.handle = near.handle
+               JOIN listed other ON other.slot = mine.slot
+         )
+         SELECT handle FROM near",
+    )
+    .bind(versions)
+    .bind(space)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(map_err)
+}
+
+/// Every version of `series` that `space` holds, forgotten ones included.
+async fn versions_of(
+    tx: &mut Transaction<'_, Postgres>,
+    series: &[Uuid],
+    space: Uuid,
+) -> Result<Vec<Uuid>, StorageError> {
+    sqlx::query_scalar(
+        "SELECT t FROM proxiima_core.memory_including_forgotten
+          WHERE handle = ANY($1::uuid[]) AND owner_id = $2",
+    )
+    .bind(series)
+    .bind(space)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(map_err)
+}
+
+/// Clear the named sentences that the held `versions` of `decision` and those
+/// beside it introduced, and the answers of the named questions.
 async fn clear(
     tx: &mut Transaction<'_, Postgres>,
     sayer: OwnerId,
     sentences: &[Uuid],
-    decision: &HeldDecision,
+    decision: &Decision,
+    versions: &[Uuid],
 ) -> Result<Vec<Uuid>, StorageError> {
-    let versions: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT t FROM proxiima_core.memory_including_forgotten
-          WHERE handle = $1 AND owner_id = $2",
-    )
-    .bind(decision.handle)
-    .bind(decision.holder)
-    .fetch_all(&mut **tx)
-    .await
-    .map_err(map_err)?;
-    hold_originals(tx, &versions).await?;
     let cleared: Vec<Uuid> = sqlx::query_scalar(concat!(
         with_taken!(),
         "UPDATE proxiima_core.decision_sentence_original o SET ",
@@ -439,7 +660,7 @@ async fn clear(
     ))
     .bind(sentences)
     .bind(sayer.into_inner())
-    .bind(&versions)
+    .bind(versions)
     .fetch_all(&mut **tx)
     .await
     .map_err(map_err)?;
@@ -459,6 +680,323 @@ async fn clear(
     .execute(&mut **tx)
     .await
     .map_err(map_err)?;
-    write_search_text(tx, decision.holder, &cleared).await?;
+    settle(tx, decision.holder, versions, &[], &cleared).await?;
     Ok(cleared)
+}
+
+/// Change which sentences of the version `decision` that `sayer` said its
+/// holder has (`Proxiima.Decisions.afterShare`,
+/// `Proxiima.Decisions.a_named_sentence_is_given`,
+/// `Proxiima.Decisions.a_named_sentence_of_another_is_refused`,
+/// `Proxiima.Decisions.an_unnamed_sentence_is_withheld`,
+/// `Proxiima.Decisions.a_share_leaves_the_words_of_others`). The caller holds
+/// the fence of the holder.
+pub(crate) async fn set_given(
+    tx: &mut Transaction<'_, Postgres>,
+    sayer: OwnerId,
+    decision: MemoryId,
+    change: GivenChange<'_>,
+) -> Result<GiveOutcome, StorageError> {
+    let held = found(tx, decision)
+        .await?
+        .ok_or_else(|| StorageError::Internal("a held decision is gone".into()))?;
+    // Held before the group's row is written, in the order of a take back and
+    // of a deletion. A sentence deleted meanwhile is refused below, and one
+    // being given is deleted after it, from the group's row too.
+    let versions = hold_series(tx, &held).await?;
+    let sentences = super::query::givable(tx, sayer, decision).await?;
+    let has: BTreeSet<Uuid> = sentences
+        .iter()
+        .filter(|(_, sentence)| sentence.given)
+        .map(|(slot, _)| *slot)
+        .collect();
+    let (asked, wanted): (&[Uuid], BTreeSet<Uuid>) = match change {
+        GivenChange::Exactly(give) => (give, give.iter().copied().collect()),
+        GivenChange::Also(give) => (give, has.iter().chain(give).copied().collect()),
+    };
+    let refused: Vec<_> = asked
+        .iter()
+        .filter_map(|slot| {
+            let sentence = sentences.get(slot);
+            may_give(
+                sentence.map(|sentence| &sentence.original),
+                sentence.is_some_and(|sentence| sentence.held_there),
+                |question| wanted.contains(&question),
+            )
+            .err()
+            .map(|why| GiveRefused {
+                sentence: *slot,
+                why,
+            })
+        })
+        .collect();
+    if !refused.is_empty() {
+        return Ok(GiveOutcome::Refused(refused));
+    }
+    let withdrawn: Vec<Uuid> = has.difference(&wanted).copied().collect();
+    let new: Vec<Uuid> = wanted.difference(&has).copied().collect();
+    if !withdrawn.is_empty() {
+        clear(tx, sayer, &withdrawn, &held, &versions).await?;
+    }
+    if !new.is_empty() {
+        fill(tx, sayer, &new, held.holder).await?;
+        settle(tx, held.holder, &versions, &[], &new).await?;
+    }
+    Ok(GiveOutcome::Set(Given {
+        given: wanted.len(),
+        withheld: sentences
+            .iter()
+            .filter(|(slot, sentence)| {
+                matches!(sentence.original, Original::Held(_)) && !wanted.contains(slot)
+            })
+            .count(),
+        changed: !withdrawn.is_empty() || !new.is_empty(),
+    }))
+}
+
+/// What a share did, from what became of its sentences.
+pub(crate) fn shared(outcome: GiveOutcome) -> Result<ShareOutcome, StorageError> {
+    match outcome {
+        GiveOutcome::Set(given) => Ok(ShareOutcome::Shared(given)),
+        GiveOutcome::Refused(refused) => Ok(ShareOutcome::Refused(refused)),
+        GiveOutcome::NotWithAGroup => Err(StorageError::Internal(
+            "a shared decision is with no group".into(),
+        )),
+    }
+}
+
+/// Fill the rows of `sentences` from their originals. [`settle`] makes their
+/// numbers; until then they have none, which is 0.
+async fn fill(
+    tx: &mut Transaction<'_, Postgres>,
+    sayer: OwnerId,
+    sentences: &[Uuid],
+    holder: Uuid,
+) -> Result<(), StorageError> {
+    let filled = sqlx::query(concat!(
+        "WITH named AS (
+             UPDATE proxiima_core.decision_sentence_original o SET ",
+        given!("true", "o.words IS NOT NULL"),
+        "     WHERE o.slot = ANY($1::uuid[]) AND o.owner_id = $2 AND o.words IS NOT NULL
+             RETURNING o.*
+         )
+         UPDATE proxiima_core.decision_sentence s
+            SET words = o.words, speaker = o.speaker, proof = o.proof, said_at = o.said_at,
+                tool = o.tool, answers = o.answers, recorded_apart = o.recorded_apart,
+                \"position\" = 0
+           FROM named o
+          WHERE s.t = o.t AND s.slot = o.slot AND s.owner_id = $3"
+    ))
+    .bind(sentences)
+    .bind(sayer.into_inner())
+    .bind(holder)
+    .execute(&mut **tx)
+    .await
+    .map_err(map_err)?;
+    if filled.rows_affected() != proxiima_core::count_u64(sentences.len()) {
+        return Err(StorageError::Internal(
+            "a sentence to give has no row with its decision".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// [`set_given`] in a transaction of its own, for a decision a group holds.
+/// It asks for no role in that group: a sentence is its sayer's to give
+/// (`Proxiima.Decisions.give`).
+pub(crate) async fn give(
+    platform: &PgPlatformScope,
+    sayer: OwnerId,
+    decision: MemoryId,
+    change: GivenChange<'_>,
+) -> Result<GiveOutcome, StorageError> {
+    with_bounded_retry(move || async move {
+        let mut tx = platform.begin().await?;
+        let Some(held) = with_a_group(&mut tx, decision).await? else {
+            return Ok(GiveOutcome::NotWithAGroup);
+        };
+        hold(&mut tx, &held).await?;
+        if found(&mut tx, decision)
+            .await?
+            .is_none_or(|now| now.holder != held.holder)
+        {
+            return Err(StorageError::Retryable(
+                "the decision moved while a sentence was given".into(),
+            ));
+        }
+        let outcome = set_given(&mut tx, sayer, decision, change).await?;
+        // No cap is asked: the group holds the decision already.
+        if let GiveOutcome::Set(_) = outcome {
+            tx.commit().await.map_err(map_err)?;
+        }
+        Ok(outcome)
+    })
+    .await
+}
+
+/// The decision with this version.
+async fn found(
+    tx: &mut Transaction<'_, Postgres>,
+    version: MemoryId,
+) -> Result<Option<Decision>, StorageError> {
+    let row: Option<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT handle, owner_id FROM proxiima_core.memory_including_forgotten
+          WHERE t = $1 AND schema_id = $2",
+    )
+    .bind(version.into_inner())
+    .bind(DecisionV1::SCHEMA_ID)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(map_err)?;
+    Ok(row.map(|(handle, holder)| Decision { handle, holder }))
+}
+
+/// [`found`], when a group holds it.
+async fn with_a_group(
+    tx: &mut Transaction<'_, Postgres>,
+    version: MemoryId,
+) -> Result<Option<Decision>, StorageError> {
+    let Some(decision) = found(tx, version).await? else {
+        return Ok(None);
+    };
+    let group: bool =
+        sqlx::query_scalar("SELECT kind = 'group' FROM proxiima_core.owners WHERE owner_id = $1")
+            .bind(decision.holder)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(map_err)?;
+    Ok(group.then_some(decision))
+}
+
+/// What a preview of sharing `decision` tells beside its sentences.
+pub(crate) async fn share_facts(
+    platform: &PgPlatformScope,
+    decision: MemoryId,
+    to_owner: Option<OwnerId>,
+) -> Result<ShareFacts, StorageError> {
+    let mut tx = platform.begin().await?;
+    let earlier: Vec<Option<String>> = sqlx::query_scalar(
+        "SELECT CASE WHEN e.forgotten_at IS NULL THEN d.statement END
+           FROM proxiima_core.memory_including_forgotten m
+           JOIN proxiima_core.memory_including_forgotten e
+             ON e.handle = m.handle AND e.owner_id = m.owner_id AND e.t < m.t
+           JOIN proxiima_core.decision_v1 d ON d.t = e.t
+          WHERE m.t = $1 ORDER BY e.t DESC",
+    )
+    .bind(decision.into_inner())
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(map_err)?;
+    // `Proxiima.HolderCaps.holderCapRefuses`: the check at the commit decides;
+    // this tells it before the person picks sentences.
+    let space_full: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM proxiima_core.space_cap c
+               LEFT JOIN proxiima_core.holder_space_count held USING (space_id)
+              WHERE c.space_id = $1 AND COALESCE(held.memories, 0) >= c.memories)",
+    )
+    .bind(to_owner.map(OwnerId::into_inner))
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(map_err)?;
+    let facts = ShareFacts {
+        earlier,
+        goal_rests_on_it: goal_rests_on(&mut tx, decision).await?,
+        space_full,
+    };
+    tx.rollback().await.map_err(map_err)?;
+    Ok(facts)
+}
+
+/// Whether a Goal as it stands has a version of the series of `decision` in
+/// its evidence.
+async fn goal_rests_on(
+    tx: &mut Transaction<'_, Postgres>,
+    decision: MemoryId,
+) -> Result<bool, StorageError> {
+    sqlx::query_scalar(
+        "WITH versions AS (
+             SELECT array_agg(v.t) AS ts
+               FROM proxiima_core.memory_including_forgotten m
+               JOIN proxiima_core.memory_including_forgotten v USING (handle)
+              WHERE m.t = $1
+         )
+         SELECT EXISTS (
+             SELECT 1
+               FROM versions
+               JOIN LATERAL (SELECT DISTINCT g.handle FROM proxiima_core.goal g
+                              WHERE g.evidence_t && versions.ts) named ON true
+               JOIN proxiima_core.goal_head h ON h.handle = named.handle
+               JOIN LATERAL proxiima_core.goal_evidence_in_force(h.handle, h.t) e
+                 ON e.memory_t = ANY(versions.ts))",
+    )
+    .bind(decision.into_inner())
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(map_err)
+}
+
+/// Let the new version `join.joined` of a group's decision take over the
+/// sentences of the private correction it was made from
+/// (`Proxiima.Decisions.joinOrder`). `sayer`'s own space is held exclusively
+/// and the group's series by the append.
+pub(crate) async fn join_correction(
+    tx: &mut Transaction<'_, Postgres>,
+    sayer: OwnerId,
+    group: OwnerId,
+    join: CorrectionJoin<'_>,
+) -> Result<ShareOutcome, StorageError> {
+    let head: Option<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT h.t, h.handle FROM proxiima_core.memory_including_forgotten m
+           JOIN proxiima_core.memory_head h USING (handle)
+          WHERE m.t = $1 AND m.owner_id = $2",
+    )
+    .bind(join.private.into_inner())
+    .bind(sayer.into_inner())
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(map_err)?;
+    let handle = match head {
+        None => return Ok(ShareOutcome::NotInOwnSpace),
+        Some((head, _)) if head != join.private.into_inner() => {
+            return Ok(ShareOutcome::HeadMoved(MemoryId::new(head)));
+        }
+        Some((_, handle)) => handle,
+    };
+    if goal_rests_on(tx, join.private).await? {
+        return Ok(ShareOutcome::GoalRestsOnIt);
+    }
+    let private: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT t FROM proxiima_core.memory_including_forgotten WHERE handle = $1",
+    )
+    .bind(handle)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(map_err)?;
+    // Both rows of a sentence in one statement: the original names its
+    // sentence by the version. The row arrives blank in the group, as after a
+    // move (`Proxiima.Decisions.afterMove`).
+    sqlx::query(concat!(
+        "WITH listed AS (
+             SELECT s.t, s.slot
+               FROM proxiima_core.decision_statement d
+               JOIN proxiima_core.decision_sentence s ON s.slot = ANY(d.sentences)
+              WHERE d.t = $1 AND s.t = ANY($3::uuid[])
+         ), moved AS (
+             UPDATE proxiima_core.decision_sentence s SET t = $2, owner_id = $4, ",
+        blank!(),
+        " FROM listed WHERE s.t = listed.t AND s.slot = listed.slot
+         )
+         UPDATE proxiima_core.decision_sentence_original o SET t = $2, ",
+        given!("false", "o.words IS NOT NULL"),
+        " FROM listed WHERE o.t = listed.t AND o.slot = listed.slot"
+    ))
+    .bind(join.private.into_inner())
+    .bind(join.joined.into_inner())
+    .bind(&private)
+    .bind(group.into_inner())
+    .execute(&mut **tx)
+    .await
+    .map_err(map_err)?;
+    shared(set_given(tx, sayer, join.joined, GivenChange::Exactly(join.give)).await?)
 }

@@ -127,6 +127,7 @@ pub fn all_core_actions() -> impl Iterator<Item = &'static CoreActionMeta> {
         .chain(core_tools::fact::CORE_FACT_ACTIONS.iter())
         .chain(core_tools::membership::CORE_MEMBERSHIP_ACTIONS.iter())
         .chain(core_tools::transfer::CORE_TRANSFER_ACTIONS.iter())
+        .chain(core_tools::share::CORE_SHARE_ACTIONS.iter())
         .chain(core_tools::upload::CORE_UPLOAD_ACTIONS.iter())
 }
 
@@ -311,7 +312,13 @@ mod effect_tests {
             }
             for (action, effect) in tool.actions() {
                 if effect.is_disclose() {
-                    assert_eq!(effect, super::ToolEffect::Disclose(Replay::NonIdempotent));
+                    // A share names the sentences the group has afterwards.
+                    let replay = if tool.name == crate::protocol::tool::CORE_SHARE {
+                        Replay::Idempotent
+                    } else {
+                        Replay::NonIdempotent
+                    };
+                    assert_eq!(effect, super::ToolEffect::Disclose(replay));
                     disclosing.push(format!("{}:{action}", tool.name));
                 }
             }
@@ -325,6 +332,8 @@ mod effect_tests {
                 "core_goal:grant_access",
                 "core_goal:publish",
                 "core_membership:add_member",
+                "core_share:give",
+                "core_share:share",
             ]
         );
     }

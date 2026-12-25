@@ -105,6 +105,7 @@ pub use memory::{
     MemoryReadPort, OperatorWriteProof, PinTargetKind,
 };
 pub use owner_inverse::{OwnerDropProofPort, OwnerEraseAuthorityPort, OwnerInversePort};
+pub(crate) use proof::Receives;
 pub(crate) use proof::role_held_through_membership;
 pub use proof::{
     GroupMovePermit, HostStateWriteOrigin, HostStateWritePermit, MembershipEndpointAuthority,

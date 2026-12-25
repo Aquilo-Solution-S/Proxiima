@@ -520,6 +520,9 @@ enum RoleNeed {
     /// carried one, was admitted for the same at the transfer gate
     /// (`Proxiima.OwnerAuthority.destinationRoute`).
     ReceiveTransfer,
+    /// `Proxiima.OwnerAuthority.shareConsent` for the group of a share, in the
+    /// stored role.
+    ReceiveShare,
 }
 
 /// Where a transaction reads the caller's stored membership: the role it
@@ -556,7 +559,10 @@ impl MembershipRole {
         let receive = permit
             .transfer_destination_held_through_membership()
             .map(|destination| (destination, RoleNeed::ReceiveTransfer));
-        let needs: Vec<_> = write.into_iter().chain(receive).collect();
+        let share = permit
+            .share_destination_held_through_membership()
+            .map(|group| (group, RoleNeed::ReceiveShare));
+        let needs: Vec<_> = write.into_iter().chain(receive).chain(share).collect();
         let scope = permit.owner_scope()?;
         (!needs.is_empty()).then(|| Self {
             read,
@@ -699,6 +705,9 @@ impl MembershipRole {
             RoleNeed::ReceiveTransfer => stored
                 .role_for(&owner)
                 .is_some_and(|role| role.administers() && role.manages()),
+            RoleNeed::ReceiveShare => stored.role_for(&owner).is_some_and(|role| {
+                role.may_share_into(proxiima_core::verbs::decision::SpaceKind::Group)
+            }),
         });
         if admitted {
             Ok(())

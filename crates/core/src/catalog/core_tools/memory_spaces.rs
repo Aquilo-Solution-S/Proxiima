@@ -149,8 +149,11 @@ pub fn resolve_space_owner(
 /// # Errors
 ///
 /// Returns `InvalidInput` when the request has no own space, or may not write
-/// Facts there.
+/// Facts there, and `Forbidden` once its sign-in has expired.
 pub(crate) fn own_space_to_write(ctx: &ToolCtx) -> Result<OwnerId, ToolError> {
+    if ctx.authz().is_expired() {
+        return Err(crate::error::ProtocolError::forbidden("the sign-in has expired").into());
+    }
     // `Proxiima.OwnerAuthority.ownSpace`.
     let own = ctx.authz().own_space().ok_or_else(|| {
         ToolError::InvalidInput(

@@ -29,7 +29,9 @@ use crate::verbs::goal_write::{
     DecomposeGoalOutcome, GoalReplayOutcome, GoalReplayRequest, GoalWriteOutcome,
     ModifyGoalAtomicRequest, TransitionGoalAtomicRequest,
 };
-use crate::{EntityId, EntityKind, GroupId, MembershipRow, OwnerId, Relation, SourceId, UserId};
+use crate::{
+    EntityId, EntityKind, GroupId, MembershipRow, MemoryId, OwnerId, Relation, SourceId, UserId,
+};
 
 #[derive(Debug)]
 pub(super) struct RejectingStorage;
@@ -957,6 +959,38 @@ impl OwnerTransferPort for RejectingStorage {
         Err(StorageError::Internal(
             "RejectingStorage rejects writes".into(),
         ))
+    }
+
+    async fn share_decision(
+        &self,
+        _permit: &OwnerWritePermit,
+        _decision: MemoryId,
+        _give: &[uuid::Uuid],
+        _surfaces: &crate::owner_inverse::OwnerSurfaces,
+        _embedding_spaces: &crate::WriteSpaces,
+    ) -> Result<crate::verbs::decision::ShareOutcome, StorageError> {
+        Err(StorageError::Internal(
+            "RejectingStorage rejects writes".into(),
+        ))
+    }
+
+    async fn give_sentences(
+        &self,
+        _permit: &OwnerWritePermit,
+        _decision: MemoryId,
+        _change: crate::verbs::decision::GivenChange<'_>,
+    ) -> Result<crate::verbs::decision::GiveOutcome, StorageError> {
+        Err(StorageError::Internal(
+            "RejectingStorage rejects writes".into(),
+        ))
+    }
+
+    async fn share_facts(
+        &self,
+        _decision: MemoryId,
+        _to_owner: Option<OwnerId>,
+    ) -> Result<crate::verbs::decision::ShareFacts, StorageError> {
+        Ok(crate::verbs::decision::ShareFacts::default())
     }
 
     async fn take_back_sentences(

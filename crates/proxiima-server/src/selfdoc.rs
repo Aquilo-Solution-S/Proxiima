@@ -18,9 +18,9 @@ use std::fmt::Write as _;
 
 use proxiima_core::Tool;
 use proxiima_core::catalog::core_tools::{
-    CoreGoalTool, CoreUploadTool, DecideTool, DeriveTool, EpisodeCommitTool, ForgetTool,
-    InterpretTool, MemorySpacesTool, RecallTool, RecordUtteranceBatchTool, RecordUtteranceTool,
-    RememberTool, SearchMemoriesTool, ThinkTool,
+    CoreGoalTool, CoreShareTool, CoreUploadTool, DecideTool, DeriveTool, EpisodeCommitTool,
+    ForgetTool, InterpretTool, MemorySpacesTool, RecallTool, RecordUtteranceBatchTool,
+    RecordUtteranceTool, RememberTool, SearchMemoriesTool, ThinkTool,
 };
 use proxiima_core::protocol::action as protocol_action;
 use proxiima_core::protocol::resource as protocol_resource;
@@ -51,6 +51,7 @@ struct Surface {
     how_to: bool,
     remember: bool,
     decide: bool,
+    share: bool,
     record_utterance: bool,
     record_utterance_batch: bool,
     derive: bool,
@@ -93,6 +94,7 @@ impl Surface {
             how_to: has_resource(protocol_resource::HOW_TO),
             remember: has_tool(RememberTool::NAME),
             decide: has_tool(DecideTool::NAME),
+            share: has_tool(CoreShareTool::NAME),
             record_utterance: has_tool(RecordUtteranceTool::NAME),
             record_utterance_batch: has_tool(RecordUtteranceBatchTool::NAME),
             derive: has_tool(DeriveTool::NAME),
@@ -367,6 +369,7 @@ pub fn how_to_markdown(
     }
     push_capture_table(&mut out, s);
     push_deciding(&mut out, s);
+    push_sharing(&mut out, s);
     push_edges(&mut out, s);
     if s.record_utterance_batch {
         out.push_str("## Importing conversations\n\nUse `core_record_utterance_batch` to import conversation history into one space. Give each turn a distinct stable key and its original `observed_at` when known. Results follow input order. If a turn fails, the whole batch rolls back. After a lost reply, retry with the same keys even if you regroup the turns.\n\n");
@@ -451,6 +454,11 @@ fn push_capture_table(out: &mut String, s: Surface) {
         out.push_str(
             "| Record a decision the user made | `core_decide` → Fact, with the exact sentences \
              it rests on |\n",
+        );
+    }
+    if s.share {
+        out.push_str(
+            "| Hand a decision to a group | `core_share`, after the user ticked its sentences |\n",
         );
     }
     if s.derive {
@@ -549,6 +557,28 @@ fn push_deciding(out: &mut String, s: Surface) {
          - **A refusal** writes nothing and names the item to mend. When \
          `too_many_sentences` counts kept sentences you cannot read, write a new decision without \
          `supersedes`.\n\n",
+    );
+}
+
+fn push_sharing(out: &mut String, s: Surface) {
+    if !s.share {
+        return;
+    }
+    out.push_str("## Sharing a decision\n\n");
+    out.push_str(
+        "A decision stays in the user's own space until they share it. The group then reads \
+         the statement and only the sentences the user ticked. It also sees who wrote each \
+         version, with which app and when, and how many sentences each version has.\n\n\
+         1. `core_share` `preview` shows the sentences and what stands in the way. Without \
+         `to` it lists the groups.\n\
+         2. Show the user every sentence and let them choose. Never choose for them.\n\
+         3. `share` with the group they saw in `to` and exactly the ids they ticked in `give`; \
+         `[]` gives none.\n\n\
+         - **A question and its answer** go together.\n\
+         - **Later:** `give` adds one sentence, `take_back` removes one from every version. \
+         Taking back always works.\n\
+         - **A private correction** becomes the group's next version. On `head_moved` show the \
+         user the newer statement first, then name it in `over`.\n\n",
     );
 }
 
@@ -1442,9 +1472,10 @@ mod tests {
     }
 
     /// Every tool id the generated texts can name.
-    const NAMEABLE_TOOLS: [&str; 14] = [
+    const NAMEABLE_TOOLS: [&str; 15] = [
         "core_remember",
         "core_decide",
+        "core_share",
         "core_record_utterance",
         "core_record_utterance_batch",
         "core_derive",

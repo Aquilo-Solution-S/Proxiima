@@ -2,7 +2,7 @@
 
 use proxiima::testkit::SplitRoleDb;
 use proxiima::{BuiltProxiima, CoreMcpError, CoreMcpTools, Proxiima};
-use proxiima_core::{OwnerId, Role, UserId};
+use proxiima_core::{OwnerId, Relation, Role, UserId};
 use proxiima_pg_testkit::db_url;
 use uuid::Uuid;
 
@@ -139,6 +139,23 @@ impl Env {
             space_authz(subject, vec![subject, group], role),
         )
         .await
+    }
+
+    /// Store `relation` as the one membership of `subject` in `group`.
+    /// [`Self::stored_in`] stores an admin whatever role it seals.
+    pub(super) async fn store_relation(
+        &self,
+        subject: OwnerId,
+        group: OwnerId,
+        relation: Relation,
+    ) -> TestResult<()> {
+        self.revoke(&space_authz(subject, vec![group], Role::viewer()))
+            .await?;
+        let admin = self.admin().await?;
+        proxiima_storage_pg::test_fixtures::add_member(&admin, group.as_group(), subject, relation)
+            .await?;
+        admin.close().await;
+        Ok(())
     }
 
     /// Remove the stored membership [`Self::stored_member`] wrote; the authority
@@ -303,6 +320,17 @@ impl Env {
 
     pub(super) async fn admin(&self) -> TestResult<sqlx::PgPool> {
         Ok(sqlx::PgPool::connect(&db_url(self.split_db.name())).await?)
+    }
+
+    /// Hold `space` to `memories` live memories.
+    pub(super) async fn set_space_cap(&self, space: OwnerId, memories: u64) -> TestResult<()> {
+        proxiima_storage_pg::test_fixtures::set_space_cap_for_url(
+            self.split_db.platform_url(),
+            space,
+            Some(memories),
+        )
+        .await?;
+        Ok(())
     }
 
     /// The goal row's exact stored evidence vector.
