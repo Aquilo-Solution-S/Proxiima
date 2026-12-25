@@ -132,68 +132,35 @@ pub(crate) async fn verify_embedding_job_claim(
 }
 
 /// Complete the queue claims that authorized `writes`, in the writes'
-/// transaction, in canonical `(entity_id, model_id, dim)` byte order: the
-/// order a purge locks job rows in, so a batch and a purge never wait on each
-/// other's job rows in a cycle. `spaces[i]` is the space of `writes[i]`.
+/// transaction and in one statement. `spaces[i]` is the space of `writes[i]`;
+/// a write without a claim completes nothing. `Proxiima.Embeddings.settleClaim`.
+///
+/// The jobs are locked in canonical `(entity_id, model_id, dim)` byte order:
+/// the order a purge locks job rows in, so a batch and a purge never wait on
+/// each other's job rows in a cycle. The delete holds each job's row lock
+/// through the embedding transaction. A stale worker either loses before
+/// writing, or commits before reclamation can mint a successor; in the latter
+/// case the successor necessarily writes the later head.
 pub(crate) async fn complete_embedding_job_claims(
     tx: &mut Transaction<'_, Postgres>,
     writes: &[proxiima_core::storage_ports::EmbeddingWrite<'_>],
     spaces: &[&EmbeddingSpace],
 ) -> Result<(), StorageError> {
-    let mut claims: Vec<_> = writes.iter().zip(spaces.iter().copied()).collect();
-    claims.sort_by(|(a, a_space), (b, b_space)| {
-        (
-            a.entity.entity_id(),
-            a_space.model_id(),
-            crate::pgvector::Lane::of(a_space.dim()).width,
-        )
-            .cmp(&(
-                b.entity.entity_id(),
-                b_space.model_id(),
-                crate::pgvector::Lane::of(b_space.dim()).width,
-            ))
-    });
-    for (write, space) in claims {
-        complete_embedding_job_claim(tx, write.owner, write.entity, space, write.proof).await?;
-    }
-    Ok(())
-}
-
-/// Complete the queue claim that authorized an embedding write, in the
-/// write's transaction. A write without a claim completes nothing.
-/// `Proxiima.Embeddings.settleClaim`.
-///
-/// The delete holds the job's row lock through the embedding transaction. A
-/// stale worker either loses before writing, or commits before reclamation
-/// can mint a successor; in the latter case the successor necessarily writes
-/// the later head.
-async fn complete_embedding_job_claim(
-    tx: &mut Transaction<'_, Postgres>,
-    owner: &OwnerId,
-    entity: EmbeddableEntityRef,
-    space: &EmbeddingSpace,
-    proof: EmbeddingWriteProof,
-) -> Result<(), StorageError> {
-    let Some((job_id, claim_token)) = proof.claim_fence() else {
-        return Ok(());
-    };
-    let completed = super::jobs::bind_claim_fence(
-        sqlx::query(concat!(
-            "DELETE FROM proxiima_core.embedding_jobs WHERE ",
-            super::jobs::claim_fence!()
-        )),
-        super::jobs::ClaimFence {
-            job_id,
-            claim_token,
-            owner,
-            entity_id: entity.entity_id(),
-            space,
-        },
-    )
-    .execute(tx.as_mut())
-    .await
-    .map_err(map_err)?;
-    if completed.rows_affected() == 0 {
+    let fences: Vec<_> = writes
+        .iter()
+        .zip(spaces.iter().copied())
+        .filter_map(|(write, space)| {
+            let (job_id, claim_token) = write.proof.claim_fence()?;
+            Some(super::jobs::ClaimFence {
+                job_id,
+                claim_token,
+                owner: write.owner,
+                entity_id: write.entity.entity_id(),
+                space,
+            })
+        })
+        .collect();
+    if super::jobs::delete_claimed_jobs(tx, &fences).await? < fences.len() {
         return Err(StorageError::Conflict(
             "embedding job claim is stale or does not match the write".into(),
         ));
@@ -201,114 +168,136 @@ async fn complete_embedding_job_claim(
     Ok(())
 }
 
-/// Append one embedding version and advance the independent latest head.
-/// Chunks keep text order, and the head advances only after every chunk is stored.
+/// Append one embedding version for each of `writes` and advance its
+/// independent latest head, in the same number of statements however many
+/// writes there are. Chunks keep text order, and the heads advance only after
+/// every chunk is stored. No two writes name one entity in one space.
 ///
 /// Crate-private: this is a raw-owner write below the proof gate. External
 /// writers go through `EmbeddingWritePort`, which requires an
 /// `EmbeddingWriteProof` only `proxiima-core` can construct.
 ///
-/// Returns version `0` when the entity is not eligible for embedding: a
-/// deleted or textless entity is a best-effort no-op, not an error.
+/// The outcomes align with `writes`. A write returns version `0` when its
+/// entity is not eligible for embedding: a deleted or textless entity is a
+/// best-effort no-op, not an error.
 ///
 /// # Errors
 ///
 /// Maps SQL failures through the shared mapper.
-pub(crate) async fn insert_embedding(
+pub(crate) async fn insert_embeddings(
     tx: &mut Transaction<'_, Postgres>,
-    owner: &OwnerId,
-    entity: EmbeddableEntityRef,
-    vectors: &[SpaceVector],
-) -> Result<EmbeddingWriteOutcome, StorageError> {
-    let owner_id = owner.into_inner();
-    let space = validate_embedding_vectors(vectors)?;
-    let dim = crate::pgvector::Lane::of(space.dim()).width;
-    let model_id = space.model_id();
+    writes: &[EmbeddingHeadWrite<'_>],
+) -> Result<Vec<EmbeddingWriteOutcome>, StorageError> {
+    let keys = embedding_head_lock_keys(writes)?;
+    lock_embedding_keys_batch(tx.as_mut(), &keys).await?;
 
-    let entity_id = entity.entity_id();
-    lock_embedding_key(tx.as_mut(), entity_id, model_id, dim).await?;
-
-    if !embedding_entity_is_eligible(tx, owner, entity).await? {
-        return Ok(EmbeddingWriteOutcome {
-            embedding_version: 0,
-        });
+    // Read after the key locks: no other writer moves these versions now.
+    let mut entity_ids = Vec::with_capacity(writes.len());
+    let mut model_ids = Vec::with_capacity(writes.len());
+    let mut dims = Vec::with_capacity(writes.len());
+    let mut owner_ids = Vec::with_capacity(writes.len());
+    for (write, (entity_id, model_id, dim)) in writes.iter().zip(keys) {
+        entity_ids.push(entity_id);
+        model_ids.push(model_id);
+        dims.push(dim);
+        owner_ids.push(write.owner.into_inner());
     }
-
-    let embedding_version: i32 = sqlx::query_scalar(
-        "SELECT COALESCE(max(embedding_version), 0) + 1
-           FROM proxiima_core.embeddings
-          WHERE entity_id = $1
-            AND model_id = $2
-            AND dim = $3",
+    let versions: Vec<i32> = sqlx::query_scalar(
+        "SELECT CASE WHEN EXISTS (
+                         SELECT 1 FROM proxiima_core.live_memory m
+                          WHERE m.t = w.entity_id AND m.owner_id = w.owner_id)
+                       OR EXISTS (
+                         SELECT 1 FROM proxiima_core.goal g
+                          WHERE g.t = w.entity_id AND g.owner_id = w.owner_id)
+                     THEN (SELECT COALESCE(max(e.embedding_version), 0) + 1
+                             FROM proxiima_core.embeddings e
+                            WHERE e.entity_id = w.entity_id
+                              AND e.model_id = w.model_id
+                              AND e.dim = w.dim)
+                     ELSE 0
+                END
+           FROM unnest($1::uuid[], $2::text[], $3::smallint[], $4::uuid[]) WITH ORDINALITY
+                AS w(entity_id, model_id, dim, owner_id, position)
+          ORDER BY w.position",
     )
-    .bind(entity_id)
-    .bind(model_id)
-    .bind(dim)
-    .fetch_one(tx.as_mut())
+    .bind(&entity_ids)
+    .bind(&model_ids)
+    .bind(&dims)
+    .bind(&owner_ids)
+    .fetch_all(tx.as_mut())
     .await
     .map_err(map_err)?;
 
-    for (ordinal, vector) in vectors.iter().enumerate() {
-        let chunk_ordinal = i32::try_from(ordinal).map_err(|_| {
-            StorageError::ConstraintViolation("embedding has too many chunks".into())
-        })?;
+    let mut positions: Vec<i64> = Vec::new();
+    let mut ordinals: Vec<i32> = Vec::new();
+    let mut vectors = Vec::new();
+    for (position, (write, version)) in (1_i64..).zip(writes.iter().zip(&versions)) {
+        if *version == 0 {
+            continue;
+        }
+        for (ordinal, vector) in write.vectors.iter().enumerate() {
+            positions.push(position);
+            ordinals.push(i32::try_from(ordinal).map_err(|_| {
+                StorageError::ConstraintViolation("embedding has too many chunks".into())
+            })?);
+            vectors.push(crate::pgvector::vector(vector.values()));
+        }
+    }
+    if !vectors.is_empty() {
         sqlx::query(
             "INSERT INTO proxiima_core.embeddings
                 (entity_id, model_id, dim, embedding_version, chunk_ordinal, vec, owner_id)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+             SELECT w.entity_id, w.model_id, w.dim, w.version, c.ordinal, c.vec, w.owner_id
+               FROM unnest($6::bigint[], $7::integer[], $8::vector[]) AS c(position, ordinal, vec)
+               JOIN unnest($1::uuid[], $2::text[], $3::smallint[], $4::uuid[], $5::integer[])
+                    WITH ORDINALITY
+                    AS w(entity_id, model_id, dim, owner_id, version, position)
+                 ON w.position = c.position",
         )
-        .bind(entity_id)
-        .bind(model_id)
-        .bind(dim)
-        .bind(embedding_version)
-        .bind(chunk_ordinal)
-        .bind(crate::pgvector::vector(vector.values()))
-        .bind(owner_id)
+        .bind(&entity_ids)
+        .bind(&model_ids)
+        .bind(&dims)
+        .bind(&owner_ids)
+        .bind(&versions)
+        .bind(&positions)
+        .bind(&ordinals)
+        .bind(&vectors)
+        .execute(tx.as_mut())
+        .await
+        .map_err(map_err)?;
+
+        sqlx::query(
+            "INSERT INTO proxiima_core.embedding_heads
+                (entity_id, model_id, dim, embedding_version, owner_id)
+             SELECT w.entity_id, w.model_id, w.dim, w.version, w.owner_id
+               FROM unnest($1::uuid[], $2::text[], $3::smallint[], $4::uuid[], $5::integer[])
+                    AS w(entity_id, model_id, dim, owner_id, version)
+              WHERE w.version > 0
+             ON CONFLICT (entity_id, model_id, dim)
+             DO UPDATE SET embedding_version = EXCLUDED.embedding_version",
+        )
+        .bind(&entity_ids)
+        .bind(&model_ids)
+        .bind(&dims)
+        .bind(&owner_ids)
+        .bind(&versions)
         .execute(tx.as_mut())
         .await
         .map_err(map_err)?;
     }
 
-    sqlx::query(
-        "INSERT INTO proxiima_core.embedding_heads
-            (entity_id, model_id, dim, embedding_version, owner_id)
-         VALUES ($1, $2, $3, $4, $5)
-         ON CONFLICT (entity_id, model_id, dim)
-         DO UPDATE SET embedding_version = EXCLUDED.embedding_version",
-    )
-    .bind(entity_id)
-    .bind(model_id)
-    .bind(dim)
-    .bind(embedding_version)
-    .bind(owner_id)
-    .execute(tx.as_mut())
-    .await
-    .map_err(map_err)?;
-
-    Ok(EmbeddingWriteOutcome { embedding_version })
+    Ok(versions
+        .into_iter()
+        .map(|embedding_version| EmbeddingWriteOutcome { embedding_version })
+        .collect())
 }
 
 fn embedding_lock_key(entity_id: uuid::Uuid, model_id: &str, dim: i16) -> String {
     format!("proxiima-embedding:{entity_id}:{model_id}:{dim}")
 }
 
-/// Hold one entity's head in one space until the transaction ends: every
-/// writer or debt settler of a head takes it in canonical key order.
-pub(crate) async fn lock_embedding_key(
-    tx: &mut sqlx::PgConnection,
-    entity_id: uuid::Uuid,
-    model_id: &str,
-    dim: i16,
-) -> Result<(), StorageError> {
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-        .bind(embedding_lock_key(entity_id, model_id, dim))
-        .execute(tx)
-        .await
-        .map(drop)
-        .map_err(map_err)
-}
-
-/// Acquire [`lock_embedding_key`] for every key in `keys`, sorted and
+/// Hold each key's entity head in its space until the transaction ends: every
+/// writer or debt settler of a head takes it. The keys are locked sorted and
 /// deduplicated in canonical `(entity_id, model_id, dim)` byte order, in one
 /// round-trip.
 pub(crate) async fn lock_embedding_keys_batch(
@@ -339,7 +328,8 @@ pub(crate) async fn lock_embedding_keys_batch(
         .map_err(map_err)
 }
 
-/// [`lock_embedding_key`] without waiting: `false` while a writer holds it.
+/// One key of [`lock_embedding_keys_batch`] without waiting: `false` while a
+/// writer holds it.
 pub(crate) async fn try_lock_embedding_key(
     tx: &mut sqlx::PgConnection,
     entity_id: uuid::Uuid,
@@ -866,14 +856,4 @@ async fn embedding_entity_head_status(
     .fetch_optional(tx.as_mut())
     .await
     .map_err(map_err)
-}
-
-async fn embedding_entity_is_eligible(
-    tx: &mut Transaction<'_, Postgres>,
-    owner: &OwnerId,
-    entity: EmbeddableEntityRef,
-) -> Result<bool, StorageError> {
-    Ok(embedding_entity_head_status(tx, owner, entity)
-        .await?
-        .is_some())
 }

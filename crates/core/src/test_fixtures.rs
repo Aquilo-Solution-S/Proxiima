@@ -135,6 +135,7 @@ pub struct TestEmbeddingRouter {
             Result<proxiima_core::embedding::EmbeddingRoute, String>,
         >,
     >,
+    refusals: std::sync::atomic::AtomicUsize,
 }
 
 impl TestEmbeddingRouter {
@@ -185,6 +186,12 @@ impl TestEmbeddingRouter {
             .expect("router lock")
             .insert(owner, Err(message.to_string()));
     }
+
+    /// How many lookups it refused.
+    #[must_use]
+    pub fn refusals(&self) -> usize {
+        self.refusals.load(std::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 #[async_trait]
@@ -198,9 +205,13 @@ impl proxiima_core::embedding::EmbeddingRouter for TestEmbeddingRouter {
     > {
         match self.owners.read().expect("router lock").get(owner) {
             Some(Ok(route)) => Ok(route.clone()),
-            Some(Err(message)) => Err(proxiima_core::embedding::EmbeddingRouteError::new(
-                message.clone(),
-            )),
+            Some(Err(message)) => {
+                self.refusals
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Err(proxiima_core::embedding::EmbeddingRouteError::new(
+                    message.clone(),
+                ))
+            }
             None => Ok(self
                 .default
                 .read()

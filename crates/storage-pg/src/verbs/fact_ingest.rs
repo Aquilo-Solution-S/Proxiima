@@ -63,6 +63,15 @@ impl SessionWriteCache {
         self.routes.get(owner) == Some(spaces)
     }
 
+    /// The admitted route whose revision is `owner`'s minimum: admission
+    /// raised the minimum to it, and its floor-write lock keeps every other
+    /// raise out until the transaction ends. An unrouted write settles none.
+    pub(crate) fn settling_route(&self, owner: &OwnerId) -> Option<&proxiima_core::WriteSpaces> {
+        self.routes
+            .get(owner)
+            .filter(|spaces| !spaces.is_unrouted())
+    }
+
     /// Drop `owner`'s route, before anything else admits a route of it.
     pub(crate) fn forget_route(&mut self, owner: &OwnerId) {
         self.routes.remove(owner);
@@ -179,6 +188,7 @@ struct AuthorizedFactInput<'a> {
     owner: &'a OwnerId,
     writer: proxiima_core::WriterAttribution,
     draft: &'a FactWriteCommand,
+    payloads: &'a [SidecarPayload],
     links: &'a AuthorizedNodeLinks,
     reads: &'a proxiima_core::BoundReadSet,
     /// The version that must still be the head of the draft's series.
@@ -193,6 +203,7 @@ impl<'a> AuthorizedFactInput<'a> {
             owner: permit.owner(),
             writer: scope.writer(),
             draft: authorized.draft(),
+            payloads: authorized.sidecar_payloads(),
             links: authorized.links(),
             reads: permit.reads(),
             required_head: authorized.required_head(),
@@ -617,13 +628,13 @@ where
     let mut retried_collision = false;
     let (mut outcome, occurred_at, blob_id) = loop {
         let mut attempt = tx.begin().await.map_err(map_err)?;
-        let held = fences.held(authorized.owner, authorized.draft.source_id.as_deref());
+        let held = fences.held(authorized.owner, authorized.draft);
         match admit_fact(&mut attempt, authorized, options, input, content, held).await {
             Ok(outcome) => {
                 attempt.commit().await.map_err(map_err)?;
                 // Only now are the savepoint's fences the transaction's.
                 if !outcome.0.idempotent_replay {
-                    fences.record(*authorized.owner, authorized.draft.source_id.as_deref());
+                    fences.record(*authorized.owner, authorized.draft);
                 }
                 break outcome;
             }
@@ -696,6 +707,7 @@ async fn admit_fact(
         owner,
         writer,
         draft,
+        payloads,
         links,
         reads,
         required_head,
@@ -712,6 +724,7 @@ async fn admit_fact(
             references: links.references(),
             sidecar_tables: input.sidecar_tables,
             scopes: input.scopes,
+            payloads,
             reads,
         },
         required_head,

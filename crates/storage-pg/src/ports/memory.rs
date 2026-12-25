@@ -69,20 +69,6 @@ impl MemoryAuthoringPort for PgStorage {
                 },
             )
             .await?;
-            if !outcome.idempotent_replay {
-                verbs::sketch::upsert_sketch(
-                    &mut tx,
-                    permit.owner().into_inner(),
-                    outcome.memory_id.into_inner(),
-                    req.kind.into(),
-                    &verbs::sketch::sketch_line(
-                        req.kind.into(),
-                        Some(req.text.as_str()),
-                        std::slice::from_ref(&req.sidecar_payload),
-                    ),
-                )
-                .await?;
-            }
             let edge_count = verbs::derive_append::assert_derived_index_rows(
                 &mut tx,
                 &draft,

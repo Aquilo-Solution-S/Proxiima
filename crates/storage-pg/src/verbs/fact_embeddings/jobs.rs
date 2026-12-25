@@ -253,16 +253,26 @@ pub async fn claim_pending_embedding_jobs<'e, E: PgExecutor<'e>>(
 /// was claimed for. A successor claim, or a transfer of the memory while the
 /// provider worked outside any transaction, leaves the statement touching
 /// nothing, so a reclaimed drainer cannot settle another drainer's job.
-/// Binds `$1..$6` through [`bind_claim_fence`].
+/// Binds `$1..$6` through [`bind_claim_fence`], or names the six values.
 macro_rules! claim_fence {
     () => {
-        "job_id = $1
-            AND claim_token = $2
-            AND status = 'processing'
-            AND owner_id = $3
-            AND entity_id = $4
-            AND model_id = $5
-            AND dim = $6"
+        $crate::verbs::fact_embeddings::jobs::claim_fence!("$1", "$2", "$3", "$4", "$5", "$6")
+    };
+    ($job:literal, $token:literal, $owner:literal, $entity:literal, $model:literal, $dim:literal) => {
+        concat!(
+            "job_id = ",
+            $job,
+            " AND claim_token = ",
+            $token,
+            " AND status = 'processing' AND owner_id = ",
+            $owner,
+            " AND entity_id = ",
+            $entity,
+            " AND model_id = ",
+            $model,
+            " AND dim = ",
+            $dim
+        )
     };
 }
 pub(super) use claim_fence;
@@ -300,6 +310,55 @@ pub(super) fn bind_claim_fence<'q>(query: PgQuery<'q>, fence: ClaimFence<'q>) ->
         .bind(fence.entity_id)
         .bind(fence.space.model_id())
         .bind(crate::pgvector::Lane::of(fence.space.dim()).width)
+}
+
+/// Delete the jobs `fences` still hold, locked in canonical
+/// `(entity_id, model_id, dim)` byte order, and count them.
+pub(super) async fn delete_claimed_jobs(
+    tx: &mut sqlx::PgConnection,
+    fences: &[ClaimFence<'_>],
+) -> Result<usize, StorageError> {
+    if fences.is_empty() {
+        return Ok(0);
+    }
+    let column = |value: fn(&ClaimFence<'_>) -> uuid::Uuid| -> Vec<uuid::Uuid> {
+        fences.iter().map(value).collect()
+    };
+    let deleted = sqlx::query(
+        concat!("WITH held AS (
+             SELECT j.job_id
+               FROM proxiima_core.embedding_jobs j
+               JOIN unnest($1::uuid[], $2::uuid[], $3::uuid[], $4::uuid[], $5::text[], $6::smallint[])
+                    AS c(job, token, owner, entity, model, width)
+                 ON ", claim_fence!("c.job", "c.token", "c.owner", "c.entity", "c.model", "c.width"), "
+              ORDER BY j.entity_id, j.model_id COLLATE \"C\", j.dim, j.job_id
+              FOR UPDATE OF j
+         )
+         DELETE FROM proxiima_core.embedding_jobs j
+          USING held
+          WHERE j.job_id = held.job_id"),
+    )
+    .bind(column(|fence| fence.job_id))
+    .bind(column(|fence| fence.claim_token))
+    .bind(column(|fence| fence.owner.into_inner()))
+    .bind(column(|fence| fence.entity_id))
+    .bind(
+        fences
+            .iter()
+            .map(|fence| fence.space.model_id())
+            .collect::<Vec<_>>(),
+    )
+    .bind(
+        fences
+            .iter()
+            .map(|fence| crate::pgvector::Lane::of(fence.space.dim()).width)
+            .collect::<Vec<_>>(),
+    )
+    .execute(tx)
+    .await
+    .map_err(map_err)?;
+    usize::try_from(deleted.rows_affected())
+        .map_err(|error| StorageError::Internal(format!("deleted job count: {error}")))
 }
 
 /// A fenced statement that matched nothing: the claim was lost.

@@ -236,6 +236,7 @@ async fn admit_fork(
             references,
             sidecar_tables: &tables,
             scopes: &scopes,
+            payloads: &payloads,
             reads: permit.reads(),
         },
         super::memory_timeseries::PreparationOptions {

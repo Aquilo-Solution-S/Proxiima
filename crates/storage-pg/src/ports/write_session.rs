@@ -578,6 +578,9 @@ impl WriteSession for PgWriteSession {
         &mut self,
         owner: &proxiima_core::OwnerId,
     ) -> Result<Option<u64>, StorageError> {
+        if let Some(route) = self.fact_writes.settling_route(owner) {
+            return Ok(route.revision());
+        }
         verbs::fact_embeddings::route_min_revision_tx(self.tx_mut()?.as_mut(), owner).await
     }
 
@@ -640,21 +643,6 @@ impl WriteSession for PgWriteSession {
             },
         )
         .await?;
-        if !outcome.idempotent_replay {
-            let kind = PgMemoryKind::from(authorized.draft().kind);
-            verbs::sketch::upsert_sketch(
-                tx,
-                authorized.owner_write_permit().owner().into_inner(),
-                outcome.memory_id.into_inner(),
-                kind.into(),
-                &verbs::sketch::sketch_line(
-                    kind.into(),
-                    authorized.draft().rendered_text.as_deref(),
-                    sidecar_payloads,
-                ),
-            )
-            .await?;
-        }
         Ok(outcome)
     }
 
@@ -704,20 +692,6 @@ impl WriteSession for PgWriteSession {
             },
         )
         .await?;
-        if !outcome.idempotent_replay {
-            verbs::sketch::upsert_sketch(
-                tx,
-                permit.owner().into_inner(),
-                outcome.memory_id.into_inner(),
-                req.kind.into(),
-                &verbs::sketch::sketch_line(
-                    req.kind.into(),
-                    Some(req.text.as_str()),
-                    std::slice::from_ref(&req.sidecar_payload),
-                ),
-            )
-            .await?;
-        }
         let edge_count = verbs::derive_append::assert_derived_index_rows(
             tx,
             &draft,

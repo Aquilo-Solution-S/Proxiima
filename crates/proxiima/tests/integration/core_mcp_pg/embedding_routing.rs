@@ -781,6 +781,11 @@ async fn a_route_failure_stays_with_its_owner() {
                 .is_err(),
             "a write the route refuses must fail, not land unsearchable"
         );
+        assert_eq!(
+            fixture.router.refusals(),
+            1,
+            "each lookup may wait out the host's deadline"
+        );
         let shared = fixture
             .remember(&fixture.shared_space, "shared needle routed")
             .await?;

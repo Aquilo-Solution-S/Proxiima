@@ -83,7 +83,8 @@ pub trait EmbeddingWritePort: Send + Sync {
     /// Write complete embedding versions, each in text order, in ONE
     /// transaction: either every write lands or none does. Each `vectors` must
     /// be nonempty and share one space; storage commits every chunk and head
-    /// atomically. The outcomes align with `writes`.
+    /// atomically. The outcomes align with `writes`. No two writes may name one
+    /// entity and space: they would claim one version, which fails the batch.
     ///
     /// A write authorized by a queue claim also completes that claim in the
     /// same transaction, fenced on its token: a stale claim fails the whole

@@ -34,11 +34,11 @@ mod pg_tests {
     use proxiima_core::{EmbeddingSpace, SpaceVector};
 
     use super::super::{
-        EmbeddingReconcileOptions, EmbeddingReconcileScope, claim_pending_embedding_jobs,
-        complete_embedding_job, count_embedding_job_status, embedding_ann_observability,
-        fail_embedding_job, fail_embedding_job_permanently, insert_embedding, load_embedding_text,
-        load_embedding_texts, reclaim_stale_embedding_jobs, reconcile_embeddings,
-        release_embedding_jobs, renew_embedding_jobs,
+        EmbeddingHeadWrite, EmbeddingReconcileOptions, EmbeddingReconcileScope,
+        claim_pending_embedding_jobs, complete_embedding_job, count_embedding_job_status,
+        embedding_ann_observability, fail_embedding_job, fail_embedding_job_permanently,
+        insert_embeddings, load_embedding_text, load_embedding_texts, reclaim_stale_embedding_jobs,
+        reconcile_embeddings, release_embedding_jobs, renew_embedding_jobs,
     };
     use crate::VectorStorage;
     use crate::test_fixtures::fresh_pg;
@@ -52,16 +52,19 @@ mod pg_tests {
         memory_id: MemoryId,
         vectors: &[SpaceVector],
     ) -> Result<proxiima_core::EmbeddingWriteOutcome, StorageError> {
-        insert_embedding(
+        let written = insert_embeddings(
             tx,
-            owner,
-            EmbeddableEntityRef::Memory {
-                kind: entity_kind,
-                memory_id,
-            },
-            vectors,
+            &[EmbeddingHeadWrite {
+                owner,
+                entity: EmbeddableEntityRef::Memory {
+                    kind: entity_kind,
+                    memory_id,
+                },
+                vectors,
+            }],
         )
-        .await
+        .await?;
+        Ok(written[0])
     }
 
     fn core_embed_units() -> Vec<MemoryEmbedUnit> {
@@ -1521,6 +1524,125 @@ mod pg_tests {
             .fetch_one(pool)
             .await?;
             assert_eq!((vectors_written, jobs_left), (3, 0));
+            Ok(())
+        }
+        .await;
+        drop(pg);
+        drop_db(&db_name).await?;
+        result
+    }
+
+    /// Every write of a batch keeps its own vectors, in text order, its own
+    /// space and its own next version; a forgotten memory among them writes
+    /// nothing and answers version 0.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn a_batch_writes_each_memory_its_own_vectors_and_none_for_a_forgotten_one()
+    -> Result<(), Box<dyn std::error::Error>> {
+        type Stored = Vec<(Uuid, String, i32, i32, f32)>;
+        fn head<'a>(
+            owner: &'a OwnerId,
+            memory_id: MemoryId,
+            vectors: &'a [SpaceVector],
+        ) -> EmbeddingHeadWrite<'a> {
+            EmbeddingHeadWrite {
+                owner,
+                entity: EmbeddableEntityRef::Memory {
+                    kind: MemoryKind::Fact,
+                    memory_id,
+                },
+                vectors,
+            }
+        }
+        let (pg, db_name) = fresh_pg("proxiima_spg_embed").await;
+        let _platform = pg.platform_scope_for_host();
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            let owner = owner_fixture();
+            let permit = owner_fact_write_permit(&owner).await?;
+            let mut memories = Vec::new();
+            for note in ["two chunks", "forgotten", "another model"] {
+                memories.push(
+                    pg.ingest_fact_atomic(&permit, &fact_draft(note), None)
+                        .await?
+                        .memory_id,
+                );
+            }
+            proxiima_core::storage_ports::MemoryAuthoringPort::forget_memory(
+                &pg,
+                &permit,
+                memories[1],
+            )
+            .await?;
+            let pool = pg.pool_for_tests();
+
+            let other_space = EmbeddingSpace::new("another-model", EmbeddingDim::D1024);
+            let marked = |space: &EmbeddingSpace, mark: f32| {
+                SpaceVector::new(space.clone(), padded_embedding([mark, 1.0, 0.0]))
+                    .expect("1024-wide test vector")
+            };
+            let chunks = [marked(&STUB_SPACE, 1.0), marked(&STUB_SPACE, 2.0)];
+            let hidden = [marked(&STUB_SPACE, 3.0)];
+            let elsewhere = [marked(&other_space, 4.0)];
+            let versions = |written: Vec<proxiima_core::EmbeddingWriteOutcome>| {
+                written
+                    .iter()
+                    .map(|outcome| outcome.embedding_version)
+                    .collect::<Vec<_>>()
+            };
+            let mut tx = pool.begin().await?;
+            let first = insert_embeddings(
+                &mut tx,
+                &[
+                    head(&owner, memories[0], &chunks),
+                    head(&owner, memories[1], &hidden),
+                    head(&owner, memories[2], &elsewhere),
+                ],
+            )
+            .await?;
+            assert_eq!(versions(first), [1, 0, 1]);
+            let again = insert_embeddings(
+                &mut tx,
+                &[
+                    head(&owner, memories[2], &hidden),
+                    head(&owner, memories[0], &hidden),
+                ],
+            )
+            .await?;
+            assert_eq!(versions(again), [1, 2]);
+            tx.commit().await?;
+
+            let [two_chunks, _, other_model] = [0, 1, 2].map(|at| memories[at].into_inner());
+            let stub = STUB_SPACE.model_id().to_owned();
+            let other = other_space.model_id().to_owned();
+            let stored: Stored = sqlx::query_as(
+                "SELECT entity_id, model_id, embedding_version, chunk_ordinal, (vec::real[])[1]
+                   FROM proxiima_core.embeddings ORDER BY (vec::real[])[1], entity_id",
+            )
+            .fetch_all(pool)
+            .await?;
+            assert_eq!(
+                stored,
+                [
+                    (two_chunks, stub.clone(), 1, 0, 1.0),
+                    (two_chunks, stub.clone(), 1, 1, 2.0),
+                    (two_chunks, stub.clone(), 2, 0, 3.0),
+                    (other_model, stub.clone(), 1, 0, 3.0),
+                    (other_model, other.clone(), 1, 0, 4.0),
+                ]
+            );
+            let heads: Vec<(Uuid, String, i32)> = sqlx::query_as(
+                "SELECT entity_id, model_id, embedding_version
+                   FROM proxiima_core.embedding_heads ORDER BY entity_id, model_id COLLATE \"C\"",
+            )
+            .fetch_all(pool)
+            .await?;
+            let mut expected = vec![
+                (two_chunks, stub.clone(), 2),
+                (other_model, other, 1),
+                (other_model, stub, 1),
+            ];
+            expected.sort();
+            assert_eq!(heads, expected);
             Ok(())
         }
         .await;

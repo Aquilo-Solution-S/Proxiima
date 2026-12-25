@@ -60,7 +60,7 @@ pub(crate) use text::{
 };
 pub(crate) use write::{
     EmbeddingHeadWrite, commit_remote_publish_heads, complete_embedding_job_claims,
-    embedding_head_lock_keys, insert_embedding, lock_embedding_keys_batch,
+    embedding_head_lock_keys, insert_embeddings, lock_embedding_keys_batch,
     lock_embedding_write_fences, prepare_remote_publish_intent, try_lock_embedding_key,
     validate_embedding_vectors, verify_embedding_job_claim,
 };

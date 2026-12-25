@@ -403,6 +403,7 @@ async fn admit_derived(
             references: input.references,
             sidecar_tables: input.sidecar_tables,
             scopes: input.scopes,
+            payloads: input.content.payloads.unwrap_or_default(),
             reads,
         },
         draft.supersedes,

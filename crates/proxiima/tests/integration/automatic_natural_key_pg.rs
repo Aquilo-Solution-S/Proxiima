@@ -729,6 +729,42 @@ async fn raw_stateful_fact_cannot_bypass_typed_key_binding() -> TestResult {
     Ok(())
 }
 
+/// A second writer of a key whose first series is not committed yet waits for
+/// it and appends to it.
+#[tokio::test]
+async fn two_writers_of_a_new_natural_key_share_one_series() -> TestResult {
+    let fixture = fixture("automatic_key_race").await?;
+    let subject = UserId::new(Uuid::now_v7());
+    let owner = OwnerId::from(subject);
+    let authz = authz(subject, &[]);
+    let key = Uuid::now_v7();
+    let [first, second] =
+        ["first", "second"].map(|body| UuidObservation::fixture(key, Uuid::now_v7(), body));
+    // Another key's write commits the owner's row, which the race would wait on.
+    let mut earlier = fixture.engine.unit_of_work(&authz).await?;
+    let other = UuidObservation::fixture(Uuid::now_v7(), Uuid::now_v7(), "other");
+    earlier
+        .ingest_fact(FactWrite::new(owner, "automatic-key", &other))
+        .await?;
+    earlier.commit().await?;
+    let mut winner = fixture.engine.unit_of_work(&authz).await?;
+    let first = winner
+        .ingest_fact(FactWrite::new(owner, "automatic-key", &first))
+        .await?;
+    let mut waiting = fixture.engine.unit_of_work(&authz).await?;
+    let mut write = Box::pin(waiting.ingest_fact(FactWrite::new(owner, "automatic-key", &second)));
+    tokio::select! {
+        early = &mut write => panic!("wrote beside an open writer of its key: {early:?}"),
+        () = tokio::time::sleep(std::time::Duration::from_millis(300)) => {}
+    }
+    winner.commit().await?;
+    let second = write.as_mut().await?;
+    drop(write);
+    assert_eq!(first.handle, second.handle);
+    waiting.commit().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn actual_uuid_natural_key_reuses_series() -> TestResult {
     let fixture = fixture("automatic_uuid_key").await?;
