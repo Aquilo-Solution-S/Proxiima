@@ -99,6 +99,9 @@ fn memory_keep_set() -> Vec<&'static str> {
             })
             .map(|action| action.scope_key),
     );
+    // A share widens who reads a decision, as owner transfer does, and stays
+    // out. Taking a sentence back only withdraws the caller's own words.
+    ids.push(proxiima_core::protocol::action::CORE_SHARE_TAKE_BACK);
     ids.extend(all_core_resources().map(|resource| resource.scope_key));
     ids
 }
@@ -1025,7 +1028,8 @@ fn resolve_served_surface(
     if profile == ToolProfile::Full && allow.is_empty() && deny.is_empty() {
         tracing::warn!(
             "PROXIIMA_TOOL_PROFILE=full advertises the whole tool surface, including \
-             core_transfer (owner transfer of a memory series) and membership changes; \
+             core_transfer (owner transfer of a memory series), sharing a decision and \
+             membership changes; \
              set PROXIIMA_TOOL_PROFILE=memory for agent-facing hosts"
         );
         return Ok(ServedSurface::All);

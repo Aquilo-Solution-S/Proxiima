@@ -3,7 +3,7 @@
 
 proxiima::settings! {
     PROXIIMA_TOOL_PROFILE: Choice {
-        purpose: "served-surface profile: `memory` (fail-closed) or `full` (adds owner transfer and membership changes); every profile serves the declared reads",
+        purpose: "served-surface profile: `memory` (fail-closed) or `full` (adds owner transfer, sharing a decision and membership changes); every profile serves the declared reads",
         when_needed: "deployment commands plus mandatory reads",
         default: "memory",
     }
