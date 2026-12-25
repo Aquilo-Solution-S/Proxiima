@@ -2395,7 +2395,13 @@ fn candidate_authorization_body(memory_id: &'static str, head_filter: &SqlText) 
     let mut sql = SqlText::new("authorized_memory.t = ");
     sql
     .push(memory_id)
+    // `Proxiima.Decisions.foundByWords`,
+    // `Proxiima.Decisions.a_found_word_is_a_shown_word`: the searched text of
+    // a decision holds sentences, and the audience of a Goal is told only
+    // their number.
     .push(" \
+         AND (authorized_memory.schema_id <> 'core/decision-v1' \
+              OR authorized_memory.owner_id = ANY((SELECT proxiima_core.search_owner_ids())::uuid[])) \
          AND (authorized_memory.owner_id = ANY($7::uuid[]) \
               OR (NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL \
                   AND authorized_memory.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_ids() WHERE owner_id=ANY($7::uuid[])))) \

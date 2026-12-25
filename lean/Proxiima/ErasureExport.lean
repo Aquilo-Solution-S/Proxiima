@@ -521,6 +521,8 @@ inductive PersonRow where
   | ownSpaceMemory
   /-- A file an own-space memory cites: its rows, its stored object, and the embeddings and search entries derived from the memories. -/
   | citedFile
+  /-- The original of a sentence the person said, also where a group holds the decision that rests on it. -/
+  | sentenceOriginal
   /-- An upload of the person no own-space memory cites, such as one staged and not yet cited. -/
   | uncitedUpload
   /-- A memory the person wrote into another owner's space. -/
@@ -550,10 +552,11 @@ def PersonalErase.scope : PersonalErase → BulkScope
 
 /-- Which rows of the person each erase deletes. Both delete the own-space content; only a removal reaches what keeps the person a member, a grantee and an attributed publisher. Neither deletes the owner row or another owner's memories. -/
 def PersonalErase.erases : PersonalErase → PersonRow → Bool
-  | .removal, .ownSpaceMemory | .removal, .citedFile | .removal, .uncitedUpload | .removal, .membership
+  | .removal, .ownSpaceMemory | .removal, .citedFile | .removal, .sentenceOriginal
+  | .removal, .uncitedUpload | .removal, .membership
   | .removal, .grant | .removal, .ownerSettings | .removal, .copyProvenanceElsewhere => true
   | .removal, .otherSpaceMemory | .removal, .registration => false
-  | .content, .ownSpaceMemory | .content, .citedFile => true
+  | .content, .ownSpaceMemory | .content, .citedFile | .content, .sentenceOriginal => true
   | .content, .uncitedUpload | .content, .otherSpaceMemory | .content, .registration
   | .content, .membership
   | .content, .grant | .content, .ownerSettings | .content, .copyProvenanceElsewhere => false
@@ -564,9 +567,10 @@ def PersonalErase.takes : PersonalErase → RemovedOwnerStep → Bool
   | .content, .holdExclusiveFence | .content, .eraseOwnedRows => true
   | .content, .markRemoved => false
 
-/-- #891: a content erase deletes exactly the person's own-space memories and the files they cite, every other row of the person stays (an upload no erased memory cites among them), and it does not mark the person removed, so the person goes on writing. A second run finds no such row left and erases nothing. -/
+/-- #891: a content erase deletes exactly the person's own-space memories, the files they cite and the originals of the sentences they said, every other row of the person stays (an upload no erased memory cites among them), and it does not mark the person removed, so the person goes on writing. A second run finds no such row left and erases nothing. -/
 theorem a_content_erase_keeps_the_person_and_leaves_no_content :
-    (∀ row, PersonalErase.content.erases row = true ↔ (row = .ownSpaceMemory ∨ row = .citedFile))
+    (∀ row, PersonalErase.content.erases row = true ↔
+      (row = .ownSpaceMemory ∨ row = .citedFile ∨ row = .sentenceOriginal))
       ∧ PersonalErase.content.takes .markRemoved = false := by
   refine ⟨?_, rfl⟩
   intro row
@@ -875,6 +879,8 @@ def declaredClockCandidate : DeclaredClockCandidate → (beforeCutoff : Bool) �
 /-- What an owner import does with one declared surface. -/
 inductive ImportRule where
   | taken
+  /-- The rows of the versions the stream holds are taken and the others left. -/
+  | takenWithVersion
   | left
   | refused
   | rebuiltSeriesHead
@@ -891,13 +897,14 @@ inductive ExportCarries where
 
 /-- An import rule agrees with its surface's export: rows are taken, left or refused only where the export carries them, a series head is rebuilt only from the surface the export derives it from, and nothing else reads the stream. -/
 def importInverse : ExportCarries → ImportRule → Bool
-  | .rows, .taken | .rows, .left | .rows, .refused => true
+  | .rows, .taken | .rows, .takenWithVersion | .rows, .left | .rows, .refused => true
   | .rows, .rebuiltSeriesHead | .rows, .rebuiltLexicalProjection | .rows, .notWritten => false
   | .derivedFrom, .rebuiltSeriesHead | .derivedFrom, .rebuiltLexicalProjection
   | .derivedFrom, .notWritten => true
-  | .derivedFrom, .taken | .derivedFrom, .left | .derivedFrom, .refused => false
+  | .derivedFrom, .taken | .derivedFrom, .takenWithVersion | .derivedFrom, .left
+  | .derivedFrom, .refused => false
   | .excluded, .rebuiltLexicalProjection | .excluded, .notWritten => true
-  | .excluded, .taken | .excluded, .left | .excluded, .refused
+  | .excluded, .taken | .excluded, .takenWithVersion | .excluded, .left | .excluded, .refused
   | .excluded, .rebuiltSeriesHead => false
 
 /-- Where the importing store finds the target of a pin its stream carries. -/

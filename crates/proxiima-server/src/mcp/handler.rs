@@ -1427,12 +1427,20 @@ pub(crate) fn action_allowed_for_auth(
 }
 
 /// A space-selecting tool can be used in any effective owner; the call's
-/// scope gate checks the concrete selection. Other tools use the default.
+/// scope gate checks the concrete selection. A tool of the caller's own space
+/// needs that space, and other tools use the default.
 fn tool_owner_role_allows(
     auth: Option<&AuthContext>,
     descriptor: &ToolDescriptor,
     action: Option<&str>,
 ) -> bool {
+    if descriptor.omitted_space == proxiima_core::catalog::OmittedSpace::Own {
+        return auth.map_or(UNAUTHENTICATED_SCOPE_ALLOWS, |ctx| {
+            ctx.authz
+                .own_space()
+                .is_some_and(proxiima_core::OwnSpace::is_writable)
+        });
+    }
     let access = descriptor.declaration(action).owner_access();
     let schema = action.map_or(Some(&descriptor.args_schema), |action| {
         descriptor.action_argument_schema(action)

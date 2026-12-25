@@ -65,14 +65,15 @@ const DEFAULT_EMBED_MAX_INPUT_CHARS: NonZeroU32 =
 fn memory_keep_set() -> Vec<&'static str> {
     use proxiima_core::Tool;
     use proxiima_core::catalog::core_tools::{
-        CoreFactTool, CoreGoalTool, CoreUploadTool, DeriveTool, EpisodeCommitTool, ForgetTool,
-        InterpretTool, MemorySpacesTool, RecallTool, RecordUtteranceTool, RememberTool,
+        CoreFactTool, CoreGoalTool, CoreUploadTool, DecideTool, DeriveTool, EpisodeCommitTool,
+        ForgetTool, InterpretTool, MemorySpacesTool, RecallTool, RecordUtteranceTool, RememberTool,
         RestoreTool, SearchMemoriesTool, ThinkTool,
     };
 
     let mut ids = vec![
         // authoring
         RememberTool::NAME,
+        DecideTool::NAME,
         EpisodeCommitTool::NAME,
         ForgetTool::NAME,
         RestoreTool::NAME,

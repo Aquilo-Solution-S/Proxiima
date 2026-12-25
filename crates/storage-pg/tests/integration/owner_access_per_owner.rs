@@ -11,7 +11,7 @@
 use proxiima_core::{GroupId, OwnerAccessPort, OwnerId, Relation, Role, UserId};
 use proxiima_pg_testkit::{db_url, drop_db};
 use proxiima_storage_pg::test_fixtures::{add_member, create_core_db, create_user};
-use proxiima_storage_pg::{PgOwnerAccessResolver, PgStorage};
+use proxiima_storage_pg::{PgOwnerAccessResolver, PgStorage, RegisteredOwner};
 use sqlx::postgres::PgPoolOptions;
 use uuid::Uuid;
 
@@ -48,17 +48,19 @@ async fn per_group_probe_matches_the_eager_map_for_every_group_shape() {
         add_member(&pool, unmapped_group, stranger, Relation::Admin).await?;
 
         let port = PgOwnerAccessResolver::new(pool, pg.platform_scope_for_host());
-        assert!(port.is_registered_owner(personal.into()).await?);
-        assert!(
-            port.is_registered_owner(OwnerId::from(editor_group))
-                .await?
+        assert_eq!(
+            port.registered_owner(personal.into()).await?,
+            Some(RegisteredOwner::Personal(personal))
         );
-        assert!(
-            port.is_registered_owner(OwnerId::from(unmapped_group))
-                .await?
-        );
-        assert!(
-            !port.is_registered_owner(unknown).await?,
+        for group in [editor_group, unmapped_group] {
+            assert_eq!(
+                port.registered_owner(OwnerId::from(group)).await?,
+                Some(RegisteredOwner::Group(group))
+            );
+        }
+        assert_eq!(
+            port.registered_owner(unknown).await?,
+            None,
             "an unknown id never becomes registered through a probe"
         );
         let eager = port.resolve_roles_for_subject(forwarder).await?;

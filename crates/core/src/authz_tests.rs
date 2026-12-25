@@ -370,9 +370,124 @@ impl OwnerAccessPort for ForwardedOwnerAccess {
         self.probes.fetch_add(1, Ordering::SeqCst);
         Ok(
             (subject == self.subject && owner == self.owner && self.registered)
-                .then_some(crate::ForwardedOwner::Registered(self.role)),
+                .then_some(crate::ForwardedOwner::Person(self.role)),
         )
     }
+}
+
+/// The registry's one answer for whatever owner a forwarder names.
+struct Registry(crate::ForwardedOwner);
+
+#[async_trait]
+impl OwnerAccessPort for Registry {
+    async fn resolve_roles_for_subject(
+        &self,
+        subject: UserId,
+    ) -> Result<OwnerRoles, crate::AccessError> {
+        OwnerRoles::for_subject(subject, [])
+    }
+
+    fn is_forwarder(&self, _subject: UserId) -> Result<bool, crate::AccessError> {
+        Ok(true)
+    }
+
+    async fn resolve_forwarded_owner_role(
+        &self,
+        _subject: UserId,
+        _owner: OwnerId,
+    ) -> Result<Option<crate::ForwardedOwner>, crate::AccessError> {
+        Ok(Some(self.0))
+    }
+}
+
+/// One request for each row of the ledger, and for a delegated sign-in as for
+/// a person's own.
+#[tokio::test]
+async fn own_space_matches_ledger_vectors() {
+    let vectors: serde_json::Value =
+        serde_json::from_str(include_str!("../tests/ledger_vectors.json")).unwrap();
+    let rows = |name: &str| {
+        vectors[&format!("Proxiima.OwnerAuthority.{name}")]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    let subject = UserId::new(uuid::Uuid::now_v7());
+    let elsewhere = OwnerId::from(GroupId::new(uuid::Uuid::now_v7()));
+    let mut seen = 0;
+    for row in rows("ownSpace") {
+        let in_scope = row["in"][1].as_bool().unwrap();
+        for writes in [true, false] {
+            let role = if writes {
+                Role::editor()
+            } else {
+                Role::viewer()
+            };
+            let claimed = OwnerId::new(uuid::Uuid::now_v7());
+            let forwarded = async |registered| {
+                let pending = AuthzContext::from_verified_forwarded_owner(
+                    subject,
+                    claimed,
+                    crate::ForwardedReach::WHOLE,
+                    forwarded_writer(),
+                )
+                .seal_verified_scope();
+                match pending
+                    .bind_forwarded_owner(&Registry(registered), claimed)
+                    .await
+                    .unwrap()
+                {
+                    // Before the claim is bound the request has no role.
+                    ForwardedBinding::Registered(_) if !in_scope => pending,
+                    ForwardedBinding::Registered(bound) => bound,
+                    ForwardedBinding::Unregistered(_) => panic!("the registry holds the owner"),
+                }
+            };
+            let ceiling = if writes {
+                crate::ForwarderRole::Editor
+            } else {
+                crate::ForwarderRole::Viewer
+            };
+            let requests = match row["in"][0].as_str().unwrap() {
+                "principal" => [AuthPath::HostBearer, AuthPath::Delegated]
+                    .map(|path| {
+                        let space = if in_scope { subject.into() } else { elsewhere };
+                        AuthzContext::server_resolved(
+                            OwnerRoles::scoped_to(subject, space, role),
+                            path,
+                        )
+                    })
+                    .to_vec(),
+                "forwardedPerson" => {
+                    vec![forwarded(crate::ForwardedOwner::Person(ceiling)).await]
+                }
+                "forwardedGroup" => vec![forwarded(crate::ForwardedOwner::Group(ceiling)).await],
+                other => panic!("unknown request {other}"),
+            };
+            for request in requests {
+                let own = request.own_space();
+                let named = match own.map(OwnSpace::owner) {
+                    None => "none",
+                    Some(owner) if owner == OwnerId::from(subject) => "ofPrincipal",
+                    Some(owner) if owner == claimed => "ofForwardedPerson",
+                    Some(owner) => panic!("a stranger's space {owner}"),
+                };
+                assert_eq!(row["out"], named, "{row}");
+                let case = serde_json::json!([named, writes]);
+                let expected = rows("writesOwnSpace")
+                    .into_iter()
+                    .find(|row| row["in"] == case)
+                    .unwrap();
+                assert_eq!(
+                    expected["out"],
+                    own.is_some_and(OwnSpace::is_writable),
+                    "{expected}"
+                );
+                seen += 1;
+            }
+        }
+    }
+    assert_eq!(seen, 16);
 }
 
 #[test]

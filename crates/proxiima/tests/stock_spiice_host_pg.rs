@@ -50,6 +50,9 @@ mod migrated_app;
 #[path = "stock_spiice_host_pg/owner_content.rs"]
 mod owner_content;
 
+#[path = "stock_spiice_host_pg/own_space.rs"]
+mod own_space;
+
 #[path = "stock_spiice_host_pg/read_url.rs"]
 mod read_url;
 

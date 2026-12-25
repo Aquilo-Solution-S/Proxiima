@@ -14,6 +14,7 @@ use proxiima_core::{
     AccessError, ForwardedOwner, ForwarderRole, GroupId, OwnerAccessPort, OwnerId, OwnerRoles,
     Role, UserId,
 };
+use proxiima_storage_pg::RegisteredOwner;
 
 use crate::ProxiimaError;
 use crate::settings::{
@@ -82,18 +83,24 @@ impl ForwarderPolicy {
 /// The authoritative owner registry's one answer the forwarder policy needs.
 #[async_trait]
 pub trait OwnerRegistry: Send + Sync {
-    /// Whether this id is a registered Personal or Group owner.
+    /// The person or group registered under this id.
     ///
     /// # Errors
     ///
     /// [`AccessError::Unavailable`] when the registry cannot be read.
-    async fn is_registered_owner(&self, owner: OwnerId) -> Result<bool, AccessError>;
+    async fn registered_owner(
+        &self,
+        owner: OwnerId,
+    ) -> Result<Option<RegisteredOwner>, AccessError>;
 }
 
 #[async_trait]
 impl OwnerRegistry for proxiima_storage_pg::PgOwnerAccessResolver {
-    async fn is_registered_owner(&self, owner: OwnerId) -> Result<bool, AccessError> {
-        Self::is_registered_owner(self, owner).await
+    async fn registered_owner(
+        &self,
+        owner: OwnerId,
+    ) -> Result<Option<RegisteredOwner>, AccessError> {
+        Self::registered_owner(self, owner).await
     }
 }
 
@@ -168,10 +175,10 @@ impl OwnerAccessPort for ForwarderOwnerAccess {
             return Ok(None);
         }
         // `Proxiima.Authentication.forwardingChecks` (`.registeredOwner`).
-        Ok(Some(if self.owners.is_registered_owner(owner).await? {
-            ForwardedOwner::Registered(self.policy.role)
-        } else {
-            ForwardedOwner::Unregistered
+        Ok(Some(match self.owners.registered_owner(owner).await? {
+            Some(RegisteredOwner::Personal(_)) => ForwardedOwner::Person(self.policy.role),
+            Some(RegisteredOwner::Group(_)) => ForwardedOwner::Group(self.policy.role),
+            None => ForwardedOwner::Unregistered,
         }))
     }
 
@@ -275,12 +282,18 @@ mod tests {
     }
 
     /// A registry holding exactly the listed owners.
-    struct Registered(Vec<OwnerId>);
+    struct Registered(Vec<RegisteredOwner>);
 
     #[async_trait]
     impl OwnerRegistry for Registered {
-        async fn is_registered_owner(&self, owner: OwnerId) -> Result<bool, AccessError> {
-            Ok(self.0.contains(&owner))
+        async fn registered_owner(
+            &self,
+            owner: OwnerId,
+        ) -> Result<Option<RegisteredOwner>, AccessError> {
+            Ok(self.0.iter().copied().find(|registered| match registered {
+                RegisteredOwner::Personal(user) => OwnerId::from(*user) == owner,
+                RegisteredOwner::Group(group) => OwnerId::from(*group) == owner,
+            }))
         }
     }
 
@@ -288,7 +301,10 @@ mod tests {
 
     #[async_trait]
     impl OwnerRegistry for Unavailable {
-        async fn is_registered_owner(&self, _owner: OwnerId) -> Result<bool, AccessError> {
+        async fn registered_owner(
+            &self,
+            _owner: OwnerId,
+        ) -> Result<Option<RegisteredOwner>, AccessError> {
             Err(AccessError::Resolution("owner registry unavailable".into()))
         }
     }
@@ -305,7 +321,7 @@ mod tests {
                     OwnerRoles::for_subject(forwarder, [(OwnerId::from(group), Role::admin())])
                         .unwrap(),
                 )),
-                Arc::new(Registered(vec![OwnerId::from(group)])),
+                Arc::new(Registered(vec![RegisteredOwner::Group(group)])),
             );
 
         assert!(port.is_forwarder(forwarder).unwrap());
@@ -315,13 +331,10 @@ mod tests {
             .await
             .unwrap()
             .expect("registered owner gets the configured policy role");
-        assert_eq!(
-            policy_role,
-            ForwardedOwner::Registered(ForwarderRole::Editor)
-        );
-        let ForwardedOwner::Registered(policy_role) = policy_role else {
-            unreachable!("asserted registered above")
+        let ForwardedOwner::Group(policy_role) = policy_role else {
+            panic!("a registered group is forwarded as a group: {policy_role:?}")
         };
+        assert_eq!(policy_role, ForwarderRole::Editor);
         assert!(!policy_role.role().manages());
         assert_eq!(
             port.resolve_group_role(forwarder, group).await.unwrap(),
@@ -359,15 +372,27 @@ mod tests {
             .unwrap()
             .wrap(
                 Arc::new(Members(OwnerRoles::for_subject(forwarder, []).unwrap())),
-                Arc::new(Registered(vec![OwnerId::from(user), OwnerId::from(group)])),
+                Arc::new(Registered(vec![
+                    RegisteredOwner::Personal(user),
+                    RegisteredOwner::Group(group),
+                ])),
             );
 
-        for owner in [OwnerId::from(user), OwnerId::from(group)] {
+        for (owner, registered) in [
+            (
+                OwnerId::from(user),
+                ForwardedOwner::Person(ForwarderRole::Editor),
+            ),
+            (
+                OwnerId::from(group),
+                ForwardedOwner::Group(ForwarderRole::Editor),
+            ),
+        ] {
             assert_eq!(
                 port.resolve_forwarded_owner_role(forwarder, owner)
                     .await
                     .unwrap(),
-                Some(ForwardedOwner::Registered(ForwarderRole::Editor))
+                Some(registered)
             );
             assert!(
                 port.resolve_roles_for_subject(forwarder)
@@ -489,7 +514,7 @@ mod tests {
                 .unwrap()
                 .wrap(
                     Arc::new(Members(OwnerRoles::for_subject(subject, []).unwrap())),
-                    Arc::new(Registered(vec![owner])),
+                    Arc::new(Registered(vec![RegisteredOwner::Group(group)])),
                 ),
         );
         assert!(late.resolve_roles_for_subject(subject).await.is_ok());
@@ -498,7 +523,7 @@ mod tests {
             late.resolve_forwarded_owner_role(subject, owner)
                 .await
                 .unwrap(),
-            Some(ForwardedOwner::Registered(ForwarderRole::Ingest))
+            Some(ForwardedOwner::Group(ForwarderRole::Ingest))
         );
         assert_eq!(late.resolve_group_role(subject, group).await.unwrap(), None);
     }

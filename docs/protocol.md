@@ -56,6 +56,14 @@ to hide or restore it in that space; omit the key to act in the memory's own
 space when the caller writes it. A memory outside the caller's write reach
 answers as an absent one does. The key grants no write authority.
 
+`core_decide` takes no `space`: every row it writes belongs to the caller's
+own space ([`Proxiima.OwnerAuthority.ownSpace`](ledger.md#owner-authority)). A
+sign-in without one it may write to, as one for a group, is not offered the
+tool. When `supersedes` names a version a group holds, the answer is a
+private decision that `corrects` it, and the group reads nothing new. A call
+that cannot be written as given answers `"recorded": false` with one refusal
+per item and writes nothing.
+
 Goal creation and decomposition use the optional `space` selector, defaulting
 to the session owner. Existing Goal edits resolve the named Goal's owner when
 `space` is omitted; an explicit space narrows that selection.
@@ -145,6 +153,15 @@ version selectors can retrieve historical rows. An explicit `space` on a
 `proxiima://memory/{id}` read must be readable, including when the memory comes from
 another store. When `space` is omitted, only the local route requires read
 access to the session's own space.
+
+To see why a decision was made, read `proxiima://memory/{id}/why` with the
+handle `core_decide` returned. It answers the sentences the decision rests
+on, what it replaced and what came of it, each as far as the caller may read
+it. A sentence the caller may not read counts in `not_readable` and shows
+nothing else. A sentence the caller said and deleted counts in `deleted`, for
+them alone. `proven` says that the words stand in a stored turn, not who
+said them. The read serves every other memory too, with
+`"state": "not_a_decision"` in `sentences`.
 
 Before revising or forgetting a memory, read
 `proxiima://memory/{id}/impact` with its exact version UUID. For each link,

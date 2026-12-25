@@ -40,21 +40,6 @@ pub enum ConversationTool {
 }
 
 impl ConversationTool {
-    /// The tool a conversation ID names: the text before its first `/`,
-    /// where that is a listed tool
-    /// (`Proxiima.Memory.no_prefix_is_unknown`,
-    /// `Proxiima.Memory.unlisted_prefix_is_unknown`).
-    #[must_use]
-    pub fn of_conversation(conversation_id: &str) -> Self {
-        let Some((prefix, _)) = conversation_id.split_once('/') else {
-            return Self::Unknown;
-        };
-        [Self::ClaudeCode, Self::Codex, Self::Grok, Self::T3Code]
-            .into_iter()
-            .find(|tool| tool.name() == Some(prefix))
-            .unwrap_or(Self::Unknown)
-    }
-
     /// The name the senders of its conversations write, or `None` for an
     /// unknown tool.
     #[must_use]
@@ -67,6 +52,37 @@ impl ConversationTool {
             Self::T3Code => Some(NAMES[3]),
             Self::Unknown => None,
         }
+    }
+
+    /// The listed tool with this name.
+    #[must_use]
+    pub fn named(name: &str) -> Self {
+        [Self::ClaudeCode, Self::Codex, Self::Grok, Self::T3Code]
+            .into_iter()
+            .find(|tool| tool.name() == Some(name))
+            .unwrap_or(Self::Unknown)
+    }
+
+    /// The tool a conversation ID names: the text before its first `/`, where
+    /// that is a listed tool (`Proxiima.Memory.no_prefix_is_unknown`,
+    /// `Proxiima.Memory.unlisted_prefix_is_unknown`).
+    #[must_use]
+    pub fn of_conversation(conversation_id: &str) -> Self {
+        conversation_id
+            .split_once('/')
+            .map_or(Self::Unknown, |(prefix, _)| Self::named(prefix))
+    }
+}
+
+impl From<ConversationTool> for Option<String> {
+    fn from(tool: ConversationTool) -> Self {
+        tool.name().map(str::to_owned)
+    }
+}
+
+impl From<Option<String>> for ConversationTool {
+    fn from(name: Option<String>) -> Self {
+        name.as_deref().map_or(Self::Unknown, Self::named)
     }
 }
 

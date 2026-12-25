@@ -51,7 +51,7 @@ impl PgOwnerAccessResolver {
         self.pool.clone()
     }
 
-    /// Whether `owner` is registered as a Personal or Group owner.
+    /// The person or group registered as `owner`.
     ///
     /// The probe uses this resolver's validated platform authority, so owner
     /// RLS cannot hide a registered owner from a forwarding policy.
@@ -59,13 +59,16 @@ impl PgOwnerAccessResolver {
     /// # Errors
     ///
     /// [`AccessError::Unavailable`] when the probe fails.
-    pub async fn is_registered_owner(&self, owner: OwnerId) -> Result<bool, AccessError> {
+    pub async fn registered_owner(
+        &self,
+        owner: OwnerId,
+    ) -> Result<Option<RegisteredOwner>, AccessError> {
         let mut tx = self
             .platform
             .begin()
             .await
             .map_err(|error| AccessError::Unavailable(error.to_string()))?;
-        let result = owner_registry::registered_owner_on_connection(&mut tx, owner)
+        let result = authority::owner_kind(&mut tx, owner)
             .await
             .map_err(|err| AccessError::Unavailable(err.to_string()));
         tx.rollback().await.ok();

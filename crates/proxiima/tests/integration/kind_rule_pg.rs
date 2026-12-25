@@ -1093,7 +1093,7 @@ impl proxiima_core::OwnerAccessPort for EditorForwarder {
     ) -> Result<Option<proxiima_core::ForwardedOwner>, proxiima_core::AccessError> {
         Ok(
             (subject == self.forwarder && owner == self.owner).then_some(
-                proxiima_core::ForwardedOwner::Registered(proxiima_core::ForwarderRole::Editor),
+                proxiima_core::ForwardedOwner::Group(proxiima_core::ForwarderRole::Editor),
             ),
         )
     }
@@ -2449,6 +2449,10 @@ const TABLES: &[(&str, Rows)] = &[
     ("closed_handle", Rows::ClosedHandle),
     ("cold_purge_pending", Rows::NoKind),
     ("content", Rows::Content),
+    ("decision_v1", Rows::FactSidecar),
+    ("decision_statement", Rows::FactSidecar),
+    ("decision_sentence", Rows::NoKind),
+    ("decision_sentence_original", Rows::NoKind),
     ("delegated_authority_grants", Rows::NoKind),
     ("embedding_catch_ups", Rows::NoKind),
     ("embedding_heads", Rows::Memory("entity_id")),

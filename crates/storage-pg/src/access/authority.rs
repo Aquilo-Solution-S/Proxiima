@@ -598,7 +598,7 @@ pub(crate) async fn registered_owner_held(
     owner_kind(conn, owner).await
 }
 
-async fn owner_kind(
+pub(super) async fn owner_kind(
     conn: &mut PgConnection,
     owner: OwnerId,
 ) -> Result<Option<RegisteredOwner>, StorageError> {

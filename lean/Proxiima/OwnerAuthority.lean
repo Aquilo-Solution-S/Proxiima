@@ -128,6 +128,44 @@ inductive SpaceWriteStep where
 /-- The admission order of a write into a selected space. -/
 def spaceWriteOrder : List SpaceWriteStep := [.resolve, .narrow, .authorizeVerb]
 
+/-- Whom a request acts for, as its verified credential and the owner registry say. -/
+inductive ActsFor where
+  /-- A person's own sign-in, a delegated one and a runner's act for their principal. -/
+  | principal
+  | forwardedPerson
+  | forwardedGroup
+  deriving DecidableEq
+
+/-- The space a request may call the caller's own. -/
+inductive OwnSpace where
+  | ofPrincipal
+  | ofForwardedPerson
+  | none
+  deriving DecidableEq
+
+/-- The caller's own space: the personal space of the person the request acts for, where the request has a role there. In a forwarded request its `owner` says whose space it is, not the writer it names in `by`. -/
+def ownSpace : ActsFor → (inScope : Bool) → OwnSpace
+  | .principal, true => .ofPrincipal
+  | .forwardedPerson, true => .ofForwardedPerson
+  | .principal, false | .forwardedPerson, false
+  | .forwardedGroup, true | .forwardedGroup, false => .none
+
+/-- Whether a request may write to the caller's own space. A tool that writes there is listed, taught and run exactly then. -/
+def writesOwnSpace : OwnSpace → (writesFacts : Bool) → Bool
+  | .ofPrincipal, true | .ofForwardedPerson, true => true
+  | .ofPrincipal, false | .ofForwardedPerson, false | .none, true | .none, false => false
+
+/-- A forwarded request never reaches the space of the forwarder. -/
+theorem a_forwarders_space_is_never_the_callers (acts : ActsFor) (inScope : Bool) :
+    ownSpace acts inScope = .ofPrincipal → acts = .principal := by
+  cases acts <;> cases inScope <;> decide
+
+/-- A request for a group has no own space, and neither has a sign-in confined to a group, although its principal is a person. So neither writes to one. -/
+theorem a_request_for_a_group_has_no_own_space (acts : ActsFor) (inScope writesFacts : Bool)
+    (group : acts = .forwardedGroup ∨ inScope = false) :
+    writesOwnSpace (ownSpace acts inScope) writesFacts = false := by
+  cases acts <;> cases inScope <;> cases writesFacts <;> simp_all [ownSpace, writesOwnSpace]
+
 /-- A stored owner reference is classified by the owner registry. -/
 inductive OwnerKind where
   | personal | group
@@ -356,6 +394,8 @@ inductive TransferStep where
   | resolveDestinationEmbeddings
   /-- Ensure the destination owner row and move the series in the same transaction. -/
   | moveSeries
+  /-- In the same transaction, blank the sentences of a decision that leaves a personal space (`Proxiima.Decisions.afterMove`). -/
+  | withholdSentences
   /-- Re-read the caller's stored Group roles on both endpoints under the membership fences before commit (`recheckedAtCommit`). -/
   | recheckCurrentRoles
   deriving DecidableEq
@@ -364,7 +404,7 @@ inductive TransferStep where
 def transferOrder : List TransferStep :=
   [.checkEntityKind, .refuseOwnPersonalDestination, .findVisibleSource, .authorizeSource, .authorizeDestination,
    .checkSchema, .refuseSameOwner, .applyVetoes, .resolveDestinationEmbeddings, .moveSeries,
-   .recheckCurrentRoles]
+   .withholdSentences, .recheckCurrentRoles]
 
 /-- The Memory series eligibility checked by transfer admission. -/
 inductive TransferClass where

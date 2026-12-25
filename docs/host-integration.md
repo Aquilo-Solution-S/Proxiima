@@ -647,7 +647,15 @@ management, or permits delegation. `ForwarderRole` is the closed choice
 credential. That pending context grants no roles until the edge resolves its
 claim through the configured policy and registry. Host role shaping must
 preserve the owner, reach and writer bindings. Replace implementations of the retired `GroupRegistry`
-with `OwnerRegistry::is_registered_owner` when upgrading.
+with `OwnerRegistry::registered_owner`, which also says whether the owner is a
+person or a group, when upgrading.
+
+`AuthzContext::own_space` answers with the caller's own space: the personal
+space of the person a request acts for
+([`Proxiima.OwnerAuthority.ownSpace`](ledger.md#owner-authority)). A forwarded
+request for a person has theirs, never the forwarder's. A forwarded request for
+a group and a sign-in confined to a group have none, and a tool that writes to
+the caller's own space (`OmittedSpace::Own`) is then neither listed nor run.
 
 ### Delegated work
 

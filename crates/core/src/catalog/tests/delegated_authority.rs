@@ -688,9 +688,8 @@ impl OwnerAccessPort for ForwardedAccess {
         owner: OwnerId,
     ) -> Result<Option<crate::ForwardedOwner>, AccessError> {
         Ok(
-            (subject == self.0.requested_subject && owner == self.0.owner).then_some(
-                crate::ForwardedOwner::Registered(crate::ForwarderRole::Editor),
-            ),
+            (subject == self.0.requested_subject && owner == self.0.owner)
+                .then_some(crate::ForwardedOwner::Group(crate::ForwarderRole::Editor)),
         )
     }
 }

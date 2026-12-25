@@ -125,6 +125,9 @@ mod memory_reads_alike;
 #[path = "core_mcp_pg/read_veto.rs"]
 mod read_veto;
 
+#[path = "core_mcp_pg/decisions.rs"]
+mod decisions;
+
 #[path = "core_mcp_pg/idempotency_rule.rs"]
 mod idempotency_rule;
 mod utterance_batch;

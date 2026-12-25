@@ -102,7 +102,7 @@ impl OwnerAccessPort for ForwardedOwnerAccess {
     ) -> Result<Option<proxiima_core::ForwardedOwner>, AccessError> {
         self.target_probes.fetch_add(1, Ordering::SeqCst);
         Ok((subject == self.subject && owner == self.owner)
-            .then_some(proxiima_core::ForwardedOwner::Registered(self.role)))
+            .then_some(proxiima_core::ForwardedOwner::Person(self.role)))
     }
 
     async fn resolve_group_role(
