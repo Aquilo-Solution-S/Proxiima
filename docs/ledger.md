@@ -1928,10 +1928,11 @@ stateDiagram-v2
 - notStarted: Chosen, but the stream has recorded no start for it.
 - ready: Chosen, and what it wrote since its start may be read.
 
-**Moment**: When a turn was written, against the start asked for: the day a person names, or the moment the stream started the turn's tool.
+**Moment**: When a turn was written, against the start asked for and any pauses in the settings: the day a person names, or the moment the stream started the turn's tool.
 
-- since: Its own time says so. A turn without one is shown to be new only by its place in a file whose content before it is still what was read.
+- since: Its own time says so, outside every pause. A turn without one is shown to be new only by its place in a file whose content before it is still what was read.
 - earlier
+- paused: Its own time falls inside a pause named in the settings.
 - unknown: Its file gives no time, or one that was still to come when the file was looked at, and nothing shows that it was written since.
 
 **Excluded**: What the `no` rules of the settings say of a turn. Where a rule by text and one by folder both leave it out, a message counts as `byText`, since it stays without the other too, and an answer as `byFolder`, since only that holds its question back.
@@ -1951,6 +1952,7 @@ stateDiagram-v2
 - toolNotChosen
 - toolNotStarted
 - earlier
+- paused
 - excludedByText
 - undated
 - excludedByFolder
@@ -1971,10 +1973,11 @@ stateDiagram-v2
 **Exchange**: What becomes of an exchange.
 
 - leaves: Its person's messages and the answer leave, and nothing else in it.
-- leavesWithoutAnswer: Its person's messages leave alone: there is no answer, or a `no` rule by speaker or text leaves the answer out, or it was written before the start.
+- leavesWithoutAnswer: Its person's messages leave alone: there is no answer, or a `no` rule by speaker or text leaves the answer out, or it was written before the start or during a pause.
 - toolNotChosen
 - toolNotStarted
 - earlier
+- paused
 - anotherProgramWrote
 - personDidNotWrite
 - stillAtWork
@@ -1982,6 +1985,40 @@ stateDiagram-v2
 - undated
 - excludedByFolder
 - folderUnknown
+
+**File change**: How two files stand to each other by when they last changed.
+
+- firstNewer: The first file changed more recently than the second.
+- sameTime: Both files changed at the same time.
+- secondNewer: The second file changed more recently than the first.
+
+**Turn pair**: How two turns stand to each other in a send since a day: in one file, or in two files of the same or different tools.
+
+- sameFileEarlierFirst: Both turns stand in one file, the first before the second.
+- sameFileLaterFirst: Both turns stand in one file, the second before the first.
+- sameTool: The turns stand in two files of the same tool.
+- otherTool: The turns stand in two files of different tools.
+
+**First turn**: Which of two turns goes first in a send since a day.
+
+- first
+- second
+- byPath: Their files changed at the same time, so their paths break the tie.
+
+**Send record**: Whether a turn has already been posted under the record of a send since a day.
+
+- unposted
+- posted
+
+**Send run**: Whether a run continues the one send with its one record, or starts a second send with another record.
+
+- sameRecord
+- newRecord
+
+**Send action**: Whether a run posts a turn or passes it as already sent.
+
+- post
+- pass
 
 | tool | moment | excluded | folder known | unknown | takes undated | turn stays |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -2033,6 +2070,30 @@ stateDiagram-v2
 | notChosen | earlier | byFolder | no | send | no | toolNotChosen |
 | notChosen | earlier | byFolder | no | hold | yes | toolNotChosen |
 | notChosen | earlier | byFolder | no | hold | no | toolNotChosen |
+| notChosen | paused | byNoRule | yes | send | yes | toolNotChosen |
+| notChosen | paused | byNoRule | yes | send | no | toolNotChosen |
+| notChosen | paused | byNoRule | yes | hold | yes | toolNotChosen |
+| notChosen | paused | byNoRule | yes | hold | no | toolNotChosen |
+| notChosen | paused | byNoRule | no | send | yes | toolNotChosen |
+| notChosen | paused | byNoRule | no | send | no | toolNotChosen |
+| notChosen | paused | byNoRule | no | hold | yes | toolNotChosen |
+| notChosen | paused | byNoRule | no | hold | no | toolNotChosen |
+| notChosen | paused | byText | yes | send | yes | toolNotChosen |
+| notChosen | paused | byText | yes | send | no | toolNotChosen |
+| notChosen | paused | byText | yes | hold | yes | toolNotChosen |
+| notChosen | paused | byText | yes | hold | no | toolNotChosen |
+| notChosen | paused | byText | no | send | yes | toolNotChosen |
+| notChosen | paused | byText | no | send | no | toolNotChosen |
+| notChosen | paused | byText | no | hold | yes | toolNotChosen |
+| notChosen | paused | byText | no | hold | no | toolNotChosen |
+| notChosen | paused | byFolder | yes | send | yes | toolNotChosen |
+| notChosen | paused | byFolder | yes | send | no | toolNotChosen |
+| notChosen | paused | byFolder | yes | hold | yes | toolNotChosen |
+| notChosen | paused | byFolder | yes | hold | no | toolNotChosen |
+| notChosen | paused | byFolder | no | send | yes | toolNotChosen |
+| notChosen | paused | byFolder | no | send | no | toolNotChosen |
+| notChosen | paused | byFolder | no | hold | yes | toolNotChosen |
+| notChosen | paused | byFolder | no | hold | no | toolNotChosen |
 | notChosen | unknown | byNoRule | yes | send | yes | toolNotChosen |
 | notChosen | unknown | byNoRule | yes | send | no | toolNotChosen |
 | notChosen | unknown | byNoRule | yes | hold | yes | toolNotChosen |
@@ -2105,6 +2166,30 @@ stateDiagram-v2
 | notStarted | earlier | byFolder | no | send | no | toolNotStarted |
 | notStarted | earlier | byFolder | no | hold | yes | toolNotStarted |
 | notStarted | earlier | byFolder | no | hold | no | toolNotStarted |
+| notStarted | paused | byNoRule | yes | send | yes | toolNotStarted |
+| notStarted | paused | byNoRule | yes | send | no | toolNotStarted |
+| notStarted | paused | byNoRule | yes | hold | yes | toolNotStarted |
+| notStarted | paused | byNoRule | yes | hold | no | toolNotStarted |
+| notStarted | paused | byNoRule | no | send | yes | toolNotStarted |
+| notStarted | paused | byNoRule | no | send | no | toolNotStarted |
+| notStarted | paused | byNoRule | no | hold | yes | toolNotStarted |
+| notStarted | paused | byNoRule | no | hold | no | toolNotStarted |
+| notStarted | paused | byText | yes | send | yes | toolNotStarted |
+| notStarted | paused | byText | yes | send | no | toolNotStarted |
+| notStarted | paused | byText | yes | hold | yes | toolNotStarted |
+| notStarted | paused | byText | yes | hold | no | toolNotStarted |
+| notStarted | paused | byText | no | send | yes | toolNotStarted |
+| notStarted | paused | byText | no | send | no | toolNotStarted |
+| notStarted | paused | byText | no | hold | yes | toolNotStarted |
+| notStarted | paused | byText | no | hold | no | toolNotStarted |
+| notStarted | paused | byFolder | yes | send | yes | toolNotStarted |
+| notStarted | paused | byFolder | yes | send | no | toolNotStarted |
+| notStarted | paused | byFolder | yes | hold | yes | toolNotStarted |
+| notStarted | paused | byFolder | yes | hold | no | toolNotStarted |
+| notStarted | paused | byFolder | no | send | yes | toolNotStarted |
+| notStarted | paused | byFolder | no | send | no | toolNotStarted |
+| notStarted | paused | byFolder | no | hold | yes | toolNotStarted |
+| notStarted | paused | byFolder | no | hold | no | toolNotStarted |
 | notStarted | unknown | byNoRule | yes | send | yes | toolNotStarted |
 | notStarted | unknown | byNoRule | yes | send | no | toolNotStarted |
 | notStarted | unknown | byNoRule | yes | hold | yes | toolNotStarted |
@@ -2177,6 +2262,30 @@ stateDiagram-v2
 | ready | earlier | byFolder | no | send | no | earlier |
 | ready | earlier | byFolder | no | hold | yes | earlier |
 | ready | earlier | byFolder | no | hold | no | earlier |
+| ready | paused | byNoRule | yes | send | yes | paused |
+| ready | paused | byNoRule | yes | send | no | paused |
+| ready | paused | byNoRule | yes | hold | yes | paused |
+| ready | paused | byNoRule | yes | hold | no | paused |
+| ready | paused | byNoRule | no | send | yes | paused |
+| ready | paused | byNoRule | no | send | no | paused |
+| ready | paused | byNoRule | no | hold | yes | paused |
+| ready | paused | byNoRule | no | hold | no | paused |
+| ready | paused | byText | yes | send | yes | paused |
+| ready | paused | byText | yes | send | no | paused |
+| ready | paused | byText | yes | hold | yes | paused |
+| ready | paused | byText | yes | hold | no | paused |
+| ready | paused | byText | no | send | yes | paused |
+| ready | paused | byText | no | send | no | paused |
+| ready | paused | byText | no | hold | yes | paused |
+| ready | paused | byText | no | hold | no | paused |
+| ready | paused | byFolder | yes | send | yes | paused |
+| ready | paused | byFolder | yes | send | no | paused |
+| ready | paused | byFolder | yes | hold | yes | paused |
+| ready | paused | byFolder | yes | hold | no | paused |
+| ready | paused | byFolder | no | send | yes | paused |
+| ready | paused | byFolder | no | send | no | paused |
+| ready | paused | byFolder | no | hold | yes | paused |
+| ready | paused | byFolder | no | hold | no | paused |
 | ready | unknown | byNoRule | yes | send | yes | leaves |
 | ready | unknown | byNoRule | yes | send | no | undated |
 | ready | unknown | byNoRule | yes | hold | yes | leaves |
@@ -2210,6 +2319,7 @@ stateDiagram-v2
 | leaves | toolNotChosen | toolNotChosen | toolNotChosen |
 | leaves | toolNotStarted | toolNotStarted | toolNotStarted |
 | leaves | earlier | earlier | earlier |
+| leaves | paused | paused | paused |
 | leaves | excludedByText | excludedByText | excludedByText |
 | leaves | undated | undated | undated |
 | leaves | excludedByFolder | excludedByFolder | excludedByFolder |
@@ -2218,6 +2328,7 @@ stateDiagram-v2
 | toolNotChosen | toolNotChosen | toolNotChosen | toolNotChosen |
 | toolNotChosen | toolNotStarted | toolNotChosen | toolNotChosen |
 | toolNotChosen | earlier | toolNotChosen | toolNotChosen |
+| toolNotChosen | paused | toolNotChosen | toolNotChosen |
 | toolNotChosen | excludedByText | toolNotChosen | toolNotChosen |
 | toolNotChosen | undated | toolNotChosen | toolNotChosen |
 | toolNotChosen | excludedByFolder | toolNotChosen | toolNotChosen |
@@ -2226,6 +2337,7 @@ stateDiagram-v2
 | toolNotStarted | toolNotChosen | toolNotChosen | toolNotChosen |
 | toolNotStarted | toolNotStarted | toolNotStarted | toolNotStarted |
 | toolNotStarted | earlier | toolNotStarted | toolNotStarted |
+| toolNotStarted | paused | toolNotStarted | toolNotStarted |
 | toolNotStarted | excludedByText | toolNotStarted | toolNotStarted |
 | toolNotStarted | undated | toolNotStarted | toolNotStarted |
 | toolNotStarted | excludedByFolder | toolNotStarted | toolNotStarted |
@@ -2234,14 +2346,25 @@ stateDiagram-v2
 | earlier | toolNotChosen | toolNotChosen | toolNotChosen |
 | earlier | toolNotStarted | toolNotStarted | toolNotStarted |
 | earlier | earlier | earlier | earlier |
+| earlier | paused | earlier | earlier |
 | earlier | excludedByText | earlier | earlier |
 | earlier | undated | earlier | undated |
 | earlier | excludedByFolder | earlier | excludedByFolder |
 | earlier | folderUnknown | earlier | folderUnknown |
+| paused | leaves | paused | paused |
+| paused | toolNotChosen | toolNotChosen | toolNotChosen |
+| paused | toolNotStarted | toolNotStarted | toolNotStarted |
+| paused | earlier | earlier | earlier |
+| paused | paused | paused | paused |
+| paused | excludedByText | paused | paused |
+| paused | undated | paused | undated |
+| paused | excludedByFolder | paused | excludedByFolder |
+| paused | folderUnknown | paused | folderUnknown |
 | excludedByText | leaves | excludedByText | excludedByText |
 | excludedByText | toolNotChosen | toolNotChosen | toolNotChosen |
 | excludedByText | toolNotStarted | toolNotStarted | toolNotStarted |
 | excludedByText | earlier | earlier | earlier |
+| excludedByText | paused | paused | paused |
 | excludedByText | excludedByText | excludedByText | excludedByText |
 | excludedByText | undated | excludedByText | undated |
 | excludedByText | excludedByFolder | excludedByText | excludedByFolder |
@@ -2250,6 +2373,7 @@ stateDiagram-v2
 | undated | toolNotChosen | toolNotChosen | toolNotChosen |
 | undated | toolNotStarted | toolNotStarted | toolNotStarted |
 | undated | earlier | earlier | undated |
+| undated | paused | paused | undated |
 | undated | excludedByText | excludedByText | undated |
 | undated | undated | undated | undated |
 | undated | excludedByFolder | undated | undated |
@@ -2258,6 +2382,7 @@ stateDiagram-v2
 | excludedByFolder | toolNotChosen | toolNotChosen | toolNotChosen |
 | excludedByFolder | toolNotStarted | toolNotStarted | toolNotStarted |
 | excludedByFolder | earlier | earlier | excludedByFolder |
+| excludedByFolder | paused | paused | excludedByFolder |
 | excludedByFolder | excludedByText | excludedByText | excludedByFolder |
 | excludedByFolder | undated | undated | undated |
 | excludedByFolder | excludedByFolder | excludedByFolder | excludedByFolder |
@@ -2266,13 +2391,14 @@ stateDiagram-v2
 | folderUnknown | toolNotChosen | toolNotChosen | toolNotChosen |
 | folderUnknown | toolNotStarted | toolNotStarted | toolNotStarted |
 | folderUnknown | earlier | earlier | folderUnknown |
+| folderUnknown | paused | paused | folderUnknown |
 | folderUnknown | excludedByText | excludedByText | folderUnknown |
 | folderUnknown | undated | undated | undated |
 | folderUnknown | excludedByFolder | excludedByFolder | excludedByFolder |
 | folderUnknown | folderUnknown | folderUnknown | folderUnknown |
 
 - held together: What holds two turns of one exchange back together: the first of their reasons, in the order `Proxiima.Conversations.turnStays` tells them.
-- answer together: What holds two parts of one answer back together, where an app writes it as several lines. An answer is one thing: what holds one part back holds the other too. The two reasons that hold back the answer alone come last, since the others hold its question back as well.
+- answer together: What holds two parts of one answer back together, where an app writes it as several lines. An answer is one thing: what holds one part back holds the other too. The reasons that hold back the answer alone come last, since the others hold its question back as well.
 
 | verdict | otherwise | held back |
 | --- | --- | --- |
@@ -2281,6 +2407,7 @@ stateDiagram-v2
 | leaves | toolNotChosen | toolNotChosen |
 | leaves | toolNotStarted | toolNotStarted |
 | leaves | earlier | earlier |
+| leaves | paused | paused |
 | leaves | anotherProgramWrote | anotherProgramWrote |
 | leaves | personDidNotWrite | personDidNotWrite |
 | leaves | stillAtWork | stillAtWork |
@@ -2293,6 +2420,7 @@ stateDiagram-v2
 | toolNotChosen | toolNotChosen | toolNotChosen |
 | toolNotChosen | toolNotStarted | toolNotChosen |
 | toolNotChosen | earlier | toolNotChosen |
+| toolNotChosen | paused | toolNotChosen |
 | toolNotChosen | anotherProgramWrote | toolNotChosen |
 | toolNotChosen | personDidNotWrite | toolNotChosen |
 | toolNotChosen | stillAtWork | toolNotChosen |
@@ -2305,6 +2433,7 @@ stateDiagram-v2
 | toolNotStarted | toolNotChosen | toolNotStarted |
 | toolNotStarted | toolNotStarted | toolNotStarted |
 | toolNotStarted | earlier | toolNotStarted |
+| toolNotStarted | paused | toolNotStarted |
 | toolNotStarted | anotherProgramWrote | toolNotStarted |
 | toolNotStarted | personDidNotWrite | toolNotStarted |
 | toolNotStarted | stillAtWork | toolNotStarted |
@@ -2317,6 +2446,7 @@ stateDiagram-v2
 | earlier | toolNotChosen | earlier |
 | earlier | toolNotStarted | earlier |
 | earlier | earlier | earlier |
+| earlier | paused | earlier |
 | earlier | anotherProgramWrote | earlier |
 | earlier | personDidNotWrite | earlier |
 | earlier | stillAtWork | earlier |
@@ -2324,11 +2454,25 @@ stateDiagram-v2
 | earlier | undated | earlier |
 | earlier | excludedByFolder | earlier |
 | earlier | folderUnknown | earlier |
+| paused | leaves | paused |
+| paused | leavesWithoutAnswer | paused |
+| paused | toolNotChosen | paused |
+| paused | toolNotStarted | paused |
+| paused | earlier | paused |
+| paused | paused | paused |
+| paused | anotherProgramWrote | paused |
+| paused | personDidNotWrite | paused |
+| paused | stillAtWork | paused |
+| paused | excludedByText | paused |
+| paused | undated | paused |
+| paused | excludedByFolder | paused |
+| paused | folderUnknown | paused |
 | excludedByText | leaves | excludedByText |
 | excludedByText | leavesWithoutAnswer | excludedByText |
 | excludedByText | toolNotChosen | excludedByText |
 | excludedByText | toolNotStarted | excludedByText |
 | excludedByText | earlier | excludedByText |
+| excludedByText | paused | excludedByText |
 | excludedByText | anotherProgramWrote | excludedByText |
 | excludedByText | personDidNotWrite | excludedByText |
 | excludedByText | stillAtWork | excludedByText |
@@ -2341,6 +2485,7 @@ stateDiagram-v2
 | undated | toolNotChosen | undated |
 | undated | toolNotStarted | undated |
 | undated | earlier | undated |
+| undated | paused | undated |
 | undated | anotherProgramWrote | undated |
 | undated | personDidNotWrite | undated |
 | undated | stillAtWork | undated |
@@ -2353,6 +2498,7 @@ stateDiagram-v2
 | excludedByFolder | toolNotChosen | excludedByFolder |
 | excludedByFolder | toolNotStarted | excludedByFolder |
 | excludedByFolder | earlier | excludedByFolder |
+| excludedByFolder | paused | excludedByFolder |
 | excludedByFolder | anotherProgramWrote | excludedByFolder |
 | excludedByFolder | personDidNotWrite | excludedByFolder |
 | excludedByFolder | stillAtWork | excludedByFolder |
@@ -2365,6 +2511,7 @@ stateDiagram-v2
 | folderUnknown | toolNotChosen | folderUnknown |
 | folderUnknown | toolNotStarted | folderUnknown |
 | folderUnknown | earlier | folderUnknown |
+| folderUnknown | paused | folderUnknown |
 | folderUnknown | anotherProgramWrote | folderUnknown |
 | folderUnknown | personDidNotWrite | folderUnknown |
 | folderUnknown | stillAtWork | folderUnknown |
@@ -2381,6 +2528,7 @@ stateDiagram-v2
 | person | atWork | leaves | toolNotChosen | stillAtWork |
 | person | atWork | leaves | toolNotStarted | stillAtWork |
 | person | atWork | leaves | earlier | stillAtWork |
+| person | atWork | leaves | paused | stillAtWork |
 | person | atWork | leaves | excludedByText | stillAtWork |
 | person | atWork | leaves | undated | stillAtWork |
 | person | atWork | leaves | excludedByFolder | stillAtWork |
@@ -2389,6 +2537,7 @@ stateDiagram-v2
 | person | atWork | toolNotChosen | toolNotChosen | toolNotChosen |
 | person | atWork | toolNotChosen | toolNotStarted | toolNotChosen |
 | person | atWork | toolNotChosen | earlier | toolNotChosen |
+| person | atWork | toolNotChosen | paused | toolNotChosen |
 | person | atWork | toolNotChosen | excludedByText | toolNotChosen |
 | person | atWork | toolNotChosen | undated | toolNotChosen |
 | person | atWork | toolNotChosen | excludedByFolder | toolNotChosen |
@@ -2397,6 +2546,7 @@ stateDiagram-v2
 | person | atWork | toolNotStarted | toolNotChosen | toolNotStarted |
 | person | atWork | toolNotStarted | toolNotStarted | toolNotStarted |
 | person | atWork | toolNotStarted | earlier | toolNotStarted |
+| person | atWork | toolNotStarted | paused | toolNotStarted |
 | person | atWork | toolNotStarted | excludedByText | toolNotStarted |
 | person | atWork | toolNotStarted | undated | toolNotStarted |
 | person | atWork | toolNotStarted | excludedByFolder | toolNotStarted |
@@ -2405,14 +2555,25 @@ stateDiagram-v2
 | person | atWork | earlier | toolNotChosen | earlier |
 | person | atWork | earlier | toolNotStarted | earlier |
 | person | atWork | earlier | earlier | earlier |
+| person | atWork | earlier | paused | earlier |
 | person | atWork | earlier | excludedByText | earlier |
 | person | atWork | earlier | undated | earlier |
 | person | atWork | earlier | excludedByFolder | earlier |
 | person | atWork | earlier | folderUnknown | earlier |
+| person | atWork | paused | leaves | paused |
+| person | atWork | paused | toolNotChosen | paused |
+| person | atWork | paused | toolNotStarted | paused |
+| person | atWork | paused | earlier | paused |
+| person | atWork | paused | paused | paused |
+| person | atWork | paused | excludedByText | paused |
+| person | atWork | paused | undated | paused |
+| person | atWork | paused | excludedByFolder | paused |
+| person | atWork | paused | folderUnknown | paused |
 | person | atWork | excludedByText | leaves | stillAtWork |
 | person | atWork | excludedByText | toolNotChosen | stillAtWork |
 | person | atWork | excludedByText | toolNotStarted | stillAtWork |
 | person | atWork | excludedByText | earlier | stillAtWork |
+| person | atWork | excludedByText | paused | stillAtWork |
 | person | atWork | excludedByText | excludedByText | stillAtWork |
 | person | atWork | excludedByText | undated | stillAtWork |
 | person | atWork | excludedByText | excludedByFolder | stillAtWork |
@@ -2421,6 +2582,7 @@ stateDiagram-v2
 | person | atWork | undated | toolNotChosen | stillAtWork |
 | person | atWork | undated | toolNotStarted | stillAtWork |
 | person | atWork | undated | earlier | stillAtWork |
+| person | atWork | undated | paused | stillAtWork |
 | person | atWork | undated | excludedByText | stillAtWork |
 | person | atWork | undated | undated | stillAtWork |
 | person | atWork | undated | excludedByFolder | stillAtWork |
@@ -2429,6 +2591,7 @@ stateDiagram-v2
 | person | atWork | excludedByFolder | toolNotChosen | stillAtWork |
 | person | atWork | excludedByFolder | toolNotStarted | stillAtWork |
 | person | atWork | excludedByFolder | earlier | stillAtWork |
+| person | atWork | excludedByFolder | paused | stillAtWork |
 | person | atWork | excludedByFolder | excludedByText | stillAtWork |
 | person | atWork | excludedByFolder | undated | stillAtWork |
 | person | atWork | excludedByFolder | excludedByFolder | stillAtWork |
@@ -2437,6 +2600,7 @@ stateDiagram-v2
 | person | atWork | folderUnknown | toolNotChosen | stillAtWork |
 | person | atWork | folderUnknown | toolNotStarted | stillAtWork |
 | person | atWork | folderUnknown | earlier | stillAtWork |
+| person | atWork | folderUnknown | paused | stillAtWork |
 | person | atWork | folderUnknown | excludedByText | stillAtWork |
 | person | atWork | folderUnknown | undated | stillAtWork |
 | person | atWork | folderUnknown | excludedByFolder | stillAtWork |
@@ -2445,6 +2609,7 @@ stateDiagram-v2
 | person | answered | leaves | toolNotChosen | toolNotChosen |
 | person | answered | leaves | toolNotStarted | toolNotStarted |
 | person | answered | leaves | earlier | leavesWithoutAnswer |
+| person | answered | leaves | paused | leavesWithoutAnswer |
 | person | answered | leaves | excludedByText | leavesWithoutAnswer |
 | person | answered | leaves | undated | undated |
 | person | answered | leaves | excludedByFolder | excludedByFolder |
@@ -2453,6 +2618,7 @@ stateDiagram-v2
 | person | answered | toolNotChosen | toolNotChosen | toolNotChosen |
 | person | answered | toolNotChosen | toolNotStarted | toolNotChosen |
 | person | answered | toolNotChosen | earlier | toolNotChosen |
+| person | answered | toolNotChosen | paused | toolNotChosen |
 | person | answered | toolNotChosen | excludedByText | toolNotChosen |
 | person | answered | toolNotChosen | undated | toolNotChosen |
 | person | answered | toolNotChosen | excludedByFolder | toolNotChosen |
@@ -2461,6 +2627,7 @@ stateDiagram-v2
 | person | answered | toolNotStarted | toolNotChosen | toolNotStarted |
 | person | answered | toolNotStarted | toolNotStarted | toolNotStarted |
 | person | answered | toolNotStarted | earlier | toolNotStarted |
+| person | answered | toolNotStarted | paused | toolNotStarted |
 | person | answered | toolNotStarted | excludedByText | toolNotStarted |
 | person | answered | toolNotStarted | undated | toolNotStarted |
 | person | answered | toolNotStarted | excludedByFolder | toolNotStarted |
@@ -2469,14 +2636,25 @@ stateDiagram-v2
 | person | answered | earlier | toolNotChosen | earlier |
 | person | answered | earlier | toolNotStarted | earlier |
 | person | answered | earlier | earlier | earlier |
+| person | answered | earlier | paused | earlier |
 | person | answered | earlier | excludedByText | earlier |
 | person | answered | earlier | undated | earlier |
 | person | answered | earlier | excludedByFolder | earlier |
 | person | answered | earlier | folderUnknown | earlier |
+| person | answered | paused | leaves | paused |
+| person | answered | paused | toolNotChosen | paused |
+| person | answered | paused | toolNotStarted | paused |
+| person | answered | paused | earlier | paused |
+| person | answered | paused | paused | paused |
+| person | answered | paused | excludedByText | paused |
+| person | answered | paused | undated | paused |
+| person | answered | paused | excludedByFolder | paused |
+| person | answered | paused | folderUnknown | paused |
 | person | answered | excludedByText | leaves | excludedByText |
 | person | answered | excludedByText | toolNotChosen | toolNotChosen |
 | person | answered | excludedByText | toolNotStarted | toolNotStarted |
 | person | answered | excludedByText | earlier | excludedByText |
+| person | answered | excludedByText | paused | excludedByText |
 | person | answered | excludedByText | excludedByText | excludedByText |
 | person | answered | excludedByText | undated | excludedByText |
 | person | answered | excludedByText | excludedByFolder | excludedByText |
@@ -2485,6 +2663,7 @@ stateDiagram-v2
 | person | answered | undated | toolNotChosen | toolNotChosen |
 | person | answered | undated | toolNotStarted | toolNotStarted |
 | person | answered | undated | earlier | undated |
+| person | answered | undated | paused | undated |
 | person | answered | undated | excludedByText | undated |
 | person | answered | undated | undated | undated |
 | person | answered | undated | excludedByFolder | undated |
@@ -2493,6 +2672,7 @@ stateDiagram-v2
 | person | answered | excludedByFolder | toolNotChosen | toolNotChosen |
 | person | answered | excludedByFolder | toolNotStarted | toolNotStarted |
 | person | answered | excludedByFolder | earlier | excludedByFolder |
+| person | answered | excludedByFolder | paused | excludedByFolder |
 | person | answered | excludedByFolder | excludedByText | excludedByFolder |
 | person | answered | excludedByFolder | undated | undated |
 | person | answered | excludedByFolder | excludedByFolder | excludedByFolder |
@@ -2501,6 +2681,7 @@ stateDiagram-v2
 | person | answered | folderUnknown | toolNotChosen | toolNotChosen |
 | person | answered | folderUnknown | toolNotStarted | toolNotStarted |
 | person | answered | folderUnknown | earlier | folderUnknown |
+| person | answered | folderUnknown | paused | folderUnknown |
 | person | answered | folderUnknown | excludedByText | folderUnknown |
 | person | answered | folderUnknown | undated | undated |
 | person | answered | folderUnknown | excludedByFolder | excludedByFolder |
@@ -2509,6 +2690,7 @@ stateDiagram-v2
 | person | withoutAnswer | leaves | toolNotChosen | leavesWithoutAnswer |
 | person | withoutAnswer | leaves | toolNotStarted | leavesWithoutAnswer |
 | person | withoutAnswer | leaves | earlier | leavesWithoutAnswer |
+| person | withoutAnswer | leaves | paused | leavesWithoutAnswer |
 | person | withoutAnswer | leaves | excludedByText | leavesWithoutAnswer |
 | person | withoutAnswer | leaves | undated | leavesWithoutAnswer |
 | person | withoutAnswer | leaves | excludedByFolder | leavesWithoutAnswer |
@@ -2517,6 +2699,7 @@ stateDiagram-v2
 | person | withoutAnswer | toolNotChosen | toolNotChosen | toolNotChosen |
 | person | withoutAnswer | toolNotChosen | toolNotStarted | toolNotChosen |
 | person | withoutAnswer | toolNotChosen | earlier | toolNotChosen |
+| person | withoutAnswer | toolNotChosen | paused | toolNotChosen |
 | person | withoutAnswer | toolNotChosen | excludedByText | toolNotChosen |
 | person | withoutAnswer | toolNotChosen | undated | toolNotChosen |
 | person | withoutAnswer | toolNotChosen | excludedByFolder | toolNotChosen |
@@ -2525,6 +2708,7 @@ stateDiagram-v2
 | person | withoutAnswer | toolNotStarted | toolNotChosen | toolNotStarted |
 | person | withoutAnswer | toolNotStarted | toolNotStarted | toolNotStarted |
 | person | withoutAnswer | toolNotStarted | earlier | toolNotStarted |
+| person | withoutAnswer | toolNotStarted | paused | toolNotStarted |
 | person | withoutAnswer | toolNotStarted | excludedByText | toolNotStarted |
 | person | withoutAnswer | toolNotStarted | undated | toolNotStarted |
 | person | withoutAnswer | toolNotStarted | excludedByFolder | toolNotStarted |
@@ -2533,14 +2717,25 @@ stateDiagram-v2
 | person | withoutAnswer | earlier | toolNotChosen | earlier |
 | person | withoutAnswer | earlier | toolNotStarted | earlier |
 | person | withoutAnswer | earlier | earlier | earlier |
+| person | withoutAnswer | earlier | paused | earlier |
 | person | withoutAnswer | earlier | excludedByText | earlier |
 | person | withoutAnswer | earlier | undated | earlier |
 | person | withoutAnswer | earlier | excludedByFolder | earlier |
 | person | withoutAnswer | earlier | folderUnknown | earlier |
+| person | withoutAnswer | paused | leaves | paused |
+| person | withoutAnswer | paused | toolNotChosen | paused |
+| person | withoutAnswer | paused | toolNotStarted | paused |
+| person | withoutAnswer | paused | earlier | paused |
+| person | withoutAnswer | paused | paused | paused |
+| person | withoutAnswer | paused | excludedByText | paused |
+| person | withoutAnswer | paused | undated | paused |
+| person | withoutAnswer | paused | excludedByFolder | paused |
+| person | withoutAnswer | paused | folderUnknown | paused |
 | person | withoutAnswer | excludedByText | leaves | excludedByText |
 | person | withoutAnswer | excludedByText | toolNotChosen | excludedByText |
 | person | withoutAnswer | excludedByText | toolNotStarted | excludedByText |
 | person | withoutAnswer | excludedByText | earlier | excludedByText |
+| person | withoutAnswer | excludedByText | paused | excludedByText |
 | person | withoutAnswer | excludedByText | excludedByText | excludedByText |
 | person | withoutAnswer | excludedByText | undated | excludedByText |
 | person | withoutAnswer | excludedByText | excludedByFolder | excludedByText |
@@ -2549,6 +2744,7 @@ stateDiagram-v2
 | person | withoutAnswer | undated | toolNotChosen | undated |
 | person | withoutAnswer | undated | toolNotStarted | undated |
 | person | withoutAnswer | undated | earlier | undated |
+| person | withoutAnswer | undated | paused | undated |
 | person | withoutAnswer | undated | excludedByText | undated |
 | person | withoutAnswer | undated | undated | undated |
 | person | withoutAnswer | undated | excludedByFolder | undated |
@@ -2557,6 +2753,7 @@ stateDiagram-v2
 | person | withoutAnswer | excludedByFolder | toolNotChosen | excludedByFolder |
 | person | withoutAnswer | excludedByFolder | toolNotStarted | excludedByFolder |
 | person | withoutAnswer | excludedByFolder | earlier | excludedByFolder |
+| person | withoutAnswer | excludedByFolder | paused | excludedByFolder |
 | person | withoutAnswer | excludedByFolder | excludedByText | excludedByFolder |
 | person | withoutAnswer | excludedByFolder | undated | excludedByFolder |
 | person | withoutAnswer | excludedByFolder | excludedByFolder | excludedByFolder |
@@ -2565,6 +2762,7 @@ stateDiagram-v2
 | person | withoutAnswer | folderUnknown | toolNotChosen | folderUnknown |
 | person | withoutAnswer | folderUnknown | toolNotStarted | folderUnknown |
 | person | withoutAnswer | folderUnknown | earlier | folderUnknown |
+| person | withoutAnswer | folderUnknown | paused | folderUnknown |
 | person | withoutAnswer | folderUnknown | excludedByText | folderUnknown |
 | person | withoutAnswer | folderUnknown | undated | folderUnknown |
 | person | withoutAnswer | folderUnknown | excludedByFolder | folderUnknown |
@@ -2573,6 +2771,7 @@ stateDiagram-v2
 | program | atWork | leaves | toolNotChosen | anotherProgramWrote |
 | program | atWork | leaves | toolNotStarted | anotherProgramWrote |
 | program | atWork | leaves | earlier | anotherProgramWrote |
+| program | atWork | leaves | paused | anotherProgramWrote |
 | program | atWork | leaves | excludedByText | anotherProgramWrote |
 | program | atWork | leaves | undated | anotherProgramWrote |
 | program | atWork | leaves | excludedByFolder | anotherProgramWrote |
@@ -2581,6 +2780,7 @@ stateDiagram-v2
 | program | atWork | toolNotChosen | toolNotChosen | toolNotChosen |
 | program | atWork | toolNotChosen | toolNotStarted | toolNotChosen |
 | program | atWork | toolNotChosen | earlier | toolNotChosen |
+| program | atWork | toolNotChosen | paused | toolNotChosen |
 | program | atWork | toolNotChosen | excludedByText | toolNotChosen |
 | program | atWork | toolNotChosen | undated | toolNotChosen |
 | program | atWork | toolNotChosen | excludedByFolder | toolNotChosen |
@@ -2589,6 +2789,7 @@ stateDiagram-v2
 | program | atWork | toolNotStarted | toolNotChosen | toolNotStarted |
 | program | atWork | toolNotStarted | toolNotStarted | toolNotStarted |
 | program | atWork | toolNotStarted | earlier | toolNotStarted |
+| program | atWork | toolNotStarted | paused | toolNotStarted |
 | program | atWork | toolNotStarted | excludedByText | toolNotStarted |
 | program | atWork | toolNotStarted | undated | toolNotStarted |
 | program | atWork | toolNotStarted | excludedByFolder | toolNotStarted |
@@ -2597,14 +2798,25 @@ stateDiagram-v2
 | program | atWork | earlier | toolNotChosen | earlier |
 | program | atWork | earlier | toolNotStarted | earlier |
 | program | atWork | earlier | earlier | earlier |
+| program | atWork | earlier | paused | earlier |
 | program | atWork | earlier | excludedByText | earlier |
 | program | atWork | earlier | undated | earlier |
 | program | atWork | earlier | excludedByFolder | earlier |
 | program | atWork | earlier | folderUnknown | earlier |
+| program | atWork | paused | leaves | paused |
+| program | atWork | paused | toolNotChosen | paused |
+| program | atWork | paused | toolNotStarted | paused |
+| program | atWork | paused | earlier | paused |
+| program | atWork | paused | paused | paused |
+| program | atWork | paused | excludedByText | paused |
+| program | atWork | paused | undated | paused |
+| program | atWork | paused | excludedByFolder | paused |
+| program | atWork | paused | folderUnknown | paused |
 | program | atWork | excludedByText | leaves | anotherProgramWrote |
 | program | atWork | excludedByText | toolNotChosen | anotherProgramWrote |
 | program | atWork | excludedByText | toolNotStarted | anotherProgramWrote |
 | program | atWork | excludedByText | earlier | anotherProgramWrote |
+| program | atWork | excludedByText | paused | anotherProgramWrote |
 | program | atWork | excludedByText | excludedByText | anotherProgramWrote |
 | program | atWork | excludedByText | undated | anotherProgramWrote |
 | program | atWork | excludedByText | excludedByFolder | anotherProgramWrote |
@@ -2613,6 +2825,7 @@ stateDiagram-v2
 | program | atWork | undated | toolNotChosen | anotherProgramWrote |
 | program | atWork | undated | toolNotStarted | anotherProgramWrote |
 | program | atWork | undated | earlier | anotherProgramWrote |
+| program | atWork | undated | paused | anotherProgramWrote |
 | program | atWork | undated | excludedByText | anotherProgramWrote |
 | program | atWork | undated | undated | anotherProgramWrote |
 | program | atWork | undated | excludedByFolder | anotherProgramWrote |
@@ -2621,6 +2834,7 @@ stateDiagram-v2
 | program | atWork | excludedByFolder | toolNotChosen | anotherProgramWrote |
 | program | atWork | excludedByFolder | toolNotStarted | anotherProgramWrote |
 | program | atWork | excludedByFolder | earlier | anotherProgramWrote |
+| program | atWork | excludedByFolder | paused | anotherProgramWrote |
 | program | atWork | excludedByFolder | excludedByText | anotherProgramWrote |
 | program | atWork | excludedByFolder | undated | anotherProgramWrote |
 | program | atWork | excludedByFolder | excludedByFolder | anotherProgramWrote |
@@ -2629,6 +2843,7 @@ stateDiagram-v2
 | program | atWork | folderUnknown | toolNotChosen | anotherProgramWrote |
 | program | atWork | folderUnknown | toolNotStarted | anotherProgramWrote |
 | program | atWork | folderUnknown | earlier | anotherProgramWrote |
+| program | atWork | folderUnknown | paused | anotherProgramWrote |
 | program | atWork | folderUnknown | excludedByText | anotherProgramWrote |
 | program | atWork | folderUnknown | undated | anotherProgramWrote |
 | program | atWork | folderUnknown | excludedByFolder | anotherProgramWrote |
@@ -2637,6 +2852,7 @@ stateDiagram-v2
 | program | answered | leaves | toolNotChosen | anotherProgramWrote |
 | program | answered | leaves | toolNotStarted | anotherProgramWrote |
 | program | answered | leaves | earlier | anotherProgramWrote |
+| program | answered | leaves | paused | anotherProgramWrote |
 | program | answered | leaves | excludedByText | anotherProgramWrote |
 | program | answered | leaves | undated | anotherProgramWrote |
 | program | answered | leaves | excludedByFolder | anotherProgramWrote |
@@ -2645,6 +2861,7 @@ stateDiagram-v2
 | program | answered | toolNotChosen | toolNotChosen | toolNotChosen |
 | program | answered | toolNotChosen | toolNotStarted | toolNotChosen |
 | program | answered | toolNotChosen | earlier | toolNotChosen |
+| program | answered | toolNotChosen | paused | toolNotChosen |
 | program | answered | toolNotChosen | excludedByText | toolNotChosen |
 | program | answered | toolNotChosen | undated | toolNotChosen |
 | program | answered | toolNotChosen | excludedByFolder | toolNotChosen |
@@ -2653,6 +2870,7 @@ stateDiagram-v2
 | program | answered | toolNotStarted | toolNotChosen | toolNotStarted |
 | program | answered | toolNotStarted | toolNotStarted | toolNotStarted |
 | program | answered | toolNotStarted | earlier | toolNotStarted |
+| program | answered | toolNotStarted | paused | toolNotStarted |
 | program | answered | toolNotStarted | excludedByText | toolNotStarted |
 | program | answered | toolNotStarted | undated | toolNotStarted |
 | program | answered | toolNotStarted | excludedByFolder | toolNotStarted |
@@ -2661,14 +2879,25 @@ stateDiagram-v2
 | program | answered | earlier | toolNotChosen | earlier |
 | program | answered | earlier | toolNotStarted | earlier |
 | program | answered | earlier | earlier | earlier |
+| program | answered | earlier | paused | earlier |
 | program | answered | earlier | excludedByText | earlier |
 | program | answered | earlier | undated | earlier |
 | program | answered | earlier | excludedByFolder | earlier |
 | program | answered | earlier | folderUnknown | earlier |
+| program | answered | paused | leaves | paused |
+| program | answered | paused | toolNotChosen | paused |
+| program | answered | paused | toolNotStarted | paused |
+| program | answered | paused | earlier | paused |
+| program | answered | paused | paused | paused |
+| program | answered | paused | excludedByText | paused |
+| program | answered | paused | undated | paused |
+| program | answered | paused | excludedByFolder | paused |
+| program | answered | paused | folderUnknown | paused |
 | program | answered | excludedByText | leaves | anotherProgramWrote |
 | program | answered | excludedByText | toolNotChosen | anotherProgramWrote |
 | program | answered | excludedByText | toolNotStarted | anotherProgramWrote |
 | program | answered | excludedByText | earlier | anotherProgramWrote |
+| program | answered | excludedByText | paused | anotherProgramWrote |
 | program | answered | excludedByText | excludedByText | anotherProgramWrote |
 | program | answered | excludedByText | undated | anotherProgramWrote |
 | program | answered | excludedByText | excludedByFolder | anotherProgramWrote |
@@ -2677,6 +2906,7 @@ stateDiagram-v2
 | program | answered | undated | toolNotChosen | anotherProgramWrote |
 | program | answered | undated | toolNotStarted | anotherProgramWrote |
 | program | answered | undated | earlier | anotherProgramWrote |
+| program | answered | undated | paused | anotherProgramWrote |
 | program | answered | undated | excludedByText | anotherProgramWrote |
 | program | answered | undated | undated | anotherProgramWrote |
 | program | answered | undated | excludedByFolder | anotherProgramWrote |
@@ -2685,6 +2915,7 @@ stateDiagram-v2
 | program | answered | excludedByFolder | toolNotChosen | anotherProgramWrote |
 | program | answered | excludedByFolder | toolNotStarted | anotherProgramWrote |
 | program | answered | excludedByFolder | earlier | anotherProgramWrote |
+| program | answered | excludedByFolder | paused | anotherProgramWrote |
 | program | answered | excludedByFolder | excludedByText | anotherProgramWrote |
 | program | answered | excludedByFolder | undated | anotherProgramWrote |
 | program | answered | excludedByFolder | excludedByFolder | anotherProgramWrote |
@@ -2693,6 +2924,7 @@ stateDiagram-v2
 | program | answered | folderUnknown | toolNotChosen | anotherProgramWrote |
 | program | answered | folderUnknown | toolNotStarted | anotherProgramWrote |
 | program | answered | folderUnknown | earlier | anotherProgramWrote |
+| program | answered | folderUnknown | paused | anotherProgramWrote |
 | program | answered | folderUnknown | excludedByText | anotherProgramWrote |
 | program | answered | folderUnknown | undated | anotherProgramWrote |
 | program | answered | folderUnknown | excludedByFolder | anotherProgramWrote |
@@ -2701,6 +2933,7 @@ stateDiagram-v2
 | program | withoutAnswer | leaves | toolNotChosen | anotherProgramWrote |
 | program | withoutAnswer | leaves | toolNotStarted | anotherProgramWrote |
 | program | withoutAnswer | leaves | earlier | anotherProgramWrote |
+| program | withoutAnswer | leaves | paused | anotherProgramWrote |
 | program | withoutAnswer | leaves | excludedByText | anotherProgramWrote |
 | program | withoutAnswer | leaves | undated | anotherProgramWrote |
 | program | withoutAnswer | leaves | excludedByFolder | anotherProgramWrote |
@@ -2709,6 +2942,7 @@ stateDiagram-v2
 | program | withoutAnswer | toolNotChosen | toolNotChosen | toolNotChosen |
 | program | withoutAnswer | toolNotChosen | toolNotStarted | toolNotChosen |
 | program | withoutAnswer | toolNotChosen | earlier | toolNotChosen |
+| program | withoutAnswer | toolNotChosen | paused | toolNotChosen |
 | program | withoutAnswer | toolNotChosen | excludedByText | toolNotChosen |
 | program | withoutAnswer | toolNotChosen | undated | toolNotChosen |
 | program | withoutAnswer | toolNotChosen | excludedByFolder | toolNotChosen |
@@ -2717,6 +2951,7 @@ stateDiagram-v2
 | program | withoutAnswer | toolNotStarted | toolNotChosen | toolNotStarted |
 | program | withoutAnswer | toolNotStarted | toolNotStarted | toolNotStarted |
 | program | withoutAnswer | toolNotStarted | earlier | toolNotStarted |
+| program | withoutAnswer | toolNotStarted | paused | toolNotStarted |
 | program | withoutAnswer | toolNotStarted | excludedByText | toolNotStarted |
 | program | withoutAnswer | toolNotStarted | undated | toolNotStarted |
 | program | withoutAnswer | toolNotStarted | excludedByFolder | toolNotStarted |
@@ -2725,14 +2960,25 @@ stateDiagram-v2
 | program | withoutAnswer | earlier | toolNotChosen | earlier |
 | program | withoutAnswer | earlier | toolNotStarted | earlier |
 | program | withoutAnswer | earlier | earlier | earlier |
+| program | withoutAnswer | earlier | paused | earlier |
 | program | withoutAnswer | earlier | excludedByText | earlier |
 | program | withoutAnswer | earlier | undated | earlier |
 | program | withoutAnswer | earlier | excludedByFolder | earlier |
 | program | withoutAnswer | earlier | folderUnknown | earlier |
+| program | withoutAnswer | paused | leaves | paused |
+| program | withoutAnswer | paused | toolNotChosen | paused |
+| program | withoutAnswer | paused | toolNotStarted | paused |
+| program | withoutAnswer | paused | earlier | paused |
+| program | withoutAnswer | paused | paused | paused |
+| program | withoutAnswer | paused | excludedByText | paused |
+| program | withoutAnswer | paused | undated | paused |
+| program | withoutAnswer | paused | excludedByFolder | paused |
+| program | withoutAnswer | paused | folderUnknown | paused |
 | program | withoutAnswer | excludedByText | leaves | anotherProgramWrote |
 | program | withoutAnswer | excludedByText | toolNotChosen | anotherProgramWrote |
 | program | withoutAnswer | excludedByText | toolNotStarted | anotherProgramWrote |
 | program | withoutAnswer | excludedByText | earlier | anotherProgramWrote |
+| program | withoutAnswer | excludedByText | paused | anotherProgramWrote |
 | program | withoutAnswer | excludedByText | excludedByText | anotherProgramWrote |
 | program | withoutAnswer | excludedByText | undated | anotherProgramWrote |
 | program | withoutAnswer | excludedByText | excludedByFolder | anotherProgramWrote |
@@ -2741,6 +2987,7 @@ stateDiagram-v2
 | program | withoutAnswer | undated | toolNotChosen | anotherProgramWrote |
 | program | withoutAnswer | undated | toolNotStarted | anotherProgramWrote |
 | program | withoutAnswer | undated | earlier | anotherProgramWrote |
+| program | withoutAnswer | undated | paused | anotherProgramWrote |
 | program | withoutAnswer | undated | excludedByText | anotherProgramWrote |
 | program | withoutAnswer | undated | undated | anotherProgramWrote |
 | program | withoutAnswer | undated | excludedByFolder | anotherProgramWrote |
@@ -2749,6 +2996,7 @@ stateDiagram-v2
 | program | withoutAnswer | excludedByFolder | toolNotChosen | anotherProgramWrote |
 | program | withoutAnswer | excludedByFolder | toolNotStarted | anotherProgramWrote |
 | program | withoutAnswer | excludedByFolder | earlier | anotherProgramWrote |
+| program | withoutAnswer | excludedByFolder | paused | anotherProgramWrote |
 | program | withoutAnswer | excludedByFolder | excludedByText | anotherProgramWrote |
 | program | withoutAnswer | excludedByFolder | undated | anotherProgramWrote |
 | program | withoutAnswer | excludedByFolder | excludedByFolder | anotherProgramWrote |
@@ -2757,6 +3005,7 @@ stateDiagram-v2
 | program | withoutAnswer | folderUnknown | toolNotChosen | anotherProgramWrote |
 | program | withoutAnswer | folderUnknown | toolNotStarted | anotherProgramWrote |
 | program | withoutAnswer | folderUnknown | earlier | anotherProgramWrote |
+| program | withoutAnswer | folderUnknown | paused | anotherProgramWrote |
 | program | withoutAnswer | folderUnknown | excludedByText | anotherProgramWrote |
 | program | withoutAnswer | folderUnknown | undated | anotherProgramWrote |
 | program | withoutAnswer | folderUnknown | excludedByFolder | anotherProgramWrote |
@@ -2765,6 +3014,7 @@ stateDiagram-v2
 | other | atWork | leaves | toolNotChosen | personDidNotWrite |
 | other | atWork | leaves | toolNotStarted | personDidNotWrite |
 | other | atWork | leaves | earlier | personDidNotWrite |
+| other | atWork | leaves | paused | personDidNotWrite |
 | other | atWork | leaves | excludedByText | personDidNotWrite |
 | other | atWork | leaves | undated | personDidNotWrite |
 | other | atWork | leaves | excludedByFolder | personDidNotWrite |
@@ -2773,6 +3023,7 @@ stateDiagram-v2
 | other | atWork | toolNotChosen | toolNotChosen | toolNotChosen |
 | other | atWork | toolNotChosen | toolNotStarted | toolNotChosen |
 | other | atWork | toolNotChosen | earlier | toolNotChosen |
+| other | atWork | toolNotChosen | paused | toolNotChosen |
 | other | atWork | toolNotChosen | excludedByText | toolNotChosen |
 | other | atWork | toolNotChosen | undated | toolNotChosen |
 | other | atWork | toolNotChosen | excludedByFolder | toolNotChosen |
@@ -2781,6 +3032,7 @@ stateDiagram-v2
 | other | atWork | toolNotStarted | toolNotChosen | toolNotStarted |
 | other | atWork | toolNotStarted | toolNotStarted | toolNotStarted |
 | other | atWork | toolNotStarted | earlier | toolNotStarted |
+| other | atWork | toolNotStarted | paused | toolNotStarted |
 | other | atWork | toolNotStarted | excludedByText | toolNotStarted |
 | other | atWork | toolNotStarted | undated | toolNotStarted |
 | other | atWork | toolNotStarted | excludedByFolder | toolNotStarted |
@@ -2789,14 +3041,25 @@ stateDiagram-v2
 | other | atWork | earlier | toolNotChosen | earlier |
 | other | atWork | earlier | toolNotStarted | earlier |
 | other | atWork | earlier | earlier | earlier |
+| other | atWork | earlier | paused | earlier |
 | other | atWork | earlier | excludedByText | earlier |
 | other | atWork | earlier | undated | earlier |
 | other | atWork | earlier | excludedByFolder | earlier |
 | other | atWork | earlier | folderUnknown | earlier |
+| other | atWork | paused | leaves | paused |
+| other | atWork | paused | toolNotChosen | paused |
+| other | atWork | paused | toolNotStarted | paused |
+| other | atWork | paused | earlier | paused |
+| other | atWork | paused | paused | paused |
+| other | atWork | paused | excludedByText | paused |
+| other | atWork | paused | undated | paused |
+| other | atWork | paused | excludedByFolder | paused |
+| other | atWork | paused | folderUnknown | paused |
 | other | atWork | excludedByText | leaves | personDidNotWrite |
 | other | atWork | excludedByText | toolNotChosen | personDidNotWrite |
 | other | atWork | excludedByText | toolNotStarted | personDidNotWrite |
 | other | atWork | excludedByText | earlier | personDidNotWrite |
+| other | atWork | excludedByText | paused | personDidNotWrite |
 | other | atWork | excludedByText | excludedByText | personDidNotWrite |
 | other | atWork | excludedByText | undated | personDidNotWrite |
 | other | atWork | excludedByText | excludedByFolder | personDidNotWrite |
@@ -2805,6 +3068,7 @@ stateDiagram-v2
 | other | atWork | undated | toolNotChosen | personDidNotWrite |
 | other | atWork | undated | toolNotStarted | personDidNotWrite |
 | other | atWork | undated | earlier | personDidNotWrite |
+| other | atWork | undated | paused | personDidNotWrite |
 | other | atWork | undated | excludedByText | personDidNotWrite |
 | other | atWork | undated | undated | personDidNotWrite |
 | other | atWork | undated | excludedByFolder | personDidNotWrite |
@@ -2813,6 +3077,7 @@ stateDiagram-v2
 | other | atWork | excludedByFolder | toolNotChosen | personDidNotWrite |
 | other | atWork | excludedByFolder | toolNotStarted | personDidNotWrite |
 | other | atWork | excludedByFolder | earlier | personDidNotWrite |
+| other | atWork | excludedByFolder | paused | personDidNotWrite |
 | other | atWork | excludedByFolder | excludedByText | personDidNotWrite |
 | other | atWork | excludedByFolder | undated | personDidNotWrite |
 | other | atWork | excludedByFolder | excludedByFolder | personDidNotWrite |
@@ -2821,6 +3086,7 @@ stateDiagram-v2
 | other | atWork | folderUnknown | toolNotChosen | personDidNotWrite |
 | other | atWork | folderUnknown | toolNotStarted | personDidNotWrite |
 | other | atWork | folderUnknown | earlier | personDidNotWrite |
+| other | atWork | folderUnknown | paused | personDidNotWrite |
 | other | atWork | folderUnknown | excludedByText | personDidNotWrite |
 | other | atWork | folderUnknown | undated | personDidNotWrite |
 | other | atWork | folderUnknown | excludedByFolder | personDidNotWrite |
@@ -2829,6 +3095,7 @@ stateDiagram-v2
 | other | answered | leaves | toolNotChosen | personDidNotWrite |
 | other | answered | leaves | toolNotStarted | personDidNotWrite |
 | other | answered | leaves | earlier | personDidNotWrite |
+| other | answered | leaves | paused | personDidNotWrite |
 | other | answered | leaves | excludedByText | personDidNotWrite |
 | other | answered | leaves | undated | personDidNotWrite |
 | other | answered | leaves | excludedByFolder | personDidNotWrite |
@@ -2837,6 +3104,7 @@ stateDiagram-v2
 | other | answered | toolNotChosen | toolNotChosen | toolNotChosen |
 | other | answered | toolNotChosen | toolNotStarted | toolNotChosen |
 | other | answered | toolNotChosen | earlier | toolNotChosen |
+| other | answered | toolNotChosen | paused | toolNotChosen |
 | other | answered | toolNotChosen | excludedByText | toolNotChosen |
 | other | answered | toolNotChosen | undated | toolNotChosen |
 | other | answered | toolNotChosen | excludedByFolder | toolNotChosen |
@@ -2845,6 +3113,7 @@ stateDiagram-v2
 | other | answered | toolNotStarted | toolNotChosen | toolNotStarted |
 | other | answered | toolNotStarted | toolNotStarted | toolNotStarted |
 | other | answered | toolNotStarted | earlier | toolNotStarted |
+| other | answered | toolNotStarted | paused | toolNotStarted |
 | other | answered | toolNotStarted | excludedByText | toolNotStarted |
 | other | answered | toolNotStarted | undated | toolNotStarted |
 | other | answered | toolNotStarted | excludedByFolder | toolNotStarted |
@@ -2853,14 +3122,25 @@ stateDiagram-v2
 | other | answered | earlier | toolNotChosen | earlier |
 | other | answered | earlier | toolNotStarted | earlier |
 | other | answered | earlier | earlier | earlier |
+| other | answered | earlier | paused | earlier |
 | other | answered | earlier | excludedByText | earlier |
 | other | answered | earlier | undated | earlier |
 | other | answered | earlier | excludedByFolder | earlier |
 | other | answered | earlier | folderUnknown | earlier |
+| other | answered | paused | leaves | paused |
+| other | answered | paused | toolNotChosen | paused |
+| other | answered | paused | toolNotStarted | paused |
+| other | answered | paused | earlier | paused |
+| other | answered | paused | paused | paused |
+| other | answered | paused | excludedByText | paused |
+| other | answered | paused | undated | paused |
+| other | answered | paused | excludedByFolder | paused |
+| other | answered | paused | folderUnknown | paused |
 | other | answered | excludedByText | leaves | personDidNotWrite |
 | other | answered | excludedByText | toolNotChosen | personDidNotWrite |
 | other | answered | excludedByText | toolNotStarted | personDidNotWrite |
 | other | answered | excludedByText | earlier | personDidNotWrite |
+| other | answered | excludedByText | paused | personDidNotWrite |
 | other | answered | excludedByText | excludedByText | personDidNotWrite |
 | other | answered | excludedByText | undated | personDidNotWrite |
 | other | answered | excludedByText | excludedByFolder | personDidNotWrite |
@@ -2869,6 +3149,7 @@ stateDiagram-v2
 | other | answered | undated | toolNotChosen | personDidNotWrite |
 | other | answered | undated | toolNotStarted | personDidNotWrite |
 | other | answered | undated | earlier | personDidNotWrite |
+| other | answered | undated | paused | personDidNotWrite |
 | other | answered | undated | excludedByText | personDidNotWrite |
 | other | answered | undated | undated | personDidNotWrite |
 | other | answered | undated | excludedByFolder | personDidNotWrite |
@@ -2877,6 +3158,7 @@ stateDiagram-v2
 | other | answered | excludedByFolder | toolNotChosen | personDidNotWrite |
 | other | answered | excludedByFolder | toolNotStarted | personDidNotWrite |
 | other | answered | excludedByFolder | earlier | personDidNotWrite |
+| other | answered | excludedByFolder | paused | personDidNotWrite |
 | other | answered | excludedByFolder | excludedByText | personDidNotWrite |
 | other | answered | excludedByFolder | undated | personDidNotWrite |
 | other | answered | excludedByFolder | excludedByFolder | personDidNotWrite |
@@ -2885,6 +3167,7 @@ stateDiagram-v2
 | other | answered | folderUnknown | toolNotChosen | personDidNotWrite |
 | other | answered | folderUnknown | toolNotStarted | personDidNotWrite |
 | other | answered | folderUnknown | earlier | personDidNotWrite |
+| other | answered | folderUnknown | paused | personDidNotWrite |
 | other | answered | folderUnknown | excludedByText | personDidNotWrite |
 | other | answered | folderUnknown | undated | personDidNotWrite |
 | other | answered | folderUnknown | excludedByFolder | personDidNotWrite |
@@ -2893,6 +3176,7 @@ stateDiagram-v2
 | other | withoutAnswer | leaves | toolNotChosen | personDidNotWrite |
 | other | withoutAnswer | leaves | toolNotStarted | personDidNotWrite |
 | other | withoutAnswer | leaves | earlier | personDidNotWrite |
+| other | withoutAnswer | leaves | paused | personDidNotWrite |
 | other | withoutAnswer | leaves | excludedByText | personDidNotWrite |
 | other | withoutAnswer | leaves | undated | personDidNotWrite |
 | other | withoutAnswer | leaves | excludedByFolder | personDidNotWrite |
@@ -2901,6 +3185,7 @@ stateDiagram-v2
 | other | withoutAnswer | toolNotChosen | toolNotChosen | toolNotChosen |
 | other | withoutAnswer | toolNotChosen | toolNotStarted | toolNotChosen |
 | other | withoutAnswer | toolNotChosen | earlier | toolNotChosen |
+| other | withoutAnswer | toolNotChosen | paused | toolNotChosen |
 | other | withoutAnswer | toolNotChosen | excludedByText | toolNotChosen |
 | other | withoutAnswer | toolNotChosen | undated | toolNotChosen |
 | other | withoutAnswer | toolNotChosen | excludedByFolder | toolNotChosen |
@@ -2909,6 +3194,7 @@ stateDiagram-v2
 | other | withoutAnswer | toolNotStarted | toolNotChosen | toolNotStarted |
 | other | withoutAnswer | toolNotStarted | toolNotStarted | toolNotStarted |
 | other | withoutAnswer | toolNotStarted | earlier | toolNotStarted |
+| other | withoutAnswer | toolNotStarted | paused | toolNotStarted |
 | other | withoutAnswer | toolNotStarted | excludedByText | toolNotStarted |
 | other | withoutAnswer | toolNotStarted | undated | toolNotStarted |
 | other | withoutAnswer | toolNotStarted | excludedByFolder | toolNotStarted |
@@ -2917,14 +3203,25 @@ stateDiagram-v2
 | other | withoutAnswer | earlier | toolNotChosen | earlier |
 | other | withoutAnswer | earlier | toolNotStarted | earlier |
 | other | withoutAnswer | earlier | earlier | earlier |
+| other | withoutAnswer | earlier | paused | earlier |
 | other | withoutAnswer | earlier | excludedByText | earlier |
 | other | withoutAnswer | earlier | undated | earlier |
 | other | withoutAnswer | earlier | excludedByFolder | earlier |
 | other | withoutAnswer | earlier | folderUnknown | earlier |
+| other | withoutAnswer | paused | leaves | paused |
+| other | withoutAnswer | paused | toolNotChosen | paused |
+| other | withoutAnswer | paused | toolNotStarted | paused |
+| other | withoutAnswer | paused | earlier | paused |
+| other | withoutAnswer | paused | paused | paused |
+| other | withoutAnswer | paused | excludedByText | paused |
+| other | withoutAnswer | paused | undated | paused |
+| other | withoutAnswer | paused | excludedByFolder | paused |
+| other | withoutAnswer | paused | folderUnknown | paused |
 | other | withoutAnswer | excludedByText | leaves | personDidNotWrite |
 | other | withoutAnswer | excludedByText | toolNotChosen | personDidNotWrite |
 | other | withoutAnswer | excludedByText | toolNotStarted | personDidNotWrite |
 | other | withoutAnswer | excludedByText | earlier | personDidNotWrite |
+| other | withoutAnswer | excludedByText | paused | personDidNotWrite |
 | other | withoutAnswer | excludedByText | excludedByText | personDidNotWrite |
 | other | withoutAnswer | excludedByText | undated | personDidNotWrite |
 | other | withoutAnswer | excludedByText | excludedByFolder | personDidNotWrite |
@@ -2933,6 +3230,7 @@ stateDiagram-v2
 | other | withoutAnswer | undated | toolNotChosen | personDidNotWrite |
 | other | withoutAnswer | undated | toolNotStarted | personDidNotWrite |
 | other | withoutAnswer | undated | earlier | personDidNotWrite |
+| other | withoutAnswer | undated | paused | personDidNotWrite |
 | other | withoutAnswer | undated | excludedByText | personDidNotWrite |
 | other | withoutAnswer | undated | undated | personDidNotWrite |
 | other | withoutAnswer | undated | excludedByFolder | personDidNotWrite |
@@ -2941,6 +3239,7 @@ stateDiagram-v2
 | other | withoutAnswer | excludedByFolder | toolNotChosen | personDidNotWrite |
 | other | withoutAnswer | excludedByFolder | toolNotStarted | personDidNotWrite |
 | other | withoutAnswer | excludedByFolder | earlier | personDidNotWrite |
+| other | withoutAnswer | excludedByFolder | paused | personDidNotWrite |
 | other | withoutAnswer | excludedByFolder | excludedByText | personDidNotWrite |
 | other | withoutAnswer | excludedByFolder | undated | personDidNotWrite |
 | other | withoutAnswer | excludedByFolder | excludedByFolder | personDidNotWrite |
@@ -2949,12 +3248,35 @@ stateDiagram-v2
 | other | withoutAnswer | folderUnknown | toolNotChosen | personDidNotWrite |
 | other | withoutAnswer | folderUnknown | toolNotStarted | personDidNotWrite |
 | other | withoutAnswer | folderUnknown | earlier | personDidNotWrite |
+| other | withoutAnswer | folderUnknown | paused | personDidNotWrite |
 | other | withoutAnswer | folderUnknown | excludedByText | personDidNotWrite |
 | other | withoutAnswer | folderUnknown | undated | personDidNotWrite |
 | other | withoutAnswer | folderUnknown | excludedByFolder | personDidNotWrite |
 | other | withoutAnswer | folderUnknown | folderUnknown | personDidNotWrite |
 
-- exchange stays: An exchange is what a person wrote to an agent and the answer they got. It opens with the first message after the exchange before it, whoever wrote that message, and closes when the agent's work on it ends, with an answer or without one. It is sent only when its person wrote in it and nothing they chose holds it back. Then their messages and the answer go, and nothing else in it: what other agents, tools or the app wrote stays, and so does what the agent said before the switch was on. An answer is never sent without its question. `messages` is what holds its messages back together, of which only the person's are asked when they were written, or, where the person wrote none, the one it opened with; `answer` is what holds the answer back, and counts only where there is one; written before the start, it stays alone.
+- exchange stays: An exchange is what a person wrote to an agent and the answer they got. It opens with the first message after the exchange before it, whoever wrote that message, and closes when the agent's work on it ends, with an answer or without one. It is sent only when its person wrote in it and nothing they chose holds it back. Then their messages and the answer go, and nothing else in it: what other agents, tools or the app wrote stays, and so does what the agent said before the switch was on or during a pause. An answer is never sent without its question. `messages` is what holds its messages back together, of which only the person's are asked when they were written, or, where the person wrote none, the one it opened with; `answer` is what holds the answer back, and counts only where there is one; written before the start or during a pause, it stays alone.
+
+| turn pair | send order |
+| --- | --- |
+| sameFileEarlierFirst | first |
+| sameFileLaterFirst | second |
+| sameTool (firstNewer) | first |
+| sameTool (sameTime) | byPath |
+| sameTool (secondNewer) | second |
+| otherTool (firstNewer) | first |
+| otherTool (sameTime) | byPath |
+| otherTool (secondNewer) | second |
+
+- send order: Order of a send since a day: inside one file the earlier turn goes first, and between two files the file that changed last goes first, across all tools.
+
+| send record | send run | send once |
+| --- | --- | --- |
+| unposted | sameRecord | post |
+| unposted | newRecord | post |
+| posted | sameRecord | pass |
+| posted | newRecord | post |
+
+- send once: One send since a day keeps one record over all chosen days: an unposted turn is posted once and then passed, whereas a second send with another record posts an already posted turn again.
 
 ✓ **only what was chosen leaves**: Nothing holds a turn back only when its tool is chosen and started, no rule excludes it, its folder is known or such turns may go, and it was written since the start or the person takes turns without a time.
 
@@ -2979,6 +3301,22 @@ stateDiagram-v2
 ✓ **an exchange waits for its end**: Nothing of an exchange leaves while the agent is at work on it.
 
 `∀ (writer : Proxiima.Conversations.Writer) (messages answer : Proxiima.Conversations.Verdict), Proxiima.Conversations.exchangeStays writer Proxiima.Conversations.Ending.atWork messages answer ≠ Proxiima.Conversations.Exchange.leaves ∧ Proxiima.Conversations.exchangeStays writer Proxiima.Conversations.Ending.atWork messages answer ≠ Proxiima.Conversations.Exchange.leavesWithoutAnswer`
+
+✓ **a paused question keeps its answer**: A question written during a pause never leaves, and neither does its answer.
+
+`∀ (writer : Proxiima.Conversations.Writer) (ending : Proxiima.Conversations.Ending) (answer : Proxiima.Conversations.Verdict), Proxiima.Conversations.exchangeStays writer ending Proxiima.Conversations.Verdict.paused answer ≠ Proxiima.Conversations.Exchange.leaves ∧ Proxiima.Conversations.exchangeStays writer ending Proxiima.Conversations.Verdict.paused answer ≠ Proxiima.Conversations.Exchange.leavesWithoutAnswer`
+
+✓ **a paused answer stays while its question leaves**: An answer written during a pause stays on the machine, while a question written before the pause leaves alone.
+
+`Proxiima.Conversations.exchangeStays Proxiima.Conversations.Writer.person Proxiima.Conversations.Ending.answered Proxiima.Conversations.Verdict.leaves Proxiima.Conversations.Verdict.paused = Proxiima.Conversations.Exchange.leavesWithoutAnswer`
+
+✓ **each turn is posted once and the newest file goes first**: Each turn is posted once in the one send and the newest file goes first, across tools, while turns inside one file keep their order.
+
+`Proxiima.Conversations.sendOnce Proxiima.Conversations.SendRecord.unposted Proxiima.Conversations.SendRun.sameRecord = Proxiima.Conversations.SendAction.post ∧ Proxiima.Conversations.sendOnce Proxiima.Conversations.SendRecord.posted Proxiima.Conversations.SendRun.sameRecord = Proxiima.Conversations.SendAction.pass ∧ Proxiima.Conversations.sendOrder (Proxiima.Conversations.TurnPair.sameTool Proxiima.Conversations.FileChange.firstNewer) = Proxiima.Conversations.FirstTurn.first ∧ Proxiima.Conversations.sendOrder (Proxiima.Conversations.TurnPair.otherTool Proxiima.Conversations.FileChange.firstNewer) = Proxiima.Conversations.FirstTurn.first ∧ Proxiima.Conversations.sendOrder (Proxiima.Conversations.TurnPair.sameTool Proxiima.Conversations.FileChange.secondNewer) = Proxiima.Conversations.FirstTurn.second ∧ Proxiima.Conversations.sendOrder (Proxiima.Conversations.TurnPair.otherTool Proxiima.Conversations.FileChange.secondNewer) = Proxiima.Conversations.FirstTurn.second ∧ Proxiima.Conversations.sendOrder Proxiima.Conversations.TurnPair.sameFileEarlierFirst = Proxiima.Conversations.FirstTurn.first ∧ Proxiima.Conversations.sendOrder Proxiima.Conversations.TurnPair.sameFileLaterFirst = Proxiima.Conversations.FirstTurn.second`
+
+✗ **two sends with separate records**, rejected: Two sends with separate records post an already posted turn again.
+
+`Proxiima.Conversations.sendOnce Proxiima.Conversations.SendRecord.posted Proxiima.Conversations.SendRun.newRecord = Proxiima.Conversations.SendAction.post`
 
 ## Database authority
 

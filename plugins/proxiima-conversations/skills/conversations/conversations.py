@@ -72,9 +72,10 @@ when it was said, or from when it was sent where an app's file gives no time, as
                                            again after a change of the tools, so that it counts at once
     conversations.py off                   stop
     conversations.py send                  send now what the stream has not sent yet
-    conversations.py send --since DAY      send what was written since a day; run again to go on
-                                           (`--seconds N`, or `--limit N` writes the
-                                           server did not hold yet, ends a run early)
+    conversations.py send --since DAY      send what was written since a day, newest file first
+                                           across all tools (turns inside a file keep their order);
+                                           run again to go on (`--seconds N`, or `--limit N` writes
+                                           the server did not hold yet, ends a run early)
     conversations.py keep                  say for how many days the server keeps turns
     conversations.py keep DAYS | forever   ask it to keep them that long
     conversations.py status                signed in or not, on or off, the tools, the settings, the
@@ -84,6 +85,8 @@ when it was said, or from when it was sent where an app's file gives no time, as
 With `--since`, `scan`, `preview` and `send` leave out exchanges whose file gives no time, and say
 how many; `--include-undated` takes them. `--tool NAME`, given once or more, reads only those tools.
 `send` takes chosen tools alone; `scan` and `preview` also show what one that is not chosen holds.
+`send`, `on` and `keep` also accept `--server ADDRESS --token-fd FD` so a caller can pass a bearer
+token over an inherited file descriptor without writing `credentials.json`.
 
 Python 3.9 or newer on macOS or Linux, standard library only. It runs no other program, follows
 no redirect, and calls no address but the server's and the sign-in addresses that server names.
@@ -142,7 +145,10 @@ rule names a `project`.
 
 `cut` names text a host puts around what was said, which is taken out before the rules look.
 `redact` adds formats to replace. `blocks` describes JSON a host puts into a prompt and how it
-reads as plain text.
+reads as plain text. `pauses` names time intervals (`{"from": TIME, "to": TIME}`, with `to`
+omitted for an ongoing pause) during which nothing said is sent, also not later: a question's time
+decides for the question, an answer to a question said during a pause stays too, and an answer
+written during a pause stays while a question written before the pause leaves alone.
 
     {"sources": [{"reader": "claude-code", "files": "~/.claude/projects/*/*.jsonl"}],
      "rules": [{"project": "/clients/acme/", "store": "no"},
@@ -158,9 +164,15 @@ that is none of them:
 
     {"project": "^(?!/work/app(/|$)|/work/notes(/|$))", "store": "no"}
 
-`scan`, `preview` and `status` take `--json` and then print one JSON object and nothing else. A
-refusal is `{"error": WHY}` with exit code 1. Times are RFC 3339 in UTC, `null` stands for none,
-and a folder is `null` where the app's file does not say it.
+`scan`, `preview` and `status` take `--json` and then print one JSON object and nothing else.
+`send --json` prints JSON lines: one after each server call with `"done": false`, `"calls"`,
+`"stored"`, `"written"`, `"replayed"`, `"erased"`, `"conflict"` and `"refused"`, and a final line
+with `"done": true`, `"busy"`, `"all_sent"`, `"still_at_work"`, those same counts and the `LAST`
+summary fields. Every final line carries the same keys; when another send holds the lock, `"busy"`
+is `true` and `"all_sent"` is `false`. `"all_sent"` speaks of finished exchanges; `"still_at_work"`
+counts exchanges the agent has not finished yet. A refusal is `{"error": WHY}` with exit code 1.
+Times are RFC 3339 in UTC, `null` stands for none, and a folder is `null` where the app's file does
+not say it.
 
     scan     {"since": TIME, "tools": [TOOL], FOUND}
       TOOL     {"tool", "chosen", "read": whether its files were opened, "places": [where it looks],
@@ -175,6 +187,7 @@ and a folder is `null` where the app's file does not say it.
                answers a rule leaves out of an exchange that goes
       reason   the first of these that holds: "earlier" (before the day, or before the tool was started),
                "begun_earlier" (a message of the person is, and another is not),
+               "paused" (written during a pause in the settings),
                "program" (another program wrote in the person's place), "not_person" (the person did not
                write in it), "still_at_work" (for all the file says), "rule" (by speaker or text),
                "undated" (no time that shows it), "folder" (a rule by folder), "held" (unknown folder).
@@ -208,6 +221,7 @@ import dataclasses
 import datetime
 import enum
 import fcntl
+import functools
 import glob
 import hashlib
 import http.client
@@ -262,6 +276,7 @@ class Held(enum.Enum):
     NOT_STARTED = "toolNotStarted"
     EARLIER = "earlier"
     BEGUN_EARLIER = "begunEarlier"  # told in place of `earlier` where the person wrote in it since the start too
+    PAUSED = "paused"
     PROGRAM = "anotherProgramWrote"
     NOT_PERSON = "personDidNotWrite"
     STILL_AT_WORK = "stillAtWork"
@@ -287,10 +302,11 @@ class Tool(enum.Enum):
 
 
 class Moment(enum.Enum):
-    """When a turn was written, against the start asked for: `Proxiima.Conversations.Moment`."""
+    """When a turn was written, against the start asked for and any pauses: `Proxiima.Conversations.Moment`."""
 
     SINCE = "since"
     EARLIER = "earlier"
+    PAUSED = "paused"
     UNKNOWN = "unknown"
 
 
@@ -336,6 +352,8 @@ def stays(tool: Tool, moment: Moment = Moment.SINCE, excluded: Excluded = Exclud
         return Held.NOT_STARTED
     if moment is Moment.EARLIER:
         return Held.EARLIER
+    if moment is Moment.PAUSED:
+        return Held.PAUSED
     if excluded is Excluded.BY_TEXT:
         return Held.RULE
     if moment is Moment.UNKNOWN and not take_undated:
@@ -357,21 +375,56 @@ def held_together(verdicts: Iterable[Held | None]) -> Held | None:
 def answer_together(verdicts: Iterable[Held | None]) -> Held | None:
     """What holds the parts of one answer back together: `Proxiima.Conversations.answerTogether`."""
     found = set(verdicts)
-    return held_together(found - {Held.EARLIER, Held.RULE}) or held_together(found)
+    return held_together(found - {Held.EARLIER, Held.PAUSED, Held.RULE}) or held_together(found)
 
 
 def exchange_stays(writer: Writer, ending: Ending, messages: Held | None, answer: Held | None) -> Held | Goes:
-    """What becomes of an exchange: `Proxiima.Conversations.exchangeStays`. `messages` is what
+    """What becomes of an exchange: `Proxiima.Conversations.exchangeStays`,
+    `Proxiima.Conversations.a_paused_question_keeps_its_answer` and
+    `Proxiima.Conversations.a_paused_answer_stays_while_its_question_leaves`. `messages` is what
     holds its messages back together and `answer` what holds its answer back."""
-    if messages in (Held.NOT_CHOSEN, Held.NOT_STARTED, Held.EARLIER):
+    if messages in (Held.NOT_CHOSEN, Held.NOT_STARTED, Held.EARLIER, Held.PAUSED):
         return messages
     if writer is not Writer.PERSON:
         return Held.PROGRAM if writer is Writer.PROGRAM else Held.NOT_PERSON
     if ending is Ending.AT_WORK:
         return Held.STILL_AT_WORK
-    if ending is Ending.WITHOUT_ANSWER or answer in (Held.RULE, Held.EARLIER):
+    if ending is Ending.WITHOUT_ANSWER or answer in (Held.RULE, Held.EARLIER, Held.PAUSED):
         return messages or Goes.WITHOUT_ANSWER
     return held_together((messages, answer)) or Goes.WHOLE
+
+
+class FirstTurn(enum.Enum):
+    """Which of two turns goes first in a send since a day: `Proxiima.Conversations.FirstTurn`."""
+
+    FIRST = "first"
+    SECOND = "second"
+    BY_PATH = "byPath"
+
+
+def send_order(same_file: bool, first_earlier: bool, first_mtime: int, second_mtime: int) -> FirstTurn:
+    """Which of two turns goes first in a send since a day: `Proxiima.Conversations.sendOrder`,
+    `Proxiima.Conversations.each_turn_is_posted_once_and_the_newest_file_goes_first`. Inside one
+    file the earlier turn goes first; between two files the one that changed last goes first across
+    all tools, with path breaking ties."""
+    if same_file:
+        return FirstTurn.FIRST if first_earlier else FirstTurn.SECOND
+    if first_mtime != second_mtime:
+        return FirstTurn.FIRST if first_mtime > second_mtime else FirstTurn.SECOND
+    return FirstTurn.BY_PATH
+
+
+class SendAction(enum.Enum):
+    """Whether a send step posts a turn or passes it: `Proxiima.Conversations.SendAction`."""
+
+    POST = "post"
+    PASS = "pass"
+
+
+def send_once(posted: bool, same_record: bool) -> SendAction:
+    """Whether a turn is posted on a send step: `Proxiima.Conversations.sendOnce` and
+    `Proxiima.Conversations.not_two_sends_with_separate_records`."""
+    return SendAction.PASS if posted and same_record else SendAction.POST
 
 
 @dataclasses.dataclass(frozen=True)
@@ -931,6 +984,27 @@ class Block:
 
 
 @dataclasses.dataclass(frozen=True)
+class Pause:
+    """A time interval in the settings during which nothing said is sent, also not later."""
+
+    start: str
+    end: str | None
+    start_ms: int
+    end_ms: int | None
+
+    def overlaps(self, low_ms: int | None, high_ms: int | None) -> bool:
+        """Whether any instant in the half-open span `[low_ms, high_ms)` falls inside `[start_ms, end_ms)`.
+        `None` means unbounded on that side."""
+        if self.end_ms is not None and self.end_ms <= self.start_ms:
+            return False
+        if high_ms is not None and high_ms <= self.start_ms:
+            return False
+        if self.end_ms is not None and low_ms is not None and low_ms >= self.end_ms:
+            return False
+        return True
+
+
+@dataclasses.dataclass(frozen=True)
 class Settings:
     rules: tuple[Rule, ...] = ()
     cut: tuple[Format, ...] = ()
@@ -938,6 +1012,7 @@ class Settings:
     blocks: tuple[Block, ...] = ()
     sources: tuple[Source, ...] | None = None  # None where the file names none; `Stream.chosen` says what that means
     unknown_folders: UnknownFolders | None = None  # None where the file does not say
+    pauses: tuple[Pause, ...] = ()
 
     @property
     def unknown(self) -> UnknownFolders:
@@ -979,11 +1054,14 @@ def _folder_pattern(value: object, where: str) -> re.Pattern:
 
 def read_settings(raw: object) -> Settings:
     """The settings file as rules, or the reason it cannot be used."""
-    if not isinstance(raw, dict) or set(raw) - {"rules", "cut", "redact", "blocks", "sources", "unknown_folders"}:
-        raise SettingsError("the file holds rules, cut, redact, blocks, sources and unknown_folders, nothing else")
+    if not isinstance(raw, dict) or set(raw) - {"rules", "cut", "redact", "blocks", "sources", "unknown_folders", "pauses"}:
+        raise SettingsError("the file holds rules, cut, redact, blocks, sources, unknown_folders and pauses, nothing else")
     rules, cuts, formats, described, places = (raw.get(key, []) for key in ("rules", "cut", "redact", "blocks", "sources"))
     if not all(isinstance(value, list) for value in (rules, cuts, formats, described, places)):
         raise SettingsError("rules, cut, redact, blocks and sources are lists")
+    raw_pauses = raw.get("pauses", [])
+    if not isinstance(raw_pauses, list):
+        raise SettingsError("pauses is a list")
     try:
         unknown = UnknownFolders(raw["unknown_folders"]) if "unknown_folders" in raw else None
     except ValueError:
@@ -1052,8 +1130,27 @@ def read_settings(raw: object) -> Settings:
         if not isinstance(entry["reader"], str) or entry["reader"] not in Reader.known:
             raise SettingsError(f"{where}: reader is one of {', '.join(sorted(Reader.known))}")
         sources.append(Source(entry["reader"], entry["files"]))
+    pauses: list[Pause] = []
+    for number, entry in enumerate(raw_pauses, start=1):
+        where = f"pause {number}"
+        if not isinstance(entry, dict) or set(entry) - {"from", "to"} or "from" not in entry:
+            raise SettingsError(f"{where} holds from and may hold to")
+        start, end = entry["from"], entry.get("to")
+        start_s = seconds_of(start) if isinstance(start, str) else None
+        if start_s is None:
+            raise SettingsError(f"{where}: from must be an RFC 3339 time")
+        start_ms = round(start_s * 1000)
+        end_ms: int | None = None
+        if end is not None:
+            end_s = seconds_of(end) if isinstance(end, str) else None
+            if end_s is None:
+                raise SettingsError(f"{where}: to must be an RFC 3339 time")
+            end_ms = round(end_s * 1000)
+            if end_ms < start_ms:
+                raise SettingsError(f"{where}: to cannot be before from")
+        pauses.append(Pause(start, end, start_ms, end_ms))
     return Settings(tuple(read), tuple(cut), tuple(kinds), tuple(blocks),
-                    tuple(sources) if "sources" in raw else None, unknown)
+                    tuple(sources) if "sources" in raw else None, unknown, tuple(pauses))
 
 
 def plain(text: str, blocks: tuple[Block, ...], applied: collections.Counter | None = None) -> str:
@@ -1275,7 +1372,10 @@ def parts(turn: Turn, bounds: Bounds) -> list[Write]:
 class Answers:
     """The agents' answers the server holds. The same answer inside a turn of another
     conversation (a host relaying it, a person pasting it) is replaced there by a pointer to
-    where it was said, so the store holds it once."""
+    where it was said, so the store holds it once. Each remembered answer carries the sequence
+    number at which it was learned, and each stored turn long enough to contain a copy carries
+    the sequence number at which it was prepared, so sending a turn again reproduces its first
+    text even when a newer conversation was sent before the older answer it quoted."""
 
     shortest = 200  # an answer shorter than this is not looked for elsewhere
     head = 64  # its first characters, which find it
@@ -1283,20 +1383,38 @@ class Answers:
 
     def __init__(self, path: Path | None, held_at: dict | None = None) -> None:
         self.path, self.held_at = path, held_at  # `destination`: another server or space holds none of them
-        self.seen: dict[str, tuple[int, str, str]] = {}  # head -> (length, sha256, conversation)
+        self.seq = 0
+        self.seen: dict[str, tuple[int, str, str, int]] = {}  # head -> (length, sha256, conversation, seq)
+        self.sent: dict[str, int] = {}  # turn key -> seq at which the turn was prepared when stored
         kept = load(path) if path else {}
-        for entry in (kept.get("answers") or []) if kept.get("held_at") == held_at else []:
-            if isinstance(entry, list) and len(entry) == 4:
-                self.seen[entry[0]] = (entry[1], entry[2], entry[3])
+        if kept.get("held_at") == held_at:
+            if _whole(kept.get("seq")):
+                self.seq = kept["seq"]
+            for entry in kept.get("answers") or []:
+                if (isinstance(entry, list) and len(entry) == 5 and isinstance(entry[0], str) and _whole(entry[1])
+                        and isinstance(entry[2], str) and isinstance(entry[3], str) and _whole(entry[4])):
+                    self.seen[entry[0]] = (entry[1], entry[2], entry[3], entry[4])
+                    self.seq = max(self.seq, entry[4])
+                elif (isinstance(entry, list) and len(entry) == 4 and isinstance(entry[0], str) and _whole(entry[1])
+                        and isinstance(entry[2], str) and isinstance(entry[3], str)):
+                    # One-time conversion of a pre-sequence entry: seq 0 means known before everything of this version.
+                    self.seen[entry[0]] = (entry[1], entry[2], entry[3], 0)
+            if isinstance(kept.get("sent"), dict):
+                for key, at_seq in kept["sent"].items():
+                    if isinstance(key, str) and _whole(at_seq):
+                        self.sent[key] = at_seq
 
     def without_copies(self, turn: Turn, marks: list[Mark] | None = None) -> tuple[Turn, int]:
         """`turn` with each answer of another conversation replaced by a pointer, and how many.
-        `marks`, the replacements in the turn, gets where the pointers stand."""
+        `marks`, the replacements in the turn, gets where the pointers stand. If `turn` was
+        already stored, only answers known when it was first prepared apply, so a resend carries
+        its first text."""
         text, copies, at = turn.text, [], 0
+        cutoff = self.sent.get(turn.key)
         while at + self.head <= len(text):
             known = self.seen.get(text[at : at + self.head])
-            if known and known[2] != turn.conversation:
-                length, digest, conversation = known
+            if known and known[2] != turn.conversation and (cutoff is None or known[3] <= cutoff):
+                length, digest, conversation, _ = known
                 if hashlib.sha256(text[at : at + length].encode()).hexdigest() == digest:
                     copies.append((at, at + length, f"[copy of an answer in {conversation}]", "copy"))
                     at += length
@@ -1310,25 +1428,34 @@ class Answers:
         """The characters that find `turn` elsewhere, or None where it is not looked for."""
         return turn.text[: self.head] if turn.speaker == "agent" and len(turn.text) >= self.shortest else None
 
+    def record_sent(self, turn: Turn, at_seq: int) -> None:
+        """Records the sequence at which a stored turn was prepared so resends keep its first text."""
+        if len(turn.text) >= self.shortest:
+            self.sent.setdefault(turn.key, at_seq)
+
     def remember(self, turn: Turn) -> None:
         """Keeps an agent's answer, as it was before its own copies were replaced, to be found
         elsewhere. A send calls it once the server holds the turn: a pointer must not name a
-        turn that was never stored. A scan calls it for every answer, to count as a send whose
-        every turn is taken."""
+        turn that was never stored. An answer already known keeps its first conversation so
+        resends never change which conversation a pointer names."""
         head = self.head_of(turn)
-        if head is not None:
-            self.seen[head] = (len(turn.text), hashlib.sha256(turn.text.encode()).hexdigest(), turn.conversation)
+        if head is not None and head not in self.seen:
+            self.seq += 1
+            self.seen[head] = (len(turn.text), hashlib.sha256(turn.text.encode()).hexdigest(), turn.conversation, self.seq)
 
     def forget(self, turn: Turn) -> None:
         """Removes every known answer of `turn.conversation` when the home answers `erased`, so
         later quotes go whole instead of pointing to an erased conversation."""
+        self.sent.pop(turn.key, None)
         for head in [head for head, known in self.seen.items() if known[2] == turn.conversation]:
             del self.seen[head]
 
     def save(self) -> None:
         if self.path:
             newest = list(self.seen.items())[-self.kept :]
-            save(self.path, {"held_at": self.held_at, "answers": [[head, *known] for head, known in newest]})
+            sent = dict(list(self.sent.items())[-(self.kept * 4) :])
+            save(self.path, {"held_at": self.held_at, "seq": self.seq,
+                             "answers": [[head, *known] for head, known in newest], "sent": sent})
 
 
 def complete_lines(path: str, offset: int) -> Iterator[tuple[bytes, int]]:
@@ -1503,31 +1630,84 @@ def session_files(since: float, sources: tuple[Source, ...]) -> Iterator[Reader]
 _TIME = re.compile(r"(\d{4}-\d\d-\d\d)[Tt ](\d\d:\d\d:\d\d)(?:\.(\d{1,3})\d*)?([Zz]|[+-]\d\d:\d\d)", re.ASCII)
 
 
-def seconds_of(at: str | None) -> float | None:
-    """An RFC 3339 time in seconds since 1970, down to the millisecond; None for one that is missing
-    or no such time."""
+def time_span(at: str | None) -> tuple[int, int] | None:
+    """Half-open millisecond span `[low_ms, high_ms)` represented by an RFC 3339 time: width follows
+    from the fractional digits present (none = 1000 ms, one = 100 ms, two = 10 ms, three or more =
+    the 1 ms it lies in). None when missing or malformed."""
     parts = _TIME.fullmatch(at or "")
     if parts is None:
         return None
     day_of, clock, fraction, zone = parts.groups()
     try:
-        return datetime.datetime.fromisoformat(f"{day_of}T{clock}{'+00:00' if zone in 'Zz' else zone}").timestamp() + int((fraction or "0").ljust(3, "0")) / 1000
+        base_ms = round(datetime.datetime.fromisoformat(
+            f"{day_of}T{clock}{'+00:00' if zone in 'Zz' else zone}").timestamp()) * 1000
     except (ValueError, OverflowError):
         return None
+    digits = fraction or ""
+    ms = base_ms + int(digits.ljust(3, "0"))
+    return ms, ms + 10 ** (3 - len(digits))
 
 
-def moment_of(at: str | None, start: float | None, placed: bool, seen: float | None = None) -> Moment:
-    """When a line that gives the time `at` was written, against `start`. One without a time counts
-    by its place in the file where that shows it was written after `start` (`placed`). So does one
-    that was there when the file was looked at, at `seen`, and gives a later time: the clock was
-    ahead then."""
-    if start is None:
-        return Moment.SINCE
+def seconds_of(at: str | None) -> float | None:
+    """An RFC 3339 time in seconds since 1970, down to the millisecond; None for one that is missing
+    or no such time."""
+    span = time_span(at)
+    return None if span is None else span[0] / 1000
+
+
+def ordered_files(paths: Iterable[str]) -> list[str]:
+    """`paths` ordered for a send since a day by `send_order` (`Proxiima.Conversations.sendOrder`):
+    newest file first across all tools, with path breaking ties."""
+    stamped = []
+    for path in paths:
+        try:
+            stamped.append((os.stat(path).st_mtime_ns, path))
+        except FileNotFoundError:  # an app removed it since it was listed
+            continue
+
+    def compare(one: tuple[int, str], other: tuple[int, str]) -> int:
+        decision = send_order(False, True, one[0], other[0])
+        if decision is FirstTurn.FIRST:
+            return -1
+        if decision is FirstTurn.SECOND:
+            return 1
+        return -1 if one[1] < other[1] else (1 if one[1] > other[1] else 0)
+
+    stamped.sort(key=functools.cmp_to_key(compare))
+    return [path for _, path in stamped]
+
+
+def moment_of(at: str | None, start: float | None, placed: bool, seen: float | None = None,
+              pauses: tuple[Pause, ...] = (), low_ms: int | None = None, high_ms: int | None = None) -> Moment:
+    """When a line that gives the time `at` was written, against `start` and `pauses`. One without
+    a time counts by its place in the file where that shows it was written after `start`
+    (`placed`). So does one that was there when the file was looked at, at `seen`, and gives a
+    later time: the clock was ahead then. A doubtful message (undated, malformed, clock-ahead, or a
+    whole-second time overlapping a pause) stays as `Moment.PAUSED` whenever a pause may cover it."""
+    span = time_span(at)
     written = seconds_of(at)
-    if written is None or (seen is not None and round(written * 1000) > int(seen * 1000)):
+    untrusted = span is None or written is None or (seen is not None and round(written * 1000) > int(seen * 1000))
+    if start is None:
+        if pauses:
+            lo, hi = (low_ms, high_ms) if untrusted else span
+            if any(pause.overlaps(lo, hi) for pause in pauses):
+                return Moment.PAUSED
+        return Moment.SINCE
+    if untrusted:
+        if pauses:
+            upper = high_ms
+            if seen is not None:
+                seen_hi = int(seen * 1000) + 1
+                upper = seen_hi if upper is None else min(upper, seen_hi)
+            if any(pause.overlaps(low_ms, upper) for pause in pauses):
+                return Moment.PAUSED
         return Moment.SINCE if placed else Moment.UNKNOWN
     unit = 1000 if written % 1 else 1  # a time in whole seconds may be any within its second
-    return Moment.SINCE if round(written * unit) >= int(start * unit) else Moment.EARLIER
+    if round(written * unit) < int(start * unit):
+        return Moment.EARLIER
+    if pauses and any(pause.overlaps(span[0], span[1]) for pause in pauses):
+        return Moment.PAUSED
+    return Moment.SINCE
 
 
 # ---- the server -------------------------------------------------------------------------------
@@ -1558,6 +1738,10 @@ class TooLarge(Declined):
 
 class LimitReached(Exception):
     """`--limit` writes were sent, or `--seconds` have passed."""
+
+
+class SettingsChanged(Exception):
+    """`settings.json` changed during a run; nothing more is sent until the next run."""
 
 
 def _words(value: object) -> str:
@@ -1874,26 +2058,80 @@ def finish(wait: int) -> int:
         time.sleep(pending["interval"])
 
 
+def saved_credentials() -> dict:
+    """The sign-in saved on disk in `credentials.json`, or an empty dict."""
+    return load(state_dir() / "credentials.json")
+
+
+def read_token_fd(fd: int) -> str:
+    """Reads a bearer token from an inherited file descriptor and closes it. Never includes any
+    bytes of the token in an error message, and refuses stdout/stderr before closing anything."""
+    if fd in (1, 2):
+        raise Refused("`--token-fd` cannot be 1 (stdout) or 2 (stderr)")
+    chunks: list[bytes] = []
+    total = 0
+    limit = 65536
+    try:
+        while True:
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit:
+                raise Refused("the token from the file descriptor is too long")
+            chunks.append(chunk)
+    except OSError:
+        raise Refused("could not read the token from the file descriptor") from None
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+    try:
+        token = b"".join(chunks).decode("utf-8").rstrip("\r\n")
+    except UnicodeDecodeError:
+        raise Refused("the token from the file descriptor is not valid UTF-8") from None
+    if not re.fullmatch(r"[!-~]+", token):
+        raise Refused("the token from the file descriptor is empty or invalid")
+    return token
+
+
+def credentials_from_fd(server: str, fd: int) -> dict:
+    """Builds in-memory credentials from `--server` and `--token-fd` without writing to disk."""
+    if fd in (1, 2):
+        raise Refused("`--token-fd` cannot be 1 (stdout) or 2 (stderr)")
+    try:
+        mcp = address(server)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        raise
+    return {"mcp": mcp, "access_token": read_token_fd(fd)}
+
+
 class Server:
     """One MCP session with the server, as the client the person allowed. It is opened by the
     first call that needs it, so a run with nothing to send calls nothing."""
 
-    def __init__(self) -> None:
-        self.path = state_dir() / "credentials.json"
-        self.credentials = load(self.path)
+    def __init__(self, credentials: dict | None = None) -> None:
+        if credentials is not None:
+            self.path: Path | None = None
+            self.credentials = dict(credentials)
+        else:
+            self.path = state_dir() / "credentials.json"
+            self.credentials = load(self.path)
         if not self.credentials.get("access_token"):
             raise Refused("not signed in: run `connect ADDRESS` first")
         self.session: str | None = None
         self.space: str | None = None  # the person's own space when None
         self.calls = 0
         self._bounds: Bounds | None = None
+        self.before_write: Callable[[], None] | None = None  # checked directly before every turn-carrying HTTP request
         self.notes: list[str] = []  # what a person should know about this server
 
     def refresh(self) -> None:
         """Renews the token. An issuer need not say how long a token lasts nor give a way to
         renew it; then the server's refusal is the first sign, and the person signs in again."""
         c = self.credentials
-        if not c.get("refresh_token"):
+        if self.path is None or not c.get("refresh_token"):
             raise Refused("the sign-in ran out and cannot be renewed: run `connect ADDRESS` again")
         status, token = form(c["token_endpoint"], {
             "grant_type": "refresh_token", "refresh_token": c["refresh_token"], "client_id": c["client_id"]})
@@ -1932,6 +2170,9 @@ class Server:
                        "authorization": "Bearer " + self.credentials["access_token"], "mcp-protocol-version": PROTOCOL}
             if self.session:
                 headers["mcp-session-id"] = self.session
+            if (self.before_write is not None and method == "tools/call" and isinstance(params, dict)
+                    and params.get("name") in ("core_record_utterance", "core_record_utterance_batch")):
+                self.before_write()
             status, answered, body = post(self.credentials["mcp"], json.dumps(message).encode(), headers)
             if status == 401 and attempt == 1:
                 self.refresh()
@@ -2091,15 +2332,20 @@ class Places:
         self.notes: list[str] = []
         kept = load(self.path)
         read, made, still = kept.get("read"), kept.get("made_for"), kept.get("open")
+        if isinstance(made, dict) and "pauses" not in made:
+            # One-time conversion of a pre-pauses history record: missing `pauses` means no pauses.
+            made = {**made, "pauses": []}
         if made_for is None:
             read = read if isinstance(read, dict) else None
-        elif made != made_for or not isinstance(read, dict) or not _counts(kept.get("stayed")):
-            read, earlier = None, made if isinstance(made, dict) else kept
-            if self.path.exists() and earlier.get("since", made_for["since"]) == made_for["since"]:
-                self.notes.append("This send starts over: the record of the one before cannot be read, or was made with other"
-                                  " settings, by another version, for another sign-in or for another space. The server stores no turn twice.")
         else:
-            self.stayed = kept["stayed"]
+            same_record = made == made_for and isinstance(read, dict) and _counts(kept.get("stayed"))
+            if send_once(posted=True, same_record=same_record) is SendAction.POST:
+                read, earlier = None, made if isinstance(made, dict) else kept
+                if self.path.exists() and earlier.get("since", made_for["since"]) == made_for["since"]:
+                    self.notes.append("This send starts over: the record of the one before cannot be read, or was made with other"
+                                      " settings, by another version, for another sign-in or for another space. The server stores no turn twice.")
+            else:
+                self.stayed = kept["stayed"]
         self.lost = made_for is None and read is None
         self.read = {path: Place.kept(value) for path, value in (read or {}).items()}
         if isinstance(still, dict):
@@ -2287,7 +2533,8 @@ def settings_value(settings: Settings) -> dict:
         "cut": [{"name": cut.kind, "pattern": cut.pattern.pattern} for cut in settings.cut],
         "redact": [{"kind": added.kind, "pattern": added.pattern.pattern} for added in settings.redact],
         "blocks": [given(name=block.name, find=block.find.pattern, item=block.item, lines=[line for line, _ in block.lines],
-                         strip=pattern(block.strip)) for block in settings.blocks]}
+                         strip=pattern(block.strip)) for block in settings.blocks],
+        "pauses": [given(**{"from": pause.start, "to": pause.end}) for pause in settings.pauses]}
 
 
 def destination(sign_in: dict, space: str | None) -> dict:
@@ -2435,6 +2682,7 @@ class Tally:
 WHY = {"earlier": "written before the day asked for, or before their tool was started. `send --since DAY` takes them with an earlier day",
        "begun_earlier": "the person began them before the day asked for, or before their tool was started, and wrote in them since."
                         " `send --since DAY` takes them with an earlier day",
+       "paused": "written during a pause in the settings, or without a time that puts it outside one",
        "program": "their file says that another program wrote them in the person's place, or started their turn",
        "not_person": "the person did not write in them",
        "still_at_work": "the agent is still at work on them, for all their file says. They go once it says that the work ended",
@@ -2529,8 +2777,8 @@ def leaving(read: tuple[Reading, ...], settings: Settings, tally: Tally, places:
             streams: bool = False, take_undated: bool = False) -> Iterator[tuple[str, Place | None, Judged | None]]:
     """Every exchange the sources hold past their places, as its file, the place after it and what
     becomes of it. There is no place after one the agent is still at work on, so the run after the
-    file grew finds it again. The place at the end of what was read comes last, with None. `tally` counts the lines and the exchanges. A file two sources name is read once, for
-    the earlier start."""
+    file grew finds it again. The place at the end of what was read comes last, with None. `tally`
+    counts the lines and the exchanges. A file two sources name is read once, for the earlier start."""
     files: dict[str, tuple[Reader, Reading]] = {}
     for reading in read:
         if stays(reading.tool) is None:
@@ -2540,16 +2788,24 @@ def leaving(read: tuple[Reading, ...], settings: Settings, tally: Tally, places:
                     files[reader.path] = (reader, reading)
     if places and streams:
         places.settle({path: reading.start for path, (_, reading) in files.items()})
-    for path, (reader, reading) in files.items():
+    order = files.keys() if streams else ordered_files(files.keys())
+    for path in order:
+        reader, reading = files[path]
         begun = places.in_file(path, reading.start) if places else Place.new()
         if begun is None:
             continue
+        seen_file = look_at(path)
+        file_high_ms = (seen_file[1] // 1_000_000 + 1) if seen_file is not None else None
         place, dealt = begun, line_end(path, begun.read)
 
         def moment(at: int, written: str | None) -> Moment:
             # In the stream, what stands past the end the file had was written after its tool started.
             there = streams and at < begun.end and begun.seen > 0
-            return moment_of(written, reading.start, placed=streams and not there, seen=begun.seen if there else None)
+            placed = streams and not there
+            low_ms = int(begun.seen * 1000) if (placed and begun.seen > 0) else None
+            return moment_of(written, reading.start, placed=placed,
+                             seen=begun.seen if there else None, pauses=settings.pauses,
+                             low_ms=low_ms, high_ms=file_high_ms)
 
         still_open = False
         for exchange in reader.exchanges(dealt, tally.not_turns):
@@ -2558,7 +2814,7 @@ def leaving(read: tuple[Reading, ...], settings: Settings, tally: Tally, places:
             at_work = exchange.ending is Ending.AT_WORK
             if at_work:
                 still_open = True
-            elif exchange.after <= dealt:
+            elif send_once(posted=exchange.after <= dealt, same_record=True) is SendAction.PASS:
                 continue
             if not exchange.own:
                 continue
@@ -2602,8 +2858,18 @@ class _Line:
     turn: Turn | None = None
     waiting: int = 0
     declined: bool = False
+    prepared_seq: int = 0  # `Answers.seq` when this turn was prepared, so resends carry its first text
     path: str = ""  # with `place`, how far the file is read once the exchange is done
     place: Place | None = None
+
+
+def empty_counts() -> dict:
+    return {"stored": 0, "written": 0, "replayed": 0, "erased": 0, "conflict": 0, "refused": 0}
+
+
+def send_json_final(counts: dict, sent: dict, *, all_sent: bool, still_at_work: int, busy: bool = False) -> dict:
+    """Final JSON line of `send --json`. Every final line, including a busy one, carries the same keys."""
+    return {"done": True, "busy": busy, "all_sent": all_sent, "still_at_work": still_at_work, **counts, **sent}
 
 
 class Outbox:
@@ -2615,15 +2881,29 @@ class Outbox:
     the server, which stores no turn twice, says anew whether it holds the question."""
 
     def __init__(self, server: Server, places: Places, answers: Answers, limit: int | None,
-                 until: float | None, rate: float) -> None:
+                 until: float | None, rate: float,
+                 on_progress: Callable[[dict], None] | None = None) -> None:
         self.server, self.places, self.answers = server, places, answers
         self.limit, self.until, self.rate = limit, until, rate
+        self.on_progress = on_progress
         self.lines: collections.deque[_Line] = collections.deque()
         self.writes: list[tuple[_Line, Write]] = []
         self.free: collections.deque[_Sent] = collections.deque()  # their questions are held, so their answers may go
         self.size = self.sent = self.new = self.calls = self.saved = 0  # `new` of those sent the server did not hold before
         self.outcomes: collections.Counter = collections.Counter()
         self.reasons: collections.Counter = collections.Counter()
+
+    def counts(self) -> dict:
+        """Per-outcome turn counts, naming stored and erased apart."""
+        written, replayed = self.outcomes[Outcome.WRITTEN], self.outcomes[Outcome.REPLAYED]
+        return {
+            "stored": written + replayed,
+            "written": written,
+            "replayed": replayed,
+            "erased": self.outcomes[Outcome.ERASED],
+            "conflict": self.outcomes[Outcome.CONFLICT],
+            "refused": self.outcomes[Outcome.REFUSED],
+        }
 
     def _room(self) -> tuple[int, int | None]:
         """How many writes one call takes, and how many of their bytes, the space's taken out."""
@@ -2647,13 +2927,15 @@ class Outbox:
         if any(line.turn and line.turn.conversation in undated for line in self.lines):  # the server keeps these in the order they come
             self.flush()
 
-    def add(self, path: str, place: Place | None, held: Held | None = None, messages: Iterable[tuple[Ready, list[Write]]] = (),
-            answer: Iterable[tuple[Ready, list[Write]]] = ()) -> None:
+    def add(self, path: str, place: Place | None, held: Held | None = None,
+            messages: Iterable[tuple[Ready, list[Write], int]] = (),
+            answer: Iterable[tuple[Ready, list[Write], int]] = ()) -> None:
         """An exchange that ends at `place`: why it stays, or what goes of it, each turn with its writes."""
         exchange = _Sent(held)
 
-        def lines(turns: Iterable[tuple[Ready, list[Write]]]) -> list[tuple[_Line, Write]]:
-            made = [(_Line(exchange, ready.turn, len(writes)), writes) for ready, writes in turns]
+        def lines(turns: Iterable[tuple[Ready, list[Write], int]]) -> list[tuple[_Line, Write]]:
+            made = [(_Line(exchange, ready.turn, len(writes), prepared_seq=at_seq), writes)
+                    for ready, writes, at_seq in turns]
             self.lines.extend(line for line, _ in made)
             return [(line, write) for line, writes in made for write in writes]
 
@@ -2707,6 +2989,7 @@ class Outbox:
 
     def _post(self) -> None:
         """One call with the writes in line."""
+        posted = False
         if self.writes:
             answered = self.server.write([write for _, write in self.writes])
             self.calls += 1
@@ -2728,7 +3011,10 @@ class Outbox:
                     self.reasons[reason] += 1
             self.writes, self.size = [], 0
             time.sleep(1.0 / self.rate)
+            posted = True
         self._settle()
+        if posted and self.on_progress is not None:
+            self.on_progress({"done": False, "calls": self.calls, **self.counts()})
         if self.sent - self.saved >= Places.every:
             self.save()
 
@@ -2738,6 +3024,7 @@ class Outbox:
             line = self.lines.popleft()
             stayed = None if line.turn else line.exchange.declined or line.exchange.held
             if line.turn and not line.waiting and not line.declined:
+                self.answers.record_sent(line.turn, line.prepared_seq)
                 self.answers.remember(line.turn)
             if line.place is not None:
                 self.places.pass_to(line.path, line.place, None if stayed in (None, Held.EARLIER) else stayed.name.lower())
@@ -2782,7 +3069,7 @@ def preview(since: float | None, limit: int = 20, tools: tuple[str, ...] = (), t
     """Shows the exchanges `send` would send next, or with `since` those `send --since` would, as it
     would send them if the server took each. It reads as a send does and writes nothing."""
     settings, stream = settings_here(), Stream.here()
-    sign_in = load(state_dir() / "credentials.json")
+    sign_in = saved_credentials()
     answers, tally = Answers(state_dir() / "answers.json", destination(sign_in, None)), Tally()
     read = readings(settings, stream, since, tools, chosen_only=False)
     asked = [{"tool": name, "chosen": any(source.reader == name for source in stream.chosen(settings))}
@@ -2825,7 +3112,8 @@ def preview_lines(value: dict) -> list[str]:
 
 
 def run(since: float | None, server: Server, limit: int | None, rate: float, files: list[str] | None = None,
-        seconds: float | None = None, tools: tuple[str, ...] = (), take_undated: bool = False, record: dict | None = None) -> int:
+        seconds: float | None = None, tools: tuple[str, ...] = (), take_undated: bool = False,
+        record: dict | None = None, as_json: bool = False) -> int:
     """Sends what the session files hold: with `since`, what was written since that day; with
     `files`, what those hold; with neither it is the stream, which goes on from each file's
     place. `record` gets what it did."""
@@ -2844,13 +3132,22 @@ def run(since: float | None, server: Server, limit: int | None, rate: float, fil
     if streams:
         read = of_stream(stream, read)
     answers, tally = Answers(state_dir() / "answers.json", destination(server.credentials, server.space)), Tally()
-    outbox = Outbox(server, places, answers, limit, time.monotonic() + seconds if seconds is not None else None, rate)
+    progress = (lambda event: print(json.dumps(event), flush=True)) if as_json else None
+    outbox = Outbox(server, places, answers, limit, time.monotonic() + seconds if seconds is not None else None,
+                    rate, on_progress=progress)
     stopped = failure = None
 
-    def written(ready: Ready) -> list[Write]:
-        outbox.before(ready.turn)
-        return parts(tally.take(ready, answers)[0], server.bounds)
+    def check_settings() -> None:
+        if settings_here() != settings:
+            raise SettingsChanged
 
+    def written(ready: Ready) -> tuple[Ready, list[Write], int]:
+        outbox.before(ready.turn)
+        at_seq = answers.seq
+        return ready, parts(tally.take(ready, answers)[0], server.bounds), at_seq
+
+    previous_check = getattr(server, "before_write", None)
+    server.before_write = check_settings
     try:
         for path, place, judged in leaving(read, settings, tally, places, streams, take_undated):
             if judged is None or not (judged.messages or judged.answer):
@@ -2858,22 +3155,32 @@ def run(since: float | None, server: Server, limit: int | None, rate: float, fil
                 continue
             outbox.admit(judged.messages + judged.answer)
             outbox.add(path, place, None, *(
-                [(ready, written(ready)) for ready in turns] for turns in (judged.messages, judged.answer)))
+                [written(ready) for ready in turns] for turns in (judged.messages, judged.answer)))
         outbox.flush()
     except LimitReached:
         stopped = f"its limit after {counted(outbox.new, 'write')}; run again to go on"
+    except SettingsChanged:
+        stopped = "a change in settings.json; run again to go on with the new settings"
     except TryLater as why:
         failure = f"a turn the server did not take ({why}); it is sent again by the next run"
-    outbox.save()
+    finally:
+        server.before_write = previous_check
+        outbox.save()
+    finished = not streams and not stopped and not failure
     sent = {**tally.value(), "sent": {outcome.value: count for outcome, count in outbox.outcomes.items()},
             "calls": outbox.calls, "refusals": dict(outbox.reasons), "waiting": sum(1 for line in outbox.lines if line.waiting),
             "notes": places.notes + server.notes, "stopped": stopped, "failure": failure}
     if record is not None:
         record.update(sent)
-    lines = sent_lines(sent)
-    if not streams and not stopped and not failure:
-        lines += all_sent(places, read, tools, tally.open)
-    print("\n".join(lines))
+    if as_json:
+        print(json.dumps(send_json_final(outbox.counts(), sent,
+                                         all_sent=finished,
+                                         still_at_work=tally.open[Held.STILL_AT_WORK])), flush=True)
+    else:
+        lines = sent_lines(sent)
+        if finished:
+            lines += all_sent(places, read, tools, tally.open)
+        print("\n".join(lines))
     return 75 if failure else 0
 
 
@@ -2901,14 +3208,15 @@ def sent_lines(sent: dict) -> list[str]:
 
 
 def send(since: float | None, limit: int | None, rate: float, files: list[str] | None, space: str | None,
-         background: bool, seconds: float | None = None, tools: tuple[str, ...] = (), take_undated: bool = False) -> int:
+         background: bool, seconds: float | None = None, tools: tuple[str, ...] = (), take_undated: bool = False,
+         as_json: bool = False, credentials: dict | None = None) -> int:
     """Sends: what was written since a day, the turn files named, or, with neither, what the
     stream has not sent yet. In the background, as an app's hook starts it, it leaves its caller
     at once, says nothing and keeps what it did in `last-send.json`."""
     streams = since is None and not files
     on = Stream.here().on
     if background:
-        if not streams or not on or not load(state_dir() / "credentials.json").get("access_token"):
+        if not streams or not on or not saved_credentials().get("access_token"):
             return 0
         if os.fork():
             return 0
@@ -2920,13 +3228,18 @@ def send(since: float | None, limit: int | None, rate: float, files: list[str] |
         raise Refused("the stream is off: `on` sends what is said from now on, `send --since DAY` what is there")
     sender = only_sender()
     if sender is None:
-        print("Another send is running.")
+        if as_json:
+            empty_sent = {**Tally().value(), "sent": {}, "calls": 0, "refusals": {}, "waiting": 0,
+                          "notes": [], "stopped": None, "failure": None}
+            print(json.dumps(send_json_final(empty_counts(), empty_sent, all_sent=False, still_at_work=0, busy=True)), flush=True)
+        else:
+            print("Another send is running.")
         return 0
     try:
         with recorded() if background else contextlib.nullcontext() as record:
-            server = Server()
+            server = Server(credentials=credentials)
             server.space = space
-            return run(since, server, limit, rate, files, seconds, tools, take_undated, record)
+            return run(since, server, limit, rate, files, seconds, tools, take_undated, record, as_json=as_json)
     finally:
         os.close(sender)
 
@@ -2979,11 +3292,12 @@ def last_send_lines(record: dict) -> list[str]:
     return [record["at"], *([f"sent: {record['sent']}"] if record["sent"] else []), *([f"stopped at {record['failure']}"] if record["failure"] else [])]
 
 
-def turn_on() -> int:
+def turn_on(credentials: dict | None = None) -> int:
     """Turns the stream on from now, or, where it is on, makes a change of the chosen tools count
     from now. Each session file of a tool it starts is marked as read to its end, so what was
     said before, or while the tool or the stream was off, stays unsent."""
-    signed_in, settings = bool(load(state_dir() / "credentials.json").get("access_token")), settings_here()
+    signed_in = bool((credentials if credentials is not None else saved_credentials()).get("access_token"))
+    settings = settings_here()
     signed_out = Refused("not signed in: run `connect ADDRESS` first")
     if not signed_in and not Stream.here().on:
         raise signed_out
@@ -3040,11 +3354,11 @@ def keep_of(text: str) -> Keep:
     raise argparse.ArgumentTypeError(f"{text!r} is neither a number of days nor `forever`")
 
 
-def keep(asked: Keep | None, space: str | None) -> int:
+def keep(asked: Keep | None, space: str | None, credentials: dict | None = None) -> int:
     """Says how long the server keeps turns, or asks it to keep them as long as `asked`."""
     if asked is None and space:
         raise Refused("`--space` goes with a number of days or `forever`; `keep` alone lists every space")
-    server = Server()
+    server = Server(credentials=credentials)
     server.space = space
     try:
         if asked is None:
@@ -3074,7 +3388,7 @@ def keep(asked: Keep | None, space: str | None) -> int:
 
 def status(as_json: bool = False) -> int:
     """Says where this stands, without calling the server."""
-    credentials, stream = load(state_dir() / "credentials.json"), Stream.here()
+    credentials, stream = saved_credentials(), Stream.here()
     signed_in = bool(credentials.get("access_token"))
     try:
         settings = settings_at(state_dir() / "settings.json")
@@ -3134,8 +3448,11 @@ def arguments() -> argparse.Namespace:
         command.add_argument("--include-undated", action="store_true", help="with --since, also what an app's file gives no time for")
         if name != "preview":
             command.add_argument("--file", action="append", help="a turn file to read in place of the apps' session files")
-        if name != "send":
-            command.add_argument("--json", action="store_true", help="one JSON object, as the first lines of this file describe")
+        command.add_argument(
+            "--json", action="store_true",
+            help=("JSON lines: progress per call, then a final line with identical keys (done, busy, all_sent for finished exchanges, "
+                  "still_at_work, stored/erased counts, summary; busy has all_sent=false)")
+            if name == "send" else "one JSON object, as the first lines of this file describe")
         if name == "preview":
             command.add_argument("--limit", type=count, default=20, help="show this many exchanges (default 20)")
         if name == "send":
@@ -3144,16 +3461,28 @@ def arguments() -> argparse.Namespace:
             command.add_argument("--rate", type=float, default=5.0, help="calls a second (default 5)")
             command.add_argument("--space", help="the space to write into (default: the person's own)")
             command.add_argument("--background", action="store_true", help="as an app's hook starts it")
+            command.add_argument("--server", help="the server's MCP address, paired with --token-fd")
+            command.add_argument("--token-fd", type=count, help="file descriptor carrying the bearer token; writes no credentials file")
     command = commands.add_parser("connect")
     command.add_argument("address", nargs="?", help="the server's MCP address, as the agent app has it")
     command.add_argument("--wait", type=int, default=100, help="seconds to wait for the person (default 100)")
     command = commands.add_parser("keep")
     command.add_argument("asked", nargs="?", type=keep_of, metavar="DAYS|forever", help="omit to see what holds")
     command.add_argument("--space", help="the space to set it for (default: the person's own)")
-    for name in ("disconnect", "on", "off"):
+    command.add_argument("--server", help="the server's MCP address, paired with --token-fd")
+    command.add_argument("--token-fd", type=count, help="file descriptor carrying the bearer token; writes no credentials file")
+    on_cmd = commands.add_parser("on")
+    on_cmd.add_argument("--server", help="the server's MCP address, paired with --token-fd")
+    on_cmd.add_argument("--token-fd", type=count, help="file descriptor carrying the bearer token; writes no credentials file")
+    for name in ("disconnect", "off"):
         commands.add_parser(name)
     commands.add_parser("status").add_argument("--json", action="store_true", help="one JSON object")
     args = parser.parse_args()
+    if getattr(args, "server", None) is not None or getattr(args, "token_fd", None) is not None:
+        if args.server is None or args.token_fd is None:
+            raise Refused("`--server` and `--token-fd` must be given together")
+        if args.token_fd in (1, 2):
+            raise Refused("`--token-fd` cannot be 1 (stdout) or 2 (stderr)")
     if args.command in ("scan", "preview", "send"):
         args.tool = tuple(args.tool)
         if args.tool and getattr(args, "file", None):
@@ -3162,12 +3491,18 @@ def arguments() -> argparse.Namespace:
             raise Refused("`--tool` goes with `--since DAY`: the stream sends what every chosen tool wrote")
         if args.since is None and args.include_undated:
             raise Refused("`--include-undated` goes with `--since DAY`: without a day nothing is left out for its time")
+        if args.command == "send" and args.background and args.token_fd is not None:
+            raise Refused("`--token-fd` does not go with `--background`")
+        if args.command == "send" and args.background and args.json:
+            raise Refused("`--json` does not go with `--background`")
     return args
 
 
 def main() -> int:
     try:
         args = arguments()
+        credentials = (credentials_from_fd(args.server, args.token_fd)
+                       if getattr(args, "token_fd", None) is not None else None)
         if args.command == "connect":
             if args.address:
                 connect(args.address)
@@ -3180,11 +3515,13 @@ def main() -> int:
         if args.command == "status":
             return status(args.json)
         if args.command == "keep":
-            return keep(args.asked, args.space)
+            return keep(args.asked, args.space, credentials=credentials)
         if args.command == "send":
             return send(args.since, args.limit, args.rate, args.file, args.space, args.background, args.seconds,
-                        args.tool, args.include_undated)
-        return {"disconnect": disconnect, "on": turn_on, "off": turn_off}[args.command]()
+                        args.tool, args.include_undated, as_json=args.json, credentials=credentials)
+        if args.command == "on":
+            return turn_on(credentials=credentials)
+        return {"disconnect": disconnect, "off": turn_off}[args.command]()
     except Refused as refused:
         if "--json" in sys.argv:
             print(json.dumps({"error": str(refused)}))
@@ -3192,7 +3529,10 @@ def main() -> int:
             print(refused, file=sys.stderr)
         return 1
     except TryLater as later:
-        print(f"a call got no answer ({later}); run again to go on", file=sys.stderr)
+        if "--json" in sys.argv:
+            print(json.dumps({"error": f"a call got no answer ({later}); run again to go on"}))
+        else:
+            print(f"a call got no answer ({later}); run again to go on", file=sys.stderr)
         return 75
 
 
