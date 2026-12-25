@@ -14,6 +14,8 @@ use proxiima_core::{
 };
 use serde_json::{Value, json};
 
+mod erase_cause;
+
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 const DECIDE: &str = "core_decide";
@@ -495,7 +497,7 @@ async fn decision_in_the_session_of_a_group_stays_private() -> TestResult {
     Ok(())
 }
 
-/// The host erases the turns a decision quotes, however it names them, and the
+/// The turns a decision quotes age out, however the host names them, and the
 /// decision keeps its sentences.
 #[tokio::test]
 async fn decision_keeps_its_sentences_when_its_turns_are_erased() -> TestResult {
@@ -530,7 +532,12 @@ async fn decision_keeps_its_sentences_when_its_turns_are_erased() -> TestResult 
         let engine = shop.env.engine();
         let mut unit = engine.system_unit_of_work(shop.env.system_authority())?;
         let receipt = unit
-            .erase_own_series("core", shop.person, selection, EraseMode::Erase)
+            .erase_conversation_turns(
+                shop.person,
+                selection,
+                proxiima_core::EraseCause::Aged,
+                EraseMode::Erase,
+            )
             .await?;
         unit.commit().await?;
         assert_eq!(receipt.versions, [erased], "{way}");

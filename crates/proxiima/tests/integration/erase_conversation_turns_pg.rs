@@ -1,6 +1,6 @@
 //! The host erases a person's conversation turns, by age and by conversation,
-//! through `Engine::system_unit_of_work` and `UnitOfWork::erase_own_series`
-//! (`Proxiima.ErasureExport.admitTurnErase`, `docs/data-and-erasure.md`).
+//! through `Engine::system_unit_of_work` and
+//! `UnitOfWork::erase_conversation_turns` (`Proxiima.ErasureExport.admitTurnErase`, `docs/data-and-erasure.md`).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -15,7 +15,7 @@ use proxiima::spiice::{
 use proxiima_core::storage_ports::{EmbeddingWrite, EmbeddingWritePort, EmbeddingWriteProof};
 use proxiima_core::{
     AgentNoteV1, AuthPath, AuthzContext, DerivationIdentity, DerivedMemory, EmbeddableEntityRef,
-    EmbeddingDim, EmbeddingSpace, Engine, ErrorCode, FactPayload, FactWrite, GroupId,
+    EmbeddingDim, EmbeddingSpace, Engine, EraseCause, ErrorCode, FactPayload, FactWrite, GroupId,
     InputContractId, MemoryId, MemoryKind, MemoryTarget, OperatorId, OwnerId, OwnerRoles, PgIdent,
     Role, SchemaId, SeriesHandle, SpaceVector, Speaker, SqlText, SystemAuthority, UserId,
     UtteranceV1,
@@ -222,7 +222,12 @@ impl Home {
         owner: OwnerId,
         selection: SeriesSelection,
     ) -> Result<SeriesEraseReceipt, SeriesEraseError> {
-        self.erase_as(CORE, owner, selection).await
+        let mut unit = self.engine.system_unit_of_work(&self.system)?;
+        let receipt = unit
+            .erase_conversation_turns(owner, selection, EraseCause::Aged, EraseMode::Erase)
+            .await?;
+        unit.commit().await?;
+        Ok(receipt)
     }
 
     async fn erase_as(
@@ -609,7 +614,7 @@ async fn no_caller_but_the_host_erases_a_turn() -> TestResult {
         ] {
             let mut unit = home.engine.unit_of_work(authz).await?;
             let result = unit
-                .erase_own_series(CORE, owner, selection, EraseMode::Erase)
+                .erase_conversation_turns(owner, selection, EraseCause::Aged, EraseMode::Erase)
                 .await;
             if result.is_ok() {
                 unit.commit().await?;
@@ -617,6 +622,10 @@ async fn no_caller_but_the_host_erases_a_turn() -> TestResult {
             assert_forbidden(result, who);
         }
     }
+    let as_core = home
+        .erase_as(CORE, ada.owner, SeriesSelection::Ids(vec![said]))
+        .await;
+    assert_forbidden(as_core, "the host, without a cause");
     let as_a_spiice = home
         .erase_as(SPIICE_ID, ada.owner, said_before(now(), &[]))
         .await;
@@ -776,7 +785,12 @@ async fn a_turn_that_arrives_during_the_erase_is_stored_whole() -> TestResult {
         .await;
     let mut unit = home.engine.system_unit_of_work(&home.system)?;
     let receipt = unit
-        .erase_own_series(CORE, ada.owner, conversation("harbour"), EraseMode::Erase)
+        .erase_conversation_turns(
+            ada.owner,
+            conversation("harbour"),
+            EraseCause::Aged,
+            EraseMode::Erase,
+        )
         .await?;
     assert_eq!(receipt.versions, [old]);
 

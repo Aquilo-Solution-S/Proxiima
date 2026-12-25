@@ -92,8 +92,13 @@ async fn declared_sidecar(
 }
 
 /// Series of `schema` under `owner_id` with a version whose sidecar row
-/// matches every predicate. One seed per series, its oldest matching
-/// version; oldest first, at most `limit`.
+/// matches every predicate, of the series `within` alone where it names some.
+/// One seed per series, its oldest matching version; oldest first, at most
+/// `limit`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one selection's fields plus the transaction, registry and owner it runs under"
+)]
 pub(super) async fn sidecar_equals_seeds(
     tx: &mut Transaction<'_, Postgres>,
     sidecars: &PgSidecarRegistryFrozen,
@@ -101,6 +106,7 @@ pub(super) async fn sidecar_equals_seeds(
     schema: &SchemaId,
     table: Option<&str>,
     predicates: &[(String, SidecarAtom)],
+    within: Option<&[Uuid]>,
     limit: i64,
 ) -> Result<Vec<Uuid>, StorageError> {
     if predicates.is_empty() {
@@ -132,6 +138,11 @@ pub(super) async fn sidecar_equals_seeds(
         builder.push_ident(ident);
         builder.push(" = ");
         push_atom(&mut builder, value);
+    }
+    if let Some(within) = within {
+        builder.push(" AND m.handle = ANY(");
+        builder.push_bind(within.to_vec());
+        builder.push(")");
     }
     builder.push(" ORDER BY m.handle, m.t) AS matched ORDER BY t LIMIT ");
     builder.push_bind(limit);

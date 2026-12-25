@@ -4,6 +4,16 @@ use crate::verbs::goal_write::IdempotencyKey;
 use crate::verbs::idempotency::ContentFingerprintBuilder;
 use crate::{MemoryId, RevisedVersion};
 
+/// The id a conversation's turns are stored and deleted under.
+pub(super) fn parse_conversation_id(raw: &str) -> Result<&str, ToolError> {
+    match raw.trim() {
+        "" => Err(ToolError::InvalidInput(
+            "conversation_id must be non-empty".into(),
+        )),
+        id => Ok(id),
+    }
+}
+
 /// Parse the authoring destination once for source resolution and admission.
 pub(super) fn resolve_destination(
     ctx: &ToolCtx,

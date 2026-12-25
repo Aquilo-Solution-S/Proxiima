@@ -121,6 +121,38 @@ pub trait OwnerInversePort: Send + Sync {
             "storage backend does not implement person content counts".into(),
         ))
     }
+
+    /// The decisions other spaces hold with sentences of `owner` that go with
+    /// `turns` when the person deletes them, by series and after `after`, at
+    /// most [`crate::GIVEN_WORDS_PAGE`] of them
+    /// (`Proxiima.Decisions.namedBeforehand`).
+    ///
+    /// Defaults to failing, so a backend without it says so.
+    async fn given_words(
+        &self,
+        _owner: crate::OwnerId,
+        _turns: &crate::verbs::own_erase::TurnSelection<'_>,
+        _after: Option<crate::SeriesHandle>,
+    ) -> Result<crate::GivenWordsPage, StorageError> {
+        Err(StorageError::Internal(
+            "storage backend does not implement the read of given words".into(),
+        ))
+    }
+
+    /// The first `limit` sentences [`Self::given_words`] counts, by their ids,
+    /// for [`crate::storage_ports::OwnerTransferPort::take_back_sentences`].
+    ///
+    /// Defaults to failing, so a backend without it says so.
+    async fn given_sentences(
+        &self,
+        _owner: crate::OwnerId,
+        _turns: &crate::verbs::own_erase::TurnSelection<'_>,
+        _limit: usize,
+    ) -> Result<Vec<uuid::Uuid>, StorageError> {
+        Err(StorageError::Internal(
+            "storage backend does not implement the read of given sentences".into(),
+        ))
+    }
 }
 
 /// THE provider seam for "who may erase an owner".

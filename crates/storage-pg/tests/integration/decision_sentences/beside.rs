@@ -2,7 +2,13 @@
 //! decision it corrects do, and what an act about one leaves in the others.
 
 use proxiima_core::owner_inverse::{ExportAuthorization, OwnerExportTarget};
-use proxiima_core::{AuthzContext, Engine, OwnerRoles, SourceId};
+use proxiima_core::storage_ports::WriteSessionFactory;
+use proxiima_core::verbs::own_erase::{
+    EraseCause, EraseMode, GivenWords, SeriesEraseOutcome, SeriesEraseRequest,
+    SeriesEraseSelection, SeriesSelection,
+};
+use proxiima_core::verbs::query::SidecarAtom;
+use proxiima_core::{AuthzContext, Engine, OwnerRoles, SchemaId, SourceId, UtteranceV1};
 
 use super::*;
 
@@ -43,13 +49,15 @@ async fn text_of(pool: &sqlx::PgPool, decision: MemoryId) -> TestResult<Option<S
 }
 
 /// What somebody does to the shared decision a correction was made from.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum Act {
     TakeBack,
     MoveOn,
     EraseVersion,
     EraseDecision,
     EraseSource,
+    /// The sayer deletes the conversation, for a decision in their own space.
+    DeleteConversation,
 }
 
 /// A sayer whose decision a group holds, with one sentence given.
@@ -62,6 +70,21 @@ struct Shared {
 }
 
 impl Shared {
+    /// The same decision before it was shared: its sayer's space holds it.
+    async fn unshared(pg: &PgStorage) -> TestResult<Self> {
+        let pool = pg.pool_for_tests();
+        let said = sentence(WORDS, 1, None);
+        let slot = said.slot;
+        let sayer = owner(pool, "personal").await?;
+        Ok(Self {
+            sayer,
+            group: sayer,
+            admin: owner(pool, "personal").await?,
+            decision: decide_on(pg, sayer, vec![said], None).await?,
+            slot,
+        })
+    }
+
     async fn new(pg: &PgStorage) -> TestResult<Self> {
         let pool = pg.pool_for_tests();
         let said = sentence(WORDS, 1, None);
@@ -111,6 +134,35 @@ impl Shared {
                     matches!(erased, OwnerEraseOutcome::Completed { .. }),
                     "{erased:?}"
                 );
+            }
+            Act::DeleteConversation => {
+                let selection = SeriesSelection::SidecarEquals {
+                    schema: SchemaId::new(UtteranceV1::SCHEMA_ID.into()),
+                    predicates: vec![(
+                        "conversation_id".into(),
+                        SidecarAtom::Text("codex/7f3a".into()),
+                    )],
+                };
+                let given = GivenWords::Leave;
+                let request = SeriesEraseRequest {
+                    own_schemas: &[UtteranceV1::SCHEMA_ID.into()],
+                    selection: SeriesEraseSelection::ConversationTurns(
+                        &selection,
+                        EraseCause::PersonDeleted { given },
+                    ),
+                    sidecar_table: UtteranceV1::sidecar_table(),
+                    max_series: 1,
+                    max_versions: 1,
+                    mode: EraseMode::Erase,
+                };
+                let permit = OwnerWritePermit::admin_for_tests(self.sayer);
+                let mut session = pg.begin_series_erase(&permit).await?;
+                let erased = session.erase_series(&permit, &request).await?;
+                assert!(
+                    matches!(erased, SeriesEraseOutcome::Erased(_)),
+                    "{erased:?}"
+                );
+                session.commit().await?;
             }
         }
         Ok(())
@@ -332,10 +384,15 @@ async fn share_a_restore_beside_an_act_has_no_words() -> TestResult {
         Act::MoveOn,
         Act::EraseDecision,
         Act::EraseSource,
+        Act::DeleteConversation,
     ] {
         for act_first in [false, true] {
             let case = format!("{act:?}, act first {act_first}");
-            let shared = Shared::new(&pg).await?;
+            let shared = if act == Act::DeleteConversation {
+                Shared::unshared(&pg).await?
+            } else {
+                Shared::new(&pg).await?
+            };
             let kept = [shared.slot];
             let correction = correct(&pg, shared.group, shared.decision, &kept, Vec::new()).await?;
             assert_eq!(text_of(pool, correction).await?.as_deref(), Some(WORDS));

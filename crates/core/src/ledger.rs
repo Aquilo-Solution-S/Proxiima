@@ -281,6 +281,10 @@ macro_rules! ledger {
     (Proxiima.Decisions.shortForms) => {
         "approx ca etc vs dr mr mrs ms prof st fr hr nr bzw evtl ggf inkl max min usw tel str"
     };
+    // The most shared decisions one page of `given_words_of` names, and the most sentences one page of `take_back_given_words` starts from.
+    (Proxiima.Decisions.givenWordsPage) => {
+        100
+    };
     // The largest host read set, counted in distinct exact versions.
     (Proxiima.Edges.maxReadPins) => {
         1024

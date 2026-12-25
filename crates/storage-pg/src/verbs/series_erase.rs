@@ -1,5 +1,5 @@
-//! Spiice-scoped series erase: the storage half of
-//! `UnitOfWork::erase_own_series` (docs/data-and-erasure.md).
+//! Series erase: the storage half of `UnitOfWork::erase_own_series` and
+//! `UnitOfWork::erase_conversation_turns` (docs/data-and-erasure.md).
 //!
 //! It runs on the transaction `PgStorage::begin_series_erase` opened: the
 //! owner's exclusive fence is already held, and it was the transaction's
@@ -324,6 +324,7 @@ WITH own AS (
 }
 
 mod selection;
+pub(crate) mod sentences;
 
 /// Series of `schema` under `owner_id` whose newest version, over every
 /// version of the series, is older than `bound`, oldest first. The seed is
@@ -353,6 +354,7 @@ const CONVERSATION_TURNS_BEFORE_SQL: &str = concat!(
     newest_versions_cte!(),
     "SELECT n.t FROM newest n
  WHERE n.occurred_at < $3
+   AND ($6::uuid[] IS NULL OR n.handle = ANY($6))
    AND NOT EXISTS (
        SELECT 1 FROM versions v
          JOIN proxiima_core.utterance_v1 said ON said.t = v.t
@@ -361,6 +363,33 @@ const CONVERSATION_TURNS_BEFORE_SQL: &str = concat!(
  ORDER BY n.occurred_at, n.t
  LIMIT $5"
 );
+
+/// The oldest turns [`CONVERSATION_TURNS_BEFORE_SQL`] selects, at most `limit`
+/// of them and of the series `within` alone where it names some.
+async fn conversation_turns_before_seeds(
+    tx: &mut Transaction<'_, Postgres>,
+    owner_id: Uuid,
+    cutoff: time::OffsetDateTime,
+    kept_conversations: &[String],
+    within: Option<&[Uuid]>,
+    limit: i64,
+) -> Result<Vec<Uuid>, StorageError> {
+    sqlx::query_scalar(CONVERSATION_TURNS_BEFORE_SQL)
+        .bind(owner_id)
+        .bind(UtteranceV1::SCHEMA_ID)
+        .bind(cutoff)
+        .bind(kept_conversations)
+        .bind(limit)
+        .bind(within)
+        // Planned anew at every call. The generic plan a prepared
+        // statement moves to after five calls knows neither how long the
+        // list is nor how much of the store the owner holds, and compares
+        // every turn with every kept one.
+        .persistent(false)
+        .fetch_all(tx.as_mut())
+        .await
+        .map_err(map_err)
+}
 
 /// The smallest `UUIDv8` of the millisecond `cutoff` falls in. A `t` below
 /// it was minted in an earlier millisecond; `uuid` compares bytewise and a
@@ -475,7 +504,8 @@ async fn resolve_footprint(
     // One past the cap, so a full list of seeds knows whether more wait.
     let limit = i64::try_from(request.max_series.saturating_add(1)).unwrap_or(i64::MAX);
     let selection = match request.selection {
-        SeriesEraseSelection::Own(selection) => selection,
+        SeriesEraseSelection::Own(selection)
+        | SeriesEraseSelection::ConversationTurns(selection, _) => selection,
         SeriesEraseSelection::RetiredSchema(schema) => {
             let seeds = sqlx::query_scalar(concat!(
                 newest_versions_cte!(),
@@ -528,6 +558,7 @@ async fn resolve_footprint(
                 schema,
                 request.sidecar_table,
                 predicates,
+                None,
                 limit,
             )
             .await?
@@ -535,20 +566,10 @@ async fn resolve_footprint(
         SeriesSelection::ConversationTurnsBefore {
             cutoff,
             kept_conversations,
-        } => sqlx::query_scalar(CONVERSATION_TURNS_BEFORE_SQL)
-            .bind(owner_id)
-            .bind(UtteranceV1::SCHEMA_ID)
-            .bind(*cutoff)
-            .bind(kept_conversations)
-            .bind(limit)
-            // Planned anew at every call. The generic plan a prepared
-            // statement moves to after five calls knows neither how long the
-            // list is nor how much of the store the owner holds, and compares
-            // every turn with every kept one.
-            .persistent(false)
-            .fetch_all(tx.as_mut())
-            .await
-            .map_err(map_err)?,
+        } => {
+            conversation_turns_before_seeds(tx, owner_id, *cutoff, kept_conversations, None, limit)
+                .await?
+        }
         SeriesSelection::DeclaredBefore {
             schema,
             column,
@@ -863,6 +884,16 @@ pub(crate) enum SeriesEraseWork {
     },
 }
 
+impl SeriesEraseWork {
+    fn refused(refusal: SeriesEraseRefusal) -> Self {
+        Self::Applied {
+            outcome: SeriesEraseOutcome::Refused(refusal),
+            cold_purge: ColdPurgePlan::default(),
+            erased_entities: Vec::new(),
+        }
+    }
+}
+
 /// Resolve, refuse or erase one selection. The returned plan is the cold
 /// debt the caller settles after commit.
 ///
@@ -883,15 +914,14 @@ pub(crate) async fn erase_series(
     let (footprint, more_remaining) =
         match resolve_footprint(tx, sidecars, &pairs, owner_id, request).await? {
             Ok(resolved) => resolved,
-            Err(refusal) => {
-                return Ok(SeriesEraseWork::Applied {
-                    outcome: SeriesEraseOutcome::Refused(refusal),
-                    cold_purge: ColdPurgePlan::default(),
-                    erased_entities: Vec::new(),
-                });
-            }
+            Err(refusal) => return Ok(SeriesEraseWork::refused(refusal)),
         };
     let ts = footprint.ts();
+    // Before the turns, and also where none is left: a sentence can outlive
+    // its turn, or never have had one.
+    if let Some(refusal) = sentences::end_with(tx, owner_id, &ts, request.selection).await? {
+        return Ok(SeriesEraseWork::refused(refusal));
+    }
     if ts.is_empty() {
         return Ok(SeriesEraseWork::Applied {
             outcome: SeriesEraseOutcome::Erased(SeriesEraseReport {

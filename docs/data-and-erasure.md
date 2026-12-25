@@ -34,8 +34,9 @@ new readers learn only how many there are. A decision that leaves a group
 keeps the sentences the group had. A person's erase deletes their originals,
 also those of a decision a group holds, and the decision itself stays with the
 group. The erase of a group deletes the decisions it holds together with their
-originals. Forgetting or erasing a conversation turn changes no decision: the
-words it quotes from the turn stay in its sentences. See
+originals. Forgetting a conversation turn changes no decision: the words it
+quotes from the turn stay in its sentences. Erasing one takes them out only when
+the person [deleted it](#a-deleted-conversation-and-its-sentences). See
 [`Proxiima.Decisions`](ledger.md#decisions).
 
 Forget is not hard deletion. The memory row, its sidecar rows and its sketch
@@ -198,10 +199,11 @@ owner, and a typed `SeriesSelection`. Admin or host system authority is required
 From a tool, the dispatched action must declare a destructive effect and belong
 to the spiice contract.
 
-Core's schemas are closed to it with one exception
+Core's schemas are closed to it
 ([`Proxiima.ErasureExport.admitSeriesSchema`](ledger.md#erasure-and-export)).
-Under the host's system authority the caller may give `core` as the spiice and
-erase the conversation turns (`core/utterance-v1`) it names
+Under the host's system authority alone,
+`UnitOfWork::erase_conversation_turns` erases the conversation turns
+(`core/utterance-v1`) the host names, for the `EraseCause` it states
 ([`Proxiima.ErasureExport.admitTurnErase`](ledger.md#erasure-and-export)):
 turns by id, one conversation in one owner's space with `SidecarEquals` on
 `conversation_id`, or, with `ConversationTurnsBefore`, what was said before a
@@ -219,7 +221,8 @@ client stored in several writes is a turn of its own with the same
 `conversation_id` and time, so a selection by age or by conversation takes them
 all. A memory derived from an erased turn stays, as for every erased ground. A
 decision stays too, with the sentences it quotes from the turn, the ID of the
-conversation and the ID of the erased turn.
+conversation and the ID of the erased turn, unless the person
+[deleted the conversation](#a-deleted-conversation-and-its-sentences).
 The erase also removes the turn's request key, so a client that sends the turn
 again stores it again.
 
@@ -234,6 +237,96 @@ along. An id list is refused whole. A selection by age or by conversation first
 commits the turns before the referenced one and then refuses at every call, so
 the turns after it stay as well. Erase the referring memory under its own
 spiice first, or keep its conversation out of the selection by age.
+
+### A deleted conversation and its sentences
+
+A decision keeps the sentences it rests on after their turns are gone. What
+becomes of them when the host erases the turns is the host's word, never a
+guess from the selection
+([`Proxiima.Decisions.erasePage`](ledger.md#decisions)):
+
+| `EraseCause` | The person's own decisions | Words a group was given |
+|---|---|---|
+| `Aged` | keep every sentence | stay |
+| `PersonDeleted { given: GivenWords::Leave }` | lose them, in every version | stay |
+| `PersonDeleted { given: GivenWords::TakeBack }` | lose them, in every version | must be taken back before, or the page refuses with `GivenWordsRemain` |
+
+The decision stays with its statement, and its why read tells the person how
+many sentences they deleted. A sentence that stands in a stored turn goes in
+the commit that erases the turn. A sentence that stands in none goes with the
+conversation it was noted with, so only a selection of one whole conversation takes it: turns
+named by id, or an age, leave it. An answer goes with its question, also when
+the two turns are erased on different pages. Call until `more_remaining` is
+false, also for a conversation without a stored turn. Repeating the call with
+the same cause changes nothing further, so a host repeats the deletion by
+conversation id after it restored a backup.
+
+Of a deleted sentence whose words stay with a group, the person's own row keeps
+its place in the order said, so that the group goes on reading in that order.
+The place holds the time the sentence was said and, where a stored turn proved
+it, the id of that turn. An answer that would stand before its question is put
+behind it, and its place then holds the time and the turn id of the question
+too. So after a deletion that leaves the words with a group, the person's own
+row and their own export still carry these times and ids, until the words are
+taken back or the decision is erased. The group sees neither the place nor an
+id. Its copy has the time the sentence was said if it was given that with the
+words, and keeps it as it keeps them. The statement that ends the giving clears
+the place ([`Proxiima.Decisions.keepsPlace`](ledger.md#decisions)).
+
+A person's own decisions hold no sentence of a conversation they deleted. When
+a group's decision moves into the space of the person who said and deleted a
+sentence of it, that sentence is blanked in the same transaction, with its
+search text and its place. What others said in it, and what the person still
+holds, comes along
+([`Proxiima.Decisions.afterArrival`](ledger.md#decisions)).
+
+Another decision of a space can list the same sentence, as a correction does. A
+take back, a move and an erase make the search text of each of them anew
+([`Proxiima.Decisions.textFollows`](ledger.md#decisions)).
+A correction written afterwards, also by somebody who never could read the
+sentence, lists it all the same. Its readers get the count they get of the
+decision it corrects, and none of the words.
+
+To delete a conversation, a host makes these calls with one selection:
+
+1. `Engine::given_words_of` names the decisions other spaces hold with words
+   of it, page by page: the handle and statement of the newest version the
+   person wrote such a sentence into, the space that holds it and the number of
+   sentences. The store keeps no names of spaces, so the host adds the group's.
+2. When the person wants them back, `Engine::take_back_given_words`, until
+   `more_remaining` is false. It needs no role in the group and is refused by
+   nobody.
+3. `erase_conversation_turns` with `PersonDeleted` and the person's choice.
+   When a sentence was shared after step 2, the page refuses and deletes
+   nothing: repeat from step 2.
+
+The `owner` of all three calls is the person, also when the turns were recorded
+in a group. Deleting a conversation for the group alone leaves its words in the
+person's own decisions. The host then repeats the calls with the person as
+`owner`, even when that erases no turn.
+
+Each step commits as it goes. A host that stopped in between repeats steps 2
+and 3 with the same selection, and no stop leaves the words with the group
+alone
+([`Proxiima.Decisions.heldAfterCall`](ledger.md#decisions)). Take back before
+the erase: once the person's own copy is deleted, no conversation leads to the
+words any more.
+
+Two kinds of sentence escape the deletion of a conversation:
+
+- One noted without a conversation id belongs to no conversation. It stays in
+  the decision until the decision itself, or everything the person has, is
+  erased.
+- One an agent notes after the deletion. A decision that read a turn before the
+  deletion and commits after it is refused with `turn_not_usable`
+  ([`Proxiima.Decisions.readSentenceEnd`](ledger.md#decisions)). Words the
+  call found in no stored turn, also when the agent sends them again after a
+  refusal, cannot be told from words said since. So a host stops the agents of
+  the conversation before step 3, or repeats step 3 once they have ended.
+
+Forgetting the turns instead leaves every sentence where it is. So does an
+erase by source alone, as ageing out does: a later deletion of the conversation
+takes them.
 
 Selections can name explicit admissions, admission-time cutoffs, a memory's
 own clock (`OccurredBefore`: a Fact's `occurred_at`, else the admission time),
@@ -293,8 +386,9 @@ calling the inverse. In its own store the host calls
 `Engine::system_unit_of_work` and `erase_own_series` in process, naming the
 spiice that declares the schema. A row for a core schema is stored, and
 `OccurredBefore` is refused for it. For a `core/utterance-v1` row the host
-calls `ConversationTurnsBefore` under `core` with the same cutoff and the
-conversations it keeps; until it does, the row has no effect.
+calls `erase_conversation_turns` with `ConversationTurnsBefore`, the same
+cutoff, the conversations it keeps and `EraseCause::Aged`; until it does, the
+row has no effect.
 
 Another store it reaches through that store's stock host:
 `POST /retention/erase` (`RETENTION_ERASE_PATH`) with

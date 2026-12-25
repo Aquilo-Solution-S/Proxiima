@@ -117,12 +117,7 @@ struct PreparedTurn {
 
 impl RecordUtteranceArgs {
     fn prepare(&self) -> Result<PreparedTurn, ToolError> {
-        let conversation_id = self.conversation_id.trim();
-        if conversation_id.is_empty() {
-            return Err(ToolError::InvalidInput(
-                "conversation_id must be non-empty".into(),
-            ));
-        }
+        let conversation_id = super::util::parse_conversation_id(&self.conversation_id)?;
         let text = validate_trimmed_len("text", &self.text, AUTHORING_BODY_MAX)?;
         let idempotency_key = super::util::parse_idempotency_key(self.idempotency_key.as_deref())?;
 

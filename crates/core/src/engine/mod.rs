@@ -5,6 +5,7 @@ mod access_admin;
 mod builder;
 mod embeddings;
 pub(crate) mod errors;
+mod given_words;
 mod goal_collaboration;
 mod goal_write;
 mod ingest;
