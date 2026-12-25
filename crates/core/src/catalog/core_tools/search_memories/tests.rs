@@ -340,6 +340,7 @@ fn note_payload(title: &str) -> crate::MemoryGraphPayloadRow {
         title: Some(title.into()),
         body: None,
         turn: None,
+        citation: None,
     }
 }
 

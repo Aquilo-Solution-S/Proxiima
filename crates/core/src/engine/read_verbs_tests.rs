@@ -589,6 +589,57 @@ async fn readable_search_preserves_authorized_cross_owner_inbound_pins() {
     );
 }
 
+/// A Goal can show a hit of an Owner the caller does not read. The hit stays;
+/// what it cites is that Owner's.
+#[tokio::test]
+async fn a_hit_of_an_owner_the_caller_does_not_read_carries_no_citation() {
+    let read = OwnerId::from(crate::UserId::new(uuid::Uuid::now_v7()));
+    let unread = OwnerId::from(crate::GroupId::new(uuid::Uuid::now_v7()));
+    let hit = |owner: OwnerId| crate::verbs::query::MemorySearchResult {
+        series: uuid::Uuid::nil(),
+        is_current: true,
+        memory_id: MemoryId::new(uuid::Uuid::now_v7()),
+        owner_id: owner,
+        writer: crate::WriterAttribution {
+            by: owner.into_inner(),
+            via: None,
+        },
+        kind: crate::verbs::query::EntityKind::Fact,
+        schema_id: crate::SchemaId::new("core/agent-note-v1".into()),
+        created_at: time::OffsetDateTime::UNIX_EPOCH,
+        occurred_at: None,
+        snippet: String::new(),
+        score: 0.9,
+        lexical_score: 0.9,
+        similarity_score: 0.0,
+    };
+    let rows = vec![hit(read), hit(unread)];
+    let ids = [rows[0].memory_id, rows[1].memory_id];
+    let engine = Engine::new_or_panic_for_tests(
+        SpiiceRegistry::new().try_freeze().expect("freeze"),
+        crate::StoragePorts::rejecting_with_memory_read(std::sync::Arc::new(
+            crate::engine::storage_port_tests::ReadOnlyFake {
+                search_rows: rows,
+                goal_shows_all: true,
+                cited: Some(crate::verbs::query::FactCitationReadback {
+                    cited_object_id: uuid::Uuid::now_v7(),
+                    cited_object_schema_id: crate::SchemaId::new("core/uploaded-blob-v1".into()),
+                }),
+                ..Default::default()
+            },
+        )),
+    );
+    let authz = crate::AuthzContext::for_subject(read.as_user(), crate::AuthPath::HostBearer);
+    let found = engine
+        .search(&authz, &search_req(&read))
+        .await
+        .expect("search");
+    let shown: Vec<_> = found.memories.iter().map(|row| row.memory_id).collect();
+    assert_eq!(shown, ids);
+    assert_eq!(found.citations.keys().collect::<Vec<_>>(), [&ids[0]]);
+    assert!(found.payloads.iter().all(|row| row.citation.is_none()));
+}
+
 #[tokio::test]
 async fn get_memory_denies_a_context_without_access() {
     let req = GetMemoryReadRequest {

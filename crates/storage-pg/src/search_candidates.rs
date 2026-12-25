@@ -132,29 +132,46 @@ pub(crate) fn per_owner_call_sql(table: &str) -> Result<SqlText, StorageError> {
     Ok(sql)
 }
 
-/// One set-based presence probe returning every `(owner_id, schema_id)` pair
-/// that has at least one ranked lexical candidate (ignoring any recency
-/// cursor), eliminating serial per-owner/per-schema queries when computing
-/// substring fallback eligibility.
+/// The `(owner_id, schema_id)` pairs among `$5` and `$6` whose substring leg
+/// can find something: the owner holds a live memory of the schema and, when
+/// `ranked_unknown`, no ranked lexical candidate answers for it, whatever the
+/// recency cursor. One statement for every pair.
 ///
-/// Bind order: `$1` query, `$2` tags, `$3` since, `$4` until, `$5` missing
-/// `owner_id`s (`uuid[]`), `$6` missing `schema_id`s (`text[]`), `$7` rescue,
-/// `$8` `heads_only`, `$9` kind, `$10` `tag_all`.
+/// A schema the owner holds nothing in is the usual case, and asking costs one
+/// index probe instead of a text search and a scan. A Goal's reader is not
+/// asked: row security would test every memory of the other owner in turn.
+///
+/// Bind order: `$1` query, `$2` tags, `$3` since, `$4` until, `$5`
+/// `owner_id`s (`uuid[]`), `$6` `schema_id`s (`text[]`), `$7` rescue, `$8`
+/// `heads_only`, `$9` kind, `$10` `tag_all`.
 ///
 /// # Errors
 /// As [`function_name`].
-pub(crate) fn ranked_presence_sql(table: &str) -> Result<SqlText, StorageError> {
+pub(crate) fn substring_owed_sql(
+    table: &str,
+    ranked_unknown: bool,
+) -> Result<SqlText, StorageError> {
     let name = function_name(table, false)?;
     let mut sql = SqlText::new(
-        "SELECT pair.owner_id, pair.schema_id \
+        "SELECT held.owner_id, held.schema_id \
          FROM unnest($5::uuid[], $6::text[]) AS pair(owner_id, schema_id) \
-         WHERE EXISTS (SELECT 1 FROM ",
+         CROSS JOIN LATERAL (\
+             SELECT pair.owner_id, pair.schema_id \
+              WHERE NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL \
+             UNION ALL \
+             (SELECT m.owner_id, m.schema_id FROM proxiima_core.live_memory m \
+               WHERE m.owner_id = pair.owner_id AND m.schema_id = pair.schema_id LIMIT 1) \
+             LIMIT 1) AS held",
     );
-    sql.push_ident(&name).push(
-        "($1::text, 1::bigint, $2::text[], $3::timestamptz, $4::timestamptz, \
-         NULL::uuid, ARRAY[pair.owner_id], ARRAY[pair.schema_id], $7::boolean, \
-         true, $8::boolean, $9::text, $10::boolean))",
-    );
+    if ranked_unknown {
+        sql.push(" WHERE NOT EXISTS (SELECT 1 FROM ")
+            .push_ident(&name)
+            .push(
+                "($1::text, 1::bigint, $2::text[], $3::timestamptz, $4::timestamptz, \
+                 NULL::uuid, ARRAY[held.owner_id], ARRAY[held.schema_id], $7::boolean, \
+                 true, $8::boolean, $9::text, $10::boolean))",
+            );
+    }
     Ok(sql)
 }
 
@@ -697,15 +714,15 @@ mod tests {
                 .contains("CROSS JOIN LATERAL proxiima_fixture.search_lexical_candidates(")
         );
         assert!(
-            super::ranked_presence_sql("proxiima_fixture.note_projection")
+            super::substring_owed_sql("proxiima_fixture.note_projection", true)
                 .unwrap()
                 .as_str()
                 .contains(
-                    "WHERE EXISTS (SELECT 1 FROM proxiima_fixture.search_lexical_candidates("
+                    "WHERE NOT EXISTS (SELECT 1 FROM proxiima_fixture.search_lexical_candidates("
                 )
         );
         assert!(super::per_owner_call_sql("unqualified").is_err());
-        assert!(super::ranked_presence_sql("a.b; DROP TABLE x").is_err());
+        assert!(super::substring_owed_sql("a.b; DROP TABLE x", true).is_err());
     }
 
     /// The presence probe asks in recency order: any one row answers whether
@@ -714,10 +731,10 @@ mod tests {
     /// the statement over both kinds of match.
     #[test]
     fn the_presence_probe_asks_in_recency_order() {
-        let sql = super::ranked_presence_sql("proxiima_fixture.note_projection").unwrap();
+        let sql = super::substring_owed_sql("proxiima_fixture.note_projection", true).unwrap();
         assert!(
             sql.as_str()
-                .contains("ARRAY[pair.schema_id], $7::boolean, true, $8::boolean"),
+                .contains("ARRAY[held.schema_id], $7::boolean, true, $8::boolean"),
             "{}",
             sql.as_str()
         );

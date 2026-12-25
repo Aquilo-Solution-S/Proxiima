@@ -439,6 +439,8 @@ pub struct MemoryGraphPayloadRow {
     pub body: Option<String>,
     /// The words of a conversation turn, from the payload's display.
     pub turn: Option<crate::TurnWords>,
+    /// The object a Fact cites.
+    pub citation: Option<crate::verbs::query::FactCitationReadback>,
 }
 
 /// Identity already admitted by a prior owner-scoped read (`t`, kind, schema).

@@ -345,10 +345,27 @@ pub(crate) async fn admit_read_routes_tx(
     let mut owners: Vec<OwnerId> = reads.iter().map(|(owner, _)| *owner).collect();
     owners.sort_unstable();
     owners.dedup();
-    lock(conn, &owners, false).await?;
-    for owner in &owners {
-        lock_floor(conn, owner, FloorLock::Wait, FloorHold::Shared).await?;
+    // One message of statements, run in this order, however many Owners the
+    // read covers. A search dropped while one of them waits takes the rest
+    // before its transaction rolls back.
+    let mut locks = proxiima_core::SqlText::new("");
+    for prefix in [
+        "SELECT pg_advisory_xact_lock_shared(\
+         hashtextextended('proxiima-embedding-route-rev:' || '",
+        "SELECT pg_advisory_xact_lock_shared(\
+         hashtextextended('proxiima-embedding-route-floor:' || '",
+    ] {
+        for owner in &owners {
+            locks
+                .push(prefix)
+                .push_uuid(owner.into_inner())
+                .push("', 0));\n");
+        }
     }
+    sqlx::raw_sql(locks)
+        .execute(&mut *conn)
+        .await
+        .map_err(AdmissionError::Sqlx)?;
     let rows = stored_rows(conn, &owners).await?;
     refuse_below_floors(conn, &rows, reads).await?;
     Ok(owners

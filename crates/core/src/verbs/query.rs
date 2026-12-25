@@ -564,7 +564,7 @@ mod candidate_bound_serialization_tests {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FactCitationReadback {
     pub cited_object_id: uuid::Uuid,
     pub cited_object_schema_id: SchemaId,
