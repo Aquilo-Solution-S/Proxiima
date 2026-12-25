@@ -394,6 +394,7 @@ impl PgMemorySidecar for proxiima_core::DecisionV1 {
             for (new, number) in new.into_iter().zip(1..) {
                 insert_sentence(tx, memory_id, new, number).await?;
             }
+            crate::verbs::decision_sentences::hold_listed(tx, memory_id, &self.basis.kept).await?;
             let slots: Vec<_> = self
                 .basis
                 .kept
@@ -401,7 +402,7 @@ impl PgMemorySidecar for proxiima_core::DecisionV1 {
                 .copied()
                 .chain(self.basis.new.iter().map(|new| new.slot))
                 .collect();
-            sqlx::query(
+            sqlx::query(concat!(
                 "WITH shown AS (
                      INSERT INTO proxiima_core.decision_statement
                         (t, statement, sentences)
@@ -409,16 +410,11 @@ impl PgMemorySidecar for proxiima_core::DecisionV1 {
                  )
                  INSERT INTO proxiima_core.decision_v1
                     (t, statement, corrects, given_text)
-                 SELECT m.t, $2, $4,
-                        (SELECT string_agg(s.words, E'\n'
-                                           ORDER BY o.place, s.\"position\", s.slot)
-                           FROM proxiima_core.decision_sentence s
-                           LEFT JOIN proxiima_core.decision_sentence_original o
-                             ON o.t = s.t AND o.slot = s.slot
-                          WHERE s.slot = ANY($3::uuid[]) AND s.owner_id = m.owner_id)
-                   FROM proxiima_core.memory_including_forgotten m
+                 SELECT m.t, $2, $4, ",
+                crate::verbs::decision_sentences::given_text!("$3::uuid[]", "m.owner_id"),
+                " FROM proxiima_core.memory_including_forgotten m
                   WHERE m.t = $1",
-            )
+            ))
             .bind(memory_id.into_inner())
             .bind(&self.statement)
             .bind(slots)

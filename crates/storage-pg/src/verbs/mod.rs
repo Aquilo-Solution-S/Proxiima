@@ -7,6 +7,7 @@
 pub(crate) mod active_goals;
 pub(crate) mod consolidate;
 pub(crate) mod content;
+pub(crate) mod decision_sentences;
 // Nothing in here is API any more: the derive verb is the body of the
 // memory-write ports. The module stays visible to the crate only.
 pub(crate) mod derive_append;

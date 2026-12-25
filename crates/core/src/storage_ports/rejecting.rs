@@ -958,6 +958,16 @@ impl OwnerTransferPort for RejectingStorage {
             "RejectingStorage rejects writes".into(),
         ))
     }
+
+    async fn take_back_sentences(
+        &self,
+        _permit: &OwnerWritePermit,
+        _sentences: &[uuid::Uuid],
+    ) -> Result<Vec<uuid::Uuid>, StorageError> {
+        Err(StorageError::Internal(
+            "RejectingStorage rejects writes".into(),
+        ))
+    }
 }
 
 #[async_trait::async_trait]

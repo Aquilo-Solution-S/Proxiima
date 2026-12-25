@@ -991,6 +991,13 @@ async fn erase_selected(
     let source_cursors = delete_source_cursors(tx, owner, scope).await?;
     record_count(tx, "source_cursors", source_cursors).await?;
 
+    let sentences: Vec<uuid::Uuid> = sqlx::query_scalar(
+        "SELECT slot FROM proxiima_core.decision_sentence
+          WHERE t IN (SELECT memory_id FROM selected_memories)",
+    )
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(map_err)?;
     let sentence_originals = delete_sentence_originals(tx, owner, scope).await?;
     record_count(tx, "decision_sentence_originals", sentence_originals).await?;
     delete_keyed_surfaces(tx, surfaces, KeyedSet::Memories).await?;
@@ -1013,6 +1020,9 @@ async fn erase_selected(
 
     let content_ids = selected_content_ids(tx, owner, scope).await?;
     let memories = delete_selected_memories(tx, owner, scope).await?;
+    // An erase by source can leave a decision that lists an erased sentence.
+    super::decision_sentences::write_search_text(tx.as_mut(), owner.into_inner(), &sentences)
+        .await?;
     // `Proxiima.ErasureExport.contentCollectionOrder`.
     super::content::gc_unreferenced_content_batch(tx, &content_ids).await?;
     // The three deletes above and the Goal delete below repeat the

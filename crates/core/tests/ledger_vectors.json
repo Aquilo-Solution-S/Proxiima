@@ -2916,6 +2916,19 @@
   {"out": false, "in": ["erased"]},
   {"out": false, "in": ["unreadable"]},
   {"out": false, "in": ["unknown"]}],
+ "Proxiima.Decisions.textFollows":
+ [{"out": true, "in": ["named"]},
+  {"out": true, "in": ["besideIt"]},
+  {"out": false, "in": ["listsItNot"]}],
+ "Proxiima.Decisions.takeBack":
+ [{"out": "cleared", "in": ["given"]},
+  {"out": "cleared", "in": ["givenWithoutRole"]},
+  {"out": "cleared", "in": ["givenAndMovedOn"]},
+  {"out": "cleared", "in": ["givenAndForgotten"]},
+  {"out": "cleared", "in": ["givenAndDeleted"]},
+  {"out": "nothingToDo", "in": ["neverGiven"]},
+  {"out": "nothingToDo", "in": ["erased"]},
+  {"out": "nothingToDo", "in": ["anothers"]}],
  "Proxiima.Decisions.shows":
  [{"out": "words", "in": ["filled", "held", "sayer"]},
   {"out": "words", "in": ["filled", "held", "spaceReader"]},
@@ -2950,6 +2963,11 @@
   {"out": false, "in": [false, "sameTime"]},
   {"out": false, "in": [false, "nextToItUntimed"]},
   {"out": false, "in": [false, "apart"]}],
+ "Proxiima.Decisions.keepsPlace":
+ [{"out": true, "in": ["held", true]},
+  {"out": true, "in": ["held", false]},
+  {"out": true, "in": ["deleted", true]},
+  {"out": false, "in": ["deleted", false]}],
  "Proxiima.Decisions.keepsAnswer":
  [{"out": true, "in": [true, true]},
   {"out": true, "in": [true, false]},
@@ -3005,11 +3023,29 @@
   {"out": "refuseMovedHead", "in": ["ownOlder"]},
   {"out": "correctPrivately", "in": ["groupHead"]},
   {"out": "refuseMovedHead", "in": ["groupOlder"]}],
+ "Proxiima.Decisions.afterTakeBack":
+ [{"out": "neither", "in": ["question", "both"]},
+  {"out": "neither", "in": ["question", "questionAlone"]},
+  {"out": "neither", "in": ["question", "answerAlone"]},
+  {"out": "neither", "in": ["question", "neither"]},
+  {"out": "questionAlone", "in": ["answer", "both"]},
+  {"out": "questionAlone", "in": ["answer", "questionAlone"]},
+  {"out": "neither", "in": ["answer", "answerAlone"]},
+  {"out": "neither", "in": ["answer", "neither"]}],
  "Proxiima.Decisions.afterMove":
  [{"out": "blank", "in": ["personal", "filled"]},
   {"out": "blank", "in": ["personal", "blank"]},
   {"out": "filled", "in": ["group", "filled"]},
   {"out": "blank", "in": ["group", "blank"]}],
+ "Proxiima.Decisions.afterArrival":
+ [{"out": "filled", "in": ["atItsSayer", "held", "filled"]},
+  {"out": "blank", "in": ["atItsSayer", "held", "blank"]},
+  {"out": "blank", "in": ["atItsSayer", "deleted", "filled"]},
+  {"out": "blank", "in": ["atItsSayer", "deleted", "blank"]},
+  {"out": "filled", "in": ["elsewhere", "held", "filled"]},
+  {"out": "blank", "in": ["elsewhere", "held", "blank"]},
+  {"out": "filled", "in": ["elsewhere", "deleted", "filled"]},
+  {"out": "blank", "in": ["elsewhere", "deleted", "blank"]}],
  "Proxiima.DatabaseAuthority.storageErrorCategory":
  [{"out": "internal", "in": ["read", "conflictOrConstraint"]},
   {"out": "internal", "in": ["read", "exhaustedTransient"]},

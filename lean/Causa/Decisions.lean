@@ -219,4 +219,62 @@ theorem only_answers_stand_between (time turn start : Nat) (question between : L
       simp only [Nat.lt_irrefl, true_and, false_or] at behind before
       exact List.cons_prefix_cons.mpr ⟨rfl, ih tail behind before⟩
 
+/-- What a group reads of one version: the sentences it lists whose one row holds the words. -/
+def readOf {Slot : Type} (row : Slot → Sentence) (version : List Slot) : List Slot :=
+  version.filter fun slot => row slot == .filled
+
+/-- Blank the row of one sentence. -/
+def blanked {Slot : Type} [DecidableEq Slot] (slot : Slot) (row : Slot → Sentence) : Slot → Sentence :=
+  fun other => if other = slot then .blank else row other
+
+/-- A version lists its sentences and copies none, so a sentence taken back is gone from every version at once. -/
+theorem a_sentence_taken_back_is_in_no_version {Slot : Type} [DecidableEq Slot] (slot : Slot)
+    (row : Slot → Sentence) (version : List Slot) : slot ∉ readOf (blanked slot row) version := by
+  simp [readOf, blanked]
+
+/-- The decisions of one space: the row of every sentence, what each decision lists, and the sentences its search text holds. -/
+structure Space (Decision Slot : Type) where
+  row : Slot → Sentence
+  lists : Decision → List Slot
+  text : Decision → List Slot
+
+/-- Every search text says what the read of its decision shows. -/
+def Space.textIsRead {Decision Slot : Type} (space : Space Decision Slot) : Prop :=
+  ∀ decision, space.text decision = readOf space.row (space.lists decision)
+
+/-- How `decision` stands to an act about `named` that blanks `slot`. -/
+def listing {Decision Slot : Type} [DecidableEq Decision] [DecidableEq Slot]
+    (space : Space Decision Slot) (named : Decision) (slot : Slot) (decision : Decision) : Listing :=
+  if slot ∈ space.lists decision then if decision = named then .named else .besideIt else .listsItNot
+
+/-- Blank the row of `slot` for `named`, and make the texts anew that `Proxiima.Decisions.textFollows` names. -/
+def withdraw {Decision Slot : Type} [DecidableEq Decision] [DecidableEq Slot]
+    (space : Space Decision Slot) (named : Decision) (slot : Slot) : Space Decision Slot :=
+  { space with
+    row := blanked slot space.row
+    text := fun decision =>
+      if textFollows (listing space named slot decision) then
+        readOf (blanked slot space.row) (space.lists decision)
+      else space.text decision }
+
+/-- Whichever decision of a space an act is about, the search text of none keeps a sentence the act blanked. Making only the text of the named one anew does not hold this. -/
+theorem no_search_text_keeps_a_blanked_sentence {Decision Slot : Type} [DecidableEq Decision]
+    [DecidableEq Slot] (space : Space Decision Slot) (named : Decision) (slot : Slot)
+    (before : space.textIsRead) :
+    (withdraw space named slot).textIsRead ∧
+      ∀ decision, slot ∉ (withdraw space named slot).text decision := by
+  have read : (withdraw space named slot).textIsRead := by
+    intro decision
+    simp only [withdraw, listing]
+    split
+    · split <;> simp [textFollows]
+    · rename_i absent
+      simp only [textFollows, Bool.false_eq_true, ite_false, before decision, readOf]
+      refine List.filter_congr fun other listed => ?_
+      have : other ≠ slot := fun same => absent (same ▸ listed)
+      simp [blanked, this]
+  refine ⟨read, fun decision => ?_⟩
+  rw [read decision]
+  exact a_sentence_taken_back_is_in_no_version slot space.row _
+
 end Causa.Decisions

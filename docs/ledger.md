@@ -3526,7 +3526,7 @@ stateDiagram-v2
 **Original**: The row of a sentence that stays with the person who said it.
 
 - held
-- deleted: The mark of a deleted sentence. The row holds nothing but its place, and that only while a group still has the words, so their order stays. The place still tells when the sentence was said and names the deleted turn. It is in the person's own row, and no read, search or export shows it to a group.
+- deleted: The mark of a deleted sentence. The row holds nothing but its place, and that only while a group still has the words, so their order stays. The place still tells when the sentence was said and names the deleted turn. That of an answer put behind its question tells the time and the turn of the question too. It is in the person's own row, and no read, search or export shows it to a group.
 
 **Reader**: Who reads a decision.
 
@@ -3539,6 +3539,46 @@ stateDiagram-v2
 - words
 - deleted: One of a number of sentences the reader deleted.
 - countOnly: One of a bare number of sentences that cannot be read.
+
+**Arrival**: Whose space a decision arrives in, for one of its sentences.
+
+- atItsSayer: The person who said the sentence.
+- elsewhere
+
+**Listing**: A decision, seen from an act that changes who has the words of a sentence: a take back, a move, an erase.
+
+- named: The act is about this decision, and it lists the sentence.
+- besideIt: Another decision of the space that lists the sentence too, as a correction does once it is moved there.
+- listsItNot
+
+**Take back case**: A sentence somebody takes back, as the store finds it.
+
+- given: The caller said it and gave it to the group that holds the decision.
+- givenWithoutRole: Given, and the caller has no role in the group now, or never had one.
+- givenAndMovedOn: Given, and an admin moved the decision into their own space since.
+- givenAndForgotten
+- givenAndDeleted: Given, and the caller deleted the words from their own space since.
+- neverGiven
+- erased: The decision is erased, and the original of the sentence with it.
+- anothers
+
+**Take back**: What a take back does.
+
+- cleared: The words are gone from every version and from the search text.
+- nothingToDo: The same answer with nothing changed. It does not say why.
+- refused
+
+**Withdrawn**: Which of a question and its answer is taken back.
+
+- question
+- answer
+
+**Exchange**: What a group has of a question and its answer.
+
+- both
+- questionAlone
+- answerAlone
+- neither
 
 **sentence max** = 8: The most sentences one version of a decision rests on, the kept ones included.
 
@@ -3687,6 +3727,62 @@ stateDiagram-v2
 
 - after move: What a move of the decision to another owner leaves of a sentence, by the owner it leaves.
 
+| arrival | original | sentence | after arrival |
+| --- | --- | --- | --- |
+| atItsSayer | held | filled | filled |
+| atItsSayer | held | blank | blank |
+| atItsSayer | deleted | filled | blank |
+| atItsSayer | deleted | blank | blank |
+| elsewhere | held | filled | filled |
+| elsewhere | held | blank | blank |
+| elsewhere | deleted | filled | filled |
+| elsewhere | deleted | blank | blank |
+
+- after arrival: What the arrival in the new space leaves of a sentence, after `afterMove`. A person's own decisions hold no sentence of a conversation they deleted.
+
+| listing | text follows |
+| --- | --- |
+| named | yes |
+| besideIt | yes |
+| listsItNot | no |
+
+- text follows: Whether the act makes the search text of the decision anew.
+
+| take back case | take back |
+| --- | --- |
+| given | cleared |
+| givenWithoutRole | cleared |
+| givenAndMovedOn | cleared |
+| givenAndForgotten | cleared |
+| givenAndDeleted | cleared |
+| neverGiven | nothingToDo |
+| erased | nothingToDo |
+| anothers | nothingToDo |
+
+- take back: Whoever said a sentence takes it back. No role and no state of the decision counts.
+
+| original | given elsewhere | keeps place |
+| --- | --- | --- |
+| held | yes | yes |
+| held | no | yes |
+| deleted | yes | yes |
+| deleted | no | no |
+
+- keeps place: Whether an original keeps its place in the order said, by whether the holder of the decision has the words.
+
+| withdrawn | exchange | after take back |
+| --- | --- | --- |
+| question | both | neither |
+| question | questionAlone | neither |
+| question | answerAlone | neither |
+| question | neither | neither |
+| answer | both | questionAlone |
+| answer | questionAlone | questionAlone |
+| answer | answerAlone | neither |
+| answer | neither | neither |
+
+- after take back: What the group has left. The answers of a question go with it, in the same transaction.
+
 ✓ **doubt only joins**: A full stop ends a unit only where a sure mark would, so doubt can join sentences and never cut one.
 
 `∀ (word : Proxiima.Decisions.WordBefore) (after : Proxiima.Decisions.TextAfter), Proxiima.Decisions.endsUnit (Proxiima.Decisions.EndMark.fullStop word) after = true → Proxiima.Decisions.endsUnit Proxiima.Decisions.EndMark.sure after = true`
@@ -3738,6 +3834,42 @@ stateDiagram-v2
 ✓ **leaving a group changes no sentence**: A decision that leaves a group keeps what the group had, and nothing more.
 
 `∀ (sentence : Proxiima.Decisions.Sentence), Proxiima.Decisions.afterMove Proxiima.OwnerAuthority.OwnerKind.group sentence = sentence`
+
+✓ **a deleted sentence never comes back**: A sentence a person deleted and left with a group does not come back to them with the decision.
+
+`∀ (sentence : Proxiima.Decisions.Sentence), Proxiima.Decisions.afterArrival Proxiima.Decisions.Arrival.atItsSayer Proxiima.Decisions.Original.deleted sentence = Proxiima.Decisions.Sentence.blank`
+
+✓ **an arrival takes nothing else**: The sentences of others, and those the person still holds, arrive as they left.
+
+`∀ (arrival : Proxiima.Decisions.Arrival) (original : Proxiima.Decisions.Original) (sentence : Proxiima.Decisions.Sentence), ¬(arrival = Proxiima.Decisions.Arrival.atItsSayer ∧ original = Proxiima.Decisions.Original.deleted) → Proxiima.Decisions.afterArrival arrival original sentence = sentence`
+
+✓ **every decision that lists it follows**: The act reaches every decision that lists the sentence, not only the one it is about (`Causa.Decisions.no_search_text_keeps_a_blanked_sentence`).
+
+`∀ (listing : Proxiima.Decisions.Listing), Proxiima.Decisions.textFollows listing = true ↔ listing ≠ Proxiima.Decisions.Listing.listsItNot`
+
+✓ **the sayers take back is never refused**: Nothing stands between a person and the words they gave.
+
+`∀ (found : Proxiima.Decisions.TakeBackCase), Proxiima.Decisions.takeBack found ≠ Proxiima.Decisions.TakeBack.refused`
+
+✓ **a take back with nothing left answers done**: A take back that is repeated, or comes after an erase, is answered and changes nothing.
+
+`Proxiima.Decisions.takeBack Proxiima.Decisions.TakeBackCase.erased = Proxiima.Decisions.TakeBack.nothingToDo ∧ Proxiima.Decisions.takeBack Proxiima.Decisions.TakeBackCase.neverGiven = Proxiima.Decisions.TakeBack.nothingToDo`
+
+✓ **only the sayer takes back**: Nobody clears the words of another person, an admin of the group included.
+
+`Proxiima.Decisions.takeBack Proxiima.Decisions.TakeBackCase.anothers ≠ Proxiima.Decisions.TakeBack.cleared`
+
+✓ **a sentence nobody has leaves no place**: The place goes with the last words. Once a deleted sentence is taken back, or its decision moves on without it, its row says nothing of when it was said or in which turn.
+
+`Proxiima.Decisions.keepsPlace Proxiima.Decisions.Original.deleted false = false`
+
+✓ **a held sentence keeps its place**: Its sayer still reads a sentence they hold, given or not, so it keeps its place.
+
+`∀ (given : Bool), Proxiima.Decisions.keepsPlace Proxiima.Decisions.Original.held given = true`
+
+✓ **a question taken back takes its answers**: No take back leaves the group a "yes" without what it answers.
+
+`∀ (withdrawn : Proxiima.Decisions.Withdrawn) (had : Proxiima.Decisions.Exchange), Proxiima.Decisions.afterTakeBack withdrawn had ≠ Proxiima.Decisions.Exchange.answerAlone`
 
 ## Edges
 
@@ -12840,6 +12972,24 @@ Causa — Decisions: the quote of a sentence, over the rule of `Proxiima.Decisio
 ✓ **only answers stand between** (axioms: `propext`, `Quot.sound`): Every place between a question and an answer that had to move begins with the question's place, so it was moved behind that question too. A rule that puts the answer a fixed distance behind its question breaks this: a later sentence of the question's turn then stands between the two.
 
 `∀ (time turn start : Nat) (question between : List Nat), ¬question < [time, turn, start] → question < between → between < Causa.Decisions.place time turn start (some question) → question <+: between`
+
+- Definition **read of**: What a group reads of one version: the sentences it lists whose one row holds the words.
+
+- Definition **blanked**: Blank the row of one sentence.
+
+✓ **a sentence taken back is in no version** (axioms: `propext`): A version lists its sentences and copies none, so a sentence taken back is gone from every version at once.
+
+`∀ {Slot : Type} [inst : DecidableEq Slot] (slot : Slot) (row : Slot → Proxiima.Decisions.Sentence) (version : List Slot), ¬slot ∈ Causa.Decisions.readOf (Causa.Decisions.blanked slot row) version`
+
+- Definition **text is read**: Every search text says what the read of its decision shows.
+
+- Definition **listing**: How `decision` stands to an act about `named` that blanks `slot`.
+
+- Definition **withdraw**: Blank the row of `slot` for `named`, and make the texts anew that `Proxiima.Decisions.textFollows` names.
+
+✓ **no search text keeps a blanked sentence** (axioms: `propext`): Whichever decision of a space an act is about, the search text of none keeps a sentence the act blanked. Making only the text of the named one anew does not hold this.
+
+`∀ {Decision Slot : Type} [inst : DecidableEq Decision] [inst_1 : DecidableEq Slot] (space : Causa.Decisions.Space Decision Slot) (named : Decision) (slot : Slot), space.textIsRead → (Causa.Decisions.withdraw space named slot).textIsRead ∧ ∀ (decision : Decision), ¬slot ∈ (Causa.Decisions.withdraw space named slot).text decision`
 
 Causa — Goal collaboration authority
 

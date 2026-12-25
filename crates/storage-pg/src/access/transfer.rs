@@ -514,7 +514,8 @@ const SERIES_TS_SQL: &str =
      ORDER BY t";
 
 /// Acquire the transfer's complete lifecycle boundary in the global order:
-/// owner fences (the caller), every series handle, then every series `t`.
+/// owner fences (the caller), every series handle, then every series `t`,
+/// then the originals of the sentences a decision rests on.
 ///
 /// The handle lock is what closes the only growth edge. Append, forget,
 /// restore, and erase all take it before changing membership, so once it is
@@ -563,6 +564,7 @@ async fn lock_series_membership(
             "series membership changed before transfer lifecycle locks were complete".into(),
         ));
     }
+    crate::verbs::decision_sentences::hold_originals(tx, &actual).await?;
     Ok(actual)
 }
 
@@ -699,7 +701,7 @@ async fn move_series_rows(
     // commit on a `false`.
     transfer_content_for_handles(tx, surfaces, &handles, from_id, to_id).await?;
     run_generated_transfer_legs(tx, surfaces, from_id, to_id, &ts).await?;
-    withhold_sentences(tx, from_id, &ts).await?;
+    crate::verbs::decision_sentences::withhold_moved(tx, from_id, to_id, &ts).await?;
     if !persist_series_head_transfer(tx, &handles, &heads, from_id, to_id).await? {
         return Ok(false);
     }
@@ -722,52 +724,6 @@ async fn move_series_rows(
     purge_series_embedding_spaces_in_tx(tx, to_id, embeddings.spaces.spaces(), &ts).await?;
     enqueue_series_heads_in_tx(tx, to_id, &handles, embeddings).await?;
     Ok(true)
-}
-
-/// Blank the sentences of every decision that leaves a personal space, in the
-/// transaction that moves it: `Proxiima.Decisions.afterMove`,
-/// `Proxiima.Decisions.a_move_out_of_a_personal_space_gives_nothing`,
-/// `Proxiima.OwnerAuthority.transferOrder`. The
-/// originals stay with their sayers. A group's own words go along unchanged
-/// (`Proxiima.Decisions.leaving_a_group_changes_no_sentence`).
-async fn withhold_sentences(
-    tx: &mut Transaction<'_, Postgres>,
-    from_id: uuid::Uuid,
-    ts: &[uuid::Uuid],
-) -> Result<(), StorageError> {
-    let from_a_person: bool = sqlx::query_scalar(
-        "SELECT kind = 'personal' FROM proxiima_core.owners WHERE owner_id = $1",
-    )
-    .bind(from_id)
-    .fetch_one(&mut **tx)
-    .await
-    .map_err(map_err)?;
-    if !from_a_person {
-        return Ok(());
-    }
-    for statement in [
-        "UPDATE proxiima_core.decision_sentence
-            SET words = NULL, speaker = NULL, proof = NULL, said_at = NULL, tool = NULL,
-                answers = NULL, recorded_apart = NULL, \"position\" = NULL
-          WHERE t = ANY($1::uuid[])",
-        "UPDATE proxiima_core.decision_sentence_original SET given = false
-          WHERE t = ANY($1::uuid[]) AND given",
-        "UPDATE proxiima_core.decision_v1 SET given_text = NULL, corrects = NULL
-          WHERE t = ANY($1::uuid[])",
-        // What the generated insert writes for a decision without words.
-        "UPDATE proxiima_core.projection p
-            SET search_tsv = proxiima_core.lexical_tsv(p.lexical_language,
-                    proxiima_core.lexical_join(VARIADIC ARRAY[NULLIF(c.statement, '')]))
-           FROM proxiima_core.decision_v1 c
-          WHERE c.t = ANY($1::uuid[]) AND p.memory_id = c.t",
-    ] {
-        sqlx::query(statement)
-            .bind(ts)
-            .execute(&mut **tx)
-            .await
-            .map_err(map_err)?;
-    }
-    Ok(())
 }
 
 /// The head compare-and-set that DECIDES whether the transfer happened:

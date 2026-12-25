@@ -170,6 +170,25 @@ pub trait OwnerTransferPort: Send + Sync {
         embedding_spaces: &crate::WriteSpaces,
         veto: &MemoryTransferVeto<'_>,
     ) -> Result<GroupMoveCounts, StorageError>;
+
+    /// Take back `sentences` of decisions, by their ids, that the permit's
+    /// owner said and gave to a group: their words leave every version and
+    /// the search text, and the answers of a question go with it. Answers
+    /// every sentence this call cleared. One with nothing to clear is passed
+    /// over, whatever the reason
+    /// (`Proxiima.Decisions.the_sayers_take_back_is_never_refused`).
+    ///
+    /// Works decision by decision, each whole in a commit of its own. Safe to
+    /// repeat with the same list.
+    ///
+    /// # Errors
+    ///
+    /// Database errors. What was cleared before one stays cleared.
+    async fn take_back_sentences(
+        &self,
+        permit: &OwnerWritePermit,
+        sentences: &[uuid::Uuid],
+    ) -> Result<Vec<uuid::Uuid>, StorageError>;
 }
 
 #[async_trait::async_trait]

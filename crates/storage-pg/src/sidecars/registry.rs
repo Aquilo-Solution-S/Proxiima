@@ -431,8 +431,9 @@ impl PgSidecarRegistry {
             else {
                 continue;
             };
-            entry.projection_insert =
-                Some(crate::projection::projection_insert_sql(contract, schema)?);
+            entry.projection_insert = Some(super::projection_insert::ProjectionInsert::new(
+                crate::projection::projection_insert_sql(contract, schema)?,
+            ));
             entry.projection_table = Some(spec.table.to_owned());
             // Frozen beside the statement it explains: the statement's
             // shape and the policy that produced it are one decision, and
