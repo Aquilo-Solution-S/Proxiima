@@ -52,8 +52,8 @@ also ends what the turn before left open.
 Credentials are replaced by their kind, and each turn is written once: through
 `core_record_utterance_batch`, as many to a call as the server's listing says one takes, or through
 `core_record_utterance` where it lists no batch call. An answer goes in a call after its
-question's. Where the server refuses the question, or holds it with other content, the answer
-stays. An exchange goes as a whole: where a run ended within one, the next sends all of it again,
+question's. Where the server refuses the question, holds it with other content, or answers that
+it was erased (`{"erased": true}`), the answer stays and the exchange is done. An exchange goes as a whole: where a run ended within one, the next sends all of it again,
 and only the server says what it holds. So a preview may show a question that is already there. An
 answer that shows up again in another conversation is stored once and pointed to from there. A
 turn's key is the app's own id for it, so the server stores no turn twice: the places this keeps
@@ -1319,6 +1319,12 @@ class Answers:
         if head is not None:
             self.seen[head] = (len(turn.text), hashlib.sha256(turn.text.encode()).hexdigest(), turn.conversation)
 
+    def forget(self, turn: Turn) -> None:
+        """Removes every known answer of `turn.conversation` when the home answers `erased`, so
+        later quotes go whole instead of pointing to an erased conversation."""
+        for head in [head for head, known in self.seen.items() if known[2] == turn.conversation]:
+            del self.seen[head]
+
     def save(self) -> None:
         if self.path:
             newest = list(self.seen.items())[-self.kept :]
@@ -1529,6 +1535,7 @@ def moment_of(at: str | None, start: float | None, placed: bool, seen: float | N
 class Outcome(enum.Enum):
     WRITTEN = "written"
     REPLAYED = "already there"
+    ERASED = "erased"
     CONFLICT = "already there with other content"
     REFUSED = "refused"
 
@@ -1614,13 +1621,19 @@ def answer_of(reply: dict) -> dict:
 
 
 def stored(answer: object) -> Outcome:
-    """What one turn's result says: written or already there. A stored turn has a handle. A
-    result without one, such as a write the server holds until its person allows it, stored
-    nothing and is tried later."""
-    if not isinstance(answer, dict) or not isinstance(answer.get("handle"), str):
-        status = _words(answer.get("status")) if isinstance(answer, dict) else ""
-        raise TryLater(f"an answer that names no stored turn ({status or 'no handle'})")
-    return Outcome.REPLAYED if answer.get("idempotent_replay") else Outcome.WRITTEN
+    """What one turn's result says: written, already there, or erased. A stored turn has a
+    non-empty handle and no `erased` key. A turn the person deleted at the home is answered
+    `{"erased": true}` with no handle. Any other result with `erased` or without a non-empty
+    handle stored nothing and is tried later."""
+    if isinstance(answer, dict):
+        if "erased" in answer:
+            if answer.get("erased") is True and "handle" not in answer:
+                return Outcome.ERASED
+            raise TryLater("an answer with `erased` must be `{\"erased\": true}` without a handle")
+        if _str(answer.get("handle")):
+            return Outcome.REPLAYED if answer.get("idempotent_replay") else Outcome.WRITTEN
+    status = _words(answer.get("status")) if isinstance(answer, dict) else ""
+    raise TryLater(f"an answer that names no stored turn ({status or 'no handle'})")
 
 
 def outcome_of(reply: dict) -> tuple[Outcome, str]:
@@ -2430,7 +2443,8 @@ WHY = {"earlier": "written before the day asked for, or before their tool was st
        "folder": "a `no` rule leaves out a folder they were in",
        "held": 'their file does not say their folder. `"unknown_folders": "send"` in the settings sends such exchanges',
        "refused": "the server does not take a turn in them as it is",
-       "conflict": "the server holds a turn in them with other content, and keeps that"}
+       "conflict": "the server holds a turn in them with other content, and keeps that",
+       "erased": "they were deleted on the server and are not stored again"}
 
 
 def counted(count: int, what: str) -> str:
@@ -2699,10 +2713,12 @@ class Outbox:
             self.sent += len(self.writes)
             for (line, _), (outcome, reason) in zip(self.writes, answered):
                 line.waiting -= 1
-                self.new += outcome not in (Outcome.REPLAYED, Outcome.CONFLICT)
+                self.new += outcome not in (Outcome.REPLAYED, Outcome.ERASED, Outcome.CONFLICT)
                 exchange = line.exchange
-                if outcome in (Outcome.CONFLICT, Outcome.REFUSED):
+                if outcome in (Outcome.ERASED, Outcome.CONFLICT, Outcome.REFUSED):
                     exchange.declined, line.declined = outcome, True
+                    if outcome is Outcome.ERASED and line.turn is not None:
+                        self.answers.forget(line.turn)
                 if exchange.unanswered:
                     exchange.unanswered -= 1
                     if not exchange.unanswered:
