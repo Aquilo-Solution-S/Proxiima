@@ -363,7 +363,7 @@ async fn share_with_one_ticked_sentence_tells_nobody_the_other() -> TestResult {
     );
     let (goal, guest) = shop.group_goal(&decision).await?;
 
-    let secrets = ["forty", "forti", "2026-03-02", CONVERSATION, &turn, &hidden];
+    let withheld = ["forty", "forti", "2026-03-02", CONVERSATION, &turn, &hidden];
     let member = someone();
     let reads = shop
         .env
@@ -376,8 +376,8 @@ async fn share_with_one_ticked_sentence_tells_nobody_the_other() -> TestResult {
         .all_reads((shop.person, &shop.me), &decision, &goal)
         .await?;
     let own = answers + &rows;
-    for secret in secrets.into_iter().filter(|secret| *secret != "forti") {
-        assert!(own.contains(secret), "the person reads no {secret}: {own}");
+    for trace in withheld.into_iter().filter(|trace| *trace != "forti") {
+        assert!(own.contains(trace), "the person reads no {trace}: {own}");
     }
 
     let guest_reads = space_authz(guest, vec![guest], Role::viewer());
@@ -392,20 +392,20 @@ async fn share_with_one_ticked_sentence_tells_nobody_the_other() -> TestResult {
         ("a former member", (left, &former), false),
     ] {
         let (answers, rows) = shop.all_reads(reader, &decision, &goal).await?;
-        for secret in secrets {
+        for trace in withheld {
             // The rows keep the random id of a blank sentence: with the
             // sentence for a member, in the list of the decision for a guest.
             let lists = sees || reader.0 == guest;
-            let seen = if lists && secret == hidden {
+            let seen = if lists && trace == hidden {
                 answers.clone()
             } else {
                 format!("{answers}\n{rows}")
             };
             assert!(
-                !seen.contains(secret),
-                "{name} reads {secret}: {}",
+                !seen.contains(trace),
+                "{name} reads {trace}: {}",
                 seen.lines()
-                    .filter(|line| line.contains(secret))
+                    .filter(|line| line.contains(trace))
                     .collect::<Vec<_>>()
                     .join("\n")
             );
@@ -420,12 +420,9 @@ async fn share_with_one_ticked_sentence_tells_nobody_the_other() -> TestResult {
     }
     for text in [shop.export(shop.group).await?, shop.rows(shop.group).await?] {
         assert!(text.contains(FIFTEEN), "{text}");
-        for secret in secrets {
+        for trace in withheld {
             // The blank row keeps its random id and nothing else.
-            assert!(
-                secret == hidden || !text.contains(secret),
-                "{secret}: {text}"
-            );
+            assert!(trace == hidden || !text.contains(trace), "{trace}: {text}");
         }
     }
 
@@ -457,8 +454,8 @@ async fn share_with_one_ticked_sentence_tells_nobody_the_other() -> TestResult {
         .read_as_member(member, &reads, &format!("proxiima://memory/{second}/why"))
         .await?;
     assert_eq!(texts(&why), [QUEUE]);
-    for secret in [CONVERSATION, &turn, &given] {
-        assert!(!why.to_string().contains(secret), "{secret}: {why}");
+    for id in [CONVERSATION, &turn, &given] {
+        assert!(!why.to_string().contains(id), "{id}: {why}");
     }
     shop.conversation_tells_nothing(
         ("a member with its words", (member, &reads)),
