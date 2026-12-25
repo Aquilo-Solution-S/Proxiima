@@ -805,9 +805,12 @@ async fn forwarded_writer_requires_by_and_a_present_nullable_via() {
 #[tokio::test]
 async fn forwarded_owner_claim_is_ignored_for_an_ordinary_subject() {
     let keys = test_keys();
+    let claimed_owner = OwnerId::new(Uuid::now_v7());
+    let own_space = OwnerId::from(ordinary_subject());
+    assert_ne!(claimed_owner, own_space);
     for (path, authenticator) in forwarding_authenticators(&keys) {
         for owner in [
-            serde_json::json!(Uuid::now_v7()),
+            serde_json::json!(claimed_owner.into_inner()),
             serde_json::Value::Null,
             serde_json::json!(42),
         ] {
@@ -830,7 +833,7 @@ async fn forwarded_owner_claim_is_ignored_for_an_ordinary_subject() {
             );
             assert_eq!(
                 context.readable_owners(MemoryKind::Fact),
-                vec![OwnerId::from(ordinary_subject())],
+                vec![own_space],
                 "{path}"
             );
         }

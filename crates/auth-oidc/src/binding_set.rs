@@ -23,11 +23,14 @@ use crate::{
 pub type OidcClaimMap = serde_json::Map<String, serde_json::Value>;
 
 /// Host authz shaping for one binding: runs after the binding validated the
-/// token and resolved ordinary roles or retained a forwarder's owner claim.
+/// token, resolved ordinary roles (and named an ordinary person's personal
+/// space as default owner when no `trusted_model_id` is bound), or retained a
+/// forwarder's owner claim.
 ///
 /// It receives the server-resolved context and every verified claim, and
 /// returns the context to use. It may narrow (a tool palette, a default
-/// owner, publication extensions, fewer owners or rights) or refuse. A
+/// owner or [`AuthzContext::without_default_owner`], publication extensions,
+/// fewer owners or rights) or refuse. A
 /// returned context with another subject, attested writer, auth path,
 /// trusted model id or mandatory forwarded owner, or any owner right the resolved roles lack,
 /// refuses the token; its tool scope is intersected with the given one and
@@ -143,6 +146,33 @@ fn bind_trusted_model_id(
         tracing::error!(error = %err, "oidc auth: configured trusted_model_id is unusable");
         AuthError::InvalidCredentials
     })
+}
+
+/// Name the subject's personal space as the trusted default owner for an
+/// unconfined ordinary person's sign-in without an `owner` claim
+/// (`Proxiima.Transport.oidcDefaultOwner`).
+///
+/// Forwarders, forwarded-only routes, tokens carrying an `owner` claim
+/// (whatever its value), configured runners (`trusted_model_id`), and subjects
+/// whose resolved context carries no role for their personal space receive no
+/// default. A later host role shaper that narrows to an owner clears this
+/// default via [`AuthzContext::narrowed_to_owner`] or may drop it with
+/// [`AuthzContext::without_default_owner`].
+fn apply_default_owner(
+    ctx: AuthzContext,
+    resolve_ordinary_roles: bool,
+    token_names_owner: bool,
+) -> AuthzContext {
+    // `Proxiima.Transport.oidcDefaultOwner`.
+    if !resolve_ordinary_roles
+        || token_names_owner
+        || ctx.verified_forwarded_owner().is_some()
+        || ctx.trusted_model_id().is_some()
+    {
+        return ctx;
+    }
+    let personal = OwnerId::from(ctx.subject());
+    ctx.clone().with_default_owner(personal).unwrap_or(ctx)
 }
 
 fn signed_uuid_claim(value: &serde_json::Value) -> Result<uuid::Uuid, AuthError> {
@@ -346,6 +376,11 @@ impl OidcBinding {
             .await?,
             binding.trusted_model_id,
         )?;
+        let ctx = apply_default_owner(
+            ctx,
+            resolve_ordinary_roles,
+            token.custom.contains_key("owner"),
+        );
         let ctx = self.role_shape.apply(ctx, &token)?;
         tracing::debug!(sub = %claims.subject, "oidc token accepted (host-resolved)");
         Ok(ctx.with_verified_claims(token.custom))

@@ -444,7 +444,13 @@ OIDC adapter from `auth-oidc`. The authenticator validates the bearer, maps
 scope. It is not an authorization proof.
 
 The stock `OidcAuthenticator` and `OidcBindingSet` retain the verified token
-payload on that request's `AuthzContext`. A Spiice handler reads it through
+payload on that request's `AuthzContext`. For an unconfined ordinary person's
+sign-in (no `trusted_model_id`, not a forwarder, and no `owner` claim on the
+token) whose resolved roles carry their personal space, they also set that
+personal space as the trusted default owner so clients omitting
+`X-Proxiima-Owner` start there on `/mcp`, `/v1`, and host `mount_http` routes
+([`Proxiima.Transport.oidcDefaultOwner`](ledger.md#transport)). A token carrying
+an `owner` claim (whatever its value) receives no default. A Spiice handler reads the payload through
 `ctx.authz().verified_claims()`, which borrows an immutable JSON claim map
 without exposing the bearer. The map includes registered claims; the host or
 Spiice interprets its application-specific fields. Owner selection and
@@ -496,14 +502,20 @@ the registering client's redirect URIs.
 The scope gate judges the caller's role on the owner the call's `space`
 resolves to.
 
-The session owner and `X-Proxiima-Owner` select a default destination from the
-credential's effective roles. Ordinary reads retain the effective readable
+The session owner, `X-Proxiima-Owner`, and any trusted default select a default
+destination from the credential's effective roles
+([`Proxiima.Transport.settleHeaders`](ledger.md#transport), [`Proxiima.Transport.settleCredential`](ledger.md#transport)). Ordinary reads retain the effective readable
 owner set. A host requiring a tenant boundary must return a confined
 `AuthzContext` from its authenticator, using `narrowed_to_owner` when deriving
 it from broader authority. Apply `narrowed_to_owner(tenant)` before
 `with_default_owner(tenant)` for a tenant-confined URL-only connector:
-narrowing clears any prior default. `with_default_owner` chooses a default
-without confining that authority. A caller's self-Perspective does not populate
+narrowing clears any prior default, including the stock OIDC personal default.
+`with_default_owner` chooses a default without confining that authority. A host
+embedding `proxiima-auth-oidc` that wants headerless `/mcp`, `/v1`, or
+`mount_http` requests refused without confining the caller either wraps
+`OidcAuthenticator` (which takes no role shaper) and calls
+`without_default_owner()` on its result, or uses `OidcBinding::with_role_shape`
+with a shaper that calls `without_default_owner()`. A caller's self-Perspective does not populate
 Goal motivations. Hosts supply exact `motivated_by` versions explicitly,
 including in episodes; `guided_by` records actual guidance on a Perspective.
 
@@ -620,7 +632,7 @@ an edge to a memory above it is redacted, and no page ends on one, so no
 cursor names it. An absent owner header uses the claim. A present
 `X-Proxiima-Owner` header and any live session must agree with it before the
 target is resolved.
-An unknown owner grants no role. Ordinary subjects ignore the claim.
+An unknown owner grants no role. For an ordinary subject the claim selects nothing and grants nothing, but the token gets no default owner.
 
 With the PostgreSQL registry, a personal owner is registered by its first
 ordinary authenticated write. Complete that write before forwarding to a new

@@ -201,15 +201,120 @@ def narrowedAction : List NarrowedActionCheck := [.pathSuppliesAction, .bodyMust
 /-- The owner selector's HTTP header name. -/
 def ownerHeader : String := "X-Proxiima-Owner"
 
-/-- The sources of an ordinary request's owner, in selection order. -/
-inductive OwnerSource where
-  | session
-  | header
-  | trustedDefault
+/-- The sign-in kinds distinguished when stock OIDC authentication decides whether to name a default owner. -/
+inductive OidcSignIn where
+  /-- An ordinary person's sign-in without an `owner` claim (not a forwarder and not a configured runner with a `trusted_model_id`), with ordinary roles resolved. -/
+  | person
+  /-- An ordinary sign-in whose verified token carries an `owner` claim, whatever its value. -/
+  | namesOwnerClaim
+  /-- A configured runner principal bound with a `trusted_model_id` in the subject map. -/
+  | runner
+  /-- A configured forwarder subject whose request owner comes from a verified forwarded claim. -/
+  | forwarder
+  /-- A forwarded-only authentication path where ordinary roles are not resolved. -/
+  | forwardedOnly
   deriving DecidableEq
 
-/-- A live binding selects the owner and a supplied header must name the same owner. Without a binding the header takes precedence over a trusted default. -/
-def ownerSelection : List OwnerSource := [.session, .header, .trustedDefault]
+/-- What stock OIDC authentication names as the trusted default owner before any host role shaper runs. -/
+inductive DefaultOwner where
+  /-- The subject's own personal space. -/
+  | personalSpace
+  /-- No default owner; the request must name an owner or the host must supply one. -/
+  | none
+  deriving DecidableEq
+
+/-- Only an unconfined ordinary person's own sign-in without an `owner` claim whose resolved context already carries a role for their personal space defaults to that personal space; narrowing clears any prior default. -/
+def oidcDefaultOwner : OidcSignIn → (carriesPersonalRole : Bool) → (narrowed : Bool) → DefaultOwner
+  | .person, true, false => .personalSpace
+  | .person, true, true
+  | .person, false, true | .person, false, false
+  | .namesOwnerClaim, true, true | .namesOwnerClaim, true, false | .namesOwnerClaim, false, true | .namesOwnerClaim, false, false
+  | .runner, true, true | .runner, true, false | .runner, false, true | .runner, false, false
+  | .forwarder, true, true | .forwarder, true, false | .forwarder, false, true | .forwarder, false, false
+  | .forwardedOnly, true, true | .forwardedOnly, true, false | .forwardedOnly, false, true | .forwardedOnly, false, false => .none
+
+/-- Only an unconfined ordinary person without an `owner` claim carrying a personal role receives a default owner. -/
+theorem only_unconfined_person_with_personal_role_defaults
+    (signIn : OidcSignIn) (carriesPersonalRole narrowed : Bool) :
+    oidcDefaultOwner signIn carriesPersonalRole narrowed = .personalSpace ↔
+      signIn = .person ∧ carriesPersonalRole = true ∧ narrowed = false := by
+  cases signIn <;> cases carriesPersonalRole <;> cases narrowed <;> decide
+
+/-- How the request presents a session id (`Mcp-Session-Id`). -/
+inductive SessionSelector where
+  | absent
+  /-- Malformed, not live for this principal, or bound to an owner other than the verified forwarded claim (the transport answers 404). -/
+  | unknown
+  | bound
+  deriving DecidableEq
+
+/-- How the request presents an owner header (`X-Proxiima-Owner`). -/
+inductive HeaderSelector where
+  | absent
+  /-- Present but malformed, or naming an owner that conflicts with the bound session or verified forwarded claim. -/
+  | invalidOrConflicting
+  /-- Valid owner UUID agreeing with any bound session or verified forwarded claim, for which the caller holds no role. -/
+  | unauthorized
+  /-- Valid owner UUID agreeing with any bound session or verified forwarded claim, for which the caller holds a role. -/
+  | authorized
+  deriving DecidableEq
+
+/-- What the session and owner headers settle on their own. -/
+inductive HeaderSettled where
+  /-- Use the bound session's owner; the request still requires a live role on that owner. -/
+  | useSession
+  | useHeader
+  | unknownSession
+  | refusedSelection
+  | unauthorizedOwner
+  /-- The request names no owner, so the credential is asked. -/
+  | askCredential
+  deriving DecidableEq
+
+/-- The owner the headers settle: an unknown session first, then an invalid or conflicting header, then an unauthorized header, then the bound session, then the header. The credential is asked only when both headers are absent. -/
+def settleHeaders : SessionSelector → HeaderSelector → HeaderSettled
+  | .unknown, .absent | .unknown, .invalidOrConflicting
+  | .unknown, .unauthorized | .unknown, .authorized => .unknownSession
+  | .bound, .invalidOrConflicting | .absent, .invalidOrConflicting => .refusedSelection
+  | .bound, .unauthorized | .absent, .unauthorized => .unauthorizedOwner
+  | .bound, .absent | .bound, .authorized => .useSession
+  | .absent, .authorized => .useHeader
+  | .absent, .absent => .askCredential
+
+/-- What the verified credential names when neither header does. A forwarder carries no role and so no default. -/
+inductive CredentialOwner where
+  | none
+  | trustedDefault
+  | forwarded
+  deriving DecidableEq
+
+/-- The owner taken from the credential when neither header names one. -/
+inductive CredentialSettled where
+  | useForwarded
+  | useDefault
+  | refusedSelection
+  deriving DecidableEq
+
+/-- The owner of a request whose headers name none. -/
+def settleCredential : CredentialOwner → CredentialSettled
+  | .forwarded => .useForwarded
+  | .trustedDefault => .useDefault
+  | .none => .refusedSelection
+
+/-- The credential, and so its default, is asked only when neither header is present. -/
+theorem credential_asked_only_without_headers (session : SessionSelector) (header : HeaderSelector) :
+    settleHeaders session header = .askCredential ↔ session = .absent ∧ header = .absent := by
+  cases session <;> cases header <;> decide
+
+/-- An unknown session always yields `unknownSession`, regardless of any owner header, and never asks the credential. -/
+theorem unknown_session_never_asks_credential (header : HeaderSelector) :
+    settleHeaders .unknown header = .unknownSession := by
+  cases header <;> rfl
+
+/-- A trusted default is used only when the credential carries one without a verified forwarded owner. -/
+theorem default_only_without_forwarded (credential : CredentialOwner) :
+    settleCredential credential = .useDefault ↔ credential = .trustedDefault := by
+  cases credential <;> decide
 
 /-- Transport refusal classes following credential and owner resolution. -/
 inductive CredentialFailure where

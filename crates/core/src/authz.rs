@@ -1601,6 +1601,17 @@ impl AuthzContext {
         Some(self)
     }
 
+    /// Clear any default owner named on this context so requests that omit both
+    /// `Mcp-Session-Id` and `X-Proxiima-Owner` are refused.
+    ///
+    /// [`Self::narrowed_to_owner`] already clears any prior default; this lets
+    /// a host role shaper opt out without confining the context to one owner.
+    #[must_use]
+    pub const fn without_default_owner(mut self) -> Self {
+        self.default_owner = None;
+        self
+    }
+
     /// The registered tool whose handler received this context, or `None`
     /// outside a tool call. Set only by the tool registration's call
     /// wrapper; no argument, header or host builder reaches it.

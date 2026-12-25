@@ -957,3 +957,269 @@ async fn a_binding_set_with_an_unreachable_key_source_is_unavailable_unless_anot
         .expect("the reachable binding verifies its own token");
     assert_eq!(verified.subject(), subject);
 }
+
+#[derive(Debug)]
+struct NarrowingShaper(OwnerId);
+
+impl OidcRoleShaper for NarrowingShaper {
+    fn shape(
+        &self,
+        context: AuthzContext,
+        _token: &ValidatedOidcToken<OidcClaimMap>,
+    ) -> Result<AuthzContext, AuthError> {
+        context
+            .narrowed_to_owner(self.0)
+            .ok_or(AuthError::InvalidCredentials)
+    }
+}
+
+#[derive(Debug)]
+struct ClearDefaultShaper;
+
+impl OidcRoleShaper for ClearDefaultShaper {
+    fn shape(
+        &self,
+        context: AuthzContext,
+        _token: &ValidatedOidcToken<OidcClaimMap>,
+    ) -> Result<AuthzContext, AuthError> {
+        Ok(context.without_default_owner())
+    }
+}
+
+struct ForwarderAccess {
+    forwarder: UserId,
+    group: proxiima_core::GroupId,
+}
+
+#[async_trait]
+impl OwnerAccessPort for ForwarderAccess {
+    async fn resolve_roles_for_subject(&self, subject: UserId) -> Result<OwnerRoles, AccessError> {
+        OwnerRoles::for_subject(subject, [(OwnerId::from(self.group), Role::editor())])
+    }
+
+    fn is_forwarder(&self, subject: UserId) -> Result<bool, AccessError> {
+        Ok(subject == self.forwarder)
+    }
+}
+
+/// Replays every emitted row of `Proxiima.Transport.oidcDefaultOwner` and
+/// `Proxiima.Transport.only_unconfined_person_with_personal_role_defaults`.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn oidc_default_owner_matches_ledger_vectors() {
+    let vectors: serde_json::Value =
+        serde_json::from_str(include_str!("../../core/tests/ledger_vectors.json"))
+            .expect("ledger vectors");
+    let rows = vectors["Proxiima.Transport.oidcDefaultOwner"]
+        .as_array()
+        .expect("oidcDefaultOwner rows");
+    assert_eq!(rows.len(), 20);
+
+    let keys = test_keys();
+    let person = UserId::new(Uuid::now_v7());
+    let runner = UserId::new(Uuid::now_v7());
+    let forwarder = UserId::new(Uuid::now_v7());
+    let group = proxiima_core::GroupId::new(Uuid::now_v7());
+    let group_owner = OwnerId::from(group);
+    let access: Arc<dyn OwnerAccessPort> = Arc::new(ForwarderAccess { forwarder, group });
+
+    let mut map = OidcSubjectMap::new();
+    map.insert(ISSUER, "person-sub", person).expect("person");
+    map.insert_binding(
+        ISSUER,
+        "runner-sub",
+        crate::SubjectBinding::new(runner).with_trusted_model_id("acme/runner-v3"),
+    )
+    .expect("runner");
+    map.insert(ISSUER, "forwarder-sub", forwarder)
+        .expect("forwarder");
+
+    let later = jsonwebtoken::get_current_timestamp() + 3_600;
+    let forwarder_claims = serde_json::json!({
+        "iss": ISSUER,
+        "aud": OWNER_AUD,
+        "sub": "forwarder-sub",
+        "exp": later,
+        "owner": group_owner.to_string(),
+        "by": person.into_inner().to_string(),
+        "via": serde_json::Value::Null,
+        "read": "perspective",
+        "goals": "reads",
+    });
+
+    for row in rows {
+        let sign_in = row["in"][0].as_str().expect("signIn");
+        let carries_personal = row["in"][1].as_bool().expect("carriesPersonalRole");
+        let narrowed = row["in"][2].as_bool().expect("narrowed");
+        let expected = row["out"].as_str().expect("out");
+
+        let actual = if carries_personal {
+            let role_shape = if narrowed {
+                OidcRoleShape::Host(Arc::new(NarrowingShaper(group_owner)))
+            } else {
+                OidcRoleShape::ServerResolved
+            };
+            let set = OidcBindingSet::new([OidcBinding::with_role_shape(
+                config(OWNER_AUD),
+                resolver(keys.decoding.clone()),
+                map.clone(),
+                Arc::clone(&access),
+                role_shape,
+            )
+            .expect("binding")])
+            .expect("binding set");
+            match sign_in {
+                "person" => set
+                    .authenticate(&Credentials::Bearer(token(&keys, OWNER_AUD, "person-sub")))
+                    .await
+                    .expect("person authenticates")
+                    .default_owner(),
+                "namesOwnerClaim" => {
+                    // Whatever value the `owner` claim carries, no default is set.
+                    let mut result = None;
+                    for owner_val in [
+                        serde_json::json!(group_owner.to_string()),
+                        serde_json::Value::Null,
+                        serde_json::json!(42),
+                    ] {
+                        let claims = serde_json::json!({
+                            "iss": ISSUER,
+                            "aud": OWNER_AUD,
+                            "sub": "person-sub",
+                            "exp": later,
+                            "owner": owner_val,
+                        });
+                        let got = set
+                            .authenticate(&Credentials::Bearer(signed(&keys, &claims)))
+                            .await
+                            .expect("person with owner claim authenticates")
+                            .default_owner();
+                        assert_eq!(got, None, "owner claim {owner_val} must yield no default");
+                        result = result.or(got);
+                    }
+                    result
+                }
+                "runner" => set
+                    .authenticate(&Credentials::Bearer(token(&keys, OWNER_AUD, "runner-sub")))
+                    .await
+                    .expect("runner authenticates")
+                    .default_owner(),
+                "forwarder" => {
+                    // Forwarders carry no roles before edge binding, so a narrowing shaper
+                    // refuses them; exercise the resolved context directly when narrowed.
+                    if narrowed {
+                        let ctx = AuthzContext::from_verified_forwarded_owner(
+                            forwarder,
+                            group_owner,
+                            proxiima_core::ForwardedReach::WHOLE,
+                            WriterAttribution {
+                                by: person.into_inner(),
+                                via: None,
+                            },
+                        );
+                        super::apply_default_owner(ctx, true, true).default_owner()
+                    } else {
+                        set.authenticate(&Credentials::Bearer(signed(&keys, &forwarder_claims)))
+                            .await
+                            .expect("forwarder authenticates")
+                            .default_owner()
+                    }
+                }
+                "forwardedOnly" => {
+                    if narrowed {
+                        let ctx = AuthzContext::for_subject_with_role(
+                            person,
+                            [(group_owner, Role::editor())],
+                            AuthPath::HostBearer,
+                        );
+                        super::apply_default_owner(ctx, false, false)
+                            .narrowed_to_owner(group_owner)
+                            .expect("group")
+                            .default_owner()
+                    } else {
+                        set.authenticate_forwarded_only(&Credentials::Bearer(token(
+                            &keys,
+                            OWNER_AUD,
+                            "person-sub",
+                        )))
+                        .await
+                        .expect("forwarded-only auth")
+                        .default_owner()
+                    }
+                }
+                other => panic!("unknown signIn {other}"),
+            }
+        } else {
+            // A context without a personal role (narrowed to a group, or a forwarder
+            // carrying `OwnerRoles::without_access`) never gets a personal default.
+            let base = match sign_in {
+                "forwarder" => AuthzContext::from_verified_forwarded_owner(
+                    forwarder,
+                    group_owner,
+                    proxiima_core::ForwardedReach::WHOLE,
+                    WriterAttribution {
+                        by: person.into_inner(),
+                        via: None,
+                    },
+                ),
+                "runner" => AuthzContext::for_subject_with_role(
+                    runner,
+                    [(group_owner, Role::editor())],
+                    AuthPath::HostBearer,
+                )
+                .with_trusted_model_id("acme/runner-v3")
+                .expect("runner")
+                .narrowed_to_owner(group_owner)
+                .expect("group only"),
+                "person" | "namesOwnerClaim" | "forwardedOnly" => {
+                    AuthzContext::for_subject_with_role(
+                        person,
+                        [(group_owner, Role::editor())],
+                        AuthPath::HostBearer,
+                    )
+                    .narrowed_to_owner(group_owner)
+                    .expect("group only")
+                }
+                other => panic!("unknown signIn {other}"),
+            };
+            let resolve_ordinary = sign_in != "forwardedOnly";
+            let token_names_owner = matches!(sign_in, "namesOwnerClaim" | "forwarder");
+            let shaped = super::apply_default_owner(base, resolve_ordinary, token_names_owner);
+            if narrowed {
+                shaped
+                    .narrowed_to_owner(group_owner)
+                    .and_then(|c| c.default_owner())
+            } else {
+                shaped.default_owner()
+            }
+        };
+
+        let expected_owner = match expected {
+            "personalSpace" => Some(OwnerId::from(person)),
+            "none" => None,
+            other => panic!("unknown DefaultOwner {other}"),
+        };
+        assert_eq!(
+            actual, expected_owner,
+            "sign_in={sign_in}, carries_personal={carries_personal}, narrowed={narrowed}"
+        );
+    }
+
+    // A host role shaper can opt out of the personal default while keeping group roles.
+    let no_default_set = OidcBindingSet::new([OidcBinding::with_role_shape(
+        config(OWNER_AUD),
+        resolver(keys.decoding.clone()),
+        map,
+        access,
+        OidcRoleShape::Host(Arc::new(ClearDefaultShaper)),
+    )
+    .expect("binding")])
+    .expect("binding set");
+    let ctx = no_default_set
+        .authenticate(&Credentials::Bearer(token(&keys, OWNER_AUD, "person-sub")))
+        .await
+        .expect("clears default");
+    assert_eq!(ctx.default_owner(), None);
+    assert!(ctx.role_for_owner(&OwnerId::from(person)).is_some());
+    assert!(ctx.role_for_owner(&group_owner).is_some());
+}

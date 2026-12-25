@@ -940,9 +940,15 @@ fn narrowing_drops_the_default() {
         .expect("carried");
 
     let narrowed = ctx
+        .clone()
         .narrowed_to_owner(OwnerId::from(subject))
         .expect("own personal owner");
     assert_eq!(narrowed.default_owner(), None);
+
+    let cleared = ctx.without_default_owner();
+    assert_eq!(cleared.default_owner(), None);
+    assert!(cleared.role_for_owner(&tenant).is_some());
+    assert!(cleared.role_for_owner(&OwnerId::from(subject)).is_some());
 }
 
 #[test]

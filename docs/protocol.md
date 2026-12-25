@@ -32,7 +32,17 @@ part of the effective scope.
 MCP sessions bind the default owner and authenticated principal at initialization.
 A subsequent request with the session ID can omit `X-Proxiima-Owner` and use
 the bound owner. A live binding selects the owner, and a supplied header must
-name the same owner. Each request reauthenticates the principal, rechecks access,
+name the same owner. Without a live binding or `X-Proxiima-Owner`, an
+unconfined ordinary person's own stock OIDC sign-in (without an `owner` claim)
+starts in their personal space when the context carries that personal role
+([`Proxiima.Transport.oidcDefaultOwner`](ledger.md#transport)); this default
+applies equally to headerless `/mcp`, `/v1`, and host `mount_http` calls.
+Tokens carrying an `owner` claim (whatever its value), configured runners
+(`trusted_model_id`), forwarders, and narrowed contexts receive no personal
+default. A malformed, conflicting, or unauthorized session or
+`X-Proxiima-Owner` header is refused and never falls back to the trusted
+default ([`Proxiima.Transport.settleHeaders`](ledger.md#transport), [`Proxiima.Transport.settleCredential`](ledger.md#transport)).
+Each request reauthenticates the principal, rechecks access,
 and retains the credential's effective owner roles. Selecting a default does
 not confine reads or per-call space selection; credentials that
 are explicitly confined remain confined. Server-issued memory-space keys are

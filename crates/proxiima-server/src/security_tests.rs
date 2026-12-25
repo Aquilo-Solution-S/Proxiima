@@ -1884,3 +1884,398 @@ async fn revalidated_body_leaves_short_response_unchanged() {
 
     assert_eq!(bytes, Bytes::from_static(b"short"));
 }
+
+/// Replays every emitted row of `Proxiima.Transport.settleHeaders` and
+/// `Proxiima.Transport.settleCredential`, covering
+/// `Proxiima.Transport.credential_asked_only_without_headers`,
+/// `Proxiima.Transport.unknown_session_never_asks_credential`, and
+/// `Proxiima.Transport.default_only_without_forwarded`.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn owner_selection_matches_ledger_vectors() {
+    use proxiima_core::{ForwardedOwner, ForwardedReach, ForwarderRole, WriterAttribution};
+
+    struct VectorAuth {
+        subject: UserId,
+        extra_authorized: OwnerId,
+        default_owner: Option<OwnerId>,
+        forwarded_owner: Option<OwnerId>,
+    }
+
+    #[async_trait]
+    impl Authenticator for VectorAuth {
+        async fn authenticate(&self, _creds: &Credentials) -> Result<AuthzContext, AuthError> {
+            if let Some(forwarded) = self.forwarded_owner {
+                return Ok(AuthzContext::from_verified_forwarded_owner(
+                    self.subject,
+                    forwarded,
+                    ForwardedReach::WHOLE,
+                    WriterAttribution {
+                        by: self.subject.into_inner(),
+                        via: None,
+                    },
+                ));
+            }
+            let mut ctx = AuthzContext::for_subject_with_role(
+                self.subject,
+                [(self.extra_authorized, Role::editor())],
+                AuthPath::HostBearer,
+            );
+            if let Some(default) = self.default_owner {
+                ctx = ctx.with_default_owner(default).expect("carried default");
+            }
+            Ok(ctx)
+        }
+    }
+
+    struct VectorPort {
+        forwarder: Option<UserId>,
+        registered: Vec<OwnerId>,
+    }
+
+    #[async_trait]
+    impl OwnerAccessPort for VectorPort {
+        async fn resolve_roles_for_subject(
+            &self,
+            subject: UserId,
+        ) -> Result<OwnerRoles, AccessError> {
+            Ok(OwnerRoles::empty_for_subject(subject))
+        }
+
+        fn is_forwarder(&self, subject: UserId) -> Result<bool, AccessError> {
+            Ok(self.forwarder == Some(subject))
+        }
+
+        async fn resolve_forwarded_owner_role(
+            &self,
+            subject: UserId,
+            owner: OwnerId,
+        ) -> Result<Option<ForwardedOwner>, AccessError> {
+            if self.forwarder != Some(subject) {
+                return Ok(None);
+            }
+            Ok(Some(if self.registered.contains(&owner) {
+                ForwardedOwner::Registered(ForwarderRole::Editor)
+            } else {
+                ForwardedOwner::Unregistered
+            }))
+        }
+
+        async fn resolve_group_role(
+            &self,
+            _subject: UserId,
+            _group: proxiima_core::GroupId,
+        ) -> Result<Option<Role>, AccessError> {
+            Ok(None)
+        }
+    }
+
+    let vectors: serde_json::Value =
+        serde_json::from_str(include_str!("../../core/tests/ledger_vectors.json"))
+            .expect("ledger vectors");
+    let header_rows = vectors["Proxiima.Transport.settleHeaders"]
+        .as_array()
+        .expect("settleHeaders rows");
+    let credential_rows = vectors["Proxiima.Transport.settleCredential"]
+        .as_array()
+        .expect("settleCredential rows");
+    assert_eq!(header_rows.len(), 12);
+    assert_eq!(credential_rows.len(), 3);
+
+    for header_row in header_rows {
+        let session = header_row["in"][0].as_str().expect("session");
+        let header = header_row["in"][1].as_str().expect("header");
+        let header_settled = header_row["out"].as_str().expect("header out");
+
+        for credential_row in credential_rows {
+            let credential = credential_row["in"][0].as_str().expect("credential");
+            let credential_settled = credential_row["out"].as_str().expect("credential out");
+            let expected = if header_settled == "askCredential" {
+                credential_settled
+            } else {
+                header_settled
+            };
+
+            let subject = UserId::new(uuid::Uuid::now_v7());
+            let personal = OwnerId::from(subject);
+            let group = group_owner();
+            let other = user_owner();
+
+            let (has_forwarded, has_default) = match credential {
+                "none" => (false, false),
+                "trustedDefault" => (false, true),
+                "forwarded" => (true, false),
+                other => panic!("unknown credential {other}"),
+            };
+
+            let target_owner = group;
+            let session_owner = if has_forwarded {
+                target_owner
+            } else if header == "unauthorized" && session == "bound" {
+                // A bound session whose role was later revoked.
+                other
+            } else {
+                group
+            };
+
+            let sessions = McpSessionBindings::default();
+            if session == "bound" {
+                sessions.bind("sess-live", session_owner, personal).await;
+            }
+
+            let auth = EdgeAuth::headless()
+                .with_host(Arc::new(VectorAuth {
+                    subject,
+                    extra_authorized: group,
+                    default_owner: has_default.then_some(personal),
+                    forwarded_owner: has_forwarded.then_some(target_owner),
+                }))
+                .with_owner_access(Arc::new(VectorPort {
+                    forwarder: has_forwarded.then_some(subject),
+                    registered: if header == "unauthorized" {
+                        Vec::new()
+                    } else {
+                        vec![target_owner]
+                    },
+                }));
+
+            let app = Router::new()
+                .route(
+                    "/mcp",
+                    any(|request: Request<Body>| async move {
+                        let ctx = request
+                            .extensions()
+                            .get::<AuthContext>()
+                            .expect("authenticated");
+                        ctx.owner.to_string()
+                    }),
+                )
+                .layer(auth_layer_with_sessions(
+                    Arc::new(auth),
+                    sessions,
+                    RevalidationConfig::default(),
+                    None,
+                ));
+
+            let mut req = mcp_request("Bearer good-token");
+            match session {
+                "absent" => {}
+                "unknown" => req = req.header("Mcp-Session-Id", "sess-missing"),
+                "bound" => req = req.header("Mcp-Session-Id", "sess-live"),
+                other => panic!("unknown session {other}"),
+            }
+            match header {
+                "absent" => {}
+                "invalidOrConflicting" => {
+                    // Conflicting valid UUID when a session or forwarder exists, malformed otherwise.
+                    if session == "bound" || has_forwarded {
+                        req = req.header("X-Proxiima-Owner", owner_key(personal));
+                    } else {
+                        req = req.header("X-Proxiima-Owner", "not-a-uuid");
+                    }
+                }
+                "unauthorized" => {
+                    let unauthorized_target = if has_forwarded {
+                        // Forwarded claim for an unregistered owner, agreeing header.
+                        target_owner
+                    } else {
+                        other
+                    };
+                    req = req.header("X-Proxiima-Owner", owner_key(unauthorized_target));
+                }
+                "authorized" => {
+                    let authorized_target = if session == "bound" {
+                        session_owner
+                    } else if has_forwarded {
+                        target_owner
+                    } else {
+                        group
+                    };
+                    req = req.header("X-Proxiima-Owner", owner_key(authorized_target));
+                }
+                other => panic!("unknown header {other}"),
+            }
+
+            let response = app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+            let status = response.status();
+            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let label = format!("session={session}, header={header}, credential={credential}");
+            match expected {
+                "useSession" => {
+                    assert_eq!(status, StatusCode::OK, "{label}");
+                    assert_eq!(body, Bytes::from(session_owner.to_string()), "{label}");
+                }
+                "useHeader" => {
+                    assert_eq!(status, StatusCode::OK, "{label}");
+                    assert_eq!(body, Bytes::from(group.to_string()), "{label}");
+                }
+                "useForwarded" => {
+                    assert_eq!(status, StatusCode::OK, "{label}");
+                    assert_eq!(body, Bytes::from(target_owner.to_string()), "{label}");
+                }
+                "useDefault" => {
+                    assert_eq!(status, StatusCode::OK, "{label}");
+                    assert_eq!(body, Bytes::from(personal.to_string()), "{label}");
+                }
+                "unknownSession" => {
+                    assert_eq!(status, StatusCode::NOT_FOUND, "{label}");
+                }
+                "refusedSelection" => {
+                    assert_eq!(status, StatusCode::FORBIDDEN, "{label}");
+                }
+                "unauthorizedOwner" => {
+                    if session == "bound" {
+                        // Bound session with lost authority refuses via in-session refusal (empty
+                        // body has no JSON-RPC id, so `refuse_in_session` returns 404).
+                        assert_eq!(status, StatusCode::NOT_FOUND, "{label}");
+                    } else {
+                        assert_eq!(status, StatusCode::UNAUTHORIZED, "{label}");
+                    }
+                    assert_ne!(body, Bytes::from(personal.to_string()), "{label}");
+                }
+                other => panic!("unknown expected outcome {other}"),
+            }
+        }
+    }
+}
+
+/// A bound session whose role on its bound owner was revoked must be refused
+/// when called without `X-Proxiima-Owner`, even though the credential still
+/// carries a trusted default owner (`personal`).
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn bound_session_with_revoked_role_refuses_without_falling_back_to_default() {
+    struct RevocableAuth {
+        subject: UserId,
+        revoked_group: OwnerId,
+        still_member: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait]
+    impl Authenticator for RevocableAuth {
+        async fn authenticate(&self, _creds: &Credentials) -> Result<AuthzContext, AuthError> {
+            let personal = OwnerId::from(self.subject);
+            let ctx = if self.still_member.load(std::sync::atomic::Ordering::SeqCst) {
+                AuthzContext::for_subject_with_role(
+                    self.subject,
+                    [(self.revoked_group, Role::editor())],
+                    AuthPath::HostBearer,
+                )
+            } else {
+                AuthzContext::for_subject(self.subject, AuthPath::HostBearer)
+            };
+            Ok(ctx
+                .with_default_owner(personal)
+                .expect("personal default remains"))
+        }
+    }
+
+    let subject = UserId::new(uuid::Uuid::now_v7());
+    let personal = OwnerId::from(subject);
+    let group = group_owner();
+    let still_member = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let sessions = McpSessionBindings::default();
+    sessions.bind("sess-bound", group, personal).await;
+
+    let auth = EdgeAuth::headless().with_host(Arc::new(RevocableAuth {
+        subject,
+        revoked_group: group,
+        still_member: Arc::clone(&still_member),
+    }));
+
+    let handler_reached = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reached_flag = Arc::clone(&handler_reached);
+    let app = Router::new()
+        .route(
+            "/mcp",
+            any(move |request: Request<Body>| {
+                let reached_flag = Arc::clone(&reached_flag);
+                async move {
+                    reached_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let ctx = request
+                        .extensions()
+                        .get::<AuthContext>()
+                        .expect("authenticated");
+                    ctx.owner.to_string()
+                }
+            }),
+        )
+        .layer(auth_layer_with_sessions(
+            Arc::new(auth),
+            sessions,
+            RevalidationConfig::default(),
+            None,
+        ));
+
+    // While the role is present, calling the bound session without an owner header uses `group`.
+    let before = app
+        .clone()
+        .oneshot(
+            mcp_request("Bearer good-token")
+                .header("Mcp-Session-Id", "sess-bound")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(before.status(), StatusCode::OK);
+    let before_body = to_bytes(before.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(before_body, Bytes::from(group.to_string()));
+
+    // Revoke the group role while keeping the personal space default intact.
+    still_member.store(false, std::sync::atomic::Ordering::SeqCst);
+    handler_reached.store(false, std::sync::atomic::Ordering::SeqCst);
+
+    // 1. A JSON-RPC tool call on the bound session without a header gets an in-session refusal
+    //    and never reaches the handler or falls through to `personal`.
+    let tool_call = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "tools/call",
+        "params": { "name": "core_remember", "arguments": {} }
+    });
+    let after_call = app
+        .clone()
+        .oneshot(
+            mcp_request("Bearer good-token")
+                .header("Mcp-Session-Id", "sess-bound")
+                .header("Content-Type", "application/json")
+                .body(Body::from(tool_call.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !handler_reached.load(std::sync::atomic::Ordering::SeqCst),
+        "revoked bound session must never reach handler via default owner"
+    );
+    let after_call_body = to_bytes(after_call.into_body(), usize::MAX).await.unwrap();
+    let rpc: serde_json::Value =
+        serde_json::from_slice(&after_call_body).expect("in-session JSON-RPC refusal");
+    assert_eq!(rpc["id"], 7);
+    assert!(
+        rpc.get("error").is_some(),
+        "expected JSON-RPC refusal error, got: {rpc}"
+    );
+    assert!(
+        !String::from_utf8_lossy(&after_call_body).contains(&personal.to_string()),
+        "refusal must not select personal default"
+    );
+
+    // 2. A non-tool request on the revoked bound session without a header answers 404 and
+    //    never reaches the handler or falls through to `personal`.
+    let after_empty = app
+        .oneshot(
+            mcp_request("Bearer good-token")
+                .header("Mcp-Session-Id", "sess-bound")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !handler_reached.load(std::sync::atomic::Ordering::SeqCst),
+        "revoked bound session must never reach handler via default owner"
+    );
+    assert_eq!(after_empty.status(), StatusCode::NOT_FOUND);
+}

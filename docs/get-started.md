@@ -116,9 +116,11 @@ ships migrations.
 
 The host serves `http://127.0.0.1:31415/mcp`. A successful MCP
 `initialize` response carries `Mcp-Session-Id`. Send the bearer on every
-request. When initializing without a trusted owner default, send
-`X-Proxiima-Owner` with the owner's bare UUID. Later requests with the
-session ID can omit the owner header and use the bound owner:
+request. An ordinary person's own sign-in starts in their personal space when
+`X-Proxiima-Owner` is omitted; send `X-Proxiima-Owner` with the owner's bare
+UUID to select another space or where no default applies
+([owner scope](protocol.md#owner-scope)). Later requests with the session ID can omit the owner
+header and use the bound owner:
 
 ```sh
 curl -sS -D- -o/dev/null -X POST "$PROXIIMA_PUBLIC_URL/mcp" \
