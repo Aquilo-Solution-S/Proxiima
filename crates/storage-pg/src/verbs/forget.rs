@@ -1370,9 +1370,8 @@ async fn restore_in_lifecycle(
 /// Runs in the lifecycle scope, so an owner-scope caller erases a forgotten
 /// admission too, and leaves it before returning.
 ///
-/// A sentence that a newer version of a decision keeps from this one stays in
-/// that version's `decision_v1.given_text`. No host reaches this path; one
-/// that does must write that text again.
+/// The sentences it introduced leave the search text of every other decision of
+/// the space that lists them, a newer version of its own series included.
 ///
 /// # Errors
 ///
@@ -1452,6 +1451,7 @@ async fn erase_memory_in_lifecycle(
     .fetch_all(tx.as_mut())
     .await
     .map_err(map_err)?;
+    let sentences = super::decision_sentences::introduced_by(tx.as_mut(), t).await?;
     // Before the memory row: a kept surface with no owner column
     // (memory_external_origin) finds its owner through its memory, so its
     // delete must run while that parent is still there.
@@ -1462,6 +1462,8 @@ async fn erase_memory_in_lifecycle(
         .execute(tx.as_mut())
         .await
         .map_err(map_err)?;
+    super::decision_sentences::write_search_text(tx.as_mut(), owner.into_inner(), &sentences)
+        .await?;
     if let Some(id) = content_id {
         super::content::gc_unreferenced_content(tx, id).await?;
     }

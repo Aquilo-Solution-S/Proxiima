@@ -28,6 +28,7 @@ mod macros;
 mod owner_mode;
 mod owner_rls;
 mod permit;
+mod projection_insert;
 mod read_ctx;
 mod registry;
 mod retired;

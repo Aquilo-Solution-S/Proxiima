@@ -512,17 +512,10 @@ impl PgSidecarRegistryFrozen {
         }) else {
             return Ok(());
         };
-        let Some(sql) = entry.projection_insert.clone() else {
+        let Some(insert) = &entry.projection_insert else {
             return Ok(());
         };
-        sqlx::query(sql)
-            .bind(memory_id.into_inner())
-            .bind(lexical_language)
-            .bind(schema_id)
-            .execute(tx.as_mut())
-            .await
-            .map_err(crate::error::map_err)?;
-        Ok(())
+        insert.run(tx, memory_id, lexical_language, schema_id).await
     }
 
     /// Rebuild the search projection of every live memory among `versions`
@@ -1090,15 +1083,11 @@ impl PgSidecarWriter {
             ))
         })?;
         insert(tx, memory_id, payload, super::SidecarInsertPermit::new()).await?;
-        if let Some(sql) = entry.projection_insert.clone() {
+        if let Some(insert) = &entry.projection_insert {
             let language = self.language_bind(entry, key)?;
-            sqlx::query(sql)
-                .bind(memory_id.into_inner())
-                .bind(language)
-                .bind(key.schema_id.as_str())
-                .execute(tx.as_mut())
-                .await
-                .map_err(crate::error::map_err)?;
+            insert
+                .run(tx, memory_id, language, key.schema_id.as_str())
+                .await?;
         }
         Ok(())
     }
@@ -1168,7 +1157,11 @@ mod language_bind_tests {
             memory_load_batch: None,
             goal_insert: None,
             goal_copy: None,
-            projection_insert: language.map(|_| proxiima_core::SqlText::new("INSERT")),
+            projection_insert: language.map(|_| {
+                crate::sidecars::projection_insert::ProjectionInsert::new(
+                    proxiima_core::SqlText::new("INSERT"),
+                )
+            }),
             projection_table: language.map(|_| "proxiima_core.projection".to_owned()),
             projection_language: language,
         }

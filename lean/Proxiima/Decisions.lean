@@ -225,7 +225,7 @@ inductive Sentence where
 /-- The row of a sentence that stays with the person who said it. -/
 inductive Original where
   | held
-  /-- The mark of a deleted sentence. The row holds nothing but its place, and that only while a group still has the words, so their order stays. The place still tells when the sentence was said and names the deleted turn. It is in the person's own row, and no read, search or export shows it to a group. -/
+  /-- The mark of a deleted sentence. The row holds nothing but its place, and that only while a group still has the words, so their order stays. The place still tells when the sentence was said and names the deleted turn. That of an answer put behind its question tells the time and the turn of the question too. It is in the person's own row, and no read, search or export shows it to a group. -/
   | deleted
   deriving DecidableEq
 
@@ -286,5 +286,128 @@ theorem a_move_out_of_a_personal_space_gives_nothing (sentence : Sentence) :
 theorem leaving_a_group_changes_no_sentence (sentence : Sentence) :
     afterMove .group sentence = sentence := by
   cases sentence <;> rfl
+
+/-- Whose space a decision arrives in, for one of its sentences. -/
+inductive Arrival where
+  /-- The person who said the sentence. -/
+  | atItsSayer
+  | elsewhere
+  deriving DecidableEq
+
+/-- What the arrival in the new space leaves of a sentence, after `afterMove`. A person's own decisions hold no sentence of a conversation they deleted. -/
+def afterArrival : Arrival → Original → Sentence → Sentence
+  | .atItsSayer, .deleted, .filled | .atItsSayer, .deleted, .blank => .blank
+  | .atItsSayer, .held, .filled | .elsewhere, .held, .filled | .elsewhere, .deleted, .filled => .filled
+  | .atItsSayer, .held, .blank | .elsewhere, .held, .blank | .elsewhere, .deleted, .blank => .blank
+
+/-- A sentence a person deleted and left with a group does not come back to them with the decision. -/
+theorem a_deleted_sentence_never_comes_back (sentence : Sentence) :
+    afterArrival .atItsSayer .deleted sentence = .blank := by
+  cases sentence <;> rfl
+
+/-- The sentences of others, and those the person still holds, arrive as they left. -/
+theorem an_arrival_takes_nothing_else (arrival : Arrival) (original : Original) (sentence : Sentence)
+    (other : ¬(arrival = .atItsSayer ∧ original = .deleted)) :
+    afterArrival arrival original sentence = sentence := by
+  cases arrival <;> cases original <;> cases sentence <;> first | rfl | exact absurd ⟨rfl, rfl⟩ other
+
+/-- A decision, seen from an act that changes who has the words of a sentence: a take back, a move, an erase. -/
+inductive Listing where
+  /-- The act is about this decision, and it lists the sentence. -/
+  | named
+  /-- Another decision of the space that lists the sentence too, as a correction does once it is moved there. -/
+  | besideIt
+  | listsItNot
+  deriving DecidableEq
+
+/-- Whether the act makes the search text of the decision anew. -/
+def textFollows : Listing → Bool
+  | .named | .besideIt => true
+  | .listsItNot => false
+
+/-- The act reaches every decision that lists the sentence, not only the one it is about (`Causa.Decisions.no_search_text_keeps_a_blanked_sentence`). -/
+theorem every_decision_that_lists_it_follows (listing : Listing) :
+    textFollows listing = true ↔ listing ≠ .listsItNot := by
+  cases listing <;> decide
+
+/-- A sentence somebody takes back, as the store finds it. -/
+inductive TakeBackCase where
+  /-- The caller said it and gave it to the group that holds the decision. -/
+  | given
+  /-- Given, and the caller has no role in the group now, or never had one. -/
+  | givenWithoutRole
+  /-- Given, and an admin moved the decision into their own space since. -/
+  | givenAndMovedOn
+  | givenAndForgotten
+  /-- Given, and the caller deleted the words from their own space since. -/
+  | givenAndDeleted
+  | neverGiven
+  /-- The decision is erased, and the original of the sentence with it. -/
+  | erased
+  | anothers
+  deriving DecidableEq
+
+/-- What a take back does. -/
+inductive TakeBack where
+  /-- The words are gone from every version and from the search text. -/
+  | cleared
+  /-- The same answer with nothing changed. It does not say why. -/
+  | nothingToDo
+  | refused
+  deriving DecidableEq
+
+/-- Whoever said a sentence takes it back. No role and no state of the decision counts. -/
+def takeBack : TakeBackCase → TakeBack
+  | .given | .givenWithoutRole | .givenAndMovedOn | .givenAndForgotten | .givenAndDeleted => .cleared
+  | .neverGiven | .erased | .anothers => .nothingToDo
+
+/-- Nothing stands between a person and the words they gave. -/
+theorem the_sayers_take_back_is_never_refused (found : TakeBackCase) :
+    takeBack found ≠ .refused := by
+  cases found <;> decide
+
+/-- A take back that is repeated, or comes after an erase, is answered and changes nothing. -/
+theorem a_take_back_with_nothing_left_answers_done :
+    takeBack .erased = .nothingToDo ∧ takeBack .neverGiven = .nothingToDo := by decide
+
+/-- Nobody clears the words of another person, an admin of the group included. -/
+theorem only_the_sayer_takes_back : takeBack .anothers ≠ .cleared := by decide
+
+/-- Whether an original keeps its place in the order said, by whether the holder of the decision has the words. -/
+def keepsPlace : Original → (givenElsewhere : Bool) → Bool
+  | .held, true | .held, false | .deleted, true => true
+  | .deleted, false => false
+
+/-- The place goes with the last words. Once a deleted sentence is taken back, or its decision moves on without it, its row says nothing of when it was said or in which turn. -/
+theorem a_sentence_nobody_has_leaves_no_place : keepsPlace .deleted false = false := rfl
+
+/-- Its sayer still reads a sentence they hold, given or not, so it keeps its place. -/
+theorem a_held_sentence_keeps_its_place (given : Bool) : keepsPlace .held given = true := by
+  cases given <;> rfl
+
+/-- Which of a question and its answer is taken back. -/
+inductive Withdrawn where
+  | question
+  | answer
+  deriving DecidableEq
+
+/-- What a group has of a question and its answer. -/
+inductive Exchange where
+  | both
+  | questionAlone
+  | answerAlone
+  | neither
+  deriving DecidableEq
+
+/-- What the group has left. The answers of a question go with it, in the same transaction. -/
+def afterTakeBack : Withdrawn → Exchange → Exchange
+  | .question, .both | .question, .questionAlone | .question, .answerAlone | .question, .neither => .neither
+  | .answer, .both | .answer, .questionAlone => .questionAlone
+  | .answer, .answerAlone | .answer, .neither => .neither
+
+/-- No take back leaves the group a "yes" without what it answers. -/
+theorem a_question_taken_back_takes_its_answers (withdrawn : Withdrawn) (had : Exchange) :
+    afterTakeBack withdrawn had ≠ .answerAlone := by
+  cases withdrawn <;> cases had <;> decide
 
 end Proxiima.Decisions

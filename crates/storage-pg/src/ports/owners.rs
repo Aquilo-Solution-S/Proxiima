@@ -371,6 +371,14 @@ impl OwnerTransferPort for PgStorage {
         )
         .await
     }
+
+    async fn take_back_sentences(
+        &self,
+        permit: &OwnerWritePermit,
+        sentences: &[uuid::Uuid],
+    ) -> Result<Vec<uuid::Uuid>, StorageError> {
+        verbs::decision_sentences::take_back(&self.platform_scope, *permit.owner(), sentences).await
+    }
 }
 
 #[async_trait::async_trait]

@@ -1,8 +1,10 @@
 //! The rows a decision's sentences are kept in.
 
-use proxiima_core::owner_inverse::OwnerSurfaces;
+use proxiima_core::owner_inverse::{
+    EraseAuthorization, OwnerEraseOutcome, OwnerEraseTarget, OwnerSurfaces,
+};
 use proxiima_core::storage_ports::{
-    FactIngestPort, MemoryAuthoringPort, OwnerTransferPort, OwnerWritePermit,
+    FactIngestPort, MemoryAuthoringPort, OwnerInversePort, OwnerTransferPort, OwnerWritePermit,
 };
 use proxiima_core::verbs::fact_ingest::{AuthorizedFactWrite, FactWriteCommand};
 use proxiima_core::{
@@ -16,6 +18,8 @@ use proxiima_storage_pg::verbs::forget::{erase_memory, erase_memory_series};
 use proxiima_storage_pg::{PgHostStateEraseContext, PgStorage, core_pg_sidecars};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
+
+mod beside;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -41,44 +45,74 @@ async fn owner(pool: &sqlx::PgPool, kind: &str) -> TestResult<OwnerId> {
     })
 }
 
-/// A decision of `owner` with one sentence.
-async fn decide(pg: &PgStorage, owner: OwnerId) -> TestResult<MemoryId> {
-    decide_again(pg, owner, None, Vec::new()).await
+/// The sentence that is said as number `nth`.
+fn sentence(words: &str, nth: usize, answers: Option<Uuid>) -> NewSentence {
+    NewSentence {
+        slot: Uuid::new_v4(),
+        place: SentencePlace::new(OffsetDateTime::UNIX_EPOCH, None, nth),
+        sentence: Sentence {
+            words: words.into(),
+            speaker: SentenceSpeaker::Person,
+            proof: SentenceProof::Noted,
+            said_at: None,
+            tool: ConversationTool::Unknown,
+            answers,
+            recorded_apart: false,
+        },
+        turn: None,
+        conversation_id: Some("codex/7f3a".into()),
+    }
 }
 
-/// The next version of `series`, which rests on `kept` and one new sentence.
-async fn decide_again(
+/// A decision of `owner` with one sentence.
+async fn decide(pg: &PgStorage, owner: OwnerId) -> TestResult<MemoryId> {
+    decide_on(pg, owner, vec![sentence(WORDS, 1, None)], None).await
+}
+
+/// A version that rests on `new` and keeps every sentence of `earlier`.
+async fn decide_on(
     pg: &PgStorage,
     owner: OwnerId,
-    series: Option<Uuid>,
-    kept: Vec<Uuid>,
+    new: Vec<NewSentence>,
+    earlier: Option<MemoryId>,
+) -> TestResult<MemoryId> {
+    let (handle, kept) = match earlier {
+        None => (None, Vec::new()),
+        Some(earlier) => {
+            sqlx::query_as::<_, (Option<Uuid>, Vec<Uuid>)>(
+                "SELECT m.handle, d.sentences
+               FROM proxiima_core.memory m JOIN proxiima_core.decision_statement d USING (t)
+              WHERE t = $1",
+            )
+            .bind(earlier.into_inner())
+            .fetch_one(pg.pool_for_tests())
+            .await?
+        }
+    };
+    let basis = DecisionBasis {
+        corrects: None,
+        kept,
+        new,
+    };
+    write(pg, owner, "core/decide", basis, handle).await
+}
+
+/// One version, in the series `handle` or in one of its own.
+async fn write(
+    pg: &PgStorage,
+    owner: OwnerId,
+    source: &str,
+    basis: DecisionBasis,
+    handle: Option<Uuid>,
 ) -> TestResult<MemoryId> {
     let payload = DecisionV1 {
-        statement: "Pickup slots are 15 minutes".into(),
-        basis: DecisionBasis {
-            corrects: None,
-            kept,
-            new: vec![NewSentence {
-                slot: Uuid::new_v4(),
-                place: SentencePlace::new(OffsetDateTime::now_utc(), None, 0),
-                sentence: Sentence {
-                    words: WORDS.into(),
-                    speaker: SentenceSpeaker::Person,
-                    proof: SentenceProof::Noted,
-                    said_at: None,
-                    tool: ConversationTool::Unknown,
-                    answers: None,
-                    recorded_apart: false,
-                },
-                turn: None,
-                conversation_id: Some("codex/7f3a".into()),
-            }],
-        },
+        // A repeated statement would be the same write again.
+        statement: format!("Pickup slots are 15 minutes ({})", Uuid::new_v4()),
+        basis,
     };
-    // A source of its own, so an equal statement is no replay.
-    let draft = FactWriteCommand::from_payload(format!("core/decide/{}", Uuid::now_v7()), &payload)
+    let draft = FactWriteCommand::from_payload(source, &payload)
         .with_lexical_language(Some("english".into()))
-        .with_handle(series);
+        .with_handle(handle);
     let write = AuthorizedFactWrite::new_for_tests(
         OwnerWritePermit::new_for_tests(owner, MemoryKind::Fact),
         draft,
@@ -90,6 +124,104 @@ async fn decide_again(
         .ingest_authorized_fact(&write, &WriteSpaces::declined())
         .await?
         .memory_id)
+}
+
+async fn move_to(pg: &PgStorage, decision: MemoryId, from: OwnerId, to: OwnerId) -> TestResult {
+    let moved = pg
+        .transfer_to_owner(
+            &OwnerWritePermit::transfer_for_tests(from, MemoryKind::Fact, to),
+            EntityId::Memory(decision),
+            to,
+            &surfaces(),
+            &WriteSpaces::declined(),
+        )
+        .await?;
+    assert!(moved);
+    Ok(())
+}
+
+/// Give the group that holds them the words of `slots`, search text included.
+/// The rows count over every version.
+async fn give(pool: &sqlx::PgPool, slots: &[Uuid]) -> TestResult {
+    for statement in [
+        "UPDATE proxiima_core.decision_sentence s
+            SET words = o.words, speaker = o.speaker, proof = o.proof, said_at = o.said_at,
+                tool = o.tool, answers = o.answers, recorded_apart = o.recorded_apart,
+                \"position\" = (SELECT count(*) FROM proxiima_core.decision_sentence_original e
+                                WHERE e.place <= o.place)
+           FROM proxiima_core.decision_sentence_original o
+          WHERE o.t = s.t AND o.slot = s.slot AND s.slot = ANY($1)",
+        "UPDATE proxiima_core.decision_sentence_original SET given = true WHERE slot = ANY($1)",
+        "UPDATE proxiima_core.decision_v1 d SET given_text = (
+                SELECT string_agg(s.words, E'\n' ORDER BY s.\"position\")
+                  FROM proxiima_core.decision_sentence s
+                 WHERE s.slot = ANY(listing.sentences))
+           FROM proxiima_core.decision_statement listing
+          WHERE listing.t = d.t AND listing.sentences && $1",
+        "UPDATE proxiima_core.projection p
+            SET search_tsv = proxiima_core.lexical_tsv(p.lexical_language,
+                    proxiima_core.lexical_join(VARIADIC ARRAY[d.statement, d.given_text]))
+           FROM proxiima_core.decision_v1 d JOIN proxiima_core.decision_statement listing USING (t)
+          WHERE d.t = p.memory_id AND listing.sentences && $1",
+    ] {
+        sqlx::query(statement).bind(slots).execute(pool).await?;
+    }
+    Ok(())
+}
+
+/// Every place outside the originals that can hold a word, as text.
+async fn words_left(pool: &sqlx::PgPool) -> TestResult<String> {
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT to_jsonb(s)::text FROM proxiima_core.decision_sentence s
+         UNION ALL SELECT to_jsonb(d)::text FROM proxiima_core.decision_v1 d
+         UNION ALL SELECT to_jsonb(p)::text FROM proxiima_core.projection p",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.join("\n"))
+}
+
+/// Delete the words of `slot` from its original and leave them where they
+/// were given, as a deletion of its conversation leaves the row.
+async fn delete_original(pool: &sqlx::PgPool, slot: Uuid) -> TestResult {
+    sqlx::query(
+        "UPDATE proxiima_core.decision_sentence_original
+            SET words = NULL, speaker = NULL, proof = NULL, said_at = NULL, tool = NULL,
+                answers = NULL, recorded_apart = NULL, turn = NULL, conversation_id = NULL
+          WHERE slot = $1 AND given",
+    )
+    .bind(slot)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// The place of the original of `slot`, which it has as
+/// `Proxiima.Decisions.keepsPlace` says.
+async fn place_of(pool: &sqlx::PgPool, slot: Uuid) -> TestResult<Option<String>> {
+    let (held, given, place): (bool, bool, Option<String>) = sqlx::query_as(
+        "SELECT words IS NOT NULL, given, encode(place, 'hex')
+           FROM proxiima_core.decision_sentence_original WHERE slot = $1",
+    )
+    .bind(slot)
+    .fetch_one(pool)
+    .await?;
+    let vectors: serde_json::Value =
+        serde_json::from_str(include_str!("../../../core/tests/ledger_vectors.json"))?;
+    let original = if held { "held" } else { "deleted" };
+    let row = vectors["Proxiima.Decisions.keepsPlace"]
+        .as_array()
+        .and_then(|rows| {
+            rows.iter()
+                .find(|row| row["in"] == serde_json::json!([original, given]))
+        })
+        .ok_or("no vector of keepsPlace")?;
+    assert_eq!(row["out"], place.is_some(), "{row}");
+    Ok(place)
+}
+
+fn sayer_permit(sayer: OwnerId) -> OwnerWritePermit {
+    OwnerWritePermit::new_for_tests(sayer, MemoryKind::Fact)
 }
 
 async fn fresh() -> TestResult<(String, PgStorage)> {
@@ -122,16 +254,7 @@ async fn decision_moves_match_ledger_vectors() -> TestResult {
             .execute(pool)
             .await?;
         }
-        let moved = pg
-            .transfer_to_owner(
-                &OwnerWritePermit::transfer_for_tests(from, MemoryKind::Fact, to),
-                EntityId::Memory(decision),
-                to,
-                &surfaces(),
-                &WriteSpaces::declined(),
-            )
-            .await?;
-        assert!(moved);
+        move_to(&pg, decision, from, to).await?;
         let (words, holder, sayer): (Option<String>, Uuid, Uuid) = sqlx::query_as(
             "SELECT s.words, s.owner_id, o.owner_id
                FROM proxiima_core.decision_sentence s
@@ -300,15 +423,10 @@ async fn decision_erase_leaves_no_row() -> TestResult {
     for forgotten in [false, true] {
         for whole_series in [false, true] {
             let case = format!("forgotten {forgotten}, whole series {whole_series}");
-            let first = decide(&pg, person).await?.into_inner();
-            let (series, slot): (Uuid, Uuid) = sqlx::query_as(
-                "SELECT m.handle, s.slot FROM proxiima_core.memory m
-                   JOIN proxiima_core.decision_sentence s ON s.t = m.t WHERE m.t = $1",
-            )
-            .bind(first)
-            .fetch_one(pool)
-            .await?;
-            let second = decide_again(&pg, person, Some(series), vec![slot]).await?;
+            let first = decide(&pg, person).await?;
+            let new = vec![sentence(WORDS, 2, None)];
+            let second = decide_on(&pg, person, new, Some(first)).await?;
+            let first = first.into_inner();
             if forgotten {
                 let permit = OwnerWritePermit::new_for_tests(person, MemoryKind::Fact);
                 for version in [second, MemoryId::new(first)] {
@@ -336,6 +454,475 @@ async fn decision_erase_leaves_no_row() -> TestResult {
             assert_eq!(rows_of(pool, &[first]).await?, left, "{case}");
         }
     }
+    drop_db(&name).await?;
+    Ok(())
+}
+
+async fn erase(pg: &PgStorage, owner: OwnerId, decision: MemoryId) -> TestResult {
+    let context = PgHostStateEraseContext::for_surfaces_for_tests(surfaces())?;
+    let mut tx = pg.pool_for_tests().begin().await?;
+    let series = [decision.into_inner()];
+    let (erased, _) =
+        erase_memory_series(&mut tx, &core_pg_sidecars(), &context, &owner, &series).await?;
+    assert_eq!(erased, 1);
+    tx.commit().await?;
+    Ok(())
+}
+
+/// `Proxiima.Decisions.takeBack` over the rows as each case leaves them.
+#[tokio::test]
+async fn share_take_back_matches_ledger_vectors() -> TestResult {
+    let (name, pg) = fresh().await?;
+    let pool = pg.pool_for_tests();
+    let vectors: serde_json::Value =
+        serde_json::from_str(include_str!("../../../core/tests/ledger_vectors.json"))?;
+    let cases = vectors["Proxiima.Decisions.takeBack"].as_array().unwrap();
+    assert_eq!(cases.len(), 8);
+    for row in cases {
+        let case = row["in"][0].as_str().unwrap();
+        let (sayer, group) = (owner(pool, "personal").await?, owner(pool, "group").await?);
+        let said = sentence(WORDS, 1, None);
+        let slot = said.slot;
+        let decision = decide_on(&pg, sayer, vec![said], None).await?;
+        move_to(&pg, decision, sayer, group).await?;
+        if case != "neverGiven" {
+            give(pool, &[slot]).await?;
+        }
+        let place = place_of(pool, slot).await?;
+        let mut caller = sayer;
+        match case {
+            // No role is stored for anybody here, so every case has none.
+            "given" | "givenWithoutRole" | "neverGiven" => {}
+            "givenAndMovedOn" => {
+                let admin = owner(pool, "personal").await?;
+                sqlx::query(
+                    "WITH m AS (UPDATE proxiima_core.memory SET owner_id = $2 WHERE t = $1),
+                          h AS (UPDATE proxiima_core.memory_head SET owner_id = $2 WHERE t = $1),
+                          p AS (UPDATE proxiima_core.projection SET owner_id = $2
+                                 WHERE memory_id = $1)
+                     UPDATE proxiima_core.decision_sentence SET owner_id = $2 WHERE t = $1",
+                )
+                .bind(decision.into_inner())
+                .bind(admin.into_inner())
+                .execute(pool)
+                .await?;
+            }
+            "givenAndForgotten" => {
+                pg.forget_memory(&sayer_permit(group), decision).await?;
+            }
+            "givenAndDeleted" => {
+                delete_original(pool, slot).await?;
+                assert_eq!(place_of(pool, slot).await?, place);
+            }
+            "erased" => erase(&pg, group, decision).await?,
+            "anothers" => caller = owner(pool, "personal").await?,
+            other => panic!("unknown case {other}"),
+        }
+        let answer = pg.take_back_sentences(&sayer_permit(caller), &[slot]).await;
+        let did = match answer.as_deref() {
+            Err(_) => "refused",
+            Ok([]) => "nothingToDo",
+            Ok(cleared) => {
+                assert_eq!(cleared, [slot]);
+                let left = words_left(pool).await?;
+                assert!(
+                    !left.contains("forty") && !left.contains("forti"),
+                    "{case}: {left}"
+                );
+                "cleared"
+            }
+        };
+        assert_eq!(row["out"], did, "{row}: {answer:?}");
+        if case != "erased" {
+            let place = place.filter(|_| case != "givenAndDeleted");
+            assert_eq!(place_of(pool, slot).await?, place, "{case}");
+        }
+        let again = pg
+            .take_back_sentences(&sayer_permit(caller), &[slot])
+            .await?;
+        assert_eq!(again, [] as [Uuid; 0], "{case}: a repeat changes nothing");
+        // Leave the next case an empty store to search.
+        if case == "anothers" {
+            pg.take_back_sentences(&sayer_permit(sayer), &[slot])
+                .await?;
+        }
+    }
+    drop_db(&name).await?;
+    Ok(())
+}
+
+/// A shared decision of `sayer` in `group` with two sentences, both given. The
+/// sayer deleted the first since, so its original has nothing but its place.
+async fn shared_with_a_bare_place(
+    pg: &PgStorage,
+    sayer: OwnerId,
+    group: OwnerId,
+) -> TestResult<(MemoryId, [Uuid; 2])> {
+    let pool = pg.pool_for_tests();
+    let (gone, stays) = (
+        sentence(WORDS, 1, None),
+        sentence("The oven is slow.", 2, None),
+    );
+    let slots = [gone.slot, stays.slot];
+    let decision = decide_on(pg, sayer, vec![gone, stays], None).await?;
+    move_to(pg, decision, sayer, group).await?;
+    give(pool, &slots).await?;
+    delete_original(pool, slots[0]).await?;
+    Ok((decision, slots))
+}
+
+/// A group's decision comes into a personal space, the sayer's own or that of
+/// another admin, and goes on to another group. The words stay behind there,
+/// and with them the place of the sentence its sayer had deleted, which in the
+/// sayer's own space is gone at once. The one the sayer still holds keeps its
+/// place.
+#[tokio::test]
+async fn share_a_move_that_leaves_deleted_words_behind_leaves_no_place() -> TestResult {
+    let (name, pg) = fresh().await?;
+    let pool = pg.pool_for_tests();
+    let sayer = owner(pool, "personal").await?;
+    for admin in [sayer, owner(pool, "personal").await?] {
+        let (group, other) = (owner(pool, "group").await?, owner(pool, "group").await?);
+        let (decision, slots) = shared_with_a_bare_place(&pg, sayer, group).await?;
+        let places = async || -> TestResult<[Option<String>; 2]> {
+            Ok([
+                place_of(pool, slots[0]).await?,
+                place_of(pool, slots[1]).await?,
+            ])
+        };
+        let [deleted, held] = places().await?;
+        assert!(deleted.is_some() && held.is_some());
+        move_to(&pg, decision, group, admin).await?;
+        let deleted = deleted.filter(|_| admin != sayer);
+        assert_eq!(places().await?, [deleted, held.clone()]);
+        move_to(&pg, decision, admin, other).await?;
+        assert_eq!(places().await?, [None, held]);
+        assert!(!words_left(pool).await?.contains("forty"));
+    }
+    drop_db(&name).await?;
+    Ok(())
+}
+
+/// A decision with a sentence whose original has nothing but its place is
+/// forgotten and erased like any other, in the group and in the sayer's own
+/// space, and the place goes with the row.
+#[tokio::test]
+async fn share_a_bare_place_outlives_no_erase() -> TestResult {
+    let (name, pg) = fresh().await?;
+    let pool = pg.pool_for_tests();
+    let context = PgHostStateEraseContext::for_surfaces_for_tests(surfaces())?;
+    for in_own_space in [false, true] {
+        for case in ["forgotten", "version", "decision", "person"] {
+            let case = format!("{case}, own space {in_own_space}");
+            let (sayer, group) = (owner(pool, "personal").await?, owner(pool, "group").await?);
+            let (first, [bare, _]) = shared_with_a_bare_place(&pg, sayer, group).await?;
+            let mut holder = group;
+            if in_own_space {
+                move_to(&pg, first, group, sayer).await?;
+                holder = sayer;
+            }
+            let second = decide_on(&pg, holder, Vec::new(), Some(first)).await?;
+            let versions = [first, second].map(MemoryId::into_inner);
+            assert_eq!(rows_of(pool, &versions).await?, [2; 4], "{case}");
+            let place = place_of(pool, bare).await?;
+            assert_eq!(place.is_none(), in_own_space, "{case}");
+
+            let left = if case.starts_with("forgotten") {
+                for version in [second, first] {
+                    pg.forget_memory(&sayer_permit(holder), version).await?;
+                }
+                let cleared = pg
+                    .take_back_sentences(&sayer_permit(sayer), &[bare])
+                    .await?;
+                assert_eq!(cleared.is_empty(), in_own_space, "{case}");
+                assert_eq!(place_of(pool, bare).await?, None, "{case}");
+                [2; 4]
+            } else if case.starts_with("person") {
+                let user_id = sayer.as_user();
+                let target = OwnerEraseTarget::PersonalOwner {
+                    user_id,
+                    drop_event_id: Uuid::now_v7().to_string(),
+                };
+                let erased = pg
+                    .erase_personal_owner(
+                        &EraseAuthorization::new_for_tests(target),
+                        user_id,
+                        &surfaces(),
+                    )
+                    .await?;
+                assert!(
+                    matches!(erased, OwnerEraseOutcome::Completed { .. }),
+                    "{case}: {erased:?}"
+                );
+                // The group keeps the words it was given.
+                if in_own_space { [0; 4] } else { [2, 2, 2, 0] }
+            } else {
+                let mut tx = pool.begin().await?;
+                let [first, second] = versions;
+                if case.starts_with("version") {
+                    for version in [second, first] {
+                        erase_memory(&mut tx, &core_pg_sidecars(), &context, &holder, version)
+                            .await
+                            .map_err(|error| format!("{case}: {error}"))?;
+                    }
+                } else {
+                    erase_memory_series(&mut tx, &core_pg_sidecars(), &context, &holder, &[first])
+                        .await
+                        .map_err(|error| format!("{case}: {error}"))?;
+                }
+                tx.commit().await?;
+                [0; 4]
+            };
+            assert_eq!(rows_of(pool, &versions).await?, left, "{case}");
+        }
+    }
+    drop_db(&name).await?;
+    Ok(())
+}
+
+/// Replays `Proxiima.Decisions.afterTakeBack`, also for an answer whose original
+/// the sayer deleted since.
+#[tokio::test]
+async fn share_question_and_answer_taken_back_match_ledger_vectors() -> TestResult {
+    let (name, pg) = fresh().await?;
+    let pool = pg.pool_for_tests();
+    let vectors: serde_json::Value =
+        serde_json::from_str(include_str!("../../../core/tests/ledger_vectors.json"))?;
+    let cases = vectors["Proxiima.Decisions.afterTakeBack"]
+        .as_array()
+        .unwrap();
+    assert_eq!(cases.len(), 8);
+    for (row, deleted) in cases.iter().flat_map(|row| [(row, false), (row, true)]) {
+        let (sayer, group) = (owner(pool, "personal").await?, owner(pool, "group").await?);
+        let question = sentence("Open until 17:00?", 1, None);
+        let answer = sentence("Yes.", 2, Some(question.slot));
+        let slots = [question.slot, answer.slot];
+        let decision = decide_on(&pg, sayer, vec![question, answer], None).await?;
+        move_to(&pg, decision, sayer, group).await?;
+        let had: &[Uuid] = match row["in"][1].as_str().unwrap() {
+            "both" => &slots,
+            "questionAlone" => &slots[..1],
+            "answerAlone" => &slots[1..],
+            "neither" => &[],
+            other => panic!("unknown exchange {other}"),
+        };
+        give(pool, had).await?;
+        if deleted {
+            delete_original(pool, slots[1]).await?;
+        }
+        let named = match row["in"][0].as_str().unwrap() {
+            "question" => slots[0],
+            "answer" => slots[1],
+            other => panic!("unknown sentence {other}"),
+        };
+        pg.take_back_sentences(&sayer_permit(sayer), &[named])
+            .await?;
+        let left: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT slot FROM proxiima_core.decision_sentence
+              WHERE t = $1 AND words IS NOT NULL ORDER BY \"position\"",
+        )
+        .bind(decision.into_inner())
+        .fetch_all(pool)
+        .await?;
+        let left = match (left.contains(&slots[0]), left.contains(&slots[1])) {
+            (true, true) => "both",
+            (true, false) => "questionAlone",
+            (false, true) => "answerAlone",
+            (false, false) => "neither",
+        };
+        assert_eq!(row["out"], left, "{row}, answer deleted: {deleted}");
+    }
+    drop_db(&name).await?;
+    Ok(())
+}
+
+/// The sentences of one conversation, spread over two decisions of a group
+/// with several versions each, go in one call. What the call does not name
+/// stays, for search too.
+#[tokio::test]
+async fn share_take_back_clears_every_version_of_every_decision() -> TestResult {
+    let (name, pg) = fresh().await?;
+    let pool = pg.pool_for_tests();
+    let (sayer, group) = (owner(pool, "personal").await?, owner(pool, "group").await?);
+    let (mut named, mut kept, mut versions) = (Vec::new(), Vec::new(), Vec::new());
+    for _ in 0..2 {
+        let (gone, stays, before) = (
+            sentence(WORDS, 1, None),
+            sentence("The oven is slow.", 3, None),
+            sentence("The dough is ready.", 2, None),
+        );
+        named.push(gone.slot);
+        kept.extend([stays.slot, before.slot]);
+        let first = decide_on(&pg, sayer, vec![gone, stays], None).await?;
+        // Its new sentence was said before one the first version has.
+        let second = decide_on(&pg, sayer, vec![before], Some(first)).await?;
+        move_to(&pg, first, sayer, group).await?;
+        let third = decide_on(&pg, group, Vec::new(), Some(second)).await?;
+        pg.forget_memory(&sayer_permit(group), second).await?;
+        versions.extend([first, second, third]);
+    }
+    give(pool, &named).await?;
+    give(pool, &kept).await?;
+    assert!(words_left(pool).await?.contains("forty"));
+
+    let mut cleared = pg.take_back_sentences(&sayer_permit(sayer), &named).await?;
+    cleared.sort_unstable();
+    let mut expected = named.clone();
+    expected.sort_unstable();
+    assert_eq!(cleared, expected);
+    let left = words_left(pool).await?;
+    assert!(!left.contains("forty") && !left.contains("forti"), "{left}");
+    let texts: Vec<Option<String>> =
+        sqlx::query_scalar("SELECT given_text FROM proxiima_core.decision_v1")
+            .fetch_all(pool)
+            .await?;
+    assert_eq!(texts.len(), versions.len());
+    let (first, later) = (
+        "The oven is slow.",
+        "The dough is ready.\nThe oven is slow.",
+    );
+    let count = |text| texts.iter().flatten().filter(|one| *one == text).count();
+    assert_eq!((count(first), count(later)), (2, 4), "{texts:?}");
+    let found: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM proxiima_core.projection
+          WHERE search_tsv @@ to_tsquery('english', 'oven & pickup')",
+    )
+    .fetch_one(pool)
+    .await?;
+    assert!(
+        found >= 4,
+        "the statement and the other sentence are found: {found}"
+    );
+    assert_eq!(
+        pg.take_back_sentences(&sayer_permit(sayer), &named).await?,
+        [] as [Uuid; 0]
+    );
+    drop_db(&name).await?;
+    Ok(())
+}
+
+/// Run `act` beside a deletion that holds the original of `slot`, blanks the
+/// row that follows the decision and commits. Fails when `act` holds that row
+/// while it waits for the original, or does not wait.
+async fn beside_a_deletion<T>(
+    pool: &sqlx::PgPool,
+    slot: Uuid,
+    act: impl Future<Output = T>,
+) -> TestResult<T> {
+    macro_rules! gone {
+        ($table:literal, $rest:literal) => {
+            concat!(
+                "UPDATE proxiima_core.",
+                $table,
+                " SET words = NULL, speaker = NULL, proof = NULL, said_at = NULL, tool = NULL,
+                      answers = NULL, recorded_apart = NULL, ",
+                $rest,
+                " WHERE slot = $1"
+            )
+        };
+    }
+    let mut deletion = pool.begin().await?;
+    sqlx::query("SET LOCAL lock_timeout = '2s'")
+        .execute(&mut *deletion)
+        .await?;
+    sqlx::query(gone!(
+        "decision_sentence_original",
+        "place = NULL, turn = NULL, conversation_id = NULL"
+    ))
+    .bind(slot)
+    .execute(&mut *deletion)
+    .await?;
+    let committed = std::sync::atomic::AtomicBool::new(false);
+    let (done, deleted) = tokio::join!(
+        async {
+            let done = act.await;
+            let waited = committed.load(std::sync::atomic::Ordering::SeqCst);
+            (done, waited)
+        },
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            sqlx::query(gone!("decision_sentence", "\"position\" = NULL"))
+                .bind(slot)
+                .execute(&mut *deletion)
+                .await?;
+            committed.store(true, std::sync::atomic::Ordering::SeqCst);
+            deletion.commit().await
+        }
+    );
+    deleted?;
+    let (done, waited) = done;
+    assert!(waited, "it did not wait for the original");
+    Ok(done)
+}
+
+/// A move, a take back and a deletion of one sentence hold its original
+/// before the row that follows the decision.
+#[tokio::test]
+async fn share_take_back_and_move_wait_for_a_deletion() -> TestResult {
+    let (name, pg) = fresh().await?;
+    let pool = pg.pool_for_tests();
+    let (sayer, group) = (owner(pool, "personal").await?, owner(pool, "group").await?);
+    let said = sentence(WORDS, 1, None);
+    let slot = said.slot;
+    let decision = decide_on(&pg, sayer, vec![said], None).await?;
+    beside_a_deletion(pool, slot, move_to(&pg, decision, sayer, group)).await??;
+
+    let said = sentence(WORDS, 1, None);
+    let slot = said.slot;
+    let decision = decide_on(&pg, sayer, vec![said], None).await?;
+    move_to(&pg, decision, sayer, group).await?;
+    give(pool, &[slot]).await?;
+    let (permit, named) = (sayer_permit(sayer), [slot]);
+    beside_a_deletion(pool, slot, pg.take_back_sentences(&permit, &named)).await??;
+    let left: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM proxiima_core.decision_sentence WHERE words IS NOT NULL",
+    )
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(left, 0);
+    drop_db(&name).await?;
+    Ok(())
+}
+
+/// A version written while the words are taken back copies none of them: the
+/// take back waits for the write and clears it too.
+#[tokio::test]
+async fn share_take_back_waits_for_a_version_being_written() -> TestResult {
+    let (name, pg) = fresh().await?;
+    let pool = pg.pool_for_tests();
+    let (sayer, group) = (owner(pool, "personal").await?, owner(pool, "group").await?);
+    let said = sentence(WORDS, 1, None);
+    let slot = said.slot;
+    let decision = decide_on(&pg, sayer, vec![said], None).await?;
+    move_to(&pg, decision, sayer, group).await?;
+    give(pool, &[slot]).await?;
+
+    // An append holds the series and has read the words.
+    let mut append = pool.begin().await?;
+    let words: String = sqlx::query_scalar(
+        "SELECT d.given_text FROM proxiima_core.decision_v1 d JOIN proxiima_core.memory m USING (t),
+                LATERAL (SELECT pg_advisory_xact_lock(
+                    hashtextextended('proxiima-memory-handle:' || m.handle::text, 0))) held
+          WHERE t = $1",
+    )
+    .bind(decision.into_inner())
+    .fetch_one(&mut *append)
+    .await?;
+    let permit = sayer_permit(sayer);
+    let named = [slot];
+    let (cleared, written) = tokio::join!(pg.take_back_sentences(&permit, &named), async {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        sqlx::query("UPDATE proxiima_core.decision_v1 SET given_text = $2 WHERE t = $1")
+            .bind(decision.into_inner())
+            .bind(&words)
+            .execute(&mut *append)
+            .await?;
+        append.commit().await
+    });
+    written?;
+    assert_eq!(cleared?, [slot]);
+    let left = words_left(pool).await?;
+    assert!(!left.contains("forty"), "{left}");
     drop_db(&name).await?;
     Ok(())
 }
