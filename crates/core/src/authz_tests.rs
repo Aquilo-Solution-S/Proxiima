@@ -490,6 +490,56 @@ async fn own_space_matches_ledger_vectors() {
     assert_eq!(seen, 16);
 }
 
+/// Replays `Proxiima.OwnerAuthority.handsOver` for a request of each kind that
+/// writes in the space it acts for.
+#[tokio::test]
+async fn hands_over_matches_ledger_vectors() {
+    let vectors: serde_json::Value =
+        serde_json::from_str(include_str!("../tests/ledger_vectors.json")).unwrap();
+    let rows = vectors["Proxiima.OwnerAuthority.handsOver"]
+        .as_array()
+        .unwrap();
+    assert_eq!(rows.len(), 6);
+    for row in rows {
+        let subject = UserId::new(uuid::Uuid::now_v7());
+        let claimed = OwnerId::new(uuid::Uuid::now_v7());
+        let forwarded = async |registered| {
+            let pending = AuthzContext::from_verified_forwarded_owner(
+                subject,
+                claimed,
+                crate::ForwardedReach::WHOLE,
+                forwarded_writer(),
+            )
+            .seal_verified_scope();
+            match pending
+                .bind_forwarded_owner(&Registry(registered), claimed)
+                .await
+                .unwrap()
+            {
+                ForwardedBinding::Registered(bound) => (bound, claimed),
+                ForwardedBinding::Unregistered(_) => panic!("the registry holds the owner"),
+            }
+        };
+        let ceiling = crate::ForwarderRole::Editor;
+        let (request, space) = match row["in"][0].as_str().unwrap() {
+            "principal" => (
+                AuthzContext::for_subject(subject, AuthPath::HostBearer),
+                subject.into(),
+            ),
+            "forwardedPerson" => forwarded(crate::ForwardedOwner::Person(ceiling)).await,
+            "forwardedGroup" => forwarded(crate::ForwardedOwner::Group(ceiling)).await,
+            other => panic!("unknown request {other}"),
+        };
+        let request = if row["in"][1].as_bool().unwrap() {
+            request.narrowed_to_owner(space).unwrap()
+        } else {
+            request
+        };
+        let expected = row["out"].as_bool().unwrap().then_some(space);
+        assert_eq!(request.hands_over_from(), expected, "{row}");
+    }
+}
+
 #[test]
 fn group_goal_work_follows_membership_not_the_memory_write_ceiling() {
     let group = OwnerId::from(GroupId::new(uuid::Uuid::now_v7()));

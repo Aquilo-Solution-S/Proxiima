@@ -8,8 +8,8 @@ namespace Causa.Decisions
 
 open Proxiima.Decisions
 
-/-- Every sentence of a version fits the text one answer may carry, so no reader is told of a sentence that was cut away. -/
-theorem all_sentences_fit_one_answer :
+/-- Every sentence one person has in a version fits the text one answer may carry, so a version grows by no more than that with each person who corrects it. -/
+theorem all_sentences_of_a_person_fit_one_answer :
     sentenceMax * sentenceMaxChars ≤ Proxiima.Search.textMaxChars := by decide
 
 open Proxiima.OwnerAuthority in
@@ -29,6 +29,27 @@ theorem no_copy_outlives_a_deletion (place : WordsKeptIn) : place ∈ clearedWor
 /-- A decision looks again whether its turns stand once it holds the fence, and before it writes a word. A deletion that committed first is seen, and one that comes later finds the decision. -/
 theorem a_decision_checks_its_turns_under_the_fence :
     decideOrder.takeWhile (· ≠ .writeSentences) = [.readTurns, .holdOwnerFence, .holdTurns] := by
+  decide
+
+open Proxiima.OwnerAuthority in
+/-- The host is asked about a share that may happen, and before anything moves. -/
+theorem the_host_is_asked_before_the_move :
+    shareOrder.takeWhile (· ≠ .resolveDestinationEmbeddings) =
+      [.findOwnDecision, .authorizeDestination, .checkSentences, .applyVetoes] := by decide
+
+open Proxiima.OwnerAuthority in
+/-- A share blanks what is not named before it fills what is, both after the move and before the role is checked for the last time. -/
+theorem a_share_withholds_before_it_gives :
+    shareOrder.dropWhile (· ≠ .moveOrJoin) =
+      [.moveOrJoin, .withholdSentences, .giveNamed, .recheckCurrentRole] := by decide
+
+/-- The private correction is erased in the transaction that appends it, so one decision is left and not two. -/
+theorem a_correction_leaves_one_series :
+    joinOrder.head? = some .appendVersion ∧ joinOrder.getLast? = some .erasePrivateSeries := by decide
+
+/-- The private series is erased after its sentences belong to the group's new version, so none of them goes with it, and none is given before the group holds it. -/
+theorem a_join_keeps_every_sentence :
+    joinOrder.dropWhile (· ≠ .rekeySentences) = [.rekeySentences, .setSentences, .erasePrivateSeries] := by
   decide
 
 def closes (c : Char) : Bool := "\"')”’“]".toList.contains c
@@ -237,6 +258,70 @@ theorem only_answers_stand_between (time turn start : Nat) (question between : L
 def readOf {Slot : Type} (row : Slot → Sentence) (version : List Slot) : List Slot :=
   version.filter fun slot => row slot == .filled
 
+/-- The sentences a version lists, by the place each has from its write on (`place`, and the slot where two have one place). -/
+def inOrder {Slot : Type} (place : Slot → Nat) (listed : List Slot) : List Slot :=
+  listed.mergeSort fun a b => decide (place a ≤ place b)
+
+theorem inOrder_sorted {Slot : Type} (place : Slot → Nat) (listed : List Slot) :
+    (inOrder place listed).Pairwise fun a b => place a ≤ place b := by
+  have h := List.pairwise_mergeSort (le := fun a b => decide (place a ≤ place b))
+    (by intro a b c; simp; omega) (by intro a b; simp; omega) listed
+  exact h.imp (by simp)
+
+/-- Whoever reads a decision reads it in the order said, whatever the group has now and had before. -/
+theorem every_read_is_in_the_order_said {Slot : Type} (place : Slot → Nat) (row : Slot → Sentence)
+    (listed : List Slot) :
+    (readOf row (inOrder place listed)).Pairwise fun a b => place a ≤ place b :=
+  (inOrder_sorted place listed).sublist List.filter_sublist
+
+/-- The numbers a holder stores with the sentences it has. They follow from the places and are never an input. -/
+def numbers {Slot : Type} (place : Slot → Nat) (row : Slot → Sentence) (listed : List Slot) :
+    List (Slot × Nat) :=
+  (readOf row (inOrder place listed)).zipIdx 1
+
+/-- What the group holds is the same without a withheld sentence, wherever that stands. -/
+theorem a_withheld_sentence_moves_no_number {Slot : Type} (place : Slot → Nat)
+    (apart : ∀ a b, place a = place b → a = b) (row : Slot → Sentence) (slot : Slot)
+    (withheld : row slot = .blank) (listed : List Slot) :
+    numbers place row (slot :: listed) = numbers place row listed := by
+  unfold numbers
+  congr 1
+  refine List.Perm.eq_of_pairwise (le := fun a b => place a ≤ place b)
+    (fun a b _ _ ab ba => apart a b (Nat.le_antisymm ab ba))
+    (every_read_is_in_the_order_said ..) (every_read_is_in_the_order_said ..) ?_
+  refine (((List.mergeSort_perm _ _).filter _).trans ?_).trans
+    ((List.mergeSort_perm _ _).filter _).symm
+  simp [withheld]
+
+/-- What the rows of a group stand by when they are numbered again, in the order of the numbers they have. A row whose sayer was erased with the original has no place, and stands behind the last one before it that has one. -/
+def standing (last : Nat) : List (Option Nat) → List Nat
+  | [] => []
+  | none :: rest => last :: standing last rest
+  | some place :: rest => place :: standing place rest
+
+/-- Nothing turns round when a row has no place any more: what the rows are sorted by rises along the numbers they have, and a sort leaves equals as they were. -/
+theorem a_row_without_a_place_keeps_its_order (last : Nat) (numbered : List (Option Nat))
+    (sorted : (last :: numbered.filterMap id).Pairwise (· ≤ ·)) :
+    (last :: standing last numbered).Pairwise (· ≤ ·) := by
+  induction numbered generalizing last with
+  | nil => simp [standing]
+  | cons row rest ih =>
+    cases row with
+    | none =>
+      have h := ih last (by simpa using sorted)
+      simp only [standing, List.pairwise_cons] at h ⊢
+      exact ⟨by intro a m; cases List.mem_cons.mp m with
+        | inl e => omega
+        | inr m => exact h.1 a m, h⟩
+    | some place =>
+      simp only [List.filterMap_cons, id, List.pairwise_cons] at sorted
+      have h := ih place (List.pairwise_cons.mpr sorted.2)
+      have le : last ≤ place := sorted.1 place (by simp)
+      simp only [standing, List.pairwise_cons] at h ⊢
+      exact ⟨by intro a m; cases List.mem_cons.mp m with
+        | inl e => omega
+        | inr m => exact Nat.le_trans le (h.1 a m), h⟩
+
 /-- Blank the row of one sentence. -/
 def blanked {Slot : Type} [DecidableEq Slot] (slot : Slot) (row : Slot → Sentence) : Slot → Sentence :=
   fun other => if other = slot then .blank else row other
@@ -290,5 +375,74 @@ theorem no_search_text_keeps_a_blanked_sentence {Decision Slot : Type} [Decidabl
   refine ⟨read, fun decision => ?_⟩
   rw [read decision]
   exact a_sentence_taken_back_is_in_no_version slot space.row _
+
+/-- One decision over time. `place` is kept with the originals, `row` says what the holder has, and `listed` is what the newest version lists. -/
+structure Kept (Slot : Type) where
+  place : Slot → Nat
+  row : Slot → Sentence
+  listed : List Slot
+
+/-- What anybody can do to a decision, one act after the other. -/
+inductive Act (Slot : Type) where
+  | give (slot : Slot)
+  | takeBack (slot : Slot)
+  /-- A correction joins, however long it waited, with its own sentences withheld until they are given. -/
+  | join (new : List Slot)
+  /-- It leaves an owner (`Proxiima.Decisions.afterMove`). -/
+  | move (kind : Proxiima.OwnerAuthority.OwnerKind)
+
+/-- The decision after one act. -/
+def after {Slot : Type} [DecidableEq Slot] (kept : Kept Slot) : Act Slot → Kept Slot
+  | .give slot => { kept with row := fun other => if other = slot then .filled else kept.row other }
+  | .takeBack slot => { kept with row := blanked slot kept.row }
+  | .join new => { kept with
+      row := fun other => if other ∈ new then .blank else kept.row other
+      listed := kept.listed ++ new }
+  | .move kind => { kept with row := fun slot => afterMove kind (kept.row slot) }
+
+/-- What the holder reads. -/
+def Kept.read {Slot : Type} (kept : Kept Slot) : List Slot :=
+  readOf kept.row (inOrder kept.place kept.listed)
+
+/-- A correction that joins gives none of its sentences by that. -/
+theorem a_join_gives_nothing {Slot : Type} [DecidableEq Slot] (kept : Kept Slot)
+    (new : List Slot) (slot : Slot) (joins : slot ∈ new) :
+    slot ∉ (after kept (.join new)).read := by
+  simp [Kept.read, readOf, after, joins]
+
+/-- What is taken back is read no more. -/
+theorem a_take_back_is_read_no_more {Slot : Type} [DecidableEq Slot] (kept : Kept Slot)
+    (slot : Slot) : slot ∉ (after kept (.takeBack slot)).read := by
+  simp [Kept.read, readOf, after, blanked]
+
+/-- A decision that leaves a person's space arrives with none of its sentences. -/
+theorem a_move_from_a_person_gives_nothing {Slot : Type} [DecidableEq Slot] (kept : Kept Slot) :
+    (after kept (.move .personal)).read = [] := by
+  rw [Kept.read, readOf, List.filter_eq_nil_iff]
+  intro slot _
+  simp only [after]
+  cases kept.row slot <;> decide
+
+theorem no_act_changes_a_place {Slot : Type} [DecidableEq Slot] (kept : Kept Slot)
+    (acts : List (Act Slot)) : (acts.foldl after kept).place = kept.place := by
+  induction acts generalizing kept with
+  | nil => rfl
+  | cons act rest ih => rw [List.foldl_cons, ih]; cases act <;> rfl
+
+/-- After any sequence of acts, by whoever and however often, the holder reads in the order the sentences were written in. -/
+theorem no_sequence_changes_the_order_said {Slot : Type} [DecidableEq Slot] (kept : Kept Slot)
+    (acts : List (Act Slot)) :
+    (acts.foldl after kept).read.Pairwise fun a b => kept.place a ≤ kept.place b := by
+  have h := every_read_is_in_the_order_said (acts.foldl after kept).place
+    (acts.foldl after kept).row (acts.foldl after kept).listed
+  simpa only [Kept.read, no_act_changes_a_place] using h
+
+-- A correction waits while three earlier sentences are given, and joins as the last.
+#guard ([.give 4, .give 1, .give 2, .give 3, .join [5], .give 5].foldl after
+  { place := id, row := fun _ => .blank, listed := [1, 2, 3, 4] } : Kept Nat).read = [1, 2, 3, 4, 5]
+
+-- Two sentences are taken back and given again.
+#guard ([.give 1, .give 2, .takeBack 1, .takeBack 2, .give 2, .give 1].foldl after
+  { place := id, row := fun _ => .blank, listed := [2, 1] } : Kept Nat).read = [1, 2]
 
 end Causa.Decisions

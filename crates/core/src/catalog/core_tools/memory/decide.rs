@@ -18,7 +18,7 @@ use crate::catalog::{OmittedSpace, Replay, ToolEffect, validate_trimmed_len};
 use crate::error::{ErrorCode, ProtocolError};
 use crate::memory::quote::{AnchorRefusal, around_anchor, as_whole_units, normalized};
 use crate::protocol::tool as protocol_tool;
-use crate::verbs::decision::{DecisionRows, SentenceOriginal, StoredTurn, TurnsWanted};
+use crate::verbs::decision::{DecisionRows, Original, SentenceOriginal, StoredTurn, TurnsWanted};
 use crate::verbs::fact_ingest::FactWriteCommand;
 use crate::{
     AuthzContext, ConversationTool, DecisionBasis, DecisionV1, FactPayload, MemoryId, MemoryKind,
@@ -155,7 +155,8 @@ pub enum RefusalCode {
     /// forgotten while this call ran.
     TurnNotUsable,
     SentenceTooLong,
-    /// The version would rest on too many sentences, the kept ones included.
+    /// The version would rest on too many of your sentences, the kept ones
+    /// included.
     TooManySentences,
     /// `supersedes` is not the newest version.
     HeadMoved,
@@ -404,11 +405,6 @@ async fn recorded(ctx: &ToolCtx, written: Written) -> Result<DecideRecorded, Too
         .await?
         .decision
         .unwrap_or_default();
-    let sentences: Vec<_> = rows
-        .sentences
-        .iter()
-        .filter_map(|row| Some((row.slot, &row.held()?.sentence)))
-        .collect();
     Ok(DecideRecorded {
         handle: written.memory.into_inner().to_string(),
         idempotent_replay: written.replay,
@@ -416,8 +412,10 @@ async fn recorded(ctx: &ToolCtx, written: Written) -> Result<DecideRecorded, Too
         superseded: written.superseded.map(|id| id.into_inner().to_string()),
         corrects: rows.corrects.map(|id| id.into_inner().to_string()),
         private: rows.corrects.is_some(),
-        sentences: sentences
-            .into_iter()
+        sentences: rows
+            .sentences
+            .iter()
+            .filter_map(|row| Some((row.slot, &row.held()?.sentence)))
             .map(|(slot, sentence)| RecordedSentence {
                 sentence: slot,
                 proof: sentence.proof,
@@ -515,7 +513,15 @@ async fn write(
         }
     };
     let kept = keep(&rows, &decision.drop)?;
-    if kept.len() + decision.items.len() > SENTENCE_MAX {
+    // `Proxiima.Decisions.countsForWriter`: the ones the caller has an id to
+    // drop by (`Proxiima.Decisions.droppable`,
+    // `Proxiima.Decisions.only_a_droppable_sentence_counts`).
+    let own = rows
+        .sentences
+        .iter()
+        .filter(|row| matches!(row.original, Some(Original::Held(_))) && kept.contains(&row.slot))
+        .count();
+    if own + decision.items.len() > SENTENCE_MAX {
         return Err(Stop::whole(RefusalCode::TooManySentences, None));
     }
     let now = OffsetDateTime::now_utc();

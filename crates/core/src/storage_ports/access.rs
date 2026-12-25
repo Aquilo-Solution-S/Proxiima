@@ -1,6 +1,7 @@
 use crate::storage::StorageError;
 use crate::storage_ports::{GroupMovePermit, MembershipWritePermit, OwnerWritePermit};
-use crate::{EntityId, GroupId, MembershipRow, OwnerId, Relation, UserId};
+use crate::verbs::decision::{GiveOutcome, GivenChange, ShareFacts, ShareOutcome};
+use crate::{EntityId, GroupId, MembershipRow, MemoryId, OwnerId, Relation, UserId};
 
 /// The independently checked route through which storage exposed an entry.
 /// A Goal route is never an owner role.
@@ -170,6 +171,51 @@ pub trait OwnerTransferPort: Send + Sync {
         embedding_spaces: &crate::WriteSpaces,
         veto: &MemoryTransferVeto<'_>,
     ) -> Result<GroupMoveCounts, StorageError>;
+
+    /// Move a decision from the permit's owner to the group the permit was
+    /// authorized to share it with, and give the group exactly the sentences
+    /// `give` names, in one commit (`Proxiima.OwnerAuthority.shareOrder`).
+    /// The move is [`Self::transfer_to_owner`]'s, so every version goes and
+    /// every sentence is withheld before the named ones are given.
+    ///
+    /// # Errors
+    ///
+    /// `Forbidden` when the caller's stored role on the group no longer
+    /// admits the share at the commit, otherwise as
+    /// [`Self::transfer_to_owner`].
+    async fn share_decision(
+        &self,
+        permit: &OwnerWritePermit,
+        decision: MemoryId,
+        give: &[uuid::Uuid],
+        surfaces: &crate::owner_inverse::OwnerSurfaces,
+        embedding_spaces: &crate::WriteSpaces,
+    ) -> Result<ShareOutcome, StorageError>;
+
+    /// Change which sentences of the version `decision` that the permit's
+    /// owner said the group holding it has. Needs no role in that group.
+    ///
+    /// # Errors
+    ///
+    /// Database errors.
+    async fn give_sentences(
+        &self,
+        permit: &OwnerWritePermit,
+        decision: MemoryId,
+        change: GivenChange<'_>,
+    ) -> Result<GiveOutcome, StorageError>;
+
+    /// What a preview of sharing `decision` with `to_owner` tells, for the
+    /// caller whose space holds it.
+    ///
+    /// # Errors
+    ///
+    /// Database errors.
+    async fn share_facts(
+        &self,
+        decision: MemoryId,
+        to_owner: Option<OwnerId>,
+    ) -> Result<ShareFacts, StorageError>;
 
     /// Take back `sentences` of decisions, by their ids, that the permit's
     /// owner said and gave to a group: their words leave every version and

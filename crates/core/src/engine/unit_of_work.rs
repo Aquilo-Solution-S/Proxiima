@@ -1892,7 +1892,7 @@ pub(in crate::engine) fn unit_storage_error(
 /// declared backpressure, which a caller retries, not an internal fault. A
 /// cap row is locked when each series reconciles at commit, in queue order,
 /// so the locks cannot be taken in holder order beforehand.
-fn commit_storage_error(err: crate::storage::StorageError) -> ProtocolError {
+pub(super) fn commit_storage_error(err: crate::storage::StorageError) -> ProtocolError {
     if let Some(refusal) = super::errors::cap_refusal(&err) {
         return refusal;
     }

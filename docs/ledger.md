@@ -3450,6 +3450,12 @@ stateDiagram-v2
 
 ## Decisions
 
+**Kept sentence**: A sentence a version keeps, for the person who writes it.
+
+- own
+- ownDeleted: The writer said it and deleted its words since.
+- anothers
+
 **Word before**: What stands before a full stop, back to white space or an opening bracket.
 
 - plain
@@ -3570,6 +3576,19 @@ stateDiagram-v2
 - besideIt: Another decision of the space that lists the sentence too, as a correction does once it is moved there.
 - listsItNot
 
+**Give case**: A sentence somebody gives to the group that holds the decision, or names in a share, as the store finds it.
+
+- mine
+- mineAsViewer: The caller said it, and their role in the group reads and does not write.
+- mineAndUnreadable: The caller said it, and reads the decision no more.
+- withAPerson: A person's space holds the decision, so nobody would get the words.
+- heldElsewhere: The caller said it, and it belongs to a decision another space holds, as after an admin moved a correction. It is given there.
+- hostVeto
+- questionWithheld: It answers a question the group would not have (`keepsAnswer`).
+- wordsDeleted: The caller deleted the words.
+- namesOtherConversation: The words are a stored note that names another conversation.
+- anothers
+
 **Take back case**: A sentence somebody takes back, as the store finds it.
 
 - given: The caller said it and gave it to the group that holds the decision.
@@ -3598,6 +3617,26 @@ stateDiagram-v2
 - questionAlone
 - answerAlone
 - neither
+
+**Join head**: The newest version of a group's decision, seen by the share of a private correction.
+
+- corrected: The version the correction names.
+- namedInOver: A newer one, which the share names in `over`.
+- unseen: A newer one the person has not seen.
+- none: The decision is gone, or the person no longer reads it.
+
+**Join**: What the share of a private correction does to the group's decision.
+
+- appendVersion
+- refuseMovedHead
+- refuseNothingToCorrect
+
+**Join step**: The writes of a join, all in one transaction.
+
+- appendVersion: Under a request key made from the private version, so that a repeated share finds what the first one wrote.
+- rekeySentences: The new sentences and their originals belong to the new version from now on.
+- setSentences
+- erasePrivateSeries
 
 **Sentence turn**: The stored turn of a sentence, seen from one page of an erase.
 
@@ -3648,7 +3687,7 @@ stateDiagram-v2
 - takeBackGivenWords
 - eraseTurns
 
-**sentence max** = 8: The most sentences one version of a decision rests on, the kept ones included.
+**sentence max** = 8: The most sentences one person has in one version of a decision, the kept ones included.
 
 **sentence max chars** = 1000: The longest sentence in characters.
 
@@ -3660,11 +3699,22 @@ stateDiagram-v2
 
 **decide order** = \[readTurns, holdOwnerFence, holdTurns, writeSentences]: Steps of a decision's write, in order. All but the first are one transaction.
 
+**join order** = \[appendVersion, rekeySentences, setSentences, erasePrivateSeries]: Join steps, in order.
+
 **given words page** = 100: The most shared decisions one page of `given_words_of` names, and the most sentences one page of `take_back_given_words` starts from.
 
 **cleared words** = \[original, ownRow, searchedText, searchedTextOfForgottenVersion, searchEntry]: What a deletion clears, all in the commit that erases the turn.
 
 **deletion order** = \[holdOwnerFence, lockOriginals, readGiven, clearWords, eraseTurns]: Deletion steps, in order, all in one transaction.
+
+| kept sentence | droppable | counts for writer |
+| --- | --- | --- |
+| own | yes | yes |
+| ownDeleted | no | no |
+| anothers | no | no |
+
+- droppable: Whether the writer has its id, to leave it out of the next version.
+- counts for writer: Whether a kept sentence counts against `sentenceMax`.
 
 | end mark | text after | ends unit |
 | --- | --- | --- |
@@ -3832,6 +3882,34 @@ stateDiagram-v2
 
 - text follows: Whether the act makes the search text of the decision anew.
 
+| give case | give |
+| --- | --- |
+| mine | yes |
+| mineAsViewer | yes |
+| mineAndUnreadable | no |
+| withAPerson | no |
+| heldElsewhere | no |
+| hostVeto | no |
+| questionWithheld | no |
+| wordsDeleted | no |
+| namesOtherConversation | no |
+| anothers | no |
+
+- give: Whether the sentence is given.
+
+| callers own | named | sentence | after share |
+| --- | --- | --- | --- |
+| yes | yes | filled | filled |
+| yes | yes | blank | filled |
+| yes | no | filled | blank |
+| yes | no | blank | blank |
+| no | yes | filled | — |
+| no | yes | blank | — |
+| no | no | filled | filled |
+| no | no | blank | blank |
+
+- after share: What the row of a sentence holds after a share, given what it held after the decision left the person's space (`afterMove`). A share names every sentence of the caller's that the group has afterwards, and one that names a sentence of somebody else is refused.
+
 | take back case | take back |
 | --- | --- |
 | given | cleared |
@@ -3844,6 +3922,17 @@ stateDiagram-v2
 | anothers | nothingToDo |
 
 - take back: Whoever said a sentence takes it back. No role and no state of the decision counts.
+
+| writes own | take back | take back answer |
+| --- | --- | --- |
+| yes | cleared | cleared |
+| yes | nothingToDo | nothingToDo |
+| yes | refused | refused |
+| no | cleared | refused |
+| no | nothingToDo | refused |
+| no | refused | refused |
+
+- take back answer: What a request that takes a sentence back is answered, by what the store does. `writesOwn` says that it acts for a person and may write in their own space (`Proxiima.OwnerAuthority.writesOwnSpace`); that person is then the caller, and otherwise the store is not asked.
 
 | original | given elsewhere | keeps place |
 | --- | --- | --- |
@@ -3866,6 +3955,15 @@ stateDiagram-v2
 | answer | neither | neither |
 
 - after take back: What the group has left. The answers of a question go with it, in the same transaction.
+
+| join head | join |
+| --- | --- |
+| corrected | appendVersion |
+| namedInOver | appendVersion |
+| unseen | refuseMovedHead |
+| none | refuseNothingToCorrect |
+
+- join: A correction becomes the next version of the decision it corrects, over a head the person has seen. The head is compared when the version is written.
 
 | sentence turn | conversation named | goes with page |
 | --- | --- | --- |
@@ -3965,6 +4063,10 @@ stateDiagram-v2
 
 - held after call: Who holds the words after a call reached the sentence. An erase that finds them with a group too refuses and changes nothing. The read names no sentence the person deleted before, so the group keeps what it was left then.
 
+✓ **only a droppable sentence counts**: Nobody is stopped by a sentence they cannot leave out, and a refusal tells them only of their own.
+
+`∀ (kept : Proxiima.Decisions.KeptSentence), Proxiima.Decisions.countsForWriter kept = Proxiima.Decisions.droppable kept`
+
 ✓ **doubt only joins**: A full stop ends a unit only where a sure mark would, so doubt can join sentences and never cut one.
 
 `∀ (word : Proxiima.Decisions.WordBefore) (after : Proxiima.Decisions.TextAfter), Proxiima.Decisions.endsUnit (Proxiima.Decisions.EndMark.fullStop word) after = true → Proxiima.Decisions.endsUnit Proxiima.Decisions.EndMark.sure after = true`
@@ -4037,9 +4139,53 @@ stateDiagram-v2
 
 `∀ (listing : Proxiima.Decisions.Listing), Proxiima.Decisions.textFollows listing = true ↔ listing ≠ Proxiima.Decisions.Listing.listsItNot`
 
-✓ **the sayers take back is never refused**: Nothing stands between a person and the words they gave.
+✓ **only ones own words are given**: A person gives what they said, still hold and read with the group that would get it. No role in that group is asked.
 
-`∀ (found : Proxiima.Decisions.TakeBackCase), Proxiima.Decisions.takeBack found ≠ Proxiima.Decisions.TakeBack.refused`
+`∀ (found : Proxiima.Decisions.GiveCase), Proxiima.Decisions.give found = true ↔ found = Proxiima.Decisions.GiveCase.mine ∨ found = Proxiima.Decisions.GiveCase.mineAsViewer`
+
+✓ **only the sayer gives**: Nobody gives the words of another person, an admin of the group included.
+
+`Proxiima.Decisions.give Proxiima.Decisions.GiveCase.anothers = false`
+
+✓ **an answer waits for its question**: A group never has an answer without the question it answers.
+
+`Proxiima.Decisions.give Proxiima.Decisions.GiveCase.questionWithheld = false`
+
+✓ **an unnamed sentence is withheld**: A sentence the caller does not name stays with them, also one the group had before.
+
+`∀ (sentence : Proxiima.Decisions.Sentence), Proxiima.Decisions.afterShare true false sentence = some Proxiima.Decisions.Sentence.blank`
+
+✓ **a share leaves the words of others**: A share changes nothing about the sentences of others.
+
+`∀ (sentence : Proxiima.Decisions.Sentence), Proxiima.Decisions.afterShare false false sentence = some sentence`
+
+✓ **a named sentence is given**: What the person ticks, the group has afterwards.
+
+`∀ (sentence : Proxiima.Decisions.Sentence), Proxiima.Decisions.afterShare true true sentence = some Proxiima.Decisions.Sentence.filled`
+
+✓ **a named sentence of another is refused**: Nobody shares the words of another person by naming them.
+
+`∀ (sentence : Proxiima.Decisions.Sentence), Proxiima.Decisions.afterShare false true sentence = none`
+
+✓ **the words of others stay out of a share**: A share out of a person's space takes no words of others along, also ones an admin holds there from a group.
+
+`∀ (sentence : Proxiima.Decisions.Sentence), Proxiima.Decisions.afterShare false false (Proxiima.Decisions.afterMove Proxiima.OwnerAuthority.OwnerKind.personal sentence) = some Proxiima.Decisions.Sentence.blank`
+
+✓ **the sayers take back is never refused**: When the request acts for the sayer and may write in their own space, nothing stands between them and the words they gave.
+
+`∀ (found : Proxiima.Decisions.TakeBackCase), Proxiima.Decisions.takeBackAnswer true (Proxiima.Decisions.takeBack found) ≠ Proxiima.Decisions.TakeBack.refused`
+
+✓ **no own space takes nothing back**: A request for a group, and one that may not write in the person's own space, clears nothing and is told so.
+
+`∀ (answer : Proxiima.Decisions.TakeBack), Proxiima.Decisions.takeBackAnswer false answer = Proxiima.Decisions.TakeBack.refused`
+
+✓ **a take back is answered as it went**: Whoever may take back is told what the store did: that words were cleared, or that there was nothing to clear.
+
+`∀ (answer : Proxiima.Decisions.TakeBack), Proxiima.Decisions.takeBackAnswer true answer = answer`
+
+✓ **all that was given is cleared**: Whatever the caller gave is cleared, wherever the decision is now, and nothing else is.
+
+`∀ (found : Proxiima.Decisions.TakeBackCase), Proxiima.Decisions.takeBack found = Proxiima.Decisions.TakeBack.cleared ↔ found = Proxiima.Decisions.TakeBackCase.given ∨ found = Proxiima.Decisions.TakeBackCase.givenWithoutRole ∨ found = Proxiima.Decisions.TakeBackCase.givenAndMovedOn ∨ found = Proxiima.Decisions.TakeBackCase.givenAndForgotten ∨ found = Proxiima.Decisions.TakeBackCase.givenAndDeleted`
 
 ✓ **a take back with nothing left answers done**: A take back that is repeated, or comes after an erase, is answered and changes nothing.
 
@@ -4060,6 +4206,22 @@ stateDiagram-v2
 ✓ **a question taken back takes its answers**: No take back leaves the group a "yes" without what it answers.
 
 `∀ (withdrawn : Proxiima.Decisions.Withdrawn) (had : Proxiima.Decisions.Exchange), Proxiima.Decisions.afterTakeBack withdrawn had ≠ Proxiima.Decisions.Exchange.answerAlone`
+
+✓ **a take back removes what it names**: A question taken back is gone, and so is an answer, which leaves its question where it was.
+
+`∀ (had : Proxiima.Decisions.Exchange), Proxiima.Decisions.afterTakeBack Proxiima.Decisions.Withdrawn.question had = Proxiima.Decisions.Exchange.neither ∧ Proxiima.Decisions.afterTakeBack Proxiima.Decisions.Withdrawn.answer had ≠ Proxiima.Decisions.Exchange.both ∧ (Proxiima.Decisions.afterTakeBack Proxiima.Decisions.Withdrawn.answer had = Proxiima.Decisions.Exchange.questionAlone ↔ had = Proxiima.Decisions.Exchange.both ∨ had = Proxiima.Decisions.Exchange.questionAlone)`
+
+✓ **a moved head refuses the join**: Nobody replaces a version they have not seen.
+
+`Proxiima.Decisions.join Proxiima.Decisions.JoinHead.unseen = Proxiima.Decisions.Join.refuseMovedHead`
+
+✓ **only a seen head takes a version**: A correction goes only over a head the person has seen.
+
+`∀ (head : Proxiima.Decisions.JoinHead), Proxiima.Decisions.join head = Proxiima.Decisions.Join.appendVersion ↔ head = Proxiima.Decisions.JoinHead.corrected ∨ head = Proxiima.Decisions.JoinHead.namedInOver`
+
+✓ **a correction of nothing is refused**: A decision that is gone is not brought back by its correction.
+
+`Proxiima.Decisions.join Proxiima.Decisions.JoinHead.none = Proxiima.Decisions.Join.refuseNothingToCorrect`
 
 ✓ **a proven sentence follows its turn**: A proven sentence goes exactly in the commit that erases its turn, whatever the selection.
 
@@ -9153,6 +9315,25 @@ stateDiagram-v2
 - requireSelectedVersion
 - compareHeadOwner
 
+**Named group**: The group a share names, as the caller stands to it.
+
+- writesIn: `shareConsent` holds.
+- readsAlone
+- notIn
+- doesNotExist
+
+**Share step**: The steps of sharing a decision with a group. The preview runs the steps before `applyVetoes` and asks the vetoes too, and writes nothing.
+
+- findOwnDecision: The decision is in the caller's own space, and the version named is the one to share.
+- authorizeDestination: `shareConsent`, by the request's role or the stored membership (`destinationRoute`).
+- checkSentences: Every sentence named is the caller's and can be given (`Proxiima.Decisions.give`).
+- applyVetoes
+- resolveDestinationEmbeddings
+- moveOrJoin: Move the series, or join the correction of a group's decision to that decision (`Proxiima.Decisions.joinOrder`).
+- withholdSentences: Blank every sentence the caller has in the decision that is not named.
+- giveNamed: Fill the named sentences from their originals.
+- recheckCurrentRole: `recheckedAtCommit`, for the consent of the destination.
+
 **Group move step**: The admission checks of moving a group's memories into its caller's own personal space. No argument names the destination, so the call is the receiving side's consent.
 
 - authorizeSource: Administration and management on the source group, which a personal space never has.
@@ -9188,6 +9369,8 @@ stateDiagram-v2
 **transfer order** = \[checkEntityKind, refuseOwnPersonalDestination, findVisibleSource, authorizeSource, authorizeDestination, checkSchema, refuseSameOwner, applyVetoes, resolveDestinationEmbeddings, moveSeries, withholdSentences, recheckCurrentRoles]: Owner transfer admission steps, in order.
 
 **captured transfer** = \[lockBothOwners, lockSeriesVersions, requireSelectedVersion, compareHeadOwner]: A stale capture cannot transfer a replacement series at the same handle.
+
+**share order** = \[findOwnDecision, authorizeDestination, checkSentences, applyVetoes, resolveDestinationEmbeddings, moveOrJoin, withholdSentences, giveNamed, recheckCurrentRole]: Share steps, in order.
 
 **group move order** = \[authorizeSource, applyVetoes, resolveDestinationEmbeddings, vetoEachTransfer, moveAdmittedSeries, recheckCurrentRole]: Group move admission steps, in order.
 
@@ -9399,6 +9582,39 @@ stateDiagram-v2
 
 - transfer admitted: A Memory series with Goal causality or a refusal in its schema cannot transfer.
 
+| acts for | confined | hands over |
+| --- | --- | --- |
+| principal | yes | no |
+| principal | no | yes |
+| forwardedPerson | yes | no |
+| forwardedPerson | no | no |
+| forwardedGroup | yes | no |
+| forwardedGroup | no | no |
+
+- hands over: Whether a request may share a decision with a group or give the group a sentence, and is shown a preview of that. It takes the person's own role in two spaces. A forwarded request carries a role in one and no memberships, and a confined one may use one alone.
+
+| owner kind | access ceiling | share consent |
+| --- | --- | --- |
+| personal | none | no |
+| personal | fact | no |
+| personal | abstraction | no |
+| personal | perspective | no |
+| group | none | no |
+| group | fact | no |
+| group | abstraction | no |
+| group | perspective | yes |
+
+- share consent: Whether a space takes a decision its writer shares, by the write ceiling the writer has there. The writer needs no administration, and the decision comes from their own space.
+
+| named group | looks into |
+| --- | --- |
+| writesIn | yes |
+| readsAlone | no |
+| notIn | no |
+| doesNotExist | no |
+
+- looks into: Whether anything about the group is looked at, as whether it has room, and told by a preview or a share. The role is settled before.
+
 ✓ **a forwarders space is never the callers**: A forwarded request never reaches the space of the forwarder.
 
 `∀ (acts : Proxiima.OwnerAuthority.ActsFor) (inScope : Bool), Proxiima.OwnerAuthority.ownSpace acts inScope = Proxiima.OwnerAuthority.OwnSpace.ofPrincipal → acts = Proxiima.OwnerAuthority.ActsFor.principal`
@@ -9410,6 +9626,26 @@ stateDiagram-v2
 ✓ **membership roles rechecked**: Every role a membership removal can take away is read again at commit, the delegated one included.
 
 `∀ (source : Proxiima.OwnerAuthority.WriteRoleSource), source = Proxiima.OwnerAuthority.WriteRoleSource.bearerMembership ∨ source = Proxiima.OwnerAuthority.WriteRoleSource.delegatedMembership → Proxiima.OwnerAuthority.recheckedAtCommit source = true`
+
+✓ **only a persons own sign in hands over**: Nobody hands anything over for somebody else, and a sign-in confined to one space hands nothing out of it.
+
+`∀ (acts : Proxiima.OwnerAuthority.ActsFor) (confined : Bool), Proxiima.OwnerAuthority.handsOver acts confined = true ↔ acts = Proxiima.OwnerAuthority.ActsFor.principal ∧ confined = false`
+
+✓ **an editor shares and a viewer does not**: A member who writes in a group hands it a decision, and a member who only reads there does not.
+
+`Proxiima.OwnerAuthority.shareConsent Proxiima.OwnerAuthority.OwnerKind.group (Proxiima.OwnerAuthority.rolePresets (Proxiima.OwnerAuthority.Preset.member Proxiima.OwnerAuthority.Relation.editor)).write = true ∧ Proxiima.OwnerAuthority.shareConsent Proxiima.OwnerAuthority.OwnerKind.group (Proxiima.OwnerAuthority.rolePresets (Proxiima.OwnerAuthority.Preset.member Proxiima.OwnerAuthority.Relation.viewer)).write = false`
+
+✓ **only a writer shares**: Nothing less than the write ceiling of an editor takes a decision into a group.
+
+`∀ (ceiling : Proxiima.OwnerAuthority.AccessCeiling), Proxiima.OwnerAuthority.shareConsent Proxiima.OwnerAuthority.OwnerKind.group ceiling = true ↔ ceiling = Proxiima.OwnerAuthority.AccessCeiling.perspective`
+
+✓ **a share never reaches a person**: No role lets anybody put a decision into a person's space.
+
+`∀ (ceiling : Proxiima.OwnerAuthority.AccessCeiling), Proxiima.OwnerAuthority.shareConsent Proxiima.OwnerAuthority.OwnerKind.personal ceiling = false`
+
+✓ **a foreign group answers like none**: Somebody who only holds the id of a group is answered as if there were none.
+
+`∀ (group : Proxiima.OwnerAuthority.NamedGroup), Proxiima.OwnerAuthority.looksInto group = true ↔ group = Proxiima.OwnerAuthority.NamedGroup.writesIn`
 
 ## Payloads
 
@@ -13177,7 +13413,7 @@ Causa — Compliance
 
 Causa — Decisions: the quote of a sentence, over the rule of `Proxiima.Decisions.endsUnit`
 
-✓ **all sentences fit one answer** (axioms: none): Every sentence of a version fits the text one answer may carry, so no reader is told of a sentence that was cut away.
+✓ **all sentences of a person fit one answer** (axioms: none): Every sentence one person has in a version fits the text one answer may carry, so a version grows by no more than that with each person who corrects it.
 
 `Proxiima.Decisions.sentenceMax * Proxiima.Decisions.sentenceMaxChars ≤ Proxiima.Search.textMaxChars`
 
@@ -13196,6 +13432,22 @@ Causa — Decisions: the quote of a sentence, over the rule of `Proxiima.Decisio
 ✓ **a decision checks its turns under the fence** (axioms: none): A decision looks again whether its turns stand once it holds the fence, and before it writes a word. A deletion that committed first is seen, and one that comes later finds the decision.
 
 `List.takeWhile (fun x => decide (x ≠ Proxiima.Decisions.DecideStep.writeSentences)) Proxiima.Decisions.decideOrder = [Proxiima.Decisions.DecideStep.readTurns, Proxiima.Decisions.DecideStep.holdOwnerFence, Proxiima.Decisions.DecideStep.holdTurns]`
+
+✓ **the host is asked before the move** (axioms: none): The host is asked about a share that may happen, and before anything moves.
+
+`List.takeWhile (fun x => decide (x ≠ Proxiima.OwnerAuthority.ShareStep.resolveDestinationEmbeddings)) Proxiima.OwnerAuthority.shareOrder = [Proxiima.OwnerAuthority.ShareStep.findOwnDecision, Proxiima.OwnerAuthority.ShareStep.authorizeDestination, Proxiima.OwnerAuthority.ShareStep.checkSentences, Proxiima.OwnerAuthority.ShareStep.applyVetoes]`
+
+✓ **a share withholds before it gives** (axioms: none): A share blanks what is not named before it fills what is, both after the move and before the role is checked for the last time.
+
+`List.dropWhile (fun x => decide (x ≠ Proxiima.OwnerAuthority.ShareStep.moveOrJoin)) Proxiima.OwnerAuthority.shareOrder = [Proxiima.OwnerAuthority.ShareStep.moveOrJoin, Proxiima.OwnerAuthority.ShareStep.withholdSentences, Proxiima.OwnerAuthority.ShareStep.giveNamed, Proxiima.OwnerAuthority.ShareStep.recheckCurrentRole]`
+
+✓ **a correction leaves one series** (axioms: none): The private correction is erased in the transaction that appends it, so one decision is left and not two.
+
+`Proxiima.Decisions.joinOrder.head? = some Proxiima.Decisions.JoinStep.appendVersion ∧ Proxiima.Decisions.joinOrder.getLast? = some Proxiima.Decisions.JoinStep.erasePrivateSeries`
+
+✓ **a join keeps every sentence** (axioms: none): The private series is erased after its sentences belong to the group's new version, so none of them goes with it, and none is given before the group holds it.
+
+`List.dropWhile (fun x => decide (x ≠ Proxiima.Decisions.JoinStep.rekeySentences)) Proxiima.Decisions.joinOrder = [Proxiima.Decisions.JoinStep.rekeySentences, Proxiima.Decisions.JoinStep.setSentences, Proxiima.Decisions.JoinStep.erasePrivateSeries]`
 
 - Definition **closes**: `Char → Bool`
 
@@ -13267,6 +13519,28 @@ Causa — Decisions: the quote of a sentence, over the rule of `Proxiima.Decisio
 
 - Definition **read of**: What a group reads of one version: the sentences it lists whose one row holds the words.
 
+- Definition **in order**: The sentences a version lists, by the place each has from its write on (`place`, and the slot where two have one place).
+
+✓ **in order sorted** (axioms: `propext`, `Quot.sound`)
+
+`∀ {Slot : Type} (place : Slot → Nat) (listed : List Slot), List.Pairwise (fun a b => place a ≤ place b) (Causa.Decisions.inOrder place listed)`
+
+✓ **every read is in the order said** (axioms: `propext`, `Quot.sound`): Whoever reads a decision reads it in the order said, whatever the group has now and had before.
+
+`∀ {Slot : Type} (place : Slot → Nat) (row : Slot → Proxiima.Decisions.Sentence) (listed : List Slot), List.Pairwise (fun a b => place a ≤ place b) (Causa.Decisions.readOf row (Causa.Decisions.inOrder place listed))`
+
+- Definition **numbers**: The numbers a holder stores with the sentences it has. They follow from the places and are never an input.
+
+✓ **a withheld sentence moves no number** (axioms: `propext`, `Quot.sound`): What the group holds is the same without a withheld sentence, wherever that stands.
+
+`∀ {Slot : Type} (place : Slot → Nat), (∀ (a b : Slot), place a = place b → a = b) → ∀ (row : Slot → Proxiima.Decisions.Sentence) (slot : Slot), row slot = Proxiima.Decisions.Sentence.blank → ∀ (listed : List Slot), Causa.Decisions.numbers place row (slot :: listed) = Causa.Decisions.numbers place row listed`
+
+- Definition **standing**: What the rows of a group stand by when they are numbered again, in the order of the numbers they have. A row whose sayer was erased with the original has no place, and stands behind the last one before it that has one.
+
+✓ **a row without a place keeps its order** (axioms: `propext`, `Quot.sound`): Nothing turns round when a row has no place any more: what the rows are sorted by rises along the numbers they have, and a sort leaves equals as they were.
+
+`∀ (last : Nat) (numbered : List (Option Nat)), List.Pairwise (fun x1 x2 => x1 ≤ x2) (last :: List.filterMap id numbered) → List.Pairwise (fun x1 x2 => x1 ≤ x2) (last :: Causa.Decisions.standing last numbered)`
+
 - Definition **blanked**: Blank the row of one sentence.
 
 ✓ **a sentence taken back is in no version** (axioms: `propext`): A version lists its sentences and copies none, so a sentence taken back is gone from every version at once.
@@ -13282,6 +13556,30 @@ Causa — Decisions: the quote of a sentence, over the rule of `Proxiima.Decisio
 ✓ **no search text keeps a blanked sentence** (axioms: `propext`): Whichever decision of a space an act is about, the search text of none keeps a sentence the act blanked. Making only the text of the named one anew does not hold this.
 
 `∀ {Decision Slot : Type} [inst : DecidableEq Decision] [inst_1 : DecidableEq Slot] (space : Causa.Decisions.Space Decision Slot) (named : Decision) (slot : Slot), space.textIsRead → (Causa.Decisions.withdraw space named slot).textIsRead ∧ ∀ (decision : Decision), ¬slot ∈ (Causa.Decisions.withdraw space named slot).text decision`
+
+- Definition **after**: The decision after one act.
+
+- Definition **read**: What the holder reads.
+
+✓ **a join gives nothing** (axioms: `propext`, `Quot.sound`): A correction that joins gives none of its sentences by that.
+
+`∀ {Slot : Type} [inst : DecidableEq Slot] (kept : Causa.Decisions.Kept Slot) (new : List Slot) (slot : Slot), slot ∈ new → ¬slot ∈ (Causa.Decisions.after kept (Causa.Decisions.Act.join new)).read`
+
+✓ **a take back is read no more** (axioms: `propext`, `Quot.sound`): What is taken back is read no more.
+
+`∀ {Slot : Type} [inst : DecidableEq Slot] (kept : Causa.Decisions.Kept Slot) (slot : Slot), ¬slot ∈ (Causa.Decisions.after kept (Causa.Decisions.Act.takeBack slot)).read`
+
+✓ **a move from a person gives nothing** (axioms: `propext`, `Classical.choice`, `Quot.sound`): A decision that leaves a person's space arrives with none of its sentences.
+
+`∀ {Slot : Type} [inst : DecidableEq Slot] (kept : Causa.Decisions.Kept Slot), (Causa.Decisions.after kept (Causa.Decisions.Act.move Proxiima.OwnerAuthority.OwnerKind.personal)).read = []`
+
+✓ **no act changes a place** (axioms: `propext`)
+
+`∀ {Slot : Type} [inst : DecidableEq Slot] (kept : Causa.Decisions.Kept Slot) (acts : List (Causa.Decisions.Act Slot)), (List.foldl Causa.Decisions.after kept acts).place = kept.place`
+
+✓ **no sequence changes the order said** (axioms: `propext`, `Quot.sound`): After any sequence of acts, by whoever and however often, the holder reads in the order the sentences were written in.
+
+`∀ {Slot : Type} [inst : DecidableEq Slot] (kept : Causa.Decisions.Kept Slot) (acts : List (Causa.Decisions.Act Slot)), List.Pairwise (fun a b => kept.place a ≤ kept.place b) (List.foldl Causa.Decisions.after kept acts).read`
 
 Causa — Goal collaboration authority
 

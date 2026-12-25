@@ -8,8 +8,30 @@ import Proxiima.Search
 
 namespace Proxiima.Decisions
 
-/-- The most sentences one version of a decision rests on, the kept ones included. -/
+/-- The most sentences one person has in one version of a decision, the kept ones included. -/
 def sentenceMax : Nat := 8
+
+/-- A sentence a version keeps, for the person who writes it. -/
+inductive KeptSentence where
+  | own
+  /-- The writer said it and deleted its words since. -/
+  | ownDeleted
+  | anothers
+  deriving DecidableEq
+
+/-- Whether the writer has its id, to leave it out of the next version. -/
+def droppable : KeptSentence → Bool
+  | .own => true
+  | .ownDeleted | .anothers => false
+
+/-- Whether a kept sentence counts against `sentenceMax`. -/
+def countsForWriter : KeptSentence → Bool
+  | .own => true
+  | .ownDeleted | .anothers => false
+
+/-- Nobody is stopped by a sentence they cannot leave out, and a refusal tells them only of their own. -/
+theorem only_a_droppable_sentence_counts (kept : KeptSentence) :
+    countsForWriter kept = droppable kept := by cases kept <;> rfl
 
 /-- The longest sentence in characters. -/
 def sentenceMaxChars : Nat := 1000
@@ -374,6 +396,77 @@ theorem every_decision_that_lists_it_follows (listing : Listing) :
     textFollows listing = true ↔ listing ≠ .listsItNot := by
   cases listing <;> decide
 
+/-- A sentence somebody gives to the group that holds the decision, or names in a share, as the store finds it. -/
+inductive GiveCase where
+  | mine
+  /-- The caller said it, and their role in the group reads and does not write. -/
+  | mineAsViewer
+  /-- The caller said it, and reads the decision no more. -/
+  | mineAndUnreadable
+  /-- A person's space holds the decision, so nobody would get the words. -/
+  | withAPerson
+  /-- The caller said it, and it belongs to a decision another space holds, as after an admin moved a correction. It is given there. -/
+  | heldElsewhere
+  | hostVeto
+  /-- It answers a question the group would not have (`keepsAnswer`). -/
+  | questionWithheld
+  /-- The caller deleted the words. -/
+  | wordsDeleted
+  /-- The words are a stored note that names another conversation. -/
+  | namesOtherConversation
+  | anothers
+  deriving DecidableEq
+
+/-- Whether the sentence is given. -/
+def give : GiveCase → Bool
+  | .mine | .mineAsViewer => true
+  | .mineAndUnreadable | .withAPerson | .heldElsewhere | .hostVeto | .questionWithheld | .wordsDeleted
+  | .namesOtherConversation | .anothers => false
+
+/-- A person gives what they said, still hold and read with the group that would get it. No role in that group is asked. -/
+theorem only_ones_own_words_are_given (found : GiveCase) :
+    give found = true ↔ found = .mine ∨ found = .mineAsViewer := by
+  cases found <;> decide
+
+/-- Nobody gives the words of another person, an admin of the group included. -/
+theorem only_the_sayer_gives : give .anothers = false := rfl
+
+/-- A group never has an answer without the question it answers. -/
+theorem an_answer_waits_for_its_question : give .questionWithheld = false := rfl
+
+/-- What the row of a sentence holds after a share, given what it held after the decision left the person's space (`afterMove`). A share names every sentence of the caller's that the group has afterwards, and one that names a sentence of somebody else is refused. -/
+def afterShare : (callersOwn named : Bool) → Sentence → Option Sentence
+  | true, true, .filled | true, true, .blank => some .filled
+  | true, false, .filled | true, false, .blank => some .blank
+  | false, false, .filled => some .filled
+  | false, false, .blank => some .blank
+  | false, true, .filled | false, true, .blank => none
+
+/-- A sentence the caller does not name stays with them, also one the group had before. -/
+theorem an_unnamed_sentence_is_withheld (sentence : Sentence) :
+    afterShare true false sentence = some .blank := by
+  cases sentence <;> rfl
+
+/-- A share changes nothing about the sentences of others. -/
+theorem a_share_leaves_the_words_of_others (sentence : Sentence) :
+    afterShare false false sentence = some sentence := by
+  cases sentence <;> rfl
+
+/-- What the person ticks, the group has afterwards. -/
+theorem a_named_sentence_is_given (sentence : Sentence) :
+    afterShare true true sentence = some .filled := by
+  cases sentence <;> rfl
+
+/-- Nobody shares the words of another person by naming them. -/
+theorem a_named_sentence_of_another_is_refused (sentence : Sentence) :
+    afterShare false true sentence = none := by
+  cases sentence <;> rfl
+
+/-- A share out of a person's space takes no words of others along, also ones an admin holds there from a group. -/
+theorem the_words_of_others_stay_out_of_a_share (sentence : Sentence) :
+    afterShare false false (afterMove .personal sentence) = some .blank := by
+  cases sentence <;> rfl
+
 /-- A sentence somebody takes back, as the store finds it. -/
 inductive TakeBackCase where
   /-- The caller said it and gave it to the group that holds the decision. -/
@@ -405,9 +498,32 @@ def takeBack : TakeBackCase → TakeBack
   | .given | .givenWithoutRole | .givenAndMovedOn | .givenAndForgotten | .givenAndDeleted => .cleared
   | .neverGiven | .erased | .anothers => .nothingToDo
 
-/-- Nothing stands between a person and the words they gave. -/
+/-- What a request that takes a sentence back is answered, by what the store does. `writesOwn` says that it acts for a person and may write in their own space (`Proxiima.OwnerAuthority.writesOwnSpace`); that person is then the caller, and otherwise the store is not asked. -/
+def takeBackAnswer : (writesOwn : Bool) → TakeBack → TakeBack
+  | true, .cleared => .cleared
+  | true, .nothingToDo => .nothingToDo
+  | true, .refused | false, .cleared | false, .nothingToDo | false, .refused => .refused
+
+/-- When the request acts for the sayer and may write in their own space, nothing stands between them and the words they gave. -/
 theorem the_sayers_take_back_is_never_refused (found : TakeBackCase) :
-    takeBack found ≠ .refused := by
+    takeBackAnswer true (takeBack found) ≠ .refused := by
+  cases found <;> decide
+
+/-- A request for a group, and one that may not write in the person's own space, clears nothing and is told so. -/
+theorem no_own_space_takes_nothing_back (answer : TakeBack) :
+    takeBackAnswer false answer = .refused := by
+  cases answer <;> decide
+
+/-- Whoever may take back is told what the store did: that words were cleared, or that there was nothing to clear. -/
+theorem a_take_back_is_answered_as_it_went (answer : TakeBack) :
+    takeBackAnswer true answer = answer := by
+  cases answer <;> decide
+
+/-- Whatever the caller gave is cleared, wherever the decision is now, and nothing else is. -/
+theorem all_that_was_given_is_cleared (found : TakeBackCase) :
+    takeBack found = .cleared ↔
+      found = .given ∨ found = .givenWithoutRole ∨ found = .givenAndMovedOn ∨
+      found = .givenAndForgotten ∨ found = .givenAndDeleted := by
   cases found <;> decide
 
 /-- A take back that is repeated, or comes after an erase, is answered and changes nothing. -/
@@ -454,6 +570,60 @@ theorem a_question_taken_back_takes_its_answers (withdrawn : Withdrawn) (had : E
     afterTakeBack withdrawn had ≠ .answerAlone := by
   cases withdrawn <;> cases had <;> decide
 
+/-- A question taken back is gone, and so is an answer, which leaves its question where it was. -/
+theorem a_take_back_removes_what_it_names (had : Exchange) :
+    afterTakeBack .question had = .neither ∧ afterTakeBack .answer had ≠ .both ∧
+      (afterTakeBack .answer had = .questionAlone ↔ had = .both ∨ had = .questionAlone) := by
+  cases had <;> decide
+
+/-- The newest version of a group's decision, seen by the share of a private correction. -/
+inductive JoinHead where
+  /-- The version the correction names. -/
+  | corrected
+  /-- A newer one, which the share names in `over`. -/
+  | namedInOver
+  /-- A newer one the person has not seen. -/
+  | unseen
+  /-- The decision is gone, or the person no longer reads it. -/
+  | none
+  deriving DecidableEq
+
+/-- What the share of a private correction does to the group's decision. -/
+inductive Join where
+  | appendVersion
+  | refuseMovedHead
+  | refuseNothingToCorrect
+  deriving DecidableEq
+
+/-- A correction becomes the next version of the decision it corrects, over a head the person has seen. The head is compared when the version is written. -/
+def join : JoinHead → Join
+  | .corrected | .namedInOver => .appendVersion
+  | .unseen => .refuseMovedHead
+  | .none => .refuseNothingToCorrect
+
+/-- Nobody replaces a version they have not seen. -/
+theorem a_moved_head_refuses_the_join : join .unseen = .refuseMovedHead := rfl
+
+/-- A correction goes only over a head the person has seen. -/
+theorem only_a_seen_head_takes_a_version (head : JoinHead) :
+    join head = .appendVersion ↔ head = .corrected ∨ head = .namedInOver := by
+  cases head <;> decide
+
+/-- A decision that is gone is not brought back by its correction. -/
+theorem a_correction_of_nothing_is_refused : join .none = .refuseNothingToCorrect := rfl
+
+/-- The writes of a join, all in one transaction. -/
+inductive JoinStep where
+  /-- Under a request key made from the private version, so that a repeated share finds what the first one wrote. -/
+  | appendVersion
+  /-- The new sentences and their originals belong to the new version from now on. -/
+  | rekeySentences
+  | setSentences
+  | erasePrivateSeries
+  deriving DecidableEq
+
+/-- Join steps, in order. -/
+def joinOrder : List JoinStep := [.appendVersion, .rekeySentences, .setSentences, .erasePrivateSeries]
 /-- The most shared decisions one page of `given_words_of` names, and the most sentences one page of `take_back_given_words` starts from. -/
 def givenWordsPage : Nat := 100
 

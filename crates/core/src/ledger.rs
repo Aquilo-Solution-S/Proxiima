@@ -261,7 +261,7 @@ macro_rules! ledger {
     (Proxiima.DatabaseAuthority.transientSqlstates) => {
         ["40P01", "40001", "55P03"]
     };
-    // The most sentences one version of a decision rests on, the kept ones included.
+    // The most sentences one person has in one version of a decision, the kept ones included.
     (Proxiima.Decisions.sentenceMax) => {
         8
     };

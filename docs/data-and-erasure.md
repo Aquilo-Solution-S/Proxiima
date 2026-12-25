@@ -31,12 +31,18 @@ recorded it, together with the turn and the conversation it came from. A
 decision that leaves a personal space by a transfer leaves its sentences
 behind: the rows that follow it are blanked in the same transaction, and its
 new readers learn only how many there are. A decision that leaves a group
-keeps the sentences the group had. A person's erase deletes their originals,
-also those of a decision a group holds, and the decision itself stays with the
-group. The erase of a group deletes the decisions it holds together with their
-originals. Forgetting a conversation turn changes no decision: the words it
-quotes from the turn stay in its sentences. Erasing one takes them out only when
-the person [deleted it](#a-deleted-conversation-and-its-sentences). See
+keeps the sentences the group had. A share (`core_share`) fills the rows of the
+sentences the person ticked in the same transaction, and taking one back blanks
+it again in every version, forgotten ones included, and in the search text. The
+original has the place in the order said. The rows of a group only count the
+sentences it has, so neither they nor an export show where a withheld one
+stands. A person's erase deletes their originals, also those of a decision a
+group holds, and the decision itself stays with the group. The words the group
+had stay in the order it read them in, by the numbers of their rows. The erase
+of a group deletes the decisions it holds together with their originals.
+Forgetting a conversation turn changes no decision: the words it quotes from
+the turn stay in its sentences. Erasing one takes them out only when the person
+[deleted it](#a-deleted-conversation-and-its-sentences). See
 [`Proxiima.Decisions`](ledger.md#decisions).
 
 Forget is not hard deletion. The memory row, its sidecar rows and its sketch

@@ -6,6 +6,9 @@ use proxiima_core::owner_inverse::{
 use proxiima_core::storage_ports::{
     FactIngestPort, MemoryAuthoringPort, OwnerInversePort, OwnerTransferPort, OwnerWritePermit,
 };
+use proxiima_core::verbs::decision::{
+    GiveOutcome, GiveRefusal, GiveRefused, Given, GivenChange, ShareOutcome,
+};
 use proxiima_core::verbs::fact_ingest::{AuthorizedFactWrite, FactWriteCommand};
 use proxiima_core::{
     ConversationTool, DecisionBasis, DecisionV1, EntityId, FactPayload, GroupId, MemoryId,
@@ -1025,6 +1028,287 @@ async fn share_take_back_waits_for_a_version_being_written() -> TestResult {
     assert_eq!(cleared?, [slot]);
     let left = words_left(pool).await?;
     assert!(!left.contains("forty"), "{left}");
+    drop_db(&name).await?;
+    Ok(())
+}
+
+async fn share(
+    pg: &PgStorage,
+    decision: MemoryId,
+    sayer: OwnerId,
+    to: OwnerId,
+    named: &[Uuid],
+) -> TestResult<ShareOutcome> {
+    Ok(pg
+        .share_decision(
+            &OwnerWritePermit::share_for_tests(sayer, to),
+            decision,
+            named,
+            &surfaces(),
+            &WriteSpaces::declined(),
+        )
+        .await?)
+}
+
+/// Whether the holder's row of `slot` has its words.
+async fn row_of(pool: &sqlx::PgPool, slot: Uuid) -> TestResult<&'static str> {
+    let filled: bool = sqlx::query_scalar(
+        "SELECT words IS NOT NULL FROM proxiima_core.decision_sentence WHERE slot = $1",
+    )
+    .bind(slot)
+    .fetch_one(pool)
+    .await?;
+    Ok(if filled { "filled" } else { "blank" })
+}
+
+// `Proxiima.Decisions.afterShare`.
+#[tokio::test]
+async fn share_leaves_each_sentence_as_the_ledger_says() -> TestResult {
+    let (name, pg) = fresh().await?;
+    let pool = pg.pool_for_tests();
+    let vectors: serde_json::Value =
+        serde_json::from_str(include_str!("../../../core/tests/ledger_vectors.json"))?;
+    let cases = vectors["Proxiima.Decisions.afterShare"].as_array().unwrap();
+    assert_eq!(cases.len(), 8);
+    for row in cases {
+        let (own, named) = (row["in"][0] == true, row["in"][1] == true);
+        let was = row["in"][2].as_str().unwrap();
+        let (sayer, group) = (owner(pool, "personal").await?, owner(pool, "group").await?);
+        let said = sentence(WORDS, 1, None);
+        let slot = said.slot;
+        let decision = decide_on(&pg, sayer, vec![said], None).await?;
+        let first: &[Uuid] = if was == "filled" { &[slot] } else { &[] };
+        let shared = share(&pg, decision, sayer, group, first).await?;
+        assert!(matches!(shared, ShareOutcome::Shared(_)), "{shared:?}");
+        assert_eq!(row_of(pool, slot).await?, was);
+
+        let caller = if own {
+            sayer
+        } else {
+            owner(pool, "personal").await?
+        };
+        let give: &[Uuid] = if named { &[slot] } else { &[] };
+        let answer = pg
+            .give_sentences(&sayer_permit(caller), decision, GivenChange::Exactly(give))
+            .await?;
+        let left = row_of(pool, slot).await?;
+        if let Some(after) = row["out"].as_str() {
+            let GiveOutcome::Set(given) = answer else {
+                panic!("{row}: {answer:?}");
+            };
+            assert_eq!(left, after, "{row}");
+            assert_eq!(given.changed, left != was, "{row}");
+            assert_eq!(
+                words_left(pool).await?.contains("forty"),
+                after == "filled",
+                "{row}"
+            );
+        } else {
+            assert!(
+                matches!(answer, GiveOutcome::Refused(_)),
+                "{row}: {answer:?}"
+            );
+            assert_eq!(left, was, "{row}: a refused share writes nothing");
+        }
+        // Leave the next case an empty store to search.
+        pg.take_back_sentences(&sayer_permit(sayer), &[slot])
+            .await?;
+    }
+    drop_db(&name).await?;
+    Ok(())
+}
+
+/// `Proxiima.OwnerAuthority.a_share_never_reaches_a_person`: also a person
+/// the store knows, and one it does not, which a transfer would register.
+#[tokio::test]
+async fn share_reaches_no_person_and_no_unknown_space() -> TestResult {
+    let (name, pg) = fresh().await?;
+    let pool = pg.pool_for_tests();
+    let sayer = owner(pool, "personal").await?;
+    let decision = decide(&pg, sayer).await?;
+    let known = "SELECT count(*) FROM proxiima_core.owners";
+    let person = owner(pool, "personal").await?;
+    let owners: i64 = sqlx::query_scalar(known).fetch_one(pool).await?;
+    for to in [person, OwnerId::new(Uuid::now_v7())] {
+        assert_eq!(
+            share(&pg, decision, sayer, to, &[]).await?,
+            ShareOutcome::NotAGroup
+        );
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(known).fetch_one(pool).await?,
+        owners
+    );
+    let holder: Uuid = sqlx::query_scalar("SELECT owner_id FROM proxiima_core.memory WHERE t = $1")
+        .bind(decision.into_inner())
+        .fetch_one(pool)
+        .await?;
+    assert_eq!(holder, sayer.into_inner());
+    drop_db(&name).await?;
+    Ok(())
+}
+
+/// A share withholds and gives in the transaction that moves the decision:
+/// no other transaction wrote the rows, and a refused one moved nothing.
+#[tokio::test]
+async fn share_moves_and_gives_in_one_transaction() -> TestResult {
+    let (name, pg) = fresh().await?;
+    let pool = pg.pool_for_tests();
+    let (sayer, group) = (owner(pool, "personal").await?, owner(pool, "group").await?);
+    let (ticked, other) = (
+        sentence("The oven is slow.", 1, None),
+        sentence(WORDS, 2, None),
+    );
+    let (give, withheld) = (ticked.slot, other.slot);
+    let first = decide_on(&pg, sayer, vec![ticked, other], None).await?;
+    let second = decide_on(&pg, sayer, Vec::new(), Some(first)).await?;
+    assert_eq!(
+        share(&pg, first, sayer, group, &[]).await?,
+        ShareOutcome::HeadMoved(second)
+    );
+    let stranger = Uuid::new_v4();
+    let refused = share(&pg, second, sayer, group, &[give, stranger]).await?;
+    assert!(
+        matches!(&refused, ShareOutcome::Refused(why)
+            if why.len() == 1 && why[0].sentence == stranger
+               && why[0].why == GiveRefusal::NotTheSayer),
+        "{refused:?}"
+    );
+    let moved = "SELECT count(*) FROM proxiima_core.memory WHERE owner_id = $1";
+    let there = |owner: OwnerId| {
+        sqlx::query_scalar::<_, i64>(moved)
+            .bind(owner.into_inner())
+            .fetch_one(pool)
+    };
+    assert_eq!((there(sayer).await?, there(group).await?), (2, 0));
+
+    let shared = share(&pg, second, sayer, group, &[give]).await?;
+    assert_eq!(
+        shared,
+        ShareOutcome::Shared(Given {
+            given: 1,
+            withheld: 1,
+            changed: true
+        })
+    );
+    assert_eq!((there(sayer).await?, there(group).await?), (0, 2));
+    assert_eq!(row_of(pool, give).await?, "filled");
+    assert_eq!(row_of(pool, withheld).await?, "blank");
+    assert!(!words_left(pool).await?.contains("forty"));
+    let late: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM proxiima_core.decision_sentence s
+           JOIN proxiima_core.memory m USING (t) WHERE s.xmin <> m.xmin",
+    )
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(late, 0);
+    drop_db(&name).await?;
+    Ok(())
+}
+
+/// A sentence being given waits for the deletion of its original and is then
+/// refused: no words reach a group whose sayer just deleted them.
+#[tokio::test]
+async fn share_beside_a_deletion_gives_no_deleted_words() -> TestResult {
+    let (name, pg) = fresh().await?;
+    let pool = pg.pool_for_tests();
+    let (sayer, group) = (owner(pool, "personal").await?, owner(pool, "group").await?);
+    let gone = |slot| {
+        vec![GiveRefused {
+            sentence: slot,
+            why: GiveRefusal::SentenceGone,
+        }]
+    };
+
+    let said = sentence(WORDS, 1, None);
+    let slot = said.slot;
+    let decision = decide_on(&pg, sayer, vec![said], None).await?;
+    let shared =
+        beside_a_deletion(pool, slot, share(&pg, decision, sayer, group, &[slot])).await??;
+    assert_eq!(shared, ShareOutcome::Refused(gone(slot)));
+
+    let said = sentence(WORDS, 1, None);
+    let slot = said.slot;
+    let decision = decide_on(&pg, sayer, vec![said], None).await?;
+    share(&pg, decision, sayer, group, &[]).await?;
+    let (permit, named) = (sayer_permit(sayer), [slot]);
+    let given = beside_a_deletion(
+        pool,
+        slot,
+        pg.give_sentences(&permit, decision, GivenChange::Also(&named)),
+    )
+    .await??;
+    assert_eq!(given, GiveOutcome::Refused(gone(slot)));
+
+    let filled: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM proxiima_core.decision_sentence WHERE words IS NOT NULL",
+    )
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(filled, 0);
+    drop_db(&name).await?;
+    Ok(())
+}
+
+/// A take back that finds a sentence as given and cannot clear it answers
+/// with an error and does not look forever.
+#[tokio::test]
+async fn share_take_back_that_clears_nothing_ends() -> TestResult {
+    let (name, pg) = fresh().await?;
+    let pool = pg.pool_for_tests();
+    let (sayer, group) = (owner(pool, "personal").await?, owner(pool, "group").await?);
+    let said = sentence(WORDS, 1, None);
+    let slot = said.slot;
+    let decision = decide_on(&pg, sayer, vec![said], None).await?;
+    share(&pg, decision, sayer, group, &[slot]).await?;
+    for statement in [
+        "CREATE FUNCTION keep_given() RETURNS trigger LANGUAGE plpgsql AS
+            $$ BEGIN RETURN CASE WHEN OLD.given AND NOT NEW.given THEN NULL ELSE NEW END; END $$",
+        "CREATE TRIGGER keep_given BEFORE UPDATE ON proxiima_core.decision_sentence_original
+            FOR EACH ROW EXECUTE FUNCTION keep_given()",
+    ] {
+        sqlx::query(statement).execute(pool).await?;
+    }
+    let (permit, named) = (sayer_permit(sayer), [slot]);
+    let answer = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        pg.take_back_sentences(&permit, &named),
+    )
+    .await
+    .map_err(|_| "the take back never ends")?;
+    assert!(
+        matches!(answer, Err(StorageError::Internal(_))),
+        "{answer:?}"
+    );
+    drop_db(&name).await?;
+    Ok(())
+}
+
+/// Two calls that take back the same sentences at once both answer, and what
+/// one cleared the other passes over.
+#[tokio::test]
+async fn share_take_back_twice_at_once_ends_for_both() -> TestResult {
+    let (name, pg) = fresh().await?;
+    let pool = pg.pool_for_tests();
+    let (sayer, group) = (owner(pool, "personal").await?, owner(pool, "group").await?);
+    let mut named = Vec::new();
+    for _ in 0..12 {
+        let said = sentence(WORDS, 1, None);
+        let slot = said.slot;
+        let decision = decide_on(&pg, sayer, vec![said], None).await?;
+        share(&pg, decision, sayer, group, &[slot]).await?;
+        named.push(slot);
+    }
+    let permit = sayer_permit(sayer);
+    let (one, two) = tokio::join!(
+        pg.take_back_sentences(&permit, &named),
+        pg.take_back_sentences(&permit, &named)
+    );
+    let mut cleared = one?;
+    cleared.extend(two?);
+    cleared.sort_unstable();
+    named.sort_unstable();
+    assert_eq!(cleared, named);
     drop_db(&name).await?;
     Ok(())
 }

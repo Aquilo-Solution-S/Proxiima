@@ -1260,6 +1260,19 @@ impl AuthzContext {
         })
     }
 
+    /// The own space of a person who shares a decision with a group, or gives
+    /// the group a sentence, by this request. It takes their own role in two
+    /// spaces: a forwarded request carries a role in one and no memberships,
+    /// and a confined one may use one alone.
+    pub(crate) fn hands_over_from(&self) -> Option<OwnerId> {
+        // `Proxiima.OwnerAuthority.handsOver`,
+        // `Proxiima.OwnerAuthority.only_a_persons_own_sign_in_hands_over`.
+        (self.forwarded.is_none() && self.confined_owner().is_none())
+            .then(|| self.own_space())
+            .flatten()
+            .map(OwnSpace::owner)
+    }
+
     /// Whether the subject sets, modifies and transitions `owner`'s Goals:
     /// its role [works Goals](crate::Role::works_goals)
     /// (`request_may_work_goals` in `lean/Causa/Authorization.lean`).
@@ -1747,8 +1760,7 @@ impl AuthzContext {
         if self.forwarded.is_some() || self.confined_owner().is_some() {
             return Err(AuthError::InvalidCredentials);
         }
-        let scope = self.owner_scope().ok_or(AuthError::InvalidCredentials)?;
-        if scope.is_expired() {
+        if self.owner_scope().is_none_or(OwnerScope::is_expired) {
             return Err(AuthError::InvalidCredentials);
         }
         let role = port
@@ -1758,12 +1770,20 @@ impl AuthzContext {
                 tracing::warn!(%error, "group role: access resolution failed");
             })?
             .ok_or(AuthError::InvalidCredentials)?;
-        let scope = scope
-            .add_group_role(group, role)
-            .ok_or(AuthError::InvalidCredentials)?;
+        self.with_stored_group_role(group, role)
+            .ok_or(AuthError::InvalidCredentials)
+    }
+
+    /// The same sealed context with the subject's own stored `role` on
+    /// `group`. `None` for a confined, forwarded or expired one.
+    pub(crate) fn with_stored_group_role(&self, group: GroupId, role: Role) -> Option<Self> {
+        if self.forwarded.is_some() {
+            return None;
+        }
+        let scope = self.owner_scope()?.add_group_role(group, role)?;
         let mut next = self.clone();
         next.owner_scope = OwnerScopeState::Sealed(scope);
-        Ok(next)
+        Some(next)
     }
 
     #[must_use]

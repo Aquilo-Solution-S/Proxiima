@@ -254,7 +254,7 @@ pub async fn memory_why(ctx: ToolCtx, args: MemoryWhyArgs) -> Result<MemoryWhyOu
     })
 }
 
-async fn snapshot(
+pub(super) async fn snapshot(
     ctx: &ToolCtx,
     memory: MemoryId,
     at: ReadAt,
@@ -335,7 +335,7 @@ fn sentences(rows: &DecisionRows) -> WhySentences {
     }
 }
 
-fn tool_name(tool: ConversationTool) -> Option<String> {
+pub(super) fn tool_name(tool: ConversationTool) -> Option<String> {
     tool.into()
 }
 
@@ -426,6 +426,7 @@ mod tests {
     fn row(slot: u128, given: Option<Sentence>) -> SentenceRow {
         SentenceRow {
             slot: Uuid::from_u128(slot),
+            home: None,
             given,
             original: None,
         }
@@ -469,6 +470,7 @@ mod tests {
             };
             let row = SentenceRow {
                 slot: Uuid::from_u128(1),
+                home: None,
                 given: (filled && reads_space).then(|| words.clone()),
                 original: sayer.then(|| original(words)),
             };

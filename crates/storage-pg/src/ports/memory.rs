@@ -413,7 +413,12 @@ impl MemoryReadPort for PgStorage {
         )
         .await?;
         let result = verbs::query::why_rows_on_connection(&mut tx, read_owners, memory_id).await;
-        crate::owner_scope::finish_transaction(tx, result).await
+        let mut why = crate::owner_scope::finish_transaction(tx, result).await?;
+        if let Some(decision) = &mut why.decision {
+            verbs::decision_sentences::put_in_order(&self.platform_scope, &mut decision.sentences)
+                .await?;
+        }
+        Ok(why)
     }
 
     async fn load_visible_goal_ids(

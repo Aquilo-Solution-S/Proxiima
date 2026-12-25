@@ -372,6 +372,47 @@ impl OwnerTransferPort for PgStorage {
         .await
     }
 
+    async fn share_decision(
+        &self,
+        permit: &OwnerWritePermit,
+        decision: proxiima_core::MemoryId,
+        give: &[uuid::Uuid],
+        surfaces: &proxiima_core::owner_inverse::OwnerSurfaces,
+        embedding_spaces: &proxiima_core::WriteSpaces,
+    ) -> Result<proxiima_core::verbs::decision::ShareOutcome, StorageError> {
+        access::transfer::share_decision(
+            &self.pool,
+            &self.platform_scope,
+            permit,
+            surfaces,
+            decision,
+            give,
+            verbs::fact_embeddings::RouteSpaces {
+                spaces: embedding_spaces,
+                non_embeddable_schemas: &self.non_embeddable_schemas,
+            },
+        )
+        .await
+    }
+
+    async fn give_sentences(
+        &self,
+        permit: &OwnerWritePermit,
+        decision: proxiima_core::MemoryId,
+        change: proxiima_core::verbs::decision::GivenChange<'_>,
+    ) -> Result<proxiima_core::verbs::decision::GiveOutcome, StorageError> {
+        verbs::decision_sentences::give(&self.platform_scope, *permit.owner(), decision, change)
+            .await
+    }
+
+    async fn share_facts(
+        &self,
+        decision: proxiima_core::MemoryId,
+        to_owner: Option<OwnerId>,
+    ) -> Result<proxiima_core::verbs::decision::ShareFacts, StorageError> {
+        verbs::decision_sentences::share_facts(&self.platform_scope, decision, to_owner).await
+    }
+
     async fn take_back_sentences(
         &self,
         permit: &OwnerWritePermit,

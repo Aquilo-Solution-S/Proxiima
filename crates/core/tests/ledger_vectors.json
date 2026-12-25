@@ -1036,6 +1036,15 @@
  [{"out": false, "in": ["schemaRefuses"]},
   {"out": false, "in": ["linkedToGoal"]},
   {"out": true, "in": ["eligibleMemory"]}],
+ "Proxiima.OwnerAuthority.shareConsent":
+ [{"out": false, "in": ["personal", "none"]},
+  {"out": false, "in": ["personal", "fact"]},
+  {"out": false, "in": ["personal", "abstraction"]},
+  {"out": false, "in": ["personal", "perspective"]},
+  {"out": false, "in": ["group", "none"]},
+  {"out": false, "in": ["group", "fact"]},
+  {"out": false, "in": ["group", "abstraction"]},
+  {"out": true, "in": ["group", "perspective"]}],
  "Proxiima.OwnerAuthority.rolePresets":
  [{"out":
    {"write": "perspective",
@@ -1118,6 +1127,18 @@
   {"out": "editor", "in": [{"supplied": ["editor"]}]},
   {"out": "viewer", "in": [{"supplied": ["viewer"]}]},
   {"out": "ingest", "in": [{"supplied": ["ingest"]}]}],
+ "Proxiima.OwnerAuthority.looksInto":
+ [{"out": true, "in": ["writesIn"]},
+  {"out": false, "in": ["readsAlone"]},
+  {"out": false, "in": ["notIn"]},
+  {"out": false, "in": ["doesNotExist"]}],
+ "Proxiima.OwnerAuthority.handsOver":
+ [{"out": false, "in": ["principal", true]},
+  {"out": true, "in": ["principal", false]},
+  {"out": false, "in": ["forwardedPerson", true]},
+  {"out": false, "in": ["forwardedPerson", false]},
+  {"out": false, "in": ["forwardedGroup", true]},
+  {"out": false, "in": ["forwardedGroup", false]}],
  "Proxiima.OwnerAuthority.goalWorkAdmitted":
  [{"out": true, "in": ["hostBearer", true, true]},
   {"out": true, "in": ["hostBearer", true, false]},
@@ -2920,6 +2941,13 @@
  [{"out": true, "in": ["named"]},
   {"out": true, "in": ["besideIt"]},
   {"out": false, "in": ["listsItNot"]}],
+ "Proxiima.Decisions.takeBackAnswer":
+ [{"out": "cleared", "in": [true, "cleared"]},
+  {"out": "nothingToDo", "in": [true, "nothingToDo"]},
+  {"out": "refused", "in": [true, "refused"]},
+  {"out": "refused", "in": [false, "cleared"]},
+  {"out": "refused", "in": [false, "nothingToDo"]},
+  {"out": "refused", "in": [false, "refused"]}],
  "Proxiima.Decisions.takeBack":
  [{"out": "cleared", "in": ["given"]},
   {"out": "cleared", "in": ["givenWithoutRole"]},
@@ -2995,6 +3023,11 @@
   {"out": true, "in": [true, false]},
   {"out": false, "in": [false, true]},
   {"out": true, "in": [false, false]}],
+ "Proxiima.Decisions.join":
+ [{"out": "appendVersion", "in": ["corrected"]},
+  {"out": "appendVersion", "in": ["namedInOver"]},
+  {"out": "refuseMovedHead", "in": ["unseen"]},
+  {"out": "refuseNothingToCorrect", "in": ["none"]}],
  "Proxiima.Decisions.heldAfterCall":
  [{"out": "person", "in": ["takeBackGivenWords", "both"]},
   {"out": "person", "in": ["takeBackGivenWords", "person"]},
@@ -3026,6 +3059,17 @@
   {"out": true, "in": ["noTurn", "whole"]},
   {"out": true, "in": ["noTurn", "belowBound"]},
   {"out": false, "in": ["noTurn", "fromBoundOn"]}],
+ "Proxiima.Decisions.give":
+ [{"out": true, "in": ["mine"]},
+  {"out": true, "in": ["mineAsViewer"]},
+  {"out": false, "in": ["mineAndUnreadable"]},
+  {"out": false, "in": ["withAPerson"]},
+  {"out": false, "in": ["heldElsewhere"]},
+  {"out": false, "in": ["hostVeto"]},
+  {"out": false, "in": ["questionWithheld"]},
+  {"out": false, "in": ["wordsDeleted"]},
+  {"out": false, "in": ["namesOtherConversation"]},
+  {"out": false, "in": ["anothers"]}],
  "Proxiima.Decisions.foundByWords":
  [{"out": true, "in": ["filled", "sayer"]},
   {"out": true, "in": ["filled", "spaceReader"]},
@@ -3104,12 +3148,20 @@
   {"out": false, "in": [{"fullStop": ["shortForm"]}, "digit"]},
   {"out": false, "in": [{"fullStop": ["shortForm"]}, "listItem"]},
   {"out": false, "in": [{"fullStop": ["shortForm"]}, "other"]}],
+ "Proxiima.Decisions.droppable":
+ [{"out": true, "in": ["own"]},
+  {"out": false, "in": ["ownDeleted"]},
+  {"out": false, "in": ["anothers"]}],
  "Proxiima.Decisions.decisionWrite":
  [{"out": "startSeries", "in": ["nothing"]},
   {"out": "appendToOwnSeries", "in": ["ownHead"]},
   {"out": "refuseMovedHead", "in": ["ownOlder"]},
   {"out": "correctPrivately", "in": ["groupHead"]},
   {"out": "refuseMovedHead", "in": ["groupOlder"]}],
+ "Proxiima.Decisions.countsForWriter":
+ [{"out": true, "in": ["own"]},
+  {"out": false, "in": ["ownDeleted"]},
+  {"out": false, "in": ["anothers"]}],
  "Proxiima.Decisions.afterTakeBack":
  [{"out": "neither", "in": ["question", "both"]},
   {"out": "neither", "in": ["question", "questionAlone"]},
@@ -3119,6 +3171,15 @@
   {"out": "questionAlone", "in": ["answer", "questionAlone"]},
   {"out": "neither", "in": ["answer", "answerAlone"]},
   {"out": "neither", "in": ["answer", "neither"]}],
+ "Proxiima.Decisions.afterShare":
+ [{"out": "filled", "in": [true, true, "filled"]},
+  {"out": "filled", "in": [true, true, "blank"]},
+  {"out": "blank", "in": [true, false, "filled"]},
+  {"out": "blank", "in": [true, false, "blank"]},
+  {"out": null, "in": [false, true, "filled"]},
+  {"out": null, "in": [false, true, "blank"]},
+  {"out": "filled", "in": [false, false, "filled"]},
+  {"out": "blank", "in": [false, false, "blank"]}],
  "Proxiima.Decisions.afterMove":
  [{"out": "blank", "in": ["personal", "filled"]},
   {"out": "blank", "in": ["personal", "blank"]},

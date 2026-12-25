@@ -402,6 +402,20 @@ impl Role {
         self.read
     }
 
+    /// Whether a member with this role hands the space of `kind` a decision
+    /// from their own space. Administration is not needed.
+    /// `Proxiima.OwnerAuthority.shareConsent`,
+    /// `Proxiima.OwnerAuthority.an_editor_shares_and_a_viewer_does_not`,
+    /// `Proxiima.OwnerAuthority.only_a_writer_shares`,
+    /// `Proxiima.OwnerAuthority.a_share_never_reaches_a_person`.
+    #[must_use]
+    pub const fn may_share_into(self, kind: crate::verbs::decision::SpaceKind) -> bool {
+        match kind {
+            crate::verbs::decision::SpaceKind::Personal => false,
+            crate::verbs::decision::SpaceKind::Group => self.may_write(MemoryKind::Perspective),
+        }
+    }
+
     #[must_use]
     pub const fn write_ceiling(self) -> AccessCeiling {
         self.write
@@ -1058,6 +1072,39 @@ mod tests {
             assert!(!forwarding.role().manages());
             assert!(!forwarding.role().works_goals());
             assert!(!forwarding.role().administers());
+        }
+    }
+
+    #[test]
+    fn share_consent_matches_ledger_vectors() {
+        use crate::verbs::decision::SpaceKind;
+        let vectors: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/ledger_vectors.json"))
+                .expect("ledger vectors");
+        let cases = vectors["Proxiima.OwnerAuthority.shareConsent"]
+            .as_array()
+            .expect("share consent table");
+        assert_eq!(cases.len(), 8);
+        for case in cases {
+            let space = match case["in"][0].as_str().expect("space") {
+                "personal" => SpaceKind::Personal,
+                "group" => SpaceKind::Group,
+                other => panic!("unknown space {other}"),
+            };
+            let write = [
+                AccessCeiling::None,
+                AccessCeiling::Fact,
+                AccessCeiling::Abstraction,
+                AccessCeiling::Perspective,
+            ]
+            .into_iter()
+            .find(|ceiling| case["in"][1] == ceiling.as_str())
+            .expect("a write ceiling");
+            // Neither administration nor management changes the answer.
+            let role = Role::new(AccessCeiling::Perspective, write).expect("a role");
+            for role in [role, role.administering().managing()] {
+                assert_eq!(case["out"], role.may_share_into(space), "{case}");
+            }
         }
     }
 

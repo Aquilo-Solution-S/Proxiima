@@ -12,15 +12,15 @@ use proxiima_core::{
 
 use super::*;
 
-const DELETED: EraseCause = EraseCause::PersonDeleted {
+pub(in super::super) const DELETED: EraseCause = EraseCause::PersonDeleted {
     given: GivenWords::Leave,
 };
-const TAKEN_BACK: EraseCause = EraseCause::PersonDeleted {
+pub(in super::super) const TAKEN_BACK: EraseCause = EraseCause::PersonDeleted {
     given: GivenWords::TakeBack,
 };
 const QUESTION: &str = "Should the library stay open until 17:00?";
 
-fn conversation(id: &str) -> SeriesSelection {
+pub(in super::super) fn conversation(id: &str) -> SeriesSelection {
     SeriesSelection::SidecarEquals {
         schema: SchemaId::new(UtteranceV1::SCHEMA_ID.into()),
         predicates: vec![("conversation_id".into(), SidecarAtom::Text(id.into()))],
@@ -38,11 +38,14 @@ fn ids(turns: &[&str]) -> SeriesSelection {
     SeriesSelection::Ids(turns.iter().map(|turn| memory(turn)).collect())
 }
 
-fn memory(handle: &str) -> MemoryId {
+pub(in super::super) fn memory(handle: &str) -> MemoryId {
     MemoryId::new(Uuid::parse_str(handle).expect("a memory id"))
 }
 
-fn assert_given_words_remain(erased: Result<SeriesEraseReceipt, SeriesEraseError>, named: &[&str]) {
+pub(in super::super) fn assert_given_words_remain(
+    erased: Result<SeriesEraseReceipt, SeriesEraseError>,
+    named: &[&str],
+) {
     match erased {
         Err(SeriesEraseError::Refused(refusal)) => {
             assert_eq!(refusal.kind, SeriesEraseRefusalKind::GivenWordsRemain);
@@ -56,7 +59,7 @@ fn assert_given_words_remain(erased: Result<SeriesEraseReceipt, SeriesEraseError
 
 impl Shop {
     /// The host's own call: one page, committed.
-    async fn erase(
+    pub(in super::super) async fn erase(
         &self,
         owner: OwnerId,
         selection: SeriesSelection,
@@ -73,7 +76,10 @@ impl Shop {
         Ok(receipt)
     }
 
-    async fn given_words(&self, selection: SeriesSelection) -> TestResult<Vec<SharedDecision>> {
+    pub(in super::super) async fn given_words(
+        &self,
+        selection: SeriesSelection,
+    ) -> TestResult<Vec<SharedDecision>> {
         let mut decisions = Vec::new();
         let mut after = None;
         loop {
@@ -92,7 +98,10 @@ impl Shop {
     }
 
     /// The host's own call: one page of the take back.
-    async fn take_back(&self, selection: SeriesSelection) -> TestResult<GivenWordsTaken> {
+    pub(in super::super) async fn take_back_words(
+        &self,
+        selection: SeriesSelection,
+    ) -> TestResult<GivenWordsTaken> {
         Ok(self
             .env
             .engine()
@@ -154,7 +163,7 @@ impl Shop {
             slots.push(slot(&made, 0));
             decisions.push(memory(&decision));
         }
-        self.give(&slots).await?;
+        self.give_words(&slots).await?;
         decisions.sort_unstable_by_key(|handle| handle.into_inner());
         Ok(decisions)
     }
@@ -204,15 +213,86 @@ impl Shop {
         Ok(places)
     }
 
-    /// Give the group the sentences `slots` of a decision it holds, as a
-    /// share leaves the rows.
-    async fn give(&self, slots: &[String]) -> TestResult {
+    /// Give the group the sentences `slots` of a decision it holds, one call
+    /// of the person each, by the newest version that lists it.
+    async fn give_words(&self, slots: &[String]) -> TestResult {
         let admin = self.env.admin().await?;
-        let mut tx = admin.begin().await?;
-        give_on(&mut tx, slots).await?;
-        tx.commit().await?;
+        for slot in slots {
+            let decision: Uuid = sqlx::query_scalar(
+                "SELECT max(d.t::text)::uuid FROM proxiima_core.decision_statement d
+                      WHERE d.sentences @> ARRAY[$1::uuid]",
+            )
+            .bind(Uuid::parse_str(slot)?)
+            .fetch_one(&admin)
+            .await?;
+            let give = json!({"action": "give", "decision": decision, "sentence": slot});
+            let given = self.call("core_share", give).await?;
+            assert_eq!(given["changed"], true, "{given}");
+        }
         admin.close().await;
         Ok(())
+    }
+
+    /// Let `first` write `decision` up to its search text, which stands behind
+    /// every lock of a share, and hold it there until `second` waits for it.
+    pub(in super::super) async fn one_after_the_other<A, B>(
+        &self,
+        decision: &str,
+        first: impl Future<Output = A>,
+        second: impl Future<Output = B>,
+    ) -> TestResult<(A, B)> {
+        let row = "SELECT 1 FROM proxiima_core.decision_v1 WHERE t = $1 FOR UPDATE";
+        self.behind(row, decision, first, second).await
+    }
+
+    /// Let `first` run up to `row` of `memory`, which this holds, and stay
+    /// there until `second` waits for it.
+    pub(in super::super) async fn behind<A, B>(
+        &self,
+        row: &'static str,
+        memory: &str,
+        first: impl Future<Output = A>,
+        second: impl Future<Output = B>,
+    ) -> TestResult<(A, B)> {
+        let admin = self.env.admin().await?;
+        let mut held = admin.begin().await?;
+        sqlx::query(row)
+            .bind(Uuid::parse_str(memory)?)
+            .execute(&mut *held)
+            .await?;
+        let second = async {
+            self.waiting(1).await;
+            second.await
+        };
+        let release = async {
+            self.waiting(2).await;
+            held.rollback().await.expect("the row is free");
+        };
+        let (first, second, ()) = tokio::join!(first, second, release);
+        admin.close().await;
+        Ok((first, second))
+    }
+
+    /// Come back when `sessions` of this database wait for a lock.
+    pub(in super::super) async fn waiting(&self, sessions: i64) {
+        let waits = async {
+            let admin = self.env.admin().await.expect("the store");
+            while sqlx::query_scalar::<_, i64>(
+                "SELECT count(DISTINCT a.pid) FROM pg_locks l JOIN pg_stat_activity a USING (pid)
+                  WHERE a.datname = current_database() AND NOT l.granted",
+            )
+            .fetch_one(&admin)
+            .await
+            .expect("the lock view")
+                < sessions
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            admin.close().await;
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(4), waits)
+            .await
+            .unwrap_or_else(|_| panic!("{sessions} sessions wait"));
     }
 
     /// Every row the store keeps of decisions, as text.
@@ -235,7 +315,7 @@ impl Shop {
 
     /// The tables that hold `needle` in any row, bytes included. The tables
     /// come from the catalog, so a copy in a place nobody listed is found.
-    async fn tables_with(&self, needle: &str) -> TestResult<Vec<String>> {
+    pub(in super::super) async fn tables_with(&self, needle: &str) -> TestResult<Vec<String>> {
         let admin = self.env.admin().await?;
         let tables: Vec<String> = sqlx::query_scalar(
             "SELECT n.nspname || '.' || c.relname
@@ -273,44 +353,6 @@ impl Shop {
         )
         .await
     }
-}
-
-/// Fill the rows the group holds from the originals of their sayer. They count
-/// over every version.
-async fn give_on(tx: &mut sqlx::PgConnection, slots: &[String]) -> TestResult {
-    let slots: Vec<Uuid> = slots
-        .iter()
-        .map(|slot| Uuid::parse_str(slot))
-        .collect::<Result<_, _>>()?;
-    for statement in [
-        "UPDATE proxiima_core.decision_sentence_original SET given = true
-          WHERE slot = ANY($1::uuid[])",
-        "UPDATE proxiima_core.decision_sentence s
-            SET words = o.words, speaker = o.speaker, proof = o.proof, said_at = o.said_at,
-                tool = o.tool, answers = o.answers, recorded_apart = o.recorded_apart,
-                \"position\" = (SELECT count(*) FROM proxiima_core.decision_sentence_original e
-                                WHERE e.place <= o.place)
-           FROM proxiima_core.decision_sentence_original o
-          WHERE o.slot = s.slot AND s.slot = ANY($1::uuid[])",
-        "UPDATE proxiima_core.decision_v1 d
-            SET given_text = (SELECT string_agg(s.words, E'\\n')
-                                FROM proxiima_core.decision_sentence s
-                               WHERE s.slot = ANY(listing.sentences))
-           FROM proxiima_core.decision_statement listing
-          WHERE listing.t = d.t AND listing.sentences && $1::uuid[]",
-        "UPDATE proxiima_core.projection p
-            SET search_tsv = proxiima_core.lexical_tsv(p.lexical_language,
-                    proxiima_core.lexical_join(VARIADIC ARRAY[d.statement, d.given_text]))
-           FROM proxiima_core.decision_v1 d
-           JOIN proxiima_core.decision_statement listing USING (t)
-          WHERE p.memory_id = d.t AND listing.sentences && $1::uuid[]",
-    ] {
-        sqlx::query(statement)
-            .bind(&slots)
-            .execute(&mut *tx)
-            .await?;
-    }
-    Ok(())
 }
 
 /// `Proxiima.Decisions.ageing_out_keeps_every_sentence`: the same selection
@@ -567,6 +609,38 @@ async fn erase_cause_a_noted_sentence_goes_with_its_conversation() -> TestResult
     Ok(())
 }
 
+/// A sentence that was read in a turn which does not prove it is a noted one:
+/// it stays when that turn alone is erased, and goes with its conversation
+/// (`Proxiima.Decisions.a_noted_sentence_goes_below_the_bound`).
+#[tokio::test]
+async fn erase_cause_a_noted_sentence_does_not_go_with_the_turn_it_was_read_in() -> TestResult {
+    let shop = Shop::new("proxiima_erase_cause_read_in").await?;
+    let piece = "One half of a longer message.";
+    let turn = shop.turn("user", 1, piece).await?;
+    // A second turn of the same time makes the first one a piece.
+    shop.call(
+        "core_record_utterance",
+        json!({"conversation_id": CONVERSATION, "speaker": "user", "text": "And the rest.",
+               "observed_at": "2026-03-02T09:01:00Z", "idempotency_key": "the-rest"}),
+    )
+    .await?;
+    let made = shop
+        .call(
+            DECIDE,
+            json!({"statement": SLOTS, "rests_on": [{"turn": turn, "anchor": "One half"}]}),
+        )
+        .await?;
+    assert_eq!(made["sentences"][0]["proof"], "noted", "{made}");
+    let decision = handle_of(&made)?;
+    shop.erase(shop.person, ids(&[&turn]), DELETED).await?;
+    assert_eq!(texts(&shop.why(&decision).await?), [piece]);
+    shop.erase(shop.person, conversation(CONVERSATION), DELETED)
+        .await?;
+    assert_eq!(shop.tables_with(piece).await?, Vec::<String>::new());
+    shop.env.shutdown().await;
+    Ok(())
+}
+
 /// `Proxiima.Decisions.a_cleared_question_clears_its_answers`: a long
 /// conversation is erased in pages, the question's turn on the first and the
 /// answer's on the last. Between them nobody reads the answer. The other way
@@ -645,7 +719,7 @@ async fn erase_cause_the_read_names_the_shared_decisions_beforehand() -> TestRes
     assert_eq!(shop.given_words(whole()).await?, []);
     shop.give_to_group(&decision).await?;
     assert_eq!(shop.given_words(whole()).await?, [], "nothing was given");
-    shop.give(&[slot(&made, 0), slot(&made, 1)]).await?;
+    shop.give_words(&[slot(&made, 0), slot(&made, 1)]).await?;
     let admin = shop.env.admin().await?;
     let series: Uuid = sqlx::query_scalar("SELECT handle FROM proxiima_core.memory WHERE t = $1")
         .bind(Uuid::parse_str(&decision)?)
@@ -731,43 +805,21 @@ async fn erase_cause_a_share_in_between_refuses_the_page() -> TestResult {
     shop.give_to_group(&decision).await?;
     assert_eq!(shop.given_words(conversation(CONVERSATION)).await?, []);
 
-    let admin = shop.env.admin().await?;
-    let mut share = admin.begin().await?;
-    give_on(&mut share, &[slot(&made, 0)]).await?;
-    let commit_once_the_page_waits = async {
-        let waits = async {
-            loop {
-                let waits: bool = sqlx::query_scalar(
-                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
-                      WHERE datname = current_database() AND wait_event_type = 'Lock'
-                        AND query LIKE '%decision_sentence_original%')",
-                )
-                .fetch_one(&admin)
-                .await
-                .expect("the activity view");
-                if waits {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        };
-        tokio::time::timeout(std::time::Duration::from_secs(4), waits)
-            .await
-            .expect("the page waits for the share");
-        share.commit().await.expect("the share commits");
-    };
-    let (page, ()) = tokio::join!(
+    let slots = [slot(&made, 0)];
+    let (given, page) = Box::pin(shop.one_after_the_other(
+        &decision,
+        shop.give_words(&slots),
         shop.erase(shop.person, conversation(CONVERSATION), TAKEN_BACK),
-        commit_once_the_page_waits
-    );
-    admin.close().await;
+    ))
+    .await?;
+    given?;
 
     assert_given_words_remain(page, &[&decision]);
     assert_eq!(texts(&shop.why(&decision).await?), [QUEUE, FIFTEEN]);
     assert!(!shop.tables_with(&turn).await?.is_empty());
 
     // The host starts again at the take back, and the page passes.
-    let taken = shop.take_back(conversation(CONVERSATION)).await?;
+    let taken = shop.take_back_words(conversation(CONVERSATION)).await?;
     assert_eq!((taken.sentences, taken.more_remaining), (1, false));
     shop.erase(shop.person, conversation(CONVERSATION), TAKEN_BACK)
         .await?;
@@ -802,7 +854,7 @@ async fn erase_cause_a_deletion_takes_the_words_back() -> TestResult {
     shop.call("core_forget", json!({"memory": first})).await?;
     shop.give_to_group(&second).await?;
     let slots: Vec<String> = (0..4).map(|at| slot(&corrected, at)).collect();
-    shop.give(&slots).await?;
+    shop.give_words(&slots).await?;
     shop.env.revoke(&shop.me).await?;
     let them = (shop.colleague, &shop.theirs);
     assert_eq!(
@@ -823,7 +875,7 @@ async fn erase_cause_a_deletion_takes_the_words_back() -> TestResult {
         .await;
     assert_given_words_remain(refused, &[&second]);
 
-    let taken = shop.take_back(conversation(CONVERSATION)).await?;
+    let taken = shop.take_back_words(conversation(CONVERSATION)).await?;
 
     assert_eq!((taken.sentences, taken.more_remaining), (3, false));
     let theirs = shop.colleague_why(&second).await?;
@@ -922,7 +974,7 @@ async fn erase_cause_a_deletion_moves_no_sentence_that_is_left() -> TestResult {
             let slots: Vec<String> = (0..all.len()).map(|at| slot(&made, at)).collect();
             if held != "alone" {
                 shop.give_to_group(&decision).await?;
-                shop.give(&slots).await?;
+                shop.give_words(&slots).await?;
             }
             if held == "back" {
                 shop.env
@@ -976,7 +1028,7 @@ async fn erase_cause_the_place_that_stays_is_the_persons_alone() -> TestResult {
     let decision = handle_of(&made)?;
     let sentence = slot(&made, 0);
     shop.give_to_group(&decision).await?;
-    shop.give(&[sentence.clone(), slot(&made, 1)]).await?;
+    shop.give_words(&[sentence.clone(), slot(&made, 1)]).await?;
     shop.erase(shop.person, conversation(CONVERSATION), DELETED)
         .await?;
 
@@ -1024,7 +1076,7 @@ async fn erase_cause_a_question_takes_a_deleted_answer_back() -> TestResult {
         .await?;
     let decision = handle_of(&made)?;
     shop.give_to_group(&decision).await?;
-    shop.give(&[slot(&made, 0), slot(&made, 1)]).await?;
+    shop.give_words(&[slot(&made, 0), slot(&made, 1)]).await?;
     shop.erase(shop.person, ids(&[&turns[1]]), DELETED).await?;
     assert_eq!(
         texts(&shop.colleague_why(&decision).await?),
@@ -1033,7 +1085,7 @@ async fn erase_cause_a_question_takes_a_deleted_answer_back() -> TestResult {
 
     let named = shop.given_words(conversation(CONVERSATION)).await?;
     assert_eq!(named[0].sentences, 2);
-    let taken = shop.take_back(conversation(CONVERSATION)).await?;
+    let taken = shop.take_back_words(conversation(CONVERSATION)).await?;
     assert_eq!((taken.sentences, taken.more_remaining), (2, false));
     assert_eq!(texts(&shop.colleague_why(&decision).await?), [""; 0]);
     assert_eq!(shop.place_of(&slot(&made, 1)).await?, None);
@@ -1052,7 +1104,7 @@ async fn erase_cause_a_correction_in_the_group_loses_the_words_too() -> TestResu
     let (made, _) = shop.slots().await?;
     let first = handle_of(&made)?;
     shop.give_to_group(&first).await?;
-    shop.give(&[slot(&made, 0), slot(&made, 1)]).await?;
+    shop.give_words(&[slot(&made, 0), slot(&made, 1)]).await?;
     let corrected = shop
         .call(
             DECIDE,
@@ -1065,7 +1117,7 @@ async fn erase_cause_a_correction_in_the_group_loses_the_words_too() -> TestResu
     let them = (shop.colleague, &shop.theirs);
     assert!(shop.found(them, "forty people").await?.contains(&second));
 
-    let taken = shop.take_back(conversation(CONVERSATION)).await?;
+    let taken = shop.take_back_words(conversation(CONVERSATION)).await?;
     assert_eq!((taken.sentences, taken.more_remaining), (2, false));
     shop.erase(shop.person, conversation(CONVERSATION), TAKEN_BACK)
         .await?;
@@ -1120,7 +1172,7 @@ async fn erase_cause_a_colleagues_correction_counts_the_emptied_sentence() -> Te
                 .await?;
             let decision = handle_of(&made)?;
             shop.give_to_group(&decision).await?;
-            shop.give(&[slot(&made, 0), slot(&made, 1)]).await?;
+            shop.give_words(&[slot(&made, 0), slot(&made, 1)]).await?;
             let correct = async || -> TestResult<String> {
                 let corrected = json!({"statement": format!("Corrected {case}"),
                                        "supersedes": decision});
@@ -1128,7 +1180,8 @@ async fn erase_cause_a_colleagues_correction_counts_the_emptied_sentence() -> Te
             };
             let act = async || -> TestResult {
                 if taken {
-                    assert_eq!(shop.take_back(conversation(&talk)).await?.sentences, 1);
+                    let taken = shop.take_back_words(conversation(&talk)).await?;
+                    assert_eq!(taken.sentences, 1);
                 }
                 if let Some(cause) = cause {
                     shop.erase(shop.person, conversation(&talk), cause).await?;
@@ -1214,7 +1267,7 @@ async fn erase_cause_a_deleted_sentence_does_not_come_back() -> TestResult {
     let decision = handle_of(&made)?;
     let slots = [slot(&made, 0), slot(&made, 1)];
     shop.give_to_group(&decision).await?;
-    shop.give(&slots).await?;
+    shop.give_words(&slots).await?;
     shop.erase(shop.person, conversation(CONVERSATION), DELETED)
         .await?;
     assert_eq!(shop.tables_with(FIFTEEN).await?.len(), 2);
@@ -1231,7 +1284,7 @@ async fn erase_cause_a_deleted_sentence_does_not_come_back() -> TestResult {
     assert_eq!(shop.tables_with(FIFTEEN).await?, Vec::<String>::new());
     assert_eq!(shop.place_of(&slots[0]).await?, None);
     for cause in [DELETED, TAKEN_BACK] {
-        let taken = shop.take_back(conversation(CONVERSATION)).await?;
+        let taken = shop.take_back_words(conversation(CONVERSATION)).await?;
         assert_eq!((taken.sentences, taken.more_remaining), (0, false));
         shop.erase(shop.person, conversation(CONVERSATION), cause)
             .await?;
@@ -1256,7 +1309,7 @@ async fn erase_cause_a_deletion_stopped_halfway_is_taken_up_again() -> TestResul
     let theirs = "SELECT count(words) FROM proxiima_core.decision_sentence";
     let all = i64::try_from(decisions.len())?;
 
-    let taken = shop.take_back(whole()).await?;
+    let taken = shop.take_back_words(whole()).await?;
     assert_eq!(
         (taken.sentences, taken.more_remaining),
         (GIVEN_WORDS_PAGE, true)
@@ -1271,13 +1324,13 @@ async fn erase_cause_a_deletion_stopped_halfway_is_taken_up_again() -> TestResul
     assert_eq!((filled(own).await?, filled(theirs).await?), (all, 1));
     assert!(!shop.tables_with(&turn).await?.is_empty());
 
-    let taken = shop.take_back(whole()).await?;
+    let taken = shop.take_back_words(whole()).await?;
     assert_eq!((taken.sentences, taken.more_remaining), (1, false));
     shop.erase(shop.person, whole(), TAKEN_BACK).await?;
     assert_eq!((filled(own).await?, filled(theirs).await?), (0, 0));
 
     let after = shop.decision_rows().await?;
-    let taken = shop.take_back(whole()).await?;
+    let taken = shop.take_back_words(whole()).await?;
     assert_eq!((taken.sentences, taken.more_remaining), (0, false));
     shop.erase(shop.person, whole(), TAKEN_BACK).await?;
     assert_eq!(shop.decision_rows().await?, after);
@@ -1305,7 +1358,7 @@ async fn erase_cause_calls_match_ledger_vectors() -> TestResult {
         let sentence = slot(&made, 0);
         shop.give_to_group(&handle_of(&made)?).await?;
         if matches!(held, "both" | "group") {
-            shop.give(std::slice::from_ref(&sentence)).await?;
+            shop.give_words(std::slice::from_ref(&sentence)).await?;
         }
         if matches!(held, "group" | "nobody") {
             shop.erase(shop.person, conversation(&said_in), DELETED)
@@ -1314,7 +1367,7 @@ async fn erase_cause_calls_match_ledger_vectors() -> TestResult {
         assert_eq!(shop.held_by(&sentence).await?, held, "{case}");
         match case["in"][0].as_str() {
             Some("takeBackGivenWords") => {
-                let taken = shop.take_back(conversation(&said_in)).await?;
+                let taken = shop.take_back_words(conversation(&said_in)).await?;
                 assert_eq!(taken.sentences, usize::from(held == "both"), "{case}");
             }
             Some("eraseTurns") => {
@@ -1434,7 +1487,7 @@ async fn erase_cause_a_groups_own_erase_is_never_blocked() -> TestResult {
     let (made, _) = shop.slots().await?;
     let decision = handle_of(&made)?;
     shop.give_to_group(&decision).await?;
-    shop.give(&[slot(&made, 0), slot(&made, 1)]).await?;
+    shop.give_words(&[slot(&made, 0), slot(&made, 1)]).await?;
     let before = shop.decision_rows().await?;
     shop.erase(shop.group, conversation(CONVERSATION), TAKEN_BACK)
         .await?;
@@ -1515,11 +1568,11 @@ async fn erase_cause_the_erase_is_repeated_after_a_restore() -> TestResult {
         let decision = handle_of(&made)?;
         if cause == TAKEN_BACK {
             shop.give_to_group(&decision).await?;
-            shop.give(&[slot(&made, 0), slot(&made, 1)]).await?;
+            shop.give_words(&[slot(&made, 0), slot(&made, 1)]).await?;
         }
         let delete = async || -> TestResult<Vec<String>> {
             if cause == TAKEN_BACK {
-                shop.take_back(whole()).await?;
+                shop.take_back_words(whole()).await?;
             }
             shop.erase(shop.person, whole(), cause).await?;
             shop.decision_rows().await
@@ -1588,7 +1641,7 @@ async fn erase_cause_matches_ledger_vectors() -> TestResult {
         let sentence = slot(&made, 0);
         if given {
             shop.give_to_group(&decision).await?;
-            shop.give(std::slice::from_ref(&sentence)).await?;
+            shop.give_words(std::slice::from_ref(&sentence)).await?;
         }
         if deleted {
             shop.erase(shop.person, conversation(&said_in), DELETED)

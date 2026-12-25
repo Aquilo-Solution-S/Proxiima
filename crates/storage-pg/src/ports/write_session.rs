@@ -4,6 +4,7 @@ use proxiima_core::storage_ports::{
     HostStateParticipantDescriptor, HostStateReply, HostStateRequest, HostStateWritePermit,
     OwnerWritePermit, SidecarSessionRead, WriteSession, WriteSessionFactory,
 };
+use proxiima_core::verbs::decision::{CorrectionJoin, ShareOutcome};
 use proxiima_core::verbs::fact_ingest::{AuthorizedFactWrite, FactIngestOutcome};
 use proxiima_core::verbs::goal_write::{
     CreateGoalAtomicRequest, GoalReplayOutcome, GoalReplayRequest, GoalWriteOutcome,
@@ -187,20 +188,29 @@ impl PgWriteSession {
     /// when the session commits. A Goal work permit adds nothing: its unit
     /// read the membership when it began, under fences it holds through
     /// commit (`verbs::goal_write::authority::begin_goal_work`).
-    fn keep_membership_needs(&mut self, permit: &OwnerWritePermit) {
+    fn keep_membership_needs(&mut self, permit: &OwnerWritePermit) -> Result<(), StorageError> {
         if permit.authority() == proxiima_core::storage_ports::WriteAuthority::GoalWork {
-            return;
+            return Ok(());
         }
-        let Some(mut needs) = crate::platform_scope::MembershipRole::for_owner_write(permit) else {
-            return;
+        // An erase session runs in platform scope, where the owner-scope read
+        // of a membership is not granted.
+        let needs = match &self.series_erase {
+            Some(state) => {
+                crate::platform_scope::MembershipRole::for_permit(&state.platform, permit)?
+            }
+            None => crate::platform_scope::MembershipRole::for_owner_write(permit),
+        };
+        let Some(mut needs) = needs else {
+            return Ok(());
         };
         for kept in &mut self.membership {
             match kept.join(needs) {
-                None => return,
+                None => return Ok(()),
                 Some(other) => needs = other,
             }
         }
         self.membership.push(needs);
+        Ok(())
     }
 
     fn tx_mut(&mut self) -> Result<&mut Transaction<'static, Postgres>, StorageError> {
@@ -577,7 +587,7 @@ impl WriteSession for PgWriteSession {
         embedding_spaces: &proxiima_core::WriteSpaces,
     ) -> Result<FactIngestOutcome, StorageError> {
         let owner = *authorized.owner_write_permit().owner();
-        self.keep_membership_needs(authorized.owner_write_permit());
+        self.keep_membership_needs(authorized.owner_write_permit())?;
         // An identical route an earlier Fact of this session admitted holds
         // what `hold_route_revision` would take.
         if !self.fact_writes.route_admitted(&owner, embedding_spaces) {
@@ -653,7 +663,7 @@ impl WriteSession for PgWriteSession {
         req: &AuthorDerivedRequest<'_>,
         permit: &OwnerWritePermit,
     ) -> Result<AuthorDerivedOutcome, StorageError> {
-        self.keep_membership_needs(permit);
+        self.keep_membership_needs(permit)?;
         self.hold_route_revision(*permit.owner(), Some(req.queued_spaces))
             .await?;
         let draft = verbs::derive_append::DerivedDraft::from_request(req, self.store_number);
@@ -741,7 +751,7 @@ impl WriteSession for PgWriteSession {
         request: &proxiima_core::RequestKey,
         permit: &OwnerWritePermit,
     ) -> Result<Option<AuthorDerivedOutcome>, StorageError> {
-        self.keep_membership_needs(permit);
+        self.keep_membership_needs(permit)?;
         verbs::derive_append::stored_replay_in_tx(self.tx_mut()?, permit.owner(), request).await
     }
 
@@ -832,7 +842,7 @@ impl WriteSession for PgWriteSession {
         permit: &OwnerWritePermit,
         memory_id: MemoryId,
     ) -> Result<(), StorageError> {
-        self.keep_membership_needs(permit);
+        self.keep_membership_needs(permit)?;
         self.hold_route_revision(*permit.owner(), None).await?;
         let owner = permit.owner();
         let owner_id = owner.into_inner();
@@ -917,6 +927,26 @@ impl WriteSession for PgWriteSession {
                 Ok(outcome)
             }
         }
+    }
+
+    async fn join_correction(
+        &mut self,
+        permit: &OwnerWritePermit,
+        join: CorrectionJoin<'_>,
+    ) -> Result<ShareOutcome, StorageError> {
+        let group = match (&self.series_erase, permit.share_destination()) {
+            (Some(state), Some(group)) if !state.ran && state.owner == *permit.owner() => group,
+            _ => {
+                return Err(StorageError::ConstraintViolation(
+                    "a correction joins a group's decision on a session from begin_series_erase \
+                     and a permit to share"
+                        .into(),
+                ));
+            }
+        };
+        self.keep_membership_needs(permit)?;
+        let sayer = *permit.owner();
+        verbs::decision_sentences::join_correction(self.tx_mut()?, sayer, group, join).await
     }
 
     async fn commit(self: Box<Self>) -> Result<(), StorageError> {

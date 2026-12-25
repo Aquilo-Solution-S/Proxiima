@@ -12,6 +12,7 @@ use super::upload_keys::{
 };
 use crate::error::{map_err, with_bounded_retry};
 use crate::platform_scope::{MembershipRole, PgPlatformScope};
+use crate::verbs::decision_sentences;
 use crate::verbs::fact_embeddings::{
     RouteAdmission, RouteSpaces, admit_route_revision_tx, enqueue_series_heads_in_tx,
     purge_series_embedding_spaces_in_tx,
@@ -20,6 +21,7 @@ use proxiima_core::authz::AuthzVeto;
 use proxiima_core::owner_inverse::OwnerSurfaces;
 use proxiima_core::spiice::{TransferLeg, TransferRule};
 use proxiima_core::storage_ports::{GroupMovePermit, MemoryTransferVeto};
+use proxiima_core::verbs::decision::{GivenChange, ShareOutcome};
 use proxiima_core::{
     EntityId, EntityKind, GroupMoveCounts, MemoryId, OwnerId, PgIdent, PreparedGroupMove, SqlText,
     StorageError, WriteSpaces,
@@ -127,6 +129,77 @@ pub(crate) async fn transfer_to_owner(
         route.persist(tx.as_mut()).await?;
         tx.commit().await?;
         Ok(transferred)
+    })
+    .await
+}
+
+/// Move a decision into the group the permit was authorized to share it with,
+/// as [`transfer_to_owner`] moves a memory, and give the group exactly the
+/// sentences `give` names, under `Proxiima.OwnerAuthority.shareOrder`.
+///
+/// # Errors
+///
+/// As [`transfer_to_owner`].
+pub(crate) async fn share_decision(
+    pool: &PgPool,
+    platform: &crate::PgPlatformScope,
+    permit: &proxiima_core::storage_ports::OwnerWritePermit,
+    surfaces: &OwnerSurfaces,
+    decision: MemoryId,
+    give: &[uuid::Uuid],
+    embeddings: RouteSpaces<'_>,
+) -> Result<ShareOutcome, StorageError> {
+    let sayer = *permit.owner();
+    let group = permit.share_destination().ok_or_else(|| {
+        StorageError::ConstraintViolation("share destination lacks engine consent".into())
+    })?;
+    with_bounded_retry(move || async move {
+        let mut tx =
+            crate::platform_scope::begin_owner_lifecycle_transaction(pool, platform, permit)
+                .await?;
+        // Moving a series registers an unknown owner as a person, so the
+        // group is looked up before anything moves.
+        // `Proxiima.OwnerAuthority.a_share_never_reaches_a_person`.
+        let known: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM proxiima_core.owners
+                             WHERE owner_id = $1 AND kind = 'group')",
+        )
+        .bind(group.into_inner())
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(map_err)?;
+        if !known {
+            return Ok(ShareOutcome::NotAGroup);
+        }
+        let route = admit_route_revision_tx(tx.as_mut(), &group, embeddings.spaces).await?;
+        lock_owner_fences_exclusive_tx(&mut tx, &[sayer, group]).await?;
+        let (t, from) = (decision.into_inner(), sayer.into_inner());
+        if !transfer_memory_t(&mut tx, surfaces, t, from, group, embeddings).await? {
+            return Ok(ShareOutcome::NotInOwnSpace);
+        }
+        // Read under the series lock the move took.
+        let head: uuid::Uuid = sqlx::query_scalar(
+            "SELECT h.t FROM proxiima_core.memory_head h
+               JOIN proxiima_core.memory_including_forgotten m USING (handle)
+              WHERE m.t = $1",
+        )
+        .bind(t)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(map_err)?;
+        if head != t {
+            return Ok(ShareOutcome::HeadMoved(MemoryId::new(head)));
+        }
+        let given =
+            decision_sentences::set_given(&mut tx, sayer, decision, GivenChange::Exactly(give))
+                .await?;
+        let outcome = decision_sentences::shared(given)?;
+        // Every return without a commit rolls the move back.
+        if let ShareOutcome::Shared(_) = outcome {
+            route.persist(tx.as_mut()).await?;
+            tx.commit().await?;
+        }
+        Ok(outcome)
     })
     .await
 }
@@ -701,7 +774,7 @@ async fn move_series_rows(
     // commit on a `false`.
     transfer_content_for_handles(tx, surfaces, &handles, from_id, to_id).await?;
     run_generated_transfer_legs(tx, surfaces, from_id, to_id, &ts).await?;
-    crate::verbs::decision_sentences::withhold_moved(tx, from_id, to_id, &ts).await?;
+    decision_sentences::withhold_moved(tx, from_id, to_id, &ts).await?;
     if !persist_series_head_transfer(tx, &handles, &heads, from_id, to_id).await? {
         return Ok(false);
     }

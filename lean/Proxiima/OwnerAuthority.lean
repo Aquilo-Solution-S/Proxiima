@@ -430,6 +430,82 @@ inductive TransferFence where
 def capturedTransfer : List TransferFence :=
   [.lockBothOwners, .lockSeriesVersions, .requireSelectedVersion, .compareHeadOwner]
 
+/-- Whether a request may share a decision with a group or give the group a sentence, and is shown a preview of that. It takes the person's own role in two spaces. A forwarded request carries a role in one and no memberships, and a confined one may use one alone. -/
+def handsOver : ActsFor → (confined : Bool) → Bool
+  | .principal, false => true
+  | .principal, true | .forwardedPerson, false | .forwardedPerson, true
+  | .forwardedGroup, false | .forwardedGroup, true => false
+
+/-- Nobody hands anything over for somebody else, and a sign-in confined to one space hands nothing out of it. -/
+theorem only_a_persons_own_sign_in_hands_over (acts : ActsFor) (confined : Bool) :
+    handsOver acts confined = true ↔ acts = .principal ∧ confined = false := by
+  cases acts <;> cases confined <;> decide
+
+/-- Whether a space takes a decision its writer shares, by the write ceiling the writer has there. The writer needs no administration, and the decision comes from their own space. -/
+def shareConsent : OwnerKind → AccessCeiling → Bool
+  | .group, .perspective => true
+  | .group, .none | .group, .fact | .group, .abstraction
+  | .personal, .none | .personal, .fact | .personal, .abstraction | .personal, .perspective => false
+
+/-- A member who writes in a group hands it a decision, and a member who only reads there does not. -/
+theorem an_editor_shares_and_a_viewer_does_not :
+    shareConsent .group (rolePresets (.member .editor)).write = true ∧
+      shareConsent .group (rolePresets (.member .viewer)).write = false := by decide
+
+/-- Nothing less than the write ceiling of an editor takes a decision into a group. -/
+theorem only_a_writer_shares (ceiling : AccessCeiling) :
+    shareConsent .group ceiling = true ↔ ceiling = .perspective := by
+  cases ceiling <;> decide
+
+/-- No role lets anybody put a decision into a person's space. -/
+theorem a_share_never_reaches_a_person (ceiling : AccessCeiling) :
+    shareConsent .personal ceiling = false := by
+  cases ceiling <;> rfl
+
+/-- The group a share names, as the caller stands to it. -/
+inductive NamedGroup where
+  /-- `shareConsent` holds. -/
+  | writesIn
+  | readsAlone
+  | notIn
+  | doesNotExist
+  deriving DecidableEq
+
+/-- Whether anything about the group is looked at, as whether it has room, and told by a preview or a share. The role is settled before. -/
+def looksInto : NamedGroup → Bool
+  | .writesIn => true
+  | .readsAlone | .notIn | .doesNotExist => false
+
+/-- Somebody who only holds the id of a group is answered as if there were none. -/
+theorem a_foreign_group_answers_like_none (group : NamedGroup) :
+    looksInto group = true ↔ group = .writesIn := by
+  cases group <;> decide
+
+/-- The steps of sharing a decision with a group. The preview runs the steps before `applyVetoes` and asks the vetoes too, and writes nothing. -/
+inductive ShareStep where
+  /-- The decision is in the caller's own space, and the version named is the one to share. -/
+  | findOwnDecision
+  /-- `shareConsent`, by the request's role or the stored membership (`destinationRoute`). -/
+  | authorizeDestination
+  /-- Every sentence named is the caller's and can be given (`Proxiima.Decisions.give`). -/
+  | checkSentences
+  | applyVetoes
+  | resolveDestinationEmbeddings
+  /-- Move the series, or join the correction of a group's decision to that decision (`Proxiima.Decisions.joinOrder`). -/
+  | moveOrJoin
+  /-- Blank every sentence the caller has in the decision that is not named. -/
+  | withholdSentences
+  /-- Fill the named sentences from their originals. -/
+  | giveNamed
+  /-- `recheckedAtCommit`, for the consent of the destination. -/
+  | recheckCurrentRole
+  deriving DecidableEq
+
+/-- Share steps, in order. -/
+def shareOrder : List ShareStep :=
+  [.findOwnDecision, .authorizeDestination, .checkSentences, .applyVetoes, .resolveDestinationEmbeddings,
+   .moveOrJoin, .withholdSentences, .giveNamed, .recheckCurrentRole]
+
 /-- The admission checks of moving a group's memories into its caller's own personal space. No argument names the destination, so the call is the receiving side's consent. -/
 inductive GroupMoveStep where
   /-- Administration and management on the source group, which a personal space never has. -/

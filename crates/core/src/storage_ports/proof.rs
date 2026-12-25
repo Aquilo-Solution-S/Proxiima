@@ -55,10 +55,20 @@ pub struct OwnerWritePermit {
     _private: (),
 }
 
-/// The destination the engine's transfer gate consented to.
+/// What a destination consented to receive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Receives {
+    /// A memory moved there (`Proxiima.OwnerAuthority.transferConsent`).
+    Transfer,
+    /// A decision its writer shares (`Proxiima.OwnerAuthority.shareConsent`).
+    Share,
+}
+
+/// The destination one of the engine's gates consented to.
 #[derive(Clone, Copy)]
 struct TransferDestination {
     owner: OwnerId,
+    receives: Receives,
     /// Whether the receiving consent is held through the subject's stored
     /// Group membership ([`role_held_through_membership`]).
     held_through_membership: bool,
@@ -403,6 +413,20 @@ impl OwnerWritePermit {
         }
     }
 
+    /// [`Self::transfer_for_tests`] for the share of a decision.
+    #[cfg(any(test, feature = "testkit"))]
+    #[must_use]
+    pub fn share_for_tests(sayer: OwnerId, group: OwnerId) -> Self {
+        let mut permit = Self::transfer_for_tests(sayer, MemoryKind::Fact, group);
+        permit.authority = WriteAuthority::Administration;
+        permit.transfer_destination = Some(TransferDestination {
+            owner: group,
+            receives: Receives::Share,
+            held_through_membership: false,
+        });
+        permit
+    }
+
     /// Synthetic two-owner consent for storage transfer fixtures. Production
     /// permits are minted only after the engine authorizes both owners.
     #[cfg(any(test, feature = "testkit"))]
@@ -429,6 +453,7 @@ impl OwnerWritePermit {
             )),
             transfer_destination: Some(TransferDestination {
                 owner: destination,
+                receives: Receives::Transfer,
                 held_through_membership: false,
             }),
             delegated: None,
@@ -552,13 +577,15 @@ impl OwnerWritePermit {
         self.authority
     }
 
-    pub(crate) fn authorize_transfer_to(
+    pub(crate) fn authorize_destination(
         &mut self,
         destination: crate::OwnerId,
+        receives: Receives,
         authz: &crate::AuthzContext,
     ) {
         self.transfer_destination = Some(TransferDestination {
             owner: destination,
+            receives,
             held_through_membership: role_held_through_membership(authz, destination),
         });
     }
@@ -566,8 +593,21 @@ impl OwnerWritePermit {
     /// Destination independently consented by the engine's transfer gate.
     #[must_use]
     pub fn transfer_destination(&self) -> Option<crate::OwnerId> {
-        self.transfer_destination
+        self.destination(Receives::Transfer)
             .map(|destination| destination.owner)
+    }
+
+    /// The group the engine's share gate admitted a decision of this permit's
+    /// owner into.
+    #[must_use]
+    pub fn share_destination(&self) -> Option<crate::OwnerId> {
+        self.destination(Receives::Share)
+            .map(|destination| destination.owner)
+    }
+
+    fn destination(&self, receives: Receives) -> Option<TransferDestination> {
+        self.transfer_destination
+            .filter(|destination| destination.receives == receives)
     }
 
     /// The transfer destination whose receiving consent is held through the
@@ -575,7 +615,16 @@ impl OwnerWritePermit {
     /// transaction that commits the transfer.
     #[must_use]
     pub fn transfer_destination_held_through_membership(&self) -> Option<crate::OwnerId> {
-        self.transfer_destination
+        self.destination(Receives::Transfer)
+            .filter(|destination| destination.held_through_membership)
+            .map(|destination| destination.owner)
+    }
+
+    /// [`Self::transfer_destination_held_through_membership`] for the group of
+    /// a share.
+    #[must_use]
+    pub fn share_destination_held_through_membership(&self) -> Option<crate::OwnerId> {
+        self.destination(Receives::Share)
             .filter(|destination| destination.held_through_membership)
             .map(|destination| destination.owner)
     }

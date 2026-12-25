@@ -1079,12 +1079,22 @@ async fn validate_prepared_memory_head(
     if prepared.handle_origin == HandleOrigin::Minted && prepared.required_head.is_none() {
         return Ok(None);
     }
-    let current_head: Option<Uuid> =
-        sqlx::query_scalar("SELECT t FROM proxiima_core.memory_head WHERE handle = $1 FOR UPDATE")
-            .bind(prepared.handle)
-            .fetch_optional(tx.as_mut())
-            .await
-            .map_err(map_err)?;
+    let locked: Option<(Uuid, bool)> = sqlx::query_as(
+        "SELECT h.t, m.t IS NOT NULL
+           FROM proxiima_core.memory_head h
+           LEFT JOIN proxiima_core.memory_including_forgotten m
+             ON m.t = h.t AND m.owner_id = $2 AND m.forgotten_at IS NULL
+          WHERE h.handle = $1 FOR UPDATE OF h",
+    )
+    .bind(prepared.handle)
+    .bind(prepared.owner_id)
+    .fetch_optional(tx.as_mut())
+    .await
+    .map_err(map_err)?;
+    let current_head = locked.map(|(head, _)| head);
+    // A head that was moved to another owner or forgotten since the writer
+    // read it is none to revise.
+    let standing_head = locked.and_then(|(head, stands)| stands.then_some(head));
     // The version the writer named comes before the head preparation read: a
     // retry cannot make it the head again.
     let committed = match (prepared.required_head, prepared.draft.request.as_ref()) {
@@ -1096,10 +1106,10 @@ async fn validate_prepared_memory_head(
         }
         _ => None,
     };
-    match revision_action(committed, prepared.required_head, current_head) {
+    match revision_action(committed, prepared.required_head, standing_head) {
         RevisionAction::ReplayStoredVersion(replay) => return Ok(Some(replay.into())),
         RevisionAction::RefuseMovedHead { named } => {
-            return Err(match current_head {
+            return Err(match standing_head {
                 Some(head) => StorageError::HeadMoved {
                     named: MemoryId::new(named),
                     head: MemoryId::new(head),
