@@ -86,7 +86,9 @@ With `--since`, `scan`, `preview` and `send` leave out exchanges whose file give
 how many; `--include-undated` takes them. `--tool NAME`, given once or more, reads only those tools.
 `send` takes chosen tools alone; `scan` and `preview` also show what one that is not chosen holds.
 `send`, `on` and `keep` also accept `--server ADDRESS --token-fd FD` so a caller can pass a bearer
-token over an inherited file descriptor without writing `credentials.json`.
+token over an inherited file descriptor without writing `credentials.json`. A token handed over
+says that a program runs it, so they then refuse, before any request, unless a `settings.json`
+stands that says what its person chose: there a missing file does not mean the usual places.
 
 Python 3.9 or newer on macOS or Linux, standard library only. It runs no other program, follows
 no redirect, and calls no address but the server's and the sign-in addresses that server names.
@@ -1170,17 +1172,22 @@ def plain(text: str, blocks: tuple[Block, ...], applied: collections.Counter | N
     return text
 
 
-def settings_at(path: Path) -> Settings:
-    """The settings in `path`; none when there is no such file. A file that cannot be read as
-    settings is refused, never taken for an empty one, and so is a link that leads nowhere."""
+def written_at(path: Path) -> Settings | None:
+    """The settings written in `path`; None when there is no such file. A file that cannot be read
+    as settings is refused, never taken for an empty one, and so is a link that leads nowhere."""
     try:
         return read_settings(json.loads(path.read_text()))
     except FileNotFoundError as error:
         if not path.is_symlink():
-            return Settings()
+            return None
         raise SettingsError(f"cannot be read: {error}") from None
     except (OSError, ValueError) as error:
         raise SettingsError(f"cannot be read: {error}") from None
+
+
+def settings_at(path: Path) -> Settings:
+    """The settings in effect for `path`: none when there is no such file."""
+    return written_at(path) or Settings()
 
 
 class LeftOut(NamedTuple):
@@ -2274,11 +2281,15 @@ class Server:
 
 # ---- commands ---------------------------------------------------------------------------------
 
-def settings_here() -> Settings:
+def written_here() -> Settings | None:
     try:
-        return settings_at(state_dir() / "settings.json")
+        return written_at(state_dir() / "settings.json")
     except SettingsError as error:
         raise Refused(f"settings.json: {error}") from None
+
+
+def settings_here() -> Settings:
+    return written_here() or Settings()
 
 
 def _lock(name: str, wait: bool) -> int | None:
@@ -3113,11 +3124,14 @@ def preview_lines(value: dict) -> list[str]:
 
 def run(since: float | None, server: Server, limit: int | None, rate: float, files: list[str] | None = None,
         seconds: float | None = None, tools: tuple[str, ...] = (), take_undated: bool = False,
-        record: dict | None = None, as_json: bool = False) -> int:
+        record: dict | None = None, as_json: bool = False, written_settings: Settings | None = None) -> int:
     """Sends what the session files hold: with `since`, what was written since that day; with
     `files`, what those hold; with neither it is the stream, which goes on from each file's
-    place. `record` gets what it did."""
-    settings = settings_here()
+    place. `record` gets what it did. `written_settings` is `settings.json` where the caller has
+    read it already. The run holds for that one reading: it ends once the file says otherwise, or
+    is gone."""
+    written_settings = written_here() if written_settings is None else written_settings
+    settings = written_settings or Settings()
     streams = since is None and not files
     stream = Stream.here()
     if streams:
@@ -3138,7 +3152,7 @@ def run(since: float | None, server: Server, limit: int | None, rate: float, fil
     stopped = failure = None
 
     def check_settings() -> None:
-        if settings_here() != settings:
+        if written_here() != written_settings:
             raise SettingsChanged
 
     def written(ready: Ready) -> tuple[Ready, list[Write], int]:
@@ -3209,7 +3223,7 @@ def sent_lines(sent: dict) -> list[str]:
 
 def send(since: float | None, limit: int | None, rate: float, files: list[str] | None, space: str | None,
          background: bool, seconds: float | None = None, tools: tuple[str, ...] = (), take_undated: bool = False,
-         as_json: bool = False, credentials: dict | None = None) -> int:
+         as_json: bool = False, credentials: dict | None = None, written_settings: Settings | None = None) -> int:
     """Sends: what was written since a day, the turn files named, or, with neither, what the
     stream has not sent yet. In the background, as an app's hook starts it, it leaves its caller
     at once, says nothing and keeps what it did in `last-send.json`."""
@@ -3239,7 +3253,8 @@ def send(since: float | None, limit: int | None, rate: float, files: list[str] |
         with recorded() if background else contextlib.nullcontext() as record:
             server = Server(credentials=credentials)
             server.space = space
-            return run(since, server, limit, rate, files, seconds, tools, take_undated, record, as_json=as_json)
+            return run(since, server, limit, rate, files, seconds, tools, take_undated, record, as_json=as_json,
+                       written_settings=written_settings)
     finally:
         os.close(sender)
 
@@ -3292,12 +3307,12 @@ def last_send_lines(record: dict) -> list[str]:
     return [record["at"], *([f"sent: {record['sent']}"] if record["sent"] else []), *([f"stopped at {record['failure']}"] if record["failure"] else [])]
 
 
-def turn_on(credentials: dict | None = None) -> int:
+def turn_on(credentials: dict | None = None, written_settings: Settings | None = None) -> int:
     """Turns the stream on from now, or, where it is on, makes a change of the chosen tools count
     from now. Each session file of a tool it starts is marked as read to its end, so what was
     said before, or while the tool or the stream was off, stays unsent."""
     signed_in = bool((credentials if credentials is not None else saved_credentials()).get("access_token"))
-    settings = settings_here()
+    settings = settings_here() if written_settings is None else written_settings
     signed_out = Refused("not signed in: run `connect ADDRESS` first")
     if not signed_in and not Stream.here().on:
         raise signed_out
@@ -3462,7 +3477,7 @@ def arguments() -> argparse.Namespace:
             command.add_argument("--space", help="the space to write into (default: the person's own)")
             command.add_argument("--background", action="store_true", help="as an app's hook starts it")
             command.add_argument("--server", help="the server's MCP address, paired with --token-fd")
-            command.add_argument("--token-fd", type=count, help="file descriptor carrying the bearer token; writes no credentials file")
+            command.add_argument("--token-fd", type=count, help="file descriptor carrying the bearer token; writes no credentials file; needs a settings.json")
     command = commands.add_parser("connect")
     command.add_argument("address", nargs="?", help="the server's MCP address, as the agent app has it")
     command.add_argument("--wait", type=int, default=100, help="seconds to wait for the person (default 100)")
@@ -3470,10 +3485,10 @@ def arguments() -> argparse.Namespace:
     command.add_argument("asked", nargs="?", type=keep_of, metavar="DAYS|forever", help="omit to see what holds")
     command.add_argument("--space", help="the space to set it for (default: the person's own)")
     command.add_argument("--server", help="the server's MCP address, paired with --token-fd")
-    command.add_argument("--token-fd", type=count, help="file descriptor carrying the bearer token; writes no credentials file")
+    command.add_argument("--token-fd", type=count, help="file descriptor carrying the bearer token; writes no credentials file; needs a settings.json")
     on_cmd = commands.add_parser("on")
     on_cmd.add_argument("--server", help="the server's MCP address, paired with --token-fd")
-    on_cmd.add_argument("--token-fd", type=count, help="file descriptor carrying the bearer token; writes no credentials file")
+    on_cmd.add_argument("--token-fd", type=count, help="file descriptor carrying the bearer token; writes no credentials file; needs a settings.json")
     for name in ("disconnect", "off"):
         commands.add_parser(name)
     commands.add_parser("status").add_argument("--json", action="store_true", help="one JSON object")
@@ -3503,6 +3518,11 @@ def main() -> int:
         args = arguments()
         credentials = (credentials_from_fd(args.server, args.token_fd)
                        if getattr(args, "token_fd", None) is not None else None)
+        written_settings = None
+        if credentials is not None:  # a program's run: what this check read is what the command uses
+            written_settings = written_here()
+            if written_settings is None:
+                raise Refused("settings.json: there is none, and `--token-fd` needs one that says what the person chose")
         if args.command == "connect":
             if args.address:
                 connect(args.address)
@@ -3518,9 +3538,10 @@ def main() -> int:
             return keep(args.asked, args.space, credentials=credentials)
         if args.command == "send":
             return send(args.since, args.limit, args.rate, args.file, args.space, args.background, args.seconds,
-                        args.tool, args.include_undated, as_json=args.json, credentials=credentials)
+                        args.tool, args.include_undated, as_json=args.json, credentials=credentials,
+                        written_settings=written_settings)
         if args.command == "on":
-            return turn_on(credentials=credentials)
+            return turn_on(credentials=credentials, written_settings=written_settings)
         return {"disconnect": disconnect, "off": turn_off}[args.command]()
     except Refused as refused:
         if "--json" in sys.argv:

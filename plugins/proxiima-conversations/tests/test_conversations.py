@@ -3882,6 +3882,8 @@ class StandInHome:
                         tools.append({"name": "core_record_utterance_batch", "inputSchema": {
                             "properties": {"turns": {"maxItems": home.batch_items, "x-proxiima-max-bytes": 10**6}}}})
                     result = {"tools": tools}
+                elif method == "tools/call" and body["params"]["name"] in ("core_retention", "core_set_retention"):
+                    result = {"structuredContent": {"retention": [], "ok": True}}
                 elif method == "tools/call":
                     name = body["params"]["name"]
                     args = body["params"]["arguments"]
@@ -4158,6 +4160,73 @@ class TokenFileDescriptor(unittest.TestCase):
                 ran = self.run_cli(state, root, bad_args)
                 self.assertEqual(ran.returncode, 1, bad_args)
                 self.assertIn(why, ran.stdout + ran.stderr)
+
+    def say_in_the_usual_place(self, home_dir, text):
+        """A made-up exchange where Claude Code keeps its sessions, under the test's own home."""
+        path = home_dir / ".claude" / "projects" / "p" / f"{text.replace(' ', '-')}.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        now = time.time()
+        at = time.strftime("%Y-%m-%dT%H:%M:%S.", time.gmtime(now)) + f"{int(now * 1000) % 1000:03}Z"
+        path.write_text(json.dumps(claude(content=text, uuid=f"u-{text}", sessionId=path.stem, timestamp=at)) + "\n"
+                        + json.dumps(stopped(sessionId=path.stem, timestamp=at)) + "\n")
+
+    def test_a_handed_over_token_does_nothing_without_a_settings_file(self):
+        secret = "tok_for_a_program"
+        home = StandInHome(expected_token=secret, batch_items=10)
+        self.addCleanup(home.close)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / "state"
+            state.mkdir()
+            (state / "settings.json").write_text("{}")
+
+            def handed(*argv):
+                return self.run_cli(state, root, [*argv, "--server", home.url], secret.encode())
+
+            def kept():
+                return {path.name: path.read_bytes() for path in state.iterdir()}
+
+            # The stream is on and an exchange waits, so each command would have something to do.
+            ran = handed("on")
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+            self.say_in_the_usual_place(root, "made up")
+            (state / "settings.json").unlink()
+            before = kept()
+            commands = (("send",), ("send", "--since", "2026-12-01"), ("on",), ("keep",), ("keep", "30"))
+            for command in commands:
+                with self.subTest(command=command):
+                    ran = handed(*command)
+                    self.assertEqual(ran.returncode, 1, ran.stdout)
+                    self.assertIn("settings.json: there is none", ran.stderr)
+                    self.assertNotIn(secret, ran.stdout + ran.stderr)
+                    self.assertEqual(home.auth_headers, [])
+                    self.assertEqual(kept(), before)
+
+            (state / "settings.json").write_text("{}")
+            for command in commands:
+                with self.subTest(command=command):
+                    home.auth_headers.clear()
+                    ran = handed(*command)
+                    self.assertEqual(ran.returncode, 0, ran.stderr)
+                    if command[0] == "keep":
+                        self.assertTrue(home.auth_headers)
+            self.assertEqual(home.calls, [["made up"], ["made up"]])  # the stream's send, then the send since a day
+
+    def test_without_a_handed_over_token_a_missing_settings_file_means_the_usual_places(self):
+        home = StandInHome(batch_items=10)
+        self.addCleanup(home.close)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / "state"
+            state.mkdir()
+            conversations.save(state / "credentials.json", {"access_token": "t", "mcp": home.url})
+            ran = self.run_cli(state, root, ["on"])
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+            self.say_in_the_usual_place(root, "by hand")
+            for command in (["send"], ["send", "--since", "2026-12-01"], ["keep"], ["keep", "30"]):
+                ran = self.run_cli(state, root, command)
+                self.assertEqual(ran.returncode, 0, (command, ran.stderr))
+            self.assertEqual(home.calls[0], ["by hand"])
 
     def test_token_fd_1_and_2_are_refused_without_crashing(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -4507,6 +4576,20 @@ class Pauses(Apps):
         final = [json.loads(line) for line in self.told().splitlines()][-1]
         self.assertFalse(final["all_sent"])
         self.assertIn("settings.json", final["stopped"])
+
+    def test_a_settings_file_that_goes_during_a_run_ends_it_before_the_next_turn_is_sent(self):
+        self.settings()  # says nothing beyond the defaults, so only the file itself can be missed
+        turn_file = self.folder / "export.jsonl"
+        self.write(turn_file,
+                   {"conversation": "c-1", "id": "1", "speaker": "user", "text": "first", "at": "2026-12-20T09:00:00Z"},
+                   {"conversation": "c-1", "id": "2", "speaker": "agent", "text": "second", "at": "2026-12-20T09:01:00Z"})
+        home = StandInHome(batch_items=0, on_write=lambda _: (self.state / "settings.json").unlink(missing_ok=True))
+        self.addCleanup(home.close)
+        conversations.save(self.state / "credentials.json", {"access_token": "t", "mcp": home.url})
+        self.told()
+        self.assertEqual(conversations.run(None, conversations.Server(), None, 1e9, files=[str(turn_file)]), 0)
+        self.assertEqual(home.calls, [["first"]])
+        self.assertIn("stopped at a change in settings.json", self.told())
 
     def test_an_erased_question_forgets_answers_even_when_a_pause_holds_the_answer_back(self):
         since_day = conversations.day("2026-12-19")
