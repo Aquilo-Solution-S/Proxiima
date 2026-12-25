@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use proxiima_core::catalog::core_tools::RememberTool;
 use proxiima_core::catalog::{
     ResourceLink, ToolAnnotations, ToolContent, ToolDescriptor, ToolDescriptorView, ToolEffect,
     ToolErrorKind, ToolReply, all_core_resources, core_action_meta, mcp_wire_output_schema,
@@ -535,7 +536,7 @@ impl ServerHandler for DynamicHandler {
                     titled(
                         Tool::new(
                             Cow::Owned(provider_safe_tool_name(descriptor.name)),
-                            Cow::Borrowed(descriptor.description),
+                            description_for_auth(self.server.registry(), caller, descriptor),
                             Arc::new(rmcp::model::object(schema)),
                         )
                         .with_raw_output_schema(Arc::new(wire_output_schema())),
@@ -1135,6 +1136,28 @@ pub(crate) fn project_dispatcher_actions_for_auth(
     descriptor.input_schema(|action| {
         caller.auth.is_none() || action_allowed_for_auth(caller, descriptor, action)
     })
+}
+
+/// A tool's description as this caller is offered it: `core_remember` points
+/// to `core_decide` only beside it.
+pub(crate) fn description_for_auth(
+    registry: &SpiiceRegistryFrozen,
+    caller: Caller<'_>,
+    descriptor: &ToolDescriptor,
+) -> Cow<'static, str> {
+    let points = descriptor.name == proxiima_core::protocol::tool::CORE_REMEMBER
+        && registry
+            .mcp_tool(proxiima_core::protocol::tool::CORE_DECIDE)
+            .is_some_and(|decide| tool_allowed_for_auth(caller, decide));
+    if points {
+        Cow::Owned(format!(
+            "{} {}",
+            descriptor.description,
+            RememberTool::BESIDE_DECIDE
+        ))
+    } else {
+        Cow::Borrowed(descriptor.description)
+    }
 }
 
 async fn caller_search_input_schema(

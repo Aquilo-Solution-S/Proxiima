@@ -39,7 +39,7 @@ In multi-space hosts, call `core_memory_spaces` before durable memory writes. Us
 | You want to… | Use |
 |---|---|
 | Record an observation / something that happened / a fact you learned | `core_remember` → Fact |
-| Record a decision the user made | `core_decide` → Fact, with the exact sentences it rests on |
+| Record a decision the user made, or a rule or change of their own | `core_decide` → Fact, with the exact sentences of the choice and its reason |
 | Hand a decision to a group | `core_share`, after the user ticked its sentences |
 | Derive a conclusion from Facts or prior Abstractions | `core_derive` kind=**Abstraction**, `source_handles`=a nonempty set of Facts and/or Abstractions |
 | Record or update a stance / self-model ("how I see X", "who I am") | `core_derive` kind=**Perspective**, `source_handles`=Abstractions |
@@ -55,10 +55,11 @@ A generalization stored as a Fact flattens the hierarchy and loses its grounding
 
 ## Recording a decision
 
-When the user decides something, call `core_decide` in the same turn, without asking first. Say the decision in one sentence as it holds from now on, and give in `rests_on` the sentences that carry it: the reason and the choice, word for word, with their `speaker`. Add the `conversation_id` only when you know it, never a made-up one. After a "yes" to your question, give your question first and the "yes" with `answers`. A sentence that stands in a stored turn is marked `proven`, any other `noted`. An exchange an agent started by itself is never stored, so its sentences stay `noted`. A turn recorded in a group's space cannot be quoted by its ID, and its words become `noted`.
+When the user decides something, call `core_decide` in the same turn, without asking first. A new rule or a change of the user's own is a decision too when it holds from now on or from a date, even if they never say "decide": it goes here, not to `core_remember`. Say the decision in one sentence as it holds, and give in `rests_on` the choice and its reason, word for word, with their `speaker`. The reason often stands in an earlier message: look for it there. If the user gave none, quote the choice alone. Add the `conversation_id` only when you know it, never a made-up one. After a "yes" to your question, give your question first and the "yes" with `answers`. A sentence that stands in a stored turn is marked `proven`, any other `noted`. An exchange an agent started by itself is never stored, so its sentences stay `noted`. A turn recorded in a group's space cannot be quoted by its ID, and its words become `noted`.
 
-- **Not a decision:** an open question, an idea, a preference about style, something already recorded, or a task you are being given.
+- **Not a decision:** an idea, a wish, an open question, a supposition, an exception for one time, a task you are given, what somebody else decided and the user only passes on, a preference about style, or something already recorded.
 - **A changed mind** names the earlier decision in `supersedes`. Its sentences are kept unless `drop` lists them.
+- **A decision taken back** is replaced the same way: say what holds now, or that it no longer holds.
 - **A decision a group holds** is corrected in your own space. The group sees nothing of it.
 - **A refusal** writes nothing and names the item to mend. When `too_many_sentences` counts kept sentences you cannot read, write a new decision without `supersedes`.
 

@@ -114,6 +114,12 @@ pub struct RememberOutput {
 #[derive(Debug)]
 pub struct RememberTool;
 
+impl RememberTool {
+    /// Follows the description where `core_decide` is offered too.
+    pub const BESIDE_DECIDE: &'static str =
+        "For a decision, or a new rule or change of the person's own, use core_decide.";
+}
+
 impl Tool for RememberTool {
     const OPEN_WORLD: bool = false;
     const NAME: &'static str = protocol_tool::CORE_REMEMBER;

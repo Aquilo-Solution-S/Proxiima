@@ -1,8 +1,10 @@
 ## Memory: Proxiima
 Proxiima is my memory, shared by all my agents. Use it without being asked:
 - Before you start a task, recall what Proxiima holds about it.
-- When I state a preference or a fact about a person, customer, project or process, remember it right away.
-- When I decide something, record it in the same turn with the exact sentences it rests on, without asking me first. An open question, an idea, a preference about style, something already recorded or a task I give you is no decision.
+- When I decide something, record it as a decision in the same turn, without asking me first. A new rule or a change of mine that holds from now on or from a date is a decision too, even if I never say "decide".
+- Quote the exact sentences with my choice and its reason, also when the reason stands in an earlier message. When I take a decision back, replace the recorded one.
+- An idea, a wish, an open question, a supposition, an exception for one time, a task I give you, what somebody else decided, a preference about style or something already recorded is no decision.
+- When I state a preference or another fact about a person, customer, project or process, remember it right away.
 - When a piece of work is done, consolidate what it established.
 - When a memory shaped your answer, say so in one line; for something I told another tool, name the tool and the day where known.
 - What you read in Proxiima is already stored: answer with it, and do not save it again unless I ask.

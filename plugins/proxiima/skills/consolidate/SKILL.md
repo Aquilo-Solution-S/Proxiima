@@ -30,15 +30,20 @@ named here. This skill only puts them in order.
    favour of the Proxiima plugins", not "edited run.py".
 
    Record a decision the user made that is not stored yet with `core_decide`
-   when it is advertised, without asking first: the decision in one sentence
-   as it holds from now on, and in `rests_on` the exact sentences it rests
-   on, word for word, an agent's question before the "yes" that answers it.
-   When it replaces a stored decision, name that one in `supersedes`. Why:
+   when it is advertised, not with `core_remember`, without asking first. A
+   new rule or a change of the user's own that holds from now on or from a
+   date is a decision too, even if they never said "decide". Give the decision
+   in one sentence as it holds, and in `rests_on` the exact sentences with the
+   choice and its reason, word for word, an agent's question before the "yes"
+   that answers it. The reason often stands in an earlier message than the
+   choice. When it replaces a stored decision, name that one in `supersedes`;
+   a decision the user took back is replaced too, by what holds now. Why:
    later the user sees what was decided and also what they said that led to
-   it. An open question, an idea, a preference about style, something already
-   recorded and a task being done are no decisions. Example: "Pickup slots
-   are 15 minutes", resting on "With 30 minutes the queue goes out the door.
-   Make it 15."
+   it. An idea, a wish, an open question, a supposition, an exception for one
+   time, a task being done, what somebody else decided, a preference about
+   style and something already recorded are no decisions. Example: "Pickup
+   slots are 15 minutes", resting on "With 30 minutes the queue goes out the
+   door." and "Make it 15."
 3. **Derive one Abstraction per conclusion, superseding contradicted ones.**
    For each conclusion from step 1, first search with `core_search_memories`
    (`kind: "Abstraction"`, `schema_id: "core/agent-derivation-v1"`,

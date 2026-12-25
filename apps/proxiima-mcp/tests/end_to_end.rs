@@ -65,7 +65,9 @@ const OUTPUT_SCHEMA_URL: &str = "https://proxiima.test/core-fact-output.json";
 /// `conversations` and that an answer names their tool and day where known.
 /// 37,589 when `core_decide` arrived.
 /// 39,405 when `core_share` arrived.
-const TOOLS_LIST_BUDGET: usize = 39_405;
+/// 39,645 when `core_decide` says that a change of one's own is a decision and
+/// asks for its reason, and `core_remember` points to it.
+const TOOLS_LIST_BUDGET: usize = 39_645;
 
 #[test]
 fn an_explicit_object_root_constrains_every_union_branch() {
