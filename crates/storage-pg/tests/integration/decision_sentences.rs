@@ -103,7 +103,8 @@ async fn decide_on(
     write(pg, owner, "core/decide", basis, handle).await
 }
 
-/// One version, in the series `handle` or in one of its own.
+/// One version, in the series `handle` or in one of its own. Each owner writes
+/// what it holds.
 async fn write(
     pg: &PgStorage,
     owner: OwnerId,
@@ -120,7 +121,7 @@ async fn write(
         .with_lexical_language(Some("english".into()))
         .with_handle(handle);
     let write = AuthorizedFactWrite::new_for_tests(
-        OwnerWritePermit::new_for_tests(owner, MemoryKind::Fact),
+        OwnerWritePermit::written_by_for_tests(owner, MemoryKind::Fact, owner.as_user()),
         draft,
         DecisionV1::sidecar_table().map(str::to_owned),
         Vec::new(),
