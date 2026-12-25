@@ -61,7 +61,10 @@ impl Shop {
 
     /// A shop whose person and colleague hold these roles in the group.
     pub(super) async fn with_roles(prefix: &str, mine: Role, others: Role) -> TestResult<Self> {
-        let env = Env::erasable(prefix).await?;
+        Self::in_env(Env::erasable(prefix).await?, mine, others).await
+    }
+
+    pub(super) async fn in_env(env: Env, mine: Role, others: Role) -> TestResult<Self> {
         let (person, colleague) = (env.owner, someone());
         let group = OwnerId::from(GroupId::new(Uuid::now_v7()));
         let me = env.stored_in(person, group, mine).await?;

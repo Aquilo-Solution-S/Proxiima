@@ -2,6 +2,7 @@
 //! and the group learns of the others that they exist
 //! (`Proxiima.OwnerAuthority.shareOrder`).
 
+use std::collections::BTreeSet;
 use std::sync::Mutex;
 
 use proxiima::spiice::{
@@ -57,6 +58,22 @@ impl AuthorizationHook for ShareHook {
         }
         Ok(())
     }
+}
+
+/// What one reader gets of a decision.
+struct Reads {
+    answers: String,
+    rows: String,
+    /// The refused reads, with names for the ids. A wrong address is refused
+    /// too and shows nothing, so the test says which refusals it expects.
+    refused: BTreeSet<String>,
+}
+
+/// `reads` were refused where `expected` says and nowhere else.
+fn assert_refused(name: &str, reads: &Reads, expected: &[&[&str]]) {
+    let refused: BTreeSet<_> = reads.refused.iter().map(String::as_str).collect();
+    let expected: BTreeSet<_> = expected.iter().copied().flatten().copied().collect();
+    assert_eq!(refused, expected, "{name}");
 }
 
 fn refused(answer: &Value) -> Vec<&str> {
@@ -190,8 +207,14 @@ impl Shop {
         (reader, authz): (OwnerId, &ResolvedAuthz),
         decision: &str,
         goal: &str,
-    ) -> TestResult<(String, String)> {
+    ) -> TestResult<Reads> {
         let mut answers = Vec::new();
+        let mut refused = BTreeSet::new();
+        let named = |read: &str| {
+            read.replace(decision, "DECISION")
+                .replace(goal, "GOAL")
+                .replace(&self.group.into_inner().to_string(), "GROUP")
+        };
         for resource in proxiima_core::all_core_resources() {
             let uris = match resource.uri_template {
                 "proxiima://schemas{?kind}" => vec!["proxiima://schemas".to_owned()],
@@ -216,13 +239,14 @@ impl Shop {
                     vec![format!("proxiima://memory/{decision}/impact")]
                 }
                 "proxiima://memory/{id}/why" => vec![format!("proxiima://memory/{decision}/why")],
-                "proxiima://memory/{id}/lineage{?direction,depth,limit,cursor,edges}" => {
-                    ["ancestors", "descendants", "both"]
-                        .map(|direction| {
-                            format!("proxiima://memory/{decision}/lineage?direction={direction}")
-                        })
-                        .to_vec()
-                }
+                "proxiima://memory/{id}/lineage{?direction,depth,limit,cursor,edges}" => [
+                    "ancestors",
+                    "descendants",
+                ]
+                .map(|direction| {
+                    format!("proxiima://memory/{decision}/lineage?direction={direction}&edges=all")
+                })
+                .to_vec(),
                 "proxiima://goals{?state,space,limit,cursor}" => {
                     vec!["proxiima://goals".to_owned()]
                 }
@@ -243,7 +267,10 @@ impl Shop {
             for uri in uris {
                 answers.push(match self.env.read_as_member(reader, authz, &uri).await {
                     Ok(answer) => format!("{uri}: {answer}"),
-                    Err(error) => format!("{uri}: {error:?}"),
+                    Err(error) => {
+                        refused.insert(named(&uri));
+                        format!("{uri}: {error:?}")
+                    }
                 });
             }
         }
@@ -266,7 +293,7 @@ impl Shop {
                     json!({"query": "pickup slots", "all_spaces": true, "include_body": true,
                            "neighbor_edges": "all"}),
                     json!({"schema_id": "core/decision-v1", "all_spaces": true,
-                           "include_body": true}),
+                           "include_body": true, "order": "recency"}),
                 ],
                 "core_recall" => vec![
                     json!({"question": "people outside"}),
@@ -277,7 +304,7 @@ impl Shop {
                 "core_memory_spaces" | "core_retention" => vec![json!({})],
                 "core_list_members" => vec![json!({"group": self.group.into_inner()})],
                 "core_fact" => vec![
-                    json!({"action": "citation_of_fact", "fact_id": decision}),
+                    json!({"action": "citation_of_fact", "fact": decision}),
                     json!({"action": "facts_citing_object", "cited_object_id": decision}),
                 ],
                 "core_read_url" => vec![json!({"memory": decision})],
@@ -296,13 +323,20 @@ impl Shop {
                         .await
                     {
                         Ok(answer) => format!("{tool} {args}: {answer}"),
-                        Err(error) => format!("{tool} {args}: {error:?}"),
+                        Err(error) => {
+                            refused.insert(named(&format!("{tool} {args}")));
+                            format!("{tool} {args}: {error:?}")
+                        }
                     },
                 );
             }
         }
         let rows = self.rows_under_policies(authz).await?;
-        Ok((answers.join("\n"), rows))
+        Ok(Reads {
+            answers: answers.join("\n"),
+            rows,
+            refused,
+        })
     }
 
     /// A Goal of the group that publishes `decision` to a guest.
@@ -372,10 +406,21 @@ async fn share_with_one_ticked_sentence_tells_nobody_the_other() -> TestResult {
     // The person themselves reads every one of them, so the search can fail.
     // The stem is in no answer; the rows had it.
     assert!(private.contains("forti"), "{private}");
-    let (answers, rows) = shop
+    // A decision is no turn, and its schema publishes no JSON schema.
+    let nobody = [
+        "proxiima://conversation?from=DECISION",
+        "proxiima://schema/core/decision-v1/1",
+    ];
+    // For an admin alone.
+    let members = r#"core_list_members {"group":"GROUP"}"#;
+    // The group's space and what its Facts cite, for a reader who is not in it.
+    let citation = r#"core_fact {"action":"citation_of_fact","fact":"DECISION"}"#;
+    let space = r#"core_recall {"question":"pickup slots","space":"GROUP"}"#;
+    let own = shop
         .all_reads((shop.person, &shop.me), &decision, &goal)
         .await?;
-    let own = answers + &rows;
+    assert_refused("the person", &own, &[&nobody, &[members]]);
+    let own = own.answers + &own.rows;
     for trace in withheld.into_iter().filter(|trace| *trace != "forti") {
         assert!(own.contains(trace), "the person reads no {trace}: {own}");
     }
@@ -385,13 +430,36 @@ async fn share_with_one_ticked_sentence_tells_nobody_the_other() -> TestResult {
     let former = shop.env.stored_in(left, shop.group, Role::viewer()).await?;
     shop.env.revoke(&former).await?;
     let former = space_authz(left, vec![left], Role::viewer());
-    for (name, reader, sees) in [
-        ("a member", (member, &reads), true),
-        ("an admin", (shop.colleague, &shop.theirs), true),
-        ("a guest of the Goal", (guest, &guest_reads), false),
-        ("a former member", (left, &former), false),
+    let outside = [
+        members,
+        space,
+        citation,
+        r#"core_think {"seeds":["DECISION"]}"#,
+        "proxiima://goal/GOAL",
+        "proxiima://goal/GOAL/surroundings",
+        "proxiima://goal/GOAL/versions",
+        "proxiima://memory/DECISION",
+        "proxiima://memory/DECISION/impact",
+        "proxiima://memory/DECISION/lineage?direction=ancestors&edges=all",
+        "proxiima://memory/DECISION/lineage?direction=descendants&edges=all",
+        "proxiima://memory/DECISION/why",
+        "proxiima://memory/DECISION?neighbor_edges=all",
+        "proxiima://memory/DECISION?version=head",
+    ];
+    for (name, reader, sees, refused) in [
+        ("a member", (member, &reads), true, &[members][..]),
+        ("an admin", (shop.colleague, &shop.theirs), true, &[]),
+        (
+            "a guest of the Goal",
+            (guest, &guest_reads),
+            false,
+            &[members, space, citation],
+        ),
+        ("a former member", (left, &former), false, &outside),
     ] {
-        let (answers, rows) = shop.all_reads(reader, &decision, &goal).await?;
+        let reads = shop.all_reads(reader, &decision, &goal).await?;
+        assert_refused(name, &reads, &[&nobody, refused]);
+        let Reads { answers, rows, .. } = reads;
         for trace in withheld {
             // The rows keep the random id of a blank sentence: with the
             // sentence for a member, in the list of the decision for a guest.
