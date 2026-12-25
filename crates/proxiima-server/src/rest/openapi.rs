@@ -50,9 +50,11 @@ const BEARER_SCHEME: &str = "bearerAuth";
 const CONTEXT_HEADERS: &[(&str, bool, &str)] = &[
     (
         PROXIIMA_OWNER_HEADER,
-        true,
-        "Selects the owner for this call. REST is stateless: send it on every \
-         request rather than relying on a bound session id.",
+        false,
+        "Selects the owner for this call. REST is stateless: omit it only when \
+         the bearer carries a trusted default owner (such as an unconfined \
+         ordinary person's OIDC sign-in without an `owner` claim) or a \
+         verified forwarded owner; send it on every request otherwise.",
     ),
     (
         MODEL_ID_HEADER,

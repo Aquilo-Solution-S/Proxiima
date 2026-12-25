@@ -11311,11 +11311,52 @@ stateDiagram-v2
 - pathSuppliesAction
 - bodyMustOmitAction
 
-**Owner source**: The sources of an ordinary request's owner, in selection order.
+**Oidc sign in**: The sign-in kinds distinguished when stock OIDC authentication decides whether to name a default owner.
 
-- session
-- header
+- person: An ordinary person's sign-in without an `owner` claim (not a forwarder and not a configured runner with a `trusted_model_id`), with ordinary roles resolved.
+- namesOwnerClaim: An ordinary sign-in whose verified token carries an `owner` claim, whatever its value.
+- runner: A configured runner principal bound with a `trusted_model_id` in the subject map.
+- forwarder: A configured forwarder subject whose request owner comes from a verified forwarded claim.
+- forwardedOnly: A forwarded-only authentication path where ordinary roles are not resolved.
+
+**Default owner**: What stock OIDC authentication names as the trusted default owner before any host role shaper runs.
+
+- personalSpace: The subject's own personal space.
+- none: No default owner; the request must name an owner or the host must supply one.
+
+**Session selector**: How the request presents a session id (`Mcp-Session-Id`).
+
+- absent
+- unknown: Malformed, not live for this principal, or bound to an owner other than the verified forwarded claim (the transport answers 404).
+- bound
+
+**Header selector**: How the request presents an owner header (`X-Proxiima-Owner`).
+
+- absent
+- invalidOrConflicting: Present but malformed, or naming an owner that conflicts with the bound session or verified forwarded claim.
+- unauthorized: Valid owner UUID agreeing with any bound session or verified forwarded claim, for which the caller holds no role.
+- authorized: Valid owner UUID agreeing with any bound session or verified forwarded claim, for which the caller holds a role.
+
+**Header settled**: What the session and owner headers settle on their own.
+
+- useSession: Use the bound session's owner; the request still requires a live role on that owner.
+- useHeader
+- unknownSession
+- refusedSelection
+- unauthorizedOwner
+- askCredential: The request names no owner, so the credential is asked.
+
+**Credential owner**: What the verified credential names when neither header does. A forwarder carries no role and so no default.
+
+- none
 - trustedDefault
+- forwarded
+
+**Credential settled**: The owner taken from the credential when neither header names one.
+
+- useForwarded
+- useDefault
+- refusedSelection
 
 **Credential failure**: Transport refusal classes following credential and owner resolution.
 
@@ -11394,8 +11435,6 @@ stateDiagram-v2
 **narrowed action** = \[pathSuppliesAction, bodyMustOmitAction]: A narrowed REST route injects the path action and refuses any action field in the body.
 
 **owner header** = "X-Proxiima-Owner": The owner selector's HTTP header name.
-
-**owner selection** = \[session, header, trustedDefault]: A live binding selects the owner and a supplied header must name the same owner. Without a binding the header takes precedence over a trusted default.
 
 **session binding operations** = \[pruneIdle, evictOldestOfPrincipal, refuseRatherThanEvictAnotherPrincipal, closeRemovedOrRefusedTransport, refreshLiveBinding]: Binding admission prunes idle entries and evicts only its principal's oldest entries; observation refreshes a live binding.
 
@@ -11485,6 +11524,56 @@ stateDiagram-v2
 
 - rest action method: Actions accept POST, and QUERY is available for read-only actions.
 
+| oidc sign in | carries personal role | narrowed | oidc default owner |
+| --- | --- | --- | --- |
+| person | yes | yes | none |
+| person | yes | no | personalSpace |
+| person | no | yes | none |
+| person | no | no | none |
+| namesOwnerClaim | yes | yes | none |
+| namesOwnerClaim | yes | no | none |
+| namesOwnerClaim | no | yes | none |
+| namesOwnerClaim | no | no | none |
+| runner | yes | yes | none |
+| runner | yes | no | none |
+| runner | no | yes | none |
+| runner | no | no | none |
+| forwarder | yes | yes | none |
+| forwarder | yes | no | none |
+| forwarder | no | yes | none |
+| forwarder | no | no | none |
+| forwardedOnly | yes | yes | none |
+| forwardedOnly | yes | no | none |
+| forwardedOnly | no | yes | none |
+| forwardedOnly | no | no | none |
+
+- oidc default owner: Only an unconfined ordinary person's own sign-in without an `owner` claim whose resolved context already carries a role for their personal space defaults to that personal space; narrowing clears any prior default.
+
+| session selector | header selector | settle headers |
+| --- | --- | --- |
+| absent | absent | askCredential |
+| absent | invalidOrConflicting | refusedSelection |
+| absent | unauthorized | unauthorizedOwner |
+| absent | authorized | useHeader |
+| unknown | absent | unknownSession |
+| unknown | invalidOrConflicting | unknownSession |
+| unknown | unauthorized | unknownSession |
+| unknown | authorized | unknownSession |
+| bound | absent | useSession |
+| bound | invalidOrConflicting | refusedSelection |
+| bound | unauthorized | unauthorizedOwner |
+| bound | authorized | useSession |
+
+- settle headers: The owner the headers settle: an unknown session first, then an invalid or conflicting header, then an unauthorized header, then the bound session, then the header. The credential is asked only when both headers are absent.
+
+| credential owner | settle credential |
+| --- | --- |
+| none | refusedSelection |
+| trustedDefault | useDefault |
+| forwarded | useForwarded |
+
+- settle credential: The owner of a request whose headers name none.
+
 | credential failure | credential failure status |
 | --- | --- |
 | invalidBearer | 401 |
@@ -11514,6 +11603,22 @@ stateDiagram-v2
 | unsupportedScheme | no | no |
 
 - outbound transport: HTTPS is admitted; HTTP requires both a permissive policy and a loopback or explicitly named host.
+
+✓ **only unconfined person with personal role defaults**: Only an unconfined ordinary person without an `owner` claim carrying a personal role receives a default owner.
+
+`∀ (signIn : Proxiima.Transport.OidcSignIn) (carriesPersonalRole narrowed : Bool), Proxiima.Transport.oidcDefaultOwner signIn carriesPersonalRole narrowed = Proxiima.Transport.DefaultOwner.personalSpace ↔ signIn = Proxiima.Transport.OidcSignIn.person ∧ carriesPersonalRole = true ∧ narrowed = false`
+
+✓ **credential asked only without headers**: The credential, and so its default, is asked only when neither header is present.
+
+`∀ (session : Proxiima.Transport.SessionSelector) (header : Proxiima.Transport.HeaderSelector), Proxiima.Transport.settleHeaders session header = Proxiima.Transport.HeaderSettled.askCredential ↔ session = Proxiima.Transport.SessionSelector.absent ∧ header = Proxiima.Transport.HeaderSelector.absent`
+
+✓ **unknown session never asks credential**: An unknown session always yields `unknownSession`, regardless of any owner header, and never asks the credential.
+
+`∀ (header : Proxiima.Transport.HeaderSelector), Proxiima.Transport.settleHeaders Proxiima.Transport.SessionSelector.unknown header = Proxiima.Transport.HeaderSettled.unknownSession`
+
+✓ **default only without forwarded**: A trusted default is used only when the credential carries one without a verified forwarded owner.
+
+`∀ (credential : Proxiima.Transport.CredentialOwner), Proxiima.Transport.settleCredential credential = Proxiima.Transport.CredentialSettled.useDefault ↔ credential = Proxiima.Transport.CredentialOwner.trustedDefault`
 
 ## Causa
 

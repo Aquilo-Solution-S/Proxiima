@@ -883,7 +883,8 @@ async fn selected_owner(
     default: Option<OwnerId>,
     forwarded: Option<OwnerId>,
 ) -> OwnerSelection {
-    // `Proxiima.Transport.ownerSelection` and `Proxiima.Authentication.forwardingChecks`.
+    // `Proxiima.Transport.settleHeaders`, `Proxiima.Transport.settleCredential`,
+    // and `Proxiima.Authentication.forwardingChecks`.
     // Refuse a supplied owner header that is malformed or conflicts with the live binding.
     let owner_header = headers
         .get(PROXIIMA_OWNER_HEADER)

@@ -73,9 +73,11 @@ Maintenance:
 
 Endpoint:
   http://127.0.0.1:31415/mcp
-  For a new MCP session without a trusted owner default, include
-  X-Proxiima-Owner: <uuid> with the owner's bare UUID. The server binds
-  the selected owner to Mcp-Session-Id.
+  An ordinary person's OIDC sign-in without an `owner` claim defaults to
+  their personal space. To start in another authorized space, or for a
+  sign-in without a trusted owner default (such as a configured runner),
+  include X-Proxiima-Owner: <uuid> with the owner's bare UUID. The server
+  binds the selected owner to Mcp-Session-Id.
 
 Tools:
   The MCP tools/list call returns the tools this server serves the caller.

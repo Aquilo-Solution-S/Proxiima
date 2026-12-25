@@ -381,7 +381,14 @@ impl OidcAuthenticator {
     /// Default host-resolved path: the validated `(iss, sub)` maps through
     /// `subject_map` to a `UserId`, whose `OwnerRoles` are resolved through
     /// `owner_access`. Returns
-    /// `AuthzContext::server_resolved(owner_roles, AuthPath::HostBearer)`.
+    /// `AuthzContext::server_resolved(owner_roles, AuthPath::HostBearer)`,
+    /// naming the subject's personal space as the default owner for an ordinary
+    /// person's sign-in without a `trusted_model_id` or `owner` claim when that
+    /// context carries the personal role
+    /// (`Proxiima.Transport.oidcDefaultOwner`). Because `OidcAuthenticator`
+    /// takes no role shaper, a host that wants headerless requests refused
+    /// wraps it and calls `AuthzContext::without_default_owner` on its result,
+    /// or uses [`crate::OidcBinding::with_role_shape`].
     ///
     /// # Errors
     ///
