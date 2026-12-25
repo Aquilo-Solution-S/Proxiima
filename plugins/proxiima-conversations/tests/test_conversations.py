@@ -420,7 +420,13 @@ class SettingsFile(unittest.TestCase):
                          ({"sources": [{"reader": "cursor", "files": "~/x/*.jsonl"}]}, "reader is one of"), ({"sources": [{"reader": "codex"}]}, "a reader and files"),
                          ({"sources": [{"reader": ["codex"], "files": "~/x/*.jsonl"}]}, "reader is one of"), ({"sources": None}, "are lists"),
                          ({"unknown_folders": "drop"}, "send or hold"), ({"unknown_folders": None}, "send or hold"),
-                         ({"unknown_folders": ["hold"]}, "send or hold")):
+                         ({"unknown_folders": ["hold"]}, "send or hold"),
+                         ({"pauses": {}}, "pauses is a list"),
+                         ({"pauses": [{}]}, "holds from"),
+                         ({"pauses": [{"from": "2026-12-20T10:00:00Z", "extra": 1}]}, "holds from"),
+                         ({"pauses": [{"from": "yesterday"}]}, "RFC 3339"),
+                         ({"pauses": [{"from": "2026-12-20T10:00:00Z", "to": "later"}]}, "RFC 3339"),
+                         ({"pauses": [{"from": "2026-12-20T11:00:00Z", "to": "2026-12-20T10:00:00Z"}]}, "cannot be before from")):
             with self.assertRaisesRegex(conversations.SettingsError, why):
                 conversations.read_settings(bad)
 
@@ -1460,9 +1466,37 @@ class Sending(Machine):
         self.ask("push it", self.LONG, session="builder")
         self.say("the builder said: " + self.LONG)
         pointed = ["push it", self.LONG, "the builder said: [copy of an answer in claude-code/builder]"]
-        self.assertEqual(self.send(since=0.0), pointed)
+        # Stream sends oldest-first so `builder` is held before `s-1` quotes it.
+        self.assertEqual(self.send(), pointed)
         self.assertEqual(self.server.calls, [[text] for text in pointed])
-        self.assertEqual(self.send(since=86400.0), pointed)
+        # A later `send --since` (newest-first, `Proxiima.Conversations.sendOrder`) still sends `s-1`'s first text.
+        self.assertEqual(self.send(since=86400.0), [pointed[2], pointed[0], pointed[1]])
+
+    def test_a_message_sent_before_the_answer_it_quotes_keeps_its_first_text_on_resend(self):
+        self.server = Taking(conversations.Batch(items=10, bytes=10**6))
+        self.ask("push it", self.LONG, session="builder")
+        self.say("the builder said: " + self.LONG, session="caller")
+        # `send --since` posts newest file (`caller`) before older (`builder`), so `caller` goes whole.
+        first = ["the builder said: " + self.LONG, "push it", self.LONG]
+        self.assertEqual(self.send(since=0.0), first)
+        # Resending `caller` later still carries its first text instead of conflicting with the server.
+        self.assertEqual(self.send(since=86400.0), first)
+        self.assertNotIn(Outcome.CONFLICT, [outcome for outcome in self.server.answers.values()])
+        # Same answer repeated in two conversations (distinct vendor ids): newest keeps it whole,
+        # older gets the pointer, and resend matches both without conflict.
+        self.server = Taking(conversations.Batch(items=10, bytes=10**6))
+        for path in list(self.sessions.glob("*.jsonl")) + [self.state / name for name in ("history.json", "answers.json")]:
+            path.unlink(missing_ok=True)
+        self.line("old q", session="old", uuid="u-old-q")
+        self.line(self.LONG, session="old", kind="assistant", uuid="u-old-a")
+        self.line("new q", session="new", uuid="u-new-q")
+        self.line(self.LONG, session="new", kind="assistant", uuid="u-new-a")
+        expected = ["new q", self.LONG, "old q", "[copy of an answer in claude-code/new]"]
+        self.assertEqual(self.send(since=0.0), expected)
+        self.assertEqual(self.send(since=86400.0), expected)
+        self.assertEqual(self.server.holds["transcript/claude-code/u-new-a"], self.LONG)
+        self.assertEqual(self.server.holds["transcript/claude-code/u-old-a"], "[copy of an answer in claude-code/new]")
+        self.assertNotIn("already there with other content", self.told())
 
     def test_a_refused_write_in_a_batch_leaves_its_answer_unheld(self):
         self.server = Taking(conversations.Batch(items=10, bytes=10**6))
@@ -1690,10 +1724,11 @@ class ChoosingTools(Apps):
         self.settings()
         self.say_everywhere("new")
         day = time.time() - 3600
-        self.assertEqual(self.send(since=day), ["new in claude-code", "new in codex"])
+        # `send --since` sends newest file first across tools (`Proxiima.Conversations.sendOrder`).
+        self.assertEqual(self.send(since=day), ["new in codex", "new in claude-code"])
         self.assertIn(self.stayed(1, "undated"), self.said.getvalue())
         self.assertEqual(conversations.run(day, self.server, None, 1e9, take_undated=True), 0)
-        self.assertEqual(self.server.written, [*self.everywhere("new"), self.GROKS])  # the turn passed over before is not lost
+        self.assertEqual(self.server.written, ["new in grok", self.GROKS, "new in codex", "new in claude-code"])  # the turn passed over before is not lost
         self.server.written.clear()
         self.assertEqual(conversations.run(day, self.server, None, 1e9, take_undated=True), 0)
         self.assertEqual(self.server.written, [])
@@ -3064,6 +3099,71 @@ class SendingOfItsOwn(Apps):
         self.assertEqual(self.send(since=5.0), [])
         self.assertIn("but for 1 exchange that stayed here (1 held)", self.word())
 
+    def test_old_main_answers_and_history_carry_over_without_conflict_or_resending(self):
+        # Reproduce the exact file shapes written by `main` (4-part answers.json, history.json without `pauses`).
+        long_answer = ("The release checks are green and every ledger vector matches. " * 5).strip()
+        self.settings(sources=[self.claude_code(self.sessions)])
+        s1 = self.sessions / "s-1.jsonl"
+        s2 = self.sessions / "s-2.jsonl"
+        self.write(s1, claude(content="ask 1", uuid="u-1", sessionId="s-1", timestamp=self.at()),
+                   claude("assistant", [{"type": "text", "text": long_answer}], uuid="a-1", sessionId="s-1", timestamp=self.at()))
+        self.write(s2, claude(content="quoted: " + long_answer, uuid="u-2", sessionId="s-2", timestamp=self.at()),
+                   stopped(sessionId="s-2", timestamp=self.at()))
+        os.utime(s1, (1000, 1000))
+        os.utime(s2, (2000, 2000))
+
+        home = StandInHome(expected_token="t", batch_items=10)
+        self.addCleanup(home.close)
+        home.holds["transcript/claude-code/u-1"] = "ask 1"
+        home.holds["transcript/claude-code/a-1"] = long_answer
+        home.holds["transcript/claude-code/u-2"] = "quoted: [copy of an answer in claude-code/s-1]"
+        conversations.save(self.state / "credentials.json", {"access_token": "t", "mcp": home.url})
+        dest = conversations.destination(conversations.saved_credentials(), None)
+
+        # Old 4-part answers.json (no `seq`, no `sent`).
+        head = long_answer[: conversations.Answers.head]
+        digest = conversations.hashlib.sha256(long_answer.encode()).hexdigest()
+        conversations.save(self.state / "answers.json", {
+            "held_at": dest,
+            "answers": [[head, len(long_answer), digest, "claude-code/s-1"]],
+        })
+        # Old history.json whose `made_for` omits `pauses`.
+        old_made_for = {
+            "sources": [{"reader": "claude-code", "files": str(self.sessions / "*.jsonl")}],
+            "rules": [], "unknown_folders": "send", "cut": [], "redact": [], "blocks": [],
+            "since": 5.0, "undated": False, "exchanges": True, **dest,
+        }
+        old_read = {}
+        for p in (s1, s2):
+            size = p.stat().st_size
+            old_read[str(p)] = conversations.Place.at(str(p), size, size, time.time()).record()
+        conversations.save(self.state / "history.json", {
+            "read": old_read, "open": {}, "made_for": old_made_for, "stayed": {},
+        })
+
+        # 1. Continuing the same `--since` sends nothing twice (history did not restart).
+        self.assertEqual(conversations.run(5.0, conversations.Server(), None, 1e9), 0)
+        self.assertEqual(home.calls, [])
+        self.assertEqual(home.conflicts, [])
+
+        # 2. A new conversation quoting `s-1`'s old answer still gets the pointer from carried-over answers.json.
+        s3 = self.sessions / "s-3.jsonl"
+        self.write(s3, claude(content="new quote: " + long_answer, uuid="u-3", sessionId="s-3", timestamp=self.at()),
+                   stopped(sessionId="s-3", timestamp=self.at()))
+        self.assertEqual(conversations.run(5.0, conversations.Server(), None, 1e9), 0)
+        self.assertEqual(home.calls, [["new quote: [copy of an answer in claude-code/s-1]"]])
+        self.assertEqual(home.conflicts, [])
+        # Saved answers.json now holds only the 5-part form.
+        saved_answers = conversations.load(self.state / "answers.json")["answers"]
+        self.assertTrue(all(len(entry) == 5 for entry in saved_answers))
+
+        # 3. Re-sending everything from another day sends `s-2` before `s-1` (newest first) and produces
+        # zero conflicts because `s-1`'s carried-over answer has seq 0.
+        home.calls.clear()
+        self.assertEqual(conversations.run(6.0, conversations.Server(), None, 1e9), 0)
+        self.assertEqual(home.conflicts, [])
+        self.assertIn("quoted: [copy of an answer in claude-code/s-1]", [t for call in home.calls for t in call])
+
 
 class ChoosingFolders(Machine):
     """Which turns leave by the folders their session was in."""
@@ -3106,9 +3206,10 @@ class ChoosingFolders(Machine):
         self.assertIn("is sent, but for 2 exchanges that stayed here (1 folder, 1 held).\n", self.said.getvalue())
         self.assertEqual(self.send(since=5.0), [])
         self.choose(self.ACME, unknown_folders="send")
-        self.assertEqual(self.send(since=5.0), ["held", "in the app"])
+        # `send --since` orders files newest change first (`Proxiima.Conversations.sendOrder`).
+        self.assertEqual(self.send(since=5.0), ["in the app", "held"])
         self.choose()
-        self.assertEqual(self.send(since=5.0), ["held", "at the client", "in the app"])
+        self.assertEqual(self.send(since=5.0), ["in the app", "at the client", "held"])
         self.assertEqual(self.said.getvalue().splitlines()[-1], "Everything written since that day is sent.")
         self.assertEqual(self.send(since=5.0), [])
 
@@ -3133,7 +3234,8 @@ class ChoosingFolders(Machine):
                       {"signed_in": {"mcp": "https://a", "client_id": "d"}}, {"space": "s-9"}):
             self.assertNotEqual(choices(base, **other), choices(base), other)
         for changed in ({"sources": [{"reader": "grok", "files": "~/g"}]}, {"sources": []}, {"unknown_folders": "hold"}, {"rules": [self.ACME]},
-                        {"cut": [{"name": "c", "pattern": "y"}]}, {"redact": [{"kind": "k", "pattern": "z"}]}, {"blocks": [{"find": "(x)", "lines": ["{a}"]}]}):
+                        {"cut": [{"name": "c", "pattern": "y"}]}, {"redact": [{"kind": "k", "pattern": "z"}]}, {"blocks": [{"find": "(x)", "lines": ["{a}"]}]},
+                        {"pauses": [{"from": "2026-12-20T10:00:00Z", "to": "2026-12-20T11:00:00Z"}]}):
             self.assertNotEqual(choices(conversations.read_settings(changed)), choices(base), changed)
         self.assertEqual({field.name for field in dataclasses.fields(base)} | {"since", "undated", "exchanges", "server", "client", "space"}, set(choices(base)))
         written_out = [{"reader": source.reader, "files": source.place.files} for source in conversations.usual_places()]
@@ -3170,9 +3272,9 @@ class ChoosingFolders(Machine):
     def test_a_rule_may_name_the_home_folder_as_sources_do(self):
         home = str(self.folder)
         at = {"client": "/clients/acme/app", "public": "/clients/acme/public", "app": "/work/app", "other": "/work/other"}
-        for rules, sent in (([{"project": "~/clients/acme/", "store": "no"}], ["app", "other"]),
+        for rules, sent in (([{"project": "~/clients/acme/", "store": "no"}], ["other", "app"]),
                             ([{"project": "^~/clients/acme/public", "store": "user"}, {"project": "(/none|~/clients)/", "store": "no"}],
-                             ["public", "app", "other"]),
+                             ["other", "app", "public"]),
                             ([{"project": "^(?!~/work/app(/|$))", "store": "no"}], ["app"])):
             (self.state / "history.json").unlink(missing_ok=True)
             self.choose(*rules)
@@ -3260,8 +3362,12 @@ class Ledger(unittest.TestCase):
     `Proxiima.Conversations.an_answer_leaves_only_with_its_question`,
     `Proxiima.Conversations.without_the_person_nothing_leaves`,
     `Proxiima.Conversations.one_message_held_back_keeps_the_exchange`,
-    `Proxiima.Conversations.one_part_held_back_keeps_the_answer` and
-    `Proxiima.Conversations.an_exchange_waits_for_its_end`."""
+    `Proxiima.Conversations.one_part_held_back_keeps_the_answer`,
+    `Proxiima.Conversations.an_exchange_waits_for_its_end`,
+    `Proxiima.Conversations.a_paused_question_keeps_its_answer`,
+    `Proxiima.Conversations.a_paused_answer_stays_while_its_question_leaves`,
+    `Proxiima.Conversations.each_turn_is_posted_once_and_the_newest_file_goes_first` and
+    `Proxiima.Conversations.not_two_sends_with_separate_records`."""
 
     VECTORS = json.loads((Path(__file__).resolve().parents[3] / "crates" / "core" / "tests" / "ledger_vectors.json").read_text())
 
@@ -3279,7 +3385,7 @@ class Ledger(unittest.TestCase):
 
     def test_what_holds_a_turn_back(self):
         rows = list(self.turns())
-        self.assertEqual(len(rows), 3 * 3 * 3 * 2 * 2 * 2)
+        self.assertEqual(len(rows), 3 * 4 * 3 * 2 * 2 * 2)
         for given, verdict in rows:
             self.assertIs(conversations.stays(*given), verdict, given)
 
@@ -3289,23 +3395,92 @@ class Ledger(unittest.TestCase):
 
     def test_what_holds_two_turns_back_together(self):
         rows = list(self.rows("heldTogether"))
-        self.assertEqual(len(rows), 8 * 8)
+        self.assertEqual(len(rows), 9 * 9)
         for (one, other), verdict in rows:
             self.assertIs(conversations.held_together((self.held(one), self.held(other))), self.held(verdict), (one, other))
 
     def test_what_holds_two_parts_of_an_answer_back_together(self):
         rows = list(self.rows("answerTogether"))
-        self.assertEqual(len(rows), 8 * 8)
+        self.assertEqual(len(rows), 9 * 9)
         for (one, other), verdict in rows:
             self.assertIs(conversations.answer_together((self.held(one), self.held(other))), self.held(verdict), (one, other))
 
     def test_what_becomes_of_an_exchange(self):
         rows = list(self.rows("exchangeStays"))
-        self.assertEqual(len(rows), 3 * 3 * 8 * 8)
+        self.assertEqual(len(rows), 3 * 3 * 9 * 9)
         for (writer, ending, messages, answer), becomes in rows:
             becomes = conversations.Goes(becomes) if becomes in ("leaves", "leavesWithoutAnswer") else conversations.Held(becomes)
             self.assertIs(conversations.exchange_stays(conversations.Writer(writer), conversations.Ending(ending), self.held(messages), self.held(answer)),
                           becomes, (writer, ending, messages, answer))
+
+    def test_send_order_matches_the_ledger(self):
+        rows = list(self.rows("sendOrder"))
+        self.assertEqual(len(rows), 8)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Replay sameFile* against real `ClaudeCode.exchanges` (turns inside one file keep their order).
+            one_file = root / "same.jsonl"
+            one_file.write_text(
+                json.dumps(claude(content="first-in-file", uuid="u-1", timestamp="2026-12-20T10:00:00Z")) + "\n"
+                + json.dumps(stopped(timestamp="2026-12-20T10:00:01Z")) + "\n"
+                + json.dumps(claude(content="second-in-file", uuid="u-2", timestamp="2026-12-20T10:00:02Z")) + "\n"
+                + json.dumps(stopped(timestamp="2026-12-20T10:00:03Z")) + "\n")
+            exchanges = [ex.messages[0].turn.text for ex in conversations.ClaudeCode(str(one_file)).exchanges(0, collections.Counter())]
+            # Replay file pairs against real `ordered_files` on real files with distinct or equal mtimes.
+            f_a, f_b = root / "a.jsonl", root / "b.jsonl"
+            f_a.write_text("")
+            f_b.write_text("")
+            mtimes = {"firstNewer": (200_000_000, 100_000_000), "sameTime": (100_000_000, 100_000_000), "secondNewer": (100_000_000, 200_000_000)}
+            for (pair,), expected in rows:
+                if pair == "sameFileEarlierFirst":
+                    got = conversations.FirstTurn.FIRST if exchanges == ["first-in-file", "second-in-file"] else conversations.FirstTurn.SECOND
+                elif pair == "sameFileLaterFirst":
+                    got = conversations.FirstTurn.SECOND if exchanges == ["first-in-file", "second-in-file"] else conversations.FirstTurn.FIRST
+                else:
+                    (change,) = next(iter(pair.values()))
+                    t_a, t_b = mtimes[change]
+                    os.utime(f_a, ns=(t_a, t_a))
+                    os.utime(f_b, ns=(t_b, t_b))
+                    ordered = conversations.ordered_files([str(f_a), str(f_b)])
+                    if t_a == t_b:
+                        # On equal mtime, tie is broken by path (`a.jsonl` < `b.jsonl`) regardless of input order.
+                        rev = conversations.ordered_files([str(f_b), str(f_a)])
+                        got = conversations.FirstTurn.BY_PATH if ordered == rev == [str(f_a), str(f_b)] else conversations.FirstTurn.FIRST
+                    else:
+                        got = conversations.FirstTurn.FIRST if ordered[0] == str(f_a) else conversations.FirstTurn.SECOND
+                self.assertIs(got, conversations.FirstTurn(expected), pair)
+
+    def test_send_once_matches_the_ledger(self):
+        rows = list(self.rows("sendOnce"))
+        self.assertEqual(len(rows), 4)
+        for (record, run_kind), expected in rows:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                state, sessions = root / "state", root / "sessions"
+                state.mkdir()
+                sessions.mkdir()
+                f = sessions / "s.jsonl"
+                f.write_text(
+                    json.dumps(claude(content="turn-1", uuid="u-1", timestamp="2026-12-20T10:00:00Z")) + "\n"
+                    + json.dumps(stopped(timestamp="2026-12-20T10:00:01Z")) + "\n")
+                settings = conversations.read_settings({"sources": [{"reader": "claude-code", "files": str(sessions / "*.jsonl")}]})
+                stream = conversations.Stream.begin(None)
+                sign_in = {"mcp": "https://memory.example/mcp"}
+                with unittest.mock.patch.object(conversations, "state_dir", lambda: state):
+                    base_places = conversations.places_of_send(5.0, None, settings, stream, False, sign_in, None)
+                    if record == "posted":
+                        size = f.stat().st_size
+                        base_places.pass_to(str(f), conversations.Place.at(str(f), size, size, time.time()))
+                    base_places.save()
+                    # Continuing the same send uses since=5.0; a second send uses a new record (since=6.0).
+                    since = 5.0 if run_kind == "sameRecord" else 6.0
+                    places = conversations.places_of_send(since, None, settings, stream, False, sign_in, None)
+                    read = conversations.readings(settings, stream, since)
+                    tally = conversations.Tally()
+                    posted = [ready.turn.text for _, _, judged in conversations.leaving(read, settings, tally, places)
+                              if judged for ready in judged.messages + judged.answer]
+                got = conversations.SendAction.POST if posted == ["turn-1"] else conversations.SendAction.PASS
+                self.assertIs(got, conversations.SendAction(expected), (record, run_kind))
 
 
 class Moments(unittest.TestCase):
@@ -3507,7 +3682,7 @@ class Asking(Machine):
             "server": None, "signed_in": False, "stream": {"on": False, "since": None, "stopped": None},
             "tools": [{"tool": "claude-code", "files": str(self.sessions / "*.jsonl"), "since": None}],
             "settings": {"sources": [self.claude_code(self.sessions)], "rules": [{"name": "/clients/", "project": "/clients/", "store": "no"}],
-                         "unknown_folders": "hold", "cut": [], "redact": [], "blocks": []}, "last_send": None})
+                         "unknown_folders": "hold", "cut": [], "redact": [], "blocks": [], "pauses": []}, "last_send": None})
         self.turn_on()
         on = self.ask_for("status")
         self.assertEqual((on["server"], on["signed_in"], on["stream"]["on"]), ("https://memory.example/mcp", True, True))
@@ -3517,7 +3692,8 @@ class Asking(Machine):
     def test_the_settings_in_effect_read_as_the_same_settings(self):
         given = {"rules": [{"name": "r", "speaker": "user", "text": "^x", "store": "agent"}], "sources": [], "unknown_folders": "send",
                  "cut": [{"name": "c", "pattern": "y"}], "redact": [{"kind": "k", "pattern": "z"}],
-                 "blocks": [{"name": "b", "find": "(x)", "item": "note", "lines": ["{a}"], "strip": "s"}]}
+                 "blocks": [{"name": "b", "find": "(x)", "item": "note", "lines": ["{a}"], "strip": "s"}],
+                 "pauses": [{"from": "2026-12-20T10:00:00Z", "to": "2026-12-20T11:00:00Z"}, {"from": "2026-12-21T08:00:00Z"}]}
         self.assertEqual(conversations.settings_value(conversations.read_settings(given)), given)
 
     def background(self, server, *raises):
@@ -3629,6 +3805,712 @@ class Files(unittest.TestCase):
             (found,) = conversations.ClaudeCode(path).exchanges(0, skipped)
             self.assertEqual(([said.turn.text for said in found.messages], found.ending), (["fix the build"], conversations.Ending.AT_WORK))
             self.assertEqual(skipped, collections.Counter({Skip.MALFORMED: 2, Skip.INJECTED: 1}))
+
+
+class StandInHome:
+    """A real local HTTP MCP server for end-to-end plugin tests."""
+
+    def __init__(self, expected_token="t", batch_items=10, erased=(), status_code=200,
+                 on_write=None, reject_batch_over=None, fail_401_once=False, on_token=None):
+        self.expected_token = expected_token
+        self.batch_items = batch_items
+        self.erased = set(erased)
+        self.status_code = status_code
+        self.on_write = on_write
+        self.reject_batch_over = reject_batch_over
+        self.fail_401_once = fail_401_once
+        self.on_token = on_token
+        self.calls = []
+        self.raw_writes = 0
+        self.auth_headers = []
+        self.holds = {}
+        self.conflicts = []
+        home = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                if self.path == "/token":
+                    self.rfile.read(int(self.headers.get("content-length", 0)))
+                    home.expected_token = "t-refreshed"
+                    if home.on_token is not None:
+                        home.on_token()
+                    payload = json.dumps({"access_token": home.expected_token, "expires_in": 3600}).encode()
+                    self.send_response(200)
+                    self.send_header("content-type", "application/json")
+                    self.send_header("content-length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+                auth = self.headers.get("authorization", "")
+                home.auth_headers.append(auth)
+                body = json.loads(self.rfile.read(int(self.headers["content-length"])))
+                if home.status_code != 200:
+                    self.send_response(home.status_code)
+                    self.end_headers()
+                    return
+                if home.expected_token is not None and auth != f"Bearer {home.expected_token}":
+                    self.send_response(401)
+                    self.end_headers()
+                    return
+                method = body.get("method")
+                if method == "notifications/initialized":
+                    self.send_response(202)
+                    self.end_headers()
+                    return
+                if method == "initialize":
+                    result = {}
+                elif method == "tools/list":
+                    tools = [{"name": "core_record_utterance", "inputSchema": {"properties": {"text": {"maxLength": 20000}}}}]
+                    if home.batch_items:
+                        tools.append({"name": "core_record_utterance_batch", "inputSchema": {
+                            "properties": {"turns": {"maxItems": home.batch_items, "x-proxiima-max-bytes": 10**6}}}})
+                    result = {"tools": tools}
+                elif method == "tools/call":
+                    name = body["params"]["name"]
+                    args = body["params"]["arguments"]
+                    turns = args["turns"] if name == "core_record_utterance_batch" else [args]
+                    home.raw_writes += 1
+                    if home.fail_401_once:
+                        home.fail_401_once = False
+                        self.send_response(401)
+                        self.end_headers()
+                        return
+                    if home.reject_batch_over is not None and len(turns) > home.reject_batch_over:
+                        self.send_response(413)
+                        self.end_headers()
+                        return
+                    home.calls.append([t["text"] for t in turns])
+                    results = []
+                    for i, turn in enumerate(turns):
+                        if turn["text"] in home.erased:
+                            results.append({"erased": True})
+                            continue
+                        key = turn["idempotency_key"]
+                        held = home.holds.get(key)
+                        if held is not None and held != turn["text"]:
+                            home.conflicts.append((key, held, turn["text"]))
+                            payload = json.dumps({"jsonrpc": "2.0", "id": body["id"], "error": {
+                                "code": -32600, "message": "idempotency_conflict",
+                                "data": {"code": "idempotency_conflict"}}}).encode()
+                            self.send_response(200)
+                            self.send_header("content-type", "application/json")
+                            self.send_header("content-length", str(len(payload)))
+                            self.end_headers()
+                            self.wfile.write(payload)
+                            return
+                        replayed = held is not None
+                        home.holds.setdefault(key, turn["text"])
+                        results.append({"handle": f"h-{len(home.holds)}-{i}", "idempotent_replay": replayed})
+                    result = {"structuredContent": {"results": results} if name == "core_record_utterance_batch" else results[0]}
+                    if home.on_write is not None:
+                        home.on_write([t["text"] for t in turns])
+                else:
+                    raise AssertionError(body)
+                payload = json.dumps({"jsonrpc": "2.0", "id": body["id"], "result": result}).encode()
+                self.send_response(200)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}/mcp"
+        self.token_url = f"http://127.0.0.1:{self.httpd.server_address[1]}/token"
+        self.thread = threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        self.thread.start()
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+class NewestFirstAndProgress(Apps):
+    """`send --since` sends the newest file first across tools, keeps turn order inside each file,
+    posts each turn once with one record, and streams progress as JSON lines naming stored and
+    erased apart."""
+
+    def test_send_since_posts_newest_file_first_across_tools_and_keeps_turn_order_within_a_file(self):
+        self.settings(sources=[self.source("claude-code"), self.source("codex")])
+        c_old = self.folder / ".claude/projects/-work-app/c-old.jsonl"
+        x_mid = self.folder / ".codex/sessions/2026/12/10/x-mid.jsonl"
+        c_new = self.folder / ".claude/projects/-work-app/c-new.jsonl"
+        x_newest = self.folder / ".codex/sessions/2026/12/11/x-newest.jsonl"
+
+        # Write in chronological order so mtimes increase strictly: c_old < x_mid < c_new < x_newest.
+        self.write(c_old, claude(content="c-old-1", uuid="co1", sessionId="c-old", timestamp=self.at()),
+                   claude("assistant", [{"type": "text", "text": "c-old-a1"}], uuid="coa1", sessionId="c-old", timestamp=self.at()),
+                   claude(content="c-old-2", uuid="co2", sessionId="c-old", timestamp=self.at()),
+                   stopped(sessionId="c-old", timestamp=self.at()))
+        self.write(x_mid, codex_folder("/work/app", "session_meta"),
+                   {**codex(text="x-mid-1", id="xm1", thread="x-mid"), "timestamp": self.at()},
+                   {**codex_event(turn="turn-1"), "timestamp": self.at()},
+                   {**codex(text="x-mid-2", id="xm2", thread="x-mid"), "timestamp": self.at()},
+                   {**codex_event(turn="turn-2"), "timestamp": self.at()})
+        self.write(c_new, claude(content="c-new-1", uuid="cn1", sessionId="c-new", timestamp=self.at()),
+                   stopped(sessionId="c-new", timestamp=self.at()),
+                   claude(content="c-new-2", uuid="cn2", sessionId="c-new", timestamp=self.at()),
+                   stopped(sessionId="c-new", timestamp=self.at()))
+        self.write(x_newest, codex_folder("/work/app", "session_meta"),
+                   {**codex(text="x-newest-1", id="xn1", thread="x-newest"), "timestamp": self.at()},
+                   {**codex_event(turn="turn-1"), "timestamp": self.at()},
+                   {**codex(text="x-newest-2", id="xn2", thread="x-newest"), "timestamp": self.at()},
+                   {**codex_event(turn="turn-2"), "timestamp": self.at()})
+
+        home = StandInHome(batch_items=0)  # one write per call so exact arrival order is observed
+        self.addCleanup(home.close)
+        conversations.save(self.state / "credentials.json", {"access_token": "t", "mcp": home.url})
+
+        # Split across two runs of the same `--since` record (`limit=4`, then the rest): each turn is posted once.
+        self.assertEqual(conversations.run(5.0, conversations.Server(), 4, 1e9), 0)
+        self.assertEqual(conversations.run(5.0, conversations.Server(), None, 1e9), 0)
+        self.assertEqual(conversations.run(5.0, conversations.Server(), None, 1e9), 0)
+
+        posted = [text for batch in home.calls for text in batch]
+        self.assertEqual(posted, [
+            "x-newest-1", "x-newest-2",
+            "c-new-1", "c-new-2",
+            "x-mid-1", "x-mid-2",
+            "c-old-1", "c-old-a1", "c-old-2",
+        ])
+
+    def test_send_json_emits_progress_lines_naming_stored_and_erased_apart(self):
+        self.settings(sources=[self.claude_code(self.sessions)])
+        self.ask("q1", "a1", session="s-1")
+        self.ask("q2", "a2", session="s-1")
+        self.ask("q3", "a3", session="s-1")
+
+        home = StandInHome(batch_items=3, erased={"a2"})
+        self.addCleanup(home.close)
+        conversations.save(self.state / "credentials.json", {"access_token": "t", "mcp": home.url})
+
+        self.told()
+        self.assertEqual(conversations.run(5.0, conversations.Server(), None, 1e9, as_json=True), 0)
+        events = [json.loads(line) for line in self.told().splitlines()]
+        self.assertGreaterEqual(len(events), 3)  # batch 1 (questions), batch 2 (answers), final summary
+        for progress in events[:-1]:
+            self.assertFalse(progress["done"])
+            self.assertIn("stored", progress)
+            self.assertIn("erased", progress)
+        self.assertEqual((events[0]["stored"], events[0]["erased"], events[0]["calls"]), (3, 0, 1))
+        self.assertEqual((events[1]["stored"], events[1]["erased"], events[1]["calls"]), (5, 1, 2))
+        final = events[-1]
+        self.assertTrue(final["done"])
+        self.assertTrue(final["all_sent"])
+        self.assertEqual((final["stored"], final["written"], final["replayed"], final["erased"]), (5, 5, 0, 1))
+        self.assertIsNone(final["failure"])
+        self.assertIsNone(final["stopped"])
+
+    def test_send_json_reports_all_sent_false_on_limit_and_busy_when_locked(self):
+        self.settings(sources=[self.claude_code(self.sessions)])
+        self.say("one")
+        self.say("two")
+        # Add an unfinished exchange so `still_at_work` is reported alongside `all_sent`.
+        self.line("still working", session="open-1")
+        home = StandInHome(batch_items=0)
+        self.addCleanup(home.close)
+        conversations.save(self.state / "credentials.json", {"access_token": "t", "mcp": home.url})
+
+        self.told()
+        self.assertEqual(conversations.run(5.0, conversations.Server(), 1, 1e9, as_json=True), 0)
+        limit_final = [json.loads(line) for line in self.told().splitlines()][-1]
+        self.assertFalse(limit_final["all_sent"])
+        self.assertFalse(limit_final["busy"])
+        self.assertEqual((limit_final["stored"], limit_final["erased"]), (1, 0))
+
+        self.told()
+        self.assertEqual(conversations.run(5.0, conversations.Server(), None, 1e9, as_json=True), 0)
+        done_final = [json.loads(line) for line in self.told().splitlines()][-1]
+        self.assertTrue(done_final["all_sent"])
+        self.assertFalse(done_final["busy"])
+        self.assertEqual(done_final["still_at_work"], 1)
+
+        lock = conversations.only_sender()
+        self.addCleanup(os.close, lock)
+        self.told()
+        self.assertEqual(conversations.send(5.0, None, 1e9, None, None, False, as_json=True), 0)
+        busy_final = json.loads(self.told())
+        self.assertEqual(set(busy_final.keys()), set(done_final.keys()))
+        self.assertEqual((busy_final["done"], busy_final["busy"], busy_final["all_sent"], busy_final["still_at_work"]),
+                         (True, True, False, 0))
+
+        # Help text describes `all_sent`, `still_at_work`, and `busy`.
+        ran = subprocess.run([sys.executable, str(PROCESSOR), "send", "--help"], capture_output=True, text=True, timeout=15)
+        self.assertEqual(ran.returncode, 0)
+        self.assertIn("all_sent", ran.stdout)
+        self.assertIn("still_at_work", ran.stdout)
+        self.assertIn("busy", ran.stdout)
+
+
+class TokenFileDescriptor(unittest.TestCase):
+    """A caller can pass the bearer token over a file descriptor without ever writing
+    `credentials.json` or leaking the token into arguments, environment, logs or errors."""
+
+    def run_cli(self, state, home_dir, argv, token_bytes=None):
+        env = {k: v for k, v in os.environ.items() if "TOKEN" not in k.upper()}
+        env.update({"HOME": str(home_dir), "PROXIIMA_CONVERSATIONS_HOME": str(state)})
+        if token_bytes is None:
+            return subprocess.run([sys.executable, str(PROCESSOR), *argv], capture_output=True, text=True, env=env, timeout=30)
+        r_fd, w_fd = os.pipe()
+        try:
+            os.write(w_fd, token_bytes)
+            os.close(w_fd)
+            w_fd = -1
+            full_argv = [sys.executable, str(PROCESSOR), *argv, "--token-fd", str(r_fd)]
+            return subprocess.run(full_argv, pass_fds=(r_fd,), capture_output=True, text=True, env=env, timeout=30)
+        finally:
+            os.close(r_fd)
+            if w_fd >= 0:
+                os.close(w_fd)
+
+    def test_token_over_fd_sends_without_writing_credentials_or_leaking_secret(self):
+        secret = "tok_ephemeral_descriptor_only_secret_987654321"
+        home = StandInHome(expected_token=secret, batch_items=10)
+        self.addCleanup(home.close)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state, sessions = root / "state", root / "sessions"
+            state.mkdir()
+            sessions.mkdir()
+            (state / "settings.json").write_text(json.dumps({
+                "sources": [{"reader": "claude-code", "files": str(sessions / "*.jsonl")}]}))
+            (sessions / "s-1.jsonl").write_text(
+                json.dumps(claude(content="hello over fd", uuid="u-1", timestamp="2026-12-20T12:00:00Z")) + "\n"
+                + json.dumps(stopped(timestamp="2026-12-20T12:00:01Z")) + "\n")
+
+            # `on` accepts --server + --token-fd without creating credentials.json.
+            ran_on = self.run_cli(state, root, ["on", "--server", home.url], (secret + "\n").encode())
+            self.assertEqual(ran_on.returncode, 0, ran_on.stderr)
+            self.assertFalse((state / "credentials.json").exists())
+
+            # `send --since ... --json` uses the descriptor token and writes no credentials.json.
+            ran = self.run_cli(state, root, ["send", "--since", "2026-12-01", "--rate", "1000", "--json", "--server", home.url],
+                               (secret + "\n").encode())
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+            self.assertFalse((state / "credentials.json").exists())
+            self.assertIn(f"Bearer {secret}", home.auth_headers)
+            self.assertEqual(home.calls, [["hello over fd"]])
+            events = [json.loads(line) for line in ran.stdout.splitlines()]
+            self.assertTrue(events[-1]["done"])
+            self.assertEqual(events[-1]["stored"], 1)
+
+            # Secret never appears in stdout, stderr, or any state file on disk.
+            self.assertNotIn(secret, ran.stdout)
+            self.assertNotIn(secret, ran.stderr)
+            for path in state.iterdir():
+                if path.is_file():
+                    self.assertNotIn(secret.encode(), path.read_bytes(), path.name)
+
+    def test_invalid_or_rejected_fd_token_never_leaks_and_writes_no_credentials(self):
+        secret = "tok_bad_secret_never_print_this"
+        home = StandInHome(expected_token="different-token", batch_items=10)
+        self.addCleanup(home.close)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state, sessions = root / "state", root / "sessions"
+            state.mkdir()
+            sessions.mkdir()
+            (state / "settings.json").write_text(json.dumps({
+                "sources": [{"reader": "claude-code", "files": str(sessions / "*.jsonl")}]}))
+            (sessions / "s-1.jsonl").write_text(
+                json.dumps(claude(content="hello", uuid="u-1", timestamp="2026-12-20T12:00:00Z")) + "\n"
+                + json.dumps(stopped(timestamp="2026-12-20T12:00:01Z")) + "\n")
+
+            # Server rejects token with 401 -> Refused, no credentials.json, secret not in output.
+            ran = self.run_cli(state, root, ["send", "--since", "2026-12-01", "--json", "--server", home.url],
+                               secret.encode())
+            self.assertEqual(ran.returncode, 1)
+            self.assertFalse((state / "credentials.json").exists())
+            self.assertNotIn(secret, ran.stdout)
+            self.assertNotIn(secret, ran.stderr)
+            self.assertIn("cannot be renewed", json.loads(ran.stdout)["error"])
+
+            # Bad token shapes (empty, whitespace inside, invalid UTF-8) are refused without leaking bytes.
+            for bad in (b"", b"\n", f"{secret} with space".encode(), b"\xff\xfe" + secret.encode()):
+                ran = self.run_cli(state, root, ["send", "--since", "2026-12-01", "--json", "--server", home.url], bad)
+                self.assertEqual(ran.returncode, 1, bad)
+                self.assertNotIn(secret, ran.stdout)
+                self.assertNotIn(secret, ran.stderr)
+                self.assertFalse((state / "credentials.json").exists())
+
+            # Mismatched or disallowed flag combinations are refused.
+            for bad_args, why in (
+                    (["send", "--since", "2026-12-01", "--server", home.url, "--json"], "must be given together"),
+                    (["send", "--since", "2026-12-01", "--token-fd", "99", "--json"], "must be given together"),
+                    (["send", "--background", "--server", home.url, "--token-fd", "99"], "does not go with `--background`"),
+                    (["send", "--background", "--json"], "does not go with `--background`")):
+                ran = self.run_cli(state, root, bad_args)
+                self.assertEqual(ran.returncode, 1, bad_args)
+                self.assertIn(why, ran.stdout + ran.stderr)
+
+    def test_token_fd_1_and_2_are_refused_without_crashing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / "state"
+            state.mkdir()
+            for fd in ("1", "2"):
+                for extra in ([], ["--json"]):
+                    ran = self.run_cli(state, root, ["send", "--since", "2026-12-01", "--server", "http://127.0.0.1:9/mcp",
+                                                     "--token-fd", fd, *extra])
+                    self.assertEqual(ran.returncode, 1, (fd, extra))
+                    self.assertNotIn("Traceback", ran.stderr)
+                    if extra:
+                        self.assertIn("cannot be 1 (stdout) or 2 (stderr)", json.loads(ran.stdout)["error"])
+                    else:
+                        self.assertIn("cannot be 1 (stdout) or 2 (stderr)", ran.stderr)
+                with self.assertRaisesRegex(Refused, "cannot be 1"):
+                    conversations.read_token_fd(int(fd))
+
+
+class Pauses(Apps):
+    """What was said during a pause named in settings.json is never sent, also not later.
+    The question's time decides for the question; an answer to a paused question stays too."""
+
+    def test_paused_questions_and_answers_follow_their_times_and_never_leave_later(self):
+        # Pause from 10:00 to 11:00, and an open pause from 15:00 onward.
+        pauses = [
+            {"from": "2026-12-20T10:00:00Z", "to": "2026-12-20T11:00:00Z"},
+            {"from": "2026-12-20T15:00:00Z"},
+        ]
+        self.settings(sources=[self.claude_code(self.sessions)], pauses=pauses)
+        path = self.sessions / "s-1.jsonl"
+        lines = [
+            # 1. Before pause, answered before pause -> both sent.
+            claude(content="q before", uuid="u1", timestamp="2026-12-20T09:50:00Z"),
+            claude("assistant", [{"type": "text", "text": "a before"}], uuid="a1", timestamp="2026-12-20T09:55:00Z"),
+            # 2. Said before pause, answered during pause -> question sent, answer stays.
+            claude(content="q before a paused", uuid="u2", timestamp="2026-12-20T09:59:00Z"),
+            claude("assistant", [{"type": "text", "text": "a during pause"}], uuid="a2", timestamp="2026-12-20T10:00:00Z"),
+            # 3. Said during pause, resumed before answer -> neither question nor answer sent.
+            claude(content="q during pause", uuid="u3", timestamp="2026-12-20T10:30:00Z"),
+            claude("assistant", [{"type": "text", "text": "a after resume"}], uuid="a3", timestamp="2026-12-20T11:05:00Z"),
+            # 4. Both during pause -> neither sent.
+            claude(content="q both paused", uuid="u4", timestamp="2026-12-20T10:40:00Z"),
+            claude("assistant", [{"type": "text", "text": "a both paused"}], uuid="a4", timestamp="2026-12-20T10:45:00Z"),
+            # 5. At exact resume instant (11:00:00Z) -> sent.
+            claude(content="q at resume", uuid="u5", timestamp="2026-12-20T11:00:00Z"),
+            claude("assistant", [{"type": "text", "text": "a at resume"}], uuid="a5", timestamp="2026-12-20T11:01:00Z"),
+            # 6. Inside open pause (no `to`) -> neither sent.
+            claude(content="q open pause", uuid="u6", timestamp="2026-12-20T16:00:00Z"),
+            claude("assistant", [{"type": "text", "text": "a open pause"}], uuid="a6", timestamp="2026-12-20T16:05:00Z"),
+        ]
+        for idx, line in enumerate(lines):
+            if line["type"] == "assistant":
+                line["message"]["id"] = f"m-{idx}"
+        self.write(path, *lines)
+
+        expected = ["q before", "a before", "q before a paused", "q at resume", "a at resume"]
+        # Both stream and `send --since` (also later from an earlier day) keep every paused turn on the Mac.
+        since_day = conversations.day("2026-12-19")
+        self.assertEqual(self.send(since=since_day), expected)
+        self.assertEqual(self.send(since=conversations.day("2026-12-01")), expected)
+        self.assertEqual(self.send(), expected)
+
+        # `scan --json` and `preview --json` count the 3 paused exchanges as `paused`.
+        self.told()
+        conversations.scan(since_day, as_json=True)
+        scanned = json.loads(self.told())
+        paused_rows = [row for row in scanned["left_out"] if row["reason"] == "paused"]
+        self.assertEqual(sum(row["count"] for row in paused_rows), 3)
+        self.told()
+        conversations.preview(since_day, as_json=True)
+        previewed = json.loads(self.told())
+        self.assertEqual([turn["text"] for ex in previewed["exchanges"] for turn in ex["turns"]], expected)
+
+    def test_undated_malformed_and_whole_second_messages_stay_when_a_pause_may_cover_them(self):
+        # Pause from 10:00:00.500Z to 11:00:00.200Z.
+        pauses = [{"from": "2026-12-20T10:00:00.500Z", "to": "2026-12-20T11:00:00.200Z"}]
+        self.settings(sources=[self.claude_code(self.sessions), self.source("grok")], pauses=pauses)
+        t_before_pause = conversations.seconds_of("2026-12-20T09:30:00Z")
+        t_after_pause = conversations.seconds_of("2026-12-20T11:30:00Z")
+
+        # 1. Whole-second timestamps overlapping fractional pause bounds must stay; sub-second outside leaves.
+        c_path = self.sessions / "s-1.jsonl"
+        c_lines = [
+            claude(content="subsec before", uuid="u1", timestamp="2026-12-20T10:00:00.400Z"),
+            stopped(timestamp="2026-12-20T10:00:00.450Z"),
+            claude(content="whole-sec start overlap", uuid="u2", timestamp="2026-12-20T10:00:00Z"),
+            stopped(timestamp="2026-12-20T10:00:00Z"),
+            claude(content="whole-sec end overlap", uuid="u3", timestamp="2026-12-20T11:00:00Z"),
+            stopped(timestamp="2026-12-20T11:00:00Z"),
+            claude(content="malformed time", uuid="u4", timestamp="not-a-timestamp"),
+            stopped(timestamp="not-a-timestamp"),
+        ]
+        self.write(c_path, *c_lines)
+        os.utime(c_path, (t_after_pause, t_after_pause))
+
+        # 2. Grok file modified BEFORE the pause began -> pause cannot cover it -> leaves with --include-undated.
+        g_old = self.folder / ".grok/sessions/%2Fwork%2Fapp/old-sess/chat_history.jsonl"
+        self.write(g_old, grok(content="grok before pause"), grok("assistant", self.GROKS))
+        os.utime(g_old, (t_before_pause, t_before_pause))
+
+        # 3. Grok file modified AFTER the pause began -> pause may cover it -> held as `paused`, even with --include-undated.
+        g_new = self.folder / ".grok/sessions/%2Fwork%2Fapp/new-sess/chat_history.jsonl"
+        self.write(g_new, grok(content="grok maybe paused"), grok("assistant", self.GROKS))
+        os.utime(g_new, (t_after_pause, t_after_pause))
+
+        since_day = conversations.day("2026-12-19")
+        # `send --since --include-undated` still keeps all 4 doubtful/paused exchanges on the Mac.
+        self.assertEqual(conversations.run(since_day, self.server, None, 1e9, take_undated=True), 0)
+        sent = [t for t in self.server.written if t != self.GROKS]
+        self.assertEqual(sent, ["subsec before", "grok before pause"])
+        self.assertIn("4 paused", self.told())
+
+        # `scan --since --include-undated --json` reports all 4 held back as `paused`.
+        conversations.scan(since_day, take_undated=True, as_json=True)
+        scanned = json.loads(self.told())
+        self.assertEqual(sum(row["count"] for row in scanned["left_out"] if row["reason"] == "paused"), 4)
+
+        # In the stream: a brand-new Grok file is held as `paused`, while a turn appended to an
+        # already-tracked Grok file whose `Place.seen` is after the pause ended IS sent.
+        self.server.written.clear()
+        self.now = t_after_pause + 60
+        self.turn_on()
+        # Append to tracked `g_new` (whose `Place.seen` is now `t_after_pause + 60 > pause.end`): sent!
+        self.write(g_new, grok(content="grok appended after resume"), grok("assistant", self.GROKS))
+        # Brand-new Grok file created after resume (no `Place.seen` lower bound): held as `paused`!
+        g_brand_new = self.folder / ".grok/sessions/%2Fwork%2Fapp/brand-new/chat_history.jsonl"
+        self.write(g_brand_new, grok(content="grok brand new after pause"), grok("assistant", self.GROKS))
+        self.assertEqual(self.send(), ["grok appended after resume"])
+
+    def test_fractional_second_spans_follow_digit_count_at_pause_edge(self):
+        # Span width follows directly from the fractional digits: none=1000ms, 1=100ms, 2=10ms, 3+=1ms.
+        base = conversations.time_span("2026-12-20T10:00:00Z")[0]
+        self.assertEqual(conversations.time_span("2026-12-20T10:00:00Z"), (base, base + 1000))
+        self.assertEqual(conversations.time_span("2026-12-20T10:00:00.5Z"), (base + 500, base + 600))
+        self.assertEqual(conversations.time_span("2026-12-20T10:00:00.55Z"), (base + 550, base + 560))
+        self.assertEqual(conversations.time_span("2026-12-20T10:00:00.550Z"), (base + 550, base + 551))
+        self.assertEqual(conversations.time_span("2026-12-20T10:00:00.5501Z"), (base + 550, base + 551))
+
+        # Pause starting at 10:00:00.550Z: .5 ([.500,.600)), .55 ([.550,.560)), .550 ([.550,.551)),
+        # and .5501 ([.550,.551)) all overlap and stay paused; .4, .54, and .549 leave.
+        start_edge = conversations.read_settings({"pauses": [{"from": "2026-12-20T10:00:00.550Z", "to": "2026-12-20T11:00:00Z"}]}).pauses
+        since = conversations.day("2026-12-19")
+        for suffix, expected in (
+            ("Z", conversations.Moment.PAUSED),
+            (".4Z", conversations.Moment.SINCE),
+            (".5Z", conversations.Moment.PAUSED),
+            (".54Z", conversations.Moment.SINCE),
+            (".55Z", conversations.Moment.PAUSED),
+            (".549Z", conversations.Moment.SINCE),
+            (".550Z", conversations.Moment.PAUSED),
+            (".5501Z", conversations.Moment.PAUSED),
+        ):
+            self.assertIs(conversations.moment_of(f"2026-12-20T10:00:00{suffix}", since, placed=False, pauses=start_edge), expected, ("start", suffix))
+
+        # Pause ending at 10:00:00.550Z: .5 ([.500,.600)), .54 ([.540,.550)), and .5499 ([.549,.550)) overlap
+        # and stay paused; .55, .550, and .5501 start at/after .550 and leave.
+        end_edge = conversations.read_settings({"pauses": [{"from": "2026-12-20T09:00:00Z", "to": "2026-12-20T10:00:00.550Z"}]}).pauses
+        for suffix, expected in (
+            ("Z", conversations.Moment.PAUSED),
+            (".5Z", conversations.Moment.PAUSED),
+            (".54Z", conversations.Moment.PAUSED),
+            (".5499Z", conversations.Moment.PAUSED),
+            (".55Z", conversations.Moment.SINCE),
+            (".550Z", conversations.Moment.SINCE),
+            (".5501Z", conversations.Moment.SINCE),
+        ):
+            self.assertIs(conversations.moment_of(f"2026-12-20T10:00:00{suffix}", since, placed=False, pauses=end_edge), expected, ("end", suffix))
+
+        # Pause ending at 10:00:00.555Z: .55 ([.550,.560)) overlaps and stays paused; .56 leaves.
+        mid_end = conversations.read_settings({"pauses": [{"from": "2026-12-20T09:00:00Z", "to": "2026-12-20T10:00:00.555Z"}]}).pauses
+        self.assertIs(conversations.moment_of("2026-12-20T10:00:00.55Z", since, placed=False, pauses=mid_end), conversations.Moment.PAUSED)
+        self.assertIs(conversations.moment_of("2026-12-20T10:00:00.56Z", since, placed=False, pauses=mid_end), conversations.Moment.SINCE)
+
+    def test_settings_change_stops_the_run_before_any_further_turn_request(self):
+        since_day = conversations.day("2026-12-19")
+        pause = [{"from": "2026-12-20T10:00:00Z", "to": "2026-12-20T11:00:00Z"}]
+
+        def reset_state():
+            for name in ("history.json", "offsets.json", "files.json", "answers.json", "stream.json"):
+                (self.state / name).unlink(missing_ok=True)
+            for p in list(self.sessions.glob("*.jsonl")) + [self.file("claude-code"), self.file("codex")]:
+                p.unlink(missing_ok=True)
+
+        def connect_home(home, extra_creds=None):
+            creds = {"access_token": "t", "mcp": home.url, **(extra_creds or {})}
+            conversations.save(self.state / "credentials.json", creds)
+
+        # 1. Pause added between a question and its answer: run stops before the answer; text and --json agree.
+        for as_json in (False, True):
+            with self.subTest(case="between_q_and_a", as_json=as_json):
+                reset_state()
+                self.settings(sources=[self.claude_code(self.sessions)])
+                self.line("q-1", session="s-1", at="2026-12-20T09:00:00Z")
+                self.line("a-1", session="s-1", kind="assistant", at="2026-12-20T10:30:00Z")
+                home = StandInHome(batch_items=10, on_write=lambda _: self.settings(
+                    sources=[self.claude_code(self.sessions)], pauses=pause))
+                self.addCleanup(home.close)
+                connect_home(home)
+                self.told()
+                self.assertEqual(conversations.run(since_day, conversations.Server(), None, 1e9, as_json=as_json), 0)
+                self.assertEqual(home.calls, [["q-1"]])
+                out = self.told()
+                if as_json:
+                    final = [json.loads(line) for line in out.splitlines()][-1]
+                    self.assertFalse(final["all_sent"])
+                    self.assertIn("settings.json", final["stopped"])
+                else:
+                    self.assertIn("stopped at a change in settings.json", out)
+                    self.assertNotIn("Everything", out)
+
+        # 2. Pause added while a later exchange waits, then removed, then same `send --since` again:
+        # the later exchange was NOT passed under the old `made_for` and DOES go on the next run.
+        reset_state()
+        self.settings(sources=[self.claude_code(self.sessions)])
+        self.say("first", session="s-1", at="2026-12-20T09:00:00Z")
+        self.say("later", session="s-1", at="2026-12-20T10:30:00Z")
+        home = StandInHome(batch_items=0, on_write=lambda _: self.settings(
+            sources=[self.claude_code(self.sessions)], pauses=pause))
+        self.addCleanup(home.close)
+        connect_home(home)
+        self.told()
+        self.assertEqual(conversations.run(since_day, conversations.Server(), None, 1e9, as_json=True), 0)
+        self.assertEqual(home.calls, [["first"]])
+        final1 = [json.loads(line) for line in self.told().splitlines()][-1]
+        self.assertFalse(final1["all_sent"])
+        # Now remove the pause and run the same `send --since` again: `first` is skipped, `later` goes!
+        home.on_write = None
+        home.calls.clear()
+        self.settings(sources=[self.claude_code(self.sessions)])
+        self.told()
+        self.assertEqual(conversations.run(since_day, conversations.Server(), None, 1e9, as_json=False), 0)
+        self.assertEqual(home.calls, [["later"]])
+        self.assertIn("Everything written since that day is sent.", self.told())
+
+        # 3. Batch refused with 413 and pause added after its first half: second half does NOT go.
+        reset_state()
+        self.settings(sources=[self.claude_code(self.sessions)])
+        self.say("half-1", session="s-1", at="2026-12-20T09:00:00Z")
+        self.say("half-2", session="s-1", at="2026-12-20T09:05:00Z")
+        home = StandInHome(batch_items=10, reject_batch_over=1, on_write=lambda _: self.settings(
+            sources=[self.claude_code(self.sessions)], pauses=pause))
+        self.addCleanup(home.close)
+        connect_home(home)
+        self.told()
+        self.assertEqual(conversations.run(since_day, conversations.Server(), None, 1e9, as_json=True), 0)
+        self.assertEqual(home.calls, [["half-1"]])
+        final_413 = [json.loads(line) for line in self.told().splitlines()][-1]
+        self.assertFalse(final_413["all_sent"])
+        self.assertIn("settings.json", final_413["stopped"])
+
+        # 4. Changed setting before the second attempt after a 401 refresh: second attempt does NOT go.
+        reset_state()
+        self.settings(sources=[self.claude_code(self.sessions)])
+        self.say("after-401", session="s-1", at="2026-12-20T09:00:00Z")
+        home = StandInHome(batch_items=0, fail_401_once=True, on_token=lambda: self.settings(
+            sources=[self.claude_code(self.sessions)], pauses=pause))
+        self.addCleanup(home.close)
+        connect_home(home, {"refresh_token": "r-1", "client_id": "c-1", "token_endpoint": home.token_url})
+        self.told()
+        self.assertEqual(conversations.run(since_day, conversations.Server(), None, 1e9, as_json=True), 0)
+        self.assertEqual(home.raw_writes, 1)  # only the 401 attempt; the refreshed retry was never sent
+        self.assertEqual(home.calls, [])
+        final_401 = [json.loads(line) for line in self.told().splitlines()][-1]
+        self.assertFalse(final_401["all_sent"])
+        self.assertIn("settings.json", final_401["stopped"])
+
+        # 5. Tool switched off mid-send: run stops before sending from the switched-off tool.
+        reset_state()
+        self.settings(sources=[self.source("claude-code"), self.source("codex")])
+        self.say_in("codex", "older codex")
+        self.say_in("claude-code", "newer claude")
+        os.utime(self.file("codex"), (1000, 1000))
+        os.utime(self.file("claude-code"), (2000, 2000))
+        home = StandInHome(batch_items=0, on_write=lambda _: self.settings(sources=[self.source("claude-code")]))
+        self.addCleanup(home.close)
+        connect_home(home)
+        self.told()
+        self.assertEqual(conversations.run(5.0, conversations.Server(), None, 1e9, as_json=True), 0)
+        self.assertEqual(home.calls, [["newer claude"]])
+        self.assertFalse([json.loads(line) for line in self.told().splitlines()][-1]["all_sent"])
+
+        # 6. Same in the stream: changing settings after exchange 1 stops before exchange 2;
+        # after reverting settings, the next stream run sends exchange 2.
+        reset_state()
+        self.settings(sources=[self.claude_code(self.sessions)])
+        home = StandInHome(batch_items=0)
+        self.addCleanup(home.close)
+        self.turn_on()
+        connect_home(home)
+        self.say("stream-1", session="s-1")
+        self.say("stream-2", session="s-1")
+        home.on_write = lambda _: self.settings(sources=[self.claude_code(self.sessions)], pauses=pause)
+        self.told()
+        self.assertEqual(conversations.run(None, conversations.Server(), None, 1e9), 0)
+        self.assertEqual(home.calls, [["stream-1"]])
+        self.assertIn("stopped at a change in settings.json", self.told())
+        home.on_write = None
+        home.calls.clear()
+        self.settings(sources=[self.claude_code(self.sessions)])
+        self.assertEqual(conversations.run(None, conversations.Server(), None, 1e9), 0)
+        self.assertEqual(home.calls, [["stream-2"]])
+
+        # 7. Unreadable settings.json mid-send stops with Refused and sends nothing in that call;
+        # named turn files (`--file`) also stop on changed settings.
+        reset_state()
+        self.settings(sources=[self.claude_code(self.sessions)])
+        turn_file = self.folder / "export.jsonl"
+        self.write(turn_file,
+                   {"conversation": "c-1", "id": "1", "speaker": "user", "text": "file-1", "at": "2026-12-20T09:00:00Z"},
+                   {"conversation": "c-1", "id": "2", "speaker": "agent", "text": "file-2", "at": "2026-12-20T09:01:00Z"})
+        home = StandInHome(batch_items=0, on_write=lambda _: self.settings(
+            sources=[self.claude_code(self.sessions)], pauses=pause))
+        self.addCleanup(home.close)
+        connect_home(home)
+        self.told()
+        self.assertEqual(conversations.run(None, conversations.Server(), None, 1e9, files=[str(turn_file)], as_json=True), 0)
+        self.assertEqual(home.calls, [["file-1"]])
+        self.assertFalse([json.loads(line) for line in self.told().splitlines()][-1]["all_sent"])
+
+        reset_state()
+        self.settings(sources=[self.claude_code(self.sessions)])
+        self.say("before-corrupt", session="s-1")
+        self.say("never-sent", session="s-1")
+        home = StandInHome(batch_items=0, on_write=lambda _: (self.state / "settings.json").write_text("{broken json"))
+        self.addCleanup(home.close)
+        connect_home(home)
+        with self.assertRaisesRegex(Refused, "settings.json"):
+            conversations.run(5.0, conversations.Server(), None, 1e9)
+        self.assertEqual(home.calls, [["before-corrupt"]])
+
+    def test_settings_change_before_a_batch_request_stops_before_sending_the_batch(self):
+        since_day = conversations.day("2026-12-19")
+        pause = [{"from": "2026-12-20T10:00:00Z", "to": "2026-12-20T11:00:00Z"}]
+        self.settings(sources=[self.claude_code(self.sessions)])
+        for n in (1, 2, 3, 4):
+            self.say(f"batch-{n}", session="s-1", at=f"2026-12-20T09:0{n}:00Z")
+        home = StandInHome(batch_items=2, on_write=lambda _: self.settings(
+            sources=[self.claude_code(self.sessions)], pauses=pause))
+        self.addCleanup(home.close)
+        conversations.save(self.state / "credentials.json", {"access_token": "t", "mcp": home.url})
+        self.told()
+        self.assertEqual(conversations.run(since_day, conversations.Server(), None, 1e9, as_json=True), 0)
+        # First multi-turn batch went out; settings changed before the second multi-turn batch, which stopped.
+        self.assertEqual(home.calls, [["batch-1", "batch-2"]])
+        final = [json.loads(line) for line in self.told().splitlines()][-1]
+        self.assertFalse(final["all_sent"])
+        self.assertIn("settings.json", final["stopped"])
+
+    def test_an_erased_question_forgets_answers_even_when_a_pause_holds_the_answer_back(self):
+        since_day = conversations.day("2026-12-19")
+        long_answer = ("The deployment succeeded and every check passed. " * 6).strip()
+        self.settings(sources=[self.claude_code(self.sessions)])
+        self.line("deploy it", session="s-1", at="2026-12-20T09:00:00Z")
+        self.line(long_answer, session="s-1", kind="assistant", at="2026-12-20T10:30:00Z")
+        self.assertEqual(self.send(since=since_day), ["deploy it", long_answer])
+        # Add a pause covering ONLY the answer, then erase s-1 on the home and send again.
+        self.settings(sources=[self.claude_code(self.sessions)],
+                      pauses=[{"from": "2026-12-20T10:00:00Z", "to": "2026-12-20T11:00:00Z"}])
+        self.server.given.clear()
+        self.server.answers["deploy it"] = Outcome.ERASED
+        self.assertEqual(self.send(since=since_day), [])
+        self.assertEqual([write["text"] for write in self.server.given], ["deploy it"])
+        # Quote the answer in another conversation written outside the pause: it must go whole.
+        self.say("after paused erase: " + long_answer, session="s-2", at="2026-12-20T12:00:00Z")
+        self.assertEqual(self.send(since=since_day), ["after paused erase: " + long_answer])
 
 
 if __name__ == "__main__":
