@@ -36,18 +36,18 @@ const SOURCE_ID: &str = "core/decide";
 pub struct DecideArgs {
     #[schemars(
         length(min = 1, max = STATEMENT_MAX),
-        description = "The decision in one sentence, as it holds from now on."
+        description = "The decision in one sentence, as it holds from now on. Add no scope, condition or reason from the task or chat that its sentences lack."
     )]
     pub statement: String,
     #[serde(default)]
     #[schemars(
         length(max = SENTENCE_MAX),
-        description = "The sentences it rests on, in the order said, an agent's question before its \"yes\"."
+        description = "The exact sentences with the choice and its reason, also from an earlier message, in the order said, an agent's question before its \"yes\"."
     )]
     pub rests_on: Vec<RestsOn>,
     #[serde(default)]
     #[schemars(
-        description = "The newest version of the decision this one replaces. Its sentences are kept. A group's decision is corrected privately, unseen by the group."
+        description = "The newest version of the decision this replaces or takes back. Its sentences are kept. A group does not see its decision corrected."
     )]
     pub supersedes: Option<String>,
     #[serde(default)]
@@ -66,14 +66,14 @@ pub struct DecideArgs {
 #[serde(deny_unknown_fields)]
 pub struct RestsOn {
     #[serde(default)]
-    #[schemars(description = "The whole sentence, word for word, when you have no stored turn.")]
+    #[schemars(description = "The whole sentence, word for word, without a stored turn.")]
     pub said: Option<String>,
     #[serde(default)]
     #[schemars(description = "With `said`: who said it.")]
     pub speaker: Option<SentenceSpeaker>,
     #[serde(default)]
     #[schemars(
-        description = "With `said`: its conversation, only when you know it. The sentence is proven when a stored turn of it holds it, else noted."
+        description = "With `said`: its conversation, only when you know it. Its stored turn proves the sentence."
     )]
     pub conversation_id: Option<String>,
     #[serde(default)]
@@ -81,7 +81,7 @@ pub struct RestsOn {
     pub turn: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "With `turn`: words that stand in it once. Keeps the whole sentence around them."
+        description = "With `turn`: words that stand in it once. Their whole sentence is kept."
     )]
     pub anchor: Option<String>,
     #[serde(default)]
@@ -200,7 +200,7 @@ impl Tool for DecideTool {
     const OPEN_WORLD: bool = false;
     const NAME: &'static str = protocol_tool::CORE_DECIDE;
     const TITLE: &'static str = "Record a decision";
-    const DESCRIPTION: &'static str = "Save a decision the person made, with the exact sentences it rests on. It is written to your own space; read it back with proxiima://memory/{id}/why.";
+    const DESCRIPTION: &'static str = "Save a decision the person made, or a new rule or change of their own from now on or from a date, even if they never say \"decide\". Quote the choice and its reason. It goes to your own space; read it with proxiima://memory/{id}/why.";
     const EFFECT: Option<ToolEffect> = Some(ToolEffect::Additive(Replay::NonIdempotent));
     const OMITTED_SPACE: OmittedSpace = OmittedSpace::Own;
     type Args = DecideArgs;

@@ -242,18 +242,29 @@ pub fn build_instructions(
             " before you start a task, recall what it holds about the task ({tool});"
         );
     }
+    if s.decide {
+        let _ = write!(
+            out,
+            " when the user decides something, or states a new rule or change of their own from now \
+             on or from a date, even without saying \"decide\", record it in that turn with \
+             `core_decide`{};",
+            if s.remember {
+                ", not `core_remember`"
+            } else {
+                ""
+            }
+        );
+    }
     if s.remember {
         let _ = write!(
             out,
-            " when the user states a preference{} or a fact about a person, customer, project or \
+            " when the user states a preference{} fact about a person, customer, project or \
              process, remember it right away with `core_remember`;",
-            if s.decide { "" } else { ", a decision," }
-        );
-    }
-    if s.decide {
-        out.push_str(
-            " when the user decides something, record it in that turn with `core_decide` and the \
-             exact sentences it rests on, but no idea or open question;",
+            if s.decide {
+                " or another"
+            } else {
+                ", a decision, or a"
+            }
         );
     }
     if s.derive {
@@ -266,36 +277,42 @@ pub fn build_instructions(
         " when a memory shaped your answer, say so in one line; for words from another \
          tool, name the tool and day if known; re-save a memory only if asked. ",
     );
+    if s.decide {
+        out.push_str(
+            "Quote a decision's choice and its reason, also from an earlier message. An idea, a \
+             wish, an open question, a supposition, a one-time exception, a task or somebody \
+             else's decision is none. Replace a decision the user takes back. ",
+        );
+    }
 
+    if let Some(read) = hydrate_read(s) {
+        let _ = write!(out, "Read a memory whole at {read}. ");
+    }
     out.push_str(
         "Memory has three layers: Facts (observations), Abstractions (conclusions over Facts or \
          Abstractions) and Perspectives (stances). ",
     );
     if s.remember {
-        out.push_str("`core_remember` writes one Fact per observation, with a short title and a body that stands on its own. ");
+        out.push_str(
+            "Write one Fact per observation, with a short title and a self-contained body. ",
+        );
     }
     if s.derive {
         out.push_str(
-            "Store a conclusion with `core_derive` kind=Abstraction and the handles it rests on as \
-             `source_handles`, never as a Fact. ",
+            "Store a conclusion with `core_derive` and its `source_handles`, never as a Fact. ",
         );
     }
     if (s.remember || s.derive) && s.memory_spaces {
-        out.push_str("In multi-space hosts, call `core_memory_spaces` before the first write. ");
-        let guidance = space_key_guidance(s);
-        if !guidance.is_empty() {
-            out.push_str(&guidance);
-            out.push(' ');
-        }
+        out.push_str(
+            "With several spaces, call `core_memory_spaces` before the first write and pass its \
+             `space` key. ",
+        );
     }
     if s.remember || s.derive {
         out.push_str("Pass `idempotency_key` on a write you might replay. ");
     }
     if s.how_to {
-        out.push_str(
-            "Everything else (edges, forgetting, search, goals and worked examples): read the \
-             `proxiima://how-to` resource.",
-        );
+        out.push_str("For everything else, read `proxiima://how-to`.");
     }
     let trimmed = out.trim_end().len();
     out.truncate(trimmed);
@@ -457,8 +474,8 @@ fn push_capture_table(out: &mut String, s: Surface) {
     }
     if s.decide {
         out.push_str(
-            "| Record a decision the user made | `core_decide` → Fact, with the exact sentences \
-             it rests on |\n",
+            "| Record a decision the user made, or a rule or change of their own | `core_decide` → \
+             Fact, with the exact sentences of the choice and its reason |\n",
         );
     }
     if s.share {
@@ -549,18 +566,28 @@ fn push_deciding(out: &mut String, s: Surface) {
     out.push_str("## Recording a decision\n\n");
     out.push_str(
         "When the user decides something, call `core_decide` in the same turn, without asking \
-         first. Say the decision in one sentence as it holds from now on, and give in `rests_on` \
-         the sentences that carry it: the reason and the choice, word for word, with their \
-         `speaker`. Add the `conversation_id` only when you know it, never a made-up one. After \
-         a \"yes\" to your question, give your question first and the \"yes\" with `answers`. A \
-         sentence that stands in a stored turn is marked `proven`, any other `noted`. An \
-         exchange an agent started by itself is never stored, so its sentences stay `noted`. A \
-         turn recorded in a group's space cannot be quoted by its ID, and its words become \
-         `noted`.\n\n\
-         - **Not a decision:** an open question, an idea, a preference about style, something \
-         already recorded, or a task you are being given.\n\
+         first. A new rule or a change of the user's own is a decision too when it holds from now \
+         on or from a date, even if they never say \"decide\"",
+    );
+    if s.remember {
+        out.push_str(": it goes here, not to `core_remember`");
+    }
+    out.push_str(
+        ". Say the decision in one sentence as it holds, and give in `rests_on` the choice and \
+         its reason, word for word, with their `speaker`. The reason often stands in an earlier \
+         message: look for it there. If the user gave none, quote the choice alone. Add the \
+         `conversation_id` only when you know it, never a made-up one. After a \"yes\" to your \
+         question, give your question first and the \"yes\" with `answers`. A sentence that \
+         stands in a stored turn is marked `proven`, any other `noted`. An exchange an agent \
+         started by itself is never stored, so its sentences stay `noted`. A turn recorded in a \
+         group's space cannot be quoted by its ID, and its words become `noted`.\n\n\
+         - **Not a decision:** an idea, a wish, an open question, a supposition, an exception for \
+         one time, a task you are given, what somebody else decided and the user only passes on, a \
+         preference about style, or something already recorded.\n\
          - **A changed mind** names the earlier decision in `supersedes`. Its sentences are kept \
          unless `drop` lists them.\n\
+         - **A decision taken back** is replaced the same way: say what holds now, or that it no \
+         longer holds.\n\
          - **A decision a group holds** is corrected in your own space. The group sees nothing \
          of it.\n\
          - **A refusal** writes nothing and names the item to mend. When \
@@ -1702,6 +1729,32 @@ mod tests {
         }
     }
 
+    /// A recall returns sketches, so a client that never opens the how-to still
+    /// needs the address of the whole text, and only one its host serves.
+    #[test]
+    fn the_instructions_say_how_to_read_a_memory_whole_where_it_can_be_read() {
+        const WHOLE: &str = "Read a memory whole at ";
+        let without = |hidden: &[&str]| {
+            let mut resources = full_resource_set();
+            for uri in hidden {
+                assert!(resources.remove(uri), "{uri}");
+            }
+            build_instructions(&whole_surface(), &resources)
+        };
+        let (one, many) = (protocol_resource::MEMORY, protocol_resource::MEMORIES);
+        for (hidden, read) in [
+            (&[][..], "`proxiima://memories?ids=…`. "),
+            (&[one], "`proxiima://memories?ids=…`. "),
+            (&[many], "`proxiima://memory/{id}`. "),
+        ] {
+            let text = without(hidden);
+            assert!(text.contains(&format!("{WHOLE}{read}")), "{text}");
+        }
+        let text = without(&[one, many]);
+        assert!(!text.contains(WHOLE), "{text}");
+        assert!(!text.contains("proxiima://memor"), "{text}");
+    }
+
     /// An action needs the surface that takes it: replacement steps follow
     /// `core_derive` and `core_interpret` independently, and memory-read URIs
     /// follow the advertised single/batch read resources in both texts.
@@ -1806,10 +1859,10 @@ mod tests {
         let instructions = build_instructions(&tools, &resources);
         let how_to = how_to_markdown(&tools, &resources);
         assert!(
-            instructions.contains(&format!(
-                "In multi-space hosts, call `core_memory_spaces` before the first write. \
-                 {SPACES_CLAUSE_FULL} "
-            )),
+            instructions.contains(
+                "With several spaces, call `core_memory_spaces` before the first write and pass its \
+                 `space` key. "
+            ),
             "{instructions}"
         );
         assert!(
@@ -1986,10 +2039,18 @@ mod tests {
         let resources = full_resource_set();
         let with = build_instructions(&whole_surface(), &resources);
         assert!(
-            with.contains("record it in that turn with `core_decide`"),
+            with.contains("record it in that turn with `core_decide`, not `core_remember`;"),
             "{with}"
         );
         assert!(!with.contains("a decision, or a fact"), "{with}");
+        assert!(
+            with.contains("its reason, also from an earlier message"),
+            "{with}"
+        );
+        assert!(
+            with.contains("Replace a decision the user takes back."),
+            "{with}"
+        );
         let mut tools = whole_surface();
         tools.remove(DecideTool::NAME);
         let without = build_instructions(&tools, &resources);
@@ -1997,6 +2058,7 @@ mod tests {
             without.contains("a preference, a decision, or a fact"),
             "{without}"
         );
+        assert!(!without.contains("takes back"), "{without}");
     }
 
     #[test]
