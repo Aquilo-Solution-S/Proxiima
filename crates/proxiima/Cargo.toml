@@ -69,7 +69,7 @@ rest = ["proxiima-server/rest"]
 # Test support for spiice crates (`proxiima::testkit`): PG fixtures, a verified
 # owner-scoped AuthzContext (core `testkit`), split-role databases and
 # the trigger drift assertion.
-testkit = ["dep:proxiima-pg-testkit", "proxiima-core/testkit"]
+testkit = ["dep:proxiima-pg-testkit", "proxiima-core/testkit", "proxiima-storage-pg/testkit"]
 
 [dev-dependencies]
 # This crate's own tests use its seams.

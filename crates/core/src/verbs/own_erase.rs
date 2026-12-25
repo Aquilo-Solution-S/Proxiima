@@ -58,6 +58,26 @@ pub enum EraseCause {
     PersonDeleted { given: GivenWords },
 }
 
+/// The memory-id bound and database-clock timestamp recorded when a person
+/// deletes a conversation (`Proxiima.Erased.idOfTheYes`,
+/// `Proxiima.Erased.beforeTheYesIsJudgedBy`,
+/// `Proxiima.Erased.a_message_after_the_yes_is_not_refused_by_a_fast_id`).
+///
+/// Returned by [`crate::Engine::begin_conversation_erase`] and carried whole
+/// in [`SeriesSelection::ConversationTurnsUntil`] so a host never passes one
+/// half and a repeat after a restore puts both columns back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConversationErasure {
+    /// Memory id strictly above every id the store held at the yes: the
+    /// bound for what goes (`t < until`) and the floor for later writes in
+    /// this conversation. Nothing reads a wall-clock time out of it.
+    pub until: MemoryId,
+    /// Database `clock_timestamp()` read in the same transaction after the
+    /// exclusive fence: a new message in this conversation said before this
+    /// time (`said_at < said_until`) answers `erased`.
+    pub said_until: time::OffsetDateTime,
+}
+
 /// The conversation a selection names, and how far.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NamedConversation<'a> {
@@ -106,6 +126,13 @@ pub enum SeriesSelection {
     /// Any matching version selects its series: the unit is the series, not
     /// the version. A forgotten version keeps its sidecar row (#488), so it
     /// matches like a live one.
+    ///
+    /// For deleting a conversation under [`EraseCause::PersonDeleted`], call
+    /// [`crate::Engine::begin_conversation_erase`] and pass
+    /// [`Self::ConversationTurnsUntil`] instead: `SidecarEquals` keeps erased
+    /// request keys but records no `erased_conversation` row, so older turns
+    /// sent later would not be refused by the conversation row. `SidecarEquals`
+    /// remains for [`EraseCause::Aged`] and spiice erases.
     SidecarEquals {
         schema: SchemaId,
         predicates: Vec<(String, SidecarAtom)>,
@@ -145,6 +172,18 @@ pub enum SeriesSelection {
         /// for its own use.
         kept_conversations: Vec<String>,
     },
+    /// Core's conversation turns ([`crate::UtteranceV1`]) of one conversation
+    /// with version id below `erasure.until` (`t < erasure.until`), forgotten
+    /// ones included. Oldest first, in pages. Only the host selects this way,
+    /// using the [`ConversationErasure`] returned by
+    /// [`crate::Engine::begin_conversation_erase`]
+    /// (`Proxiima.ErasureExport.admitTurnErase`, `Proxiima.Erased.idOfTheYes`,
+    /// `Proxiima.Erased.beforeTheYesIsJudgedBy`,
+    /// `Proxiima.Erased.earlierAgainstBound`).
+    ConversationTurnsUntil {
+        conversation_id: String,
+        erasure: ConversationErasure,
+    },
 }
 
 impl SeriesSelection {
@@ -157,7 +196,9 @@ impl SeriesSelection {
             | Self::SidecarEquals { schema, .. }
             | Self::DeclaredBefore { schema, .. }
             | Self::OccurredBefore { schema, .. } => Some(schema.as_str()),
-            Self::ConversationTurnsBefore { .. } => Some(crate::UtteranceV1::SCHEMA_ID),
+            Self::ConversationTurnsBefore { .. } | Self::ConversationTurnsUntil { .. } => {
+                Some(crate::UtteranceV1::SCHEMA_ID)
+            }
         }
     }
 
@@ -183,6 +224,13 @@ impl SeriesSelection {
                     _ => None,
                 }
             }
+            Self::ConversationTurnsUntil {
+                conversation_id,
+                erasure,
+            } => Some(NamedConversation {
+                conversation_id: conversation_id.trim(),
+                until: Some(erasure.until),
+            }),
             Self::Ids(_)
             | Self::SidecarEquals { .. }
             | Self::AdmittedBefore { .. }
@@ -198,7 +246,9 @@ impl SeriesSelection {
     /// `Proxiima.ErasureExport.admitTurnErase`.
     pub(crate) fn names_conversation_turns(&self) -> bool {
         match self {
-            Self::Ids(_) | Self::ConversationTurnsBefore { .. } => true,
+            Self::Ids(_)
+            | Self::ConversationTurnsBefore { .. }
+            | Self::ConversationTurnsUntil { .. } => true,
             Self::SidecarEquals { schema, predicates } => {
                 schema.as_str() == crate::UtteranceV1::SCHEMA_ID
                     && predicates

@@ -30,6 +30,14 @@ use crate::{
     SidecarPayload, UtteranceV1,
 };
 
+/// Outcome of one conversation turn write on a [`UnitOfWork`]
+/// (`Proxiima.Erased.answers`).
+#[derive(Debug)]
+pub(crate) enum UtteranceIngestOutcome {
+    Stored(FactIngestOutcome),
+    Erased,
+}
+
 /// One typed observation addressed to an explicit destination owner.
 /// Natural-key handle reuse includes earlier writes in the same transaction.
 /// Key atoms use the registered SQL column types, so UUID-shaped text stays text.
@@ -1289,6 +1297,40 @@ impl<'a> UnitOfWork<'a> {
         self.ingest_fact_permitted(authz, permit, spec).await
     }
 
+    /// Persist one conversation turn in this transaction, answering
+    /// [`UtteranceIngestOutcome::Erased`] without poisoning the unit when the
+    /// store remembers that its person deleted it or its conversation
+    /// (`Proxiima.Erased.answers`).
+    pub(crate) async fn ingest_utterance(
+        &mut self,
+        spec: FactWrite<'_, UtteranceV1>,
+    ) -> Result<UtteranceIngestOutcome, ProtocolError> {
+        let authz = self.authz()?;
+        let natural_key = self.engine.declares_natural_key(
+            &UtteranceV1::schema_id(),
+            crate::SchemaVersion::new(UtteranceV1::SCHEMA_VERSION),
+        );
+        let permit = self
+            .engine
+            .authorize_write(
+                authz,
+                &spec.owner,
+                MemoryKind::Fact,
+                spec.naming(natural_key),
+            )
+            .await?;
+        match Box::pin(self.ingest_fact_permitted_in_storage(authz, permit, spec)).await? {
+            Ok(outcome) => Ok(UtteranceIngestOutcome::Stored(outcome)),
+            Err(crate::StorageError::Refused {
+                rule: crate::StorageRule::UtteranceErased,
+                ..
+            }) => Ok(UtteranceIngestOutcome::Erased),
+            Err(err) => Err(unit_storage_error(super::errors::map_fact_ingest_error)(
+                err,
+            )),
+        }
+    }
+
     /// Persist one Fact whose destination `permit` already authorized.
     async fn ingest_fact_permitted<P: FactPayload + Clone>(
         &mut self,
@@ -1296,6 +1338,17 @@ impl<'a> UnitOfWork<'a> {
         permit: super::pipeline::WritePermit,
         spec: FactWrite<'_, P>,
     ) -> Result<FactIngestOutcome, ProtocolError> {
+        Box::pin(self.ingest_fact_permitted_in_storage(authz, permit, spec))
+            .await?
+            .map_err(unit_storage_error(super::errors::map_fact_ingest_error))
+    }
+
+    async fn ingest_fact_permitted_in_storage<P: FactPayload + Clone>(
+        &mut self,
+        authz: &AuthzContext,
+        permit: super::pipeline::WritePermit,
+        spec: FactWrite<'_, P>,
+    ) -> Result<Result<FactIngestOutcome, crate::StorageError>, ProtocolError> {
         let references = self
             .engine
             .resolve_memory_targets(authz, &spec.refs, &self.written_kinds)
@@ -1349,7 +1402,10 @@ impl<'a> UnitOfWork<'a> {
             .ingest_authorized_fact(&authorized, &embedding_spaces)
             .await;
         latch.settle();
-        let outcome = ingested.map_err(unit_storage_error(super::errors::map_fact_ingest_error))?;
+        let outcome = match ingested {
+            Ok(outcome) => outcome,
+            Err(err) => return Ok(Err(err)),
+        };
         if !outcome.idempotent_replay {
             self.written.push(outcome.memory_id);
             self.written_kinds
@@ -1360,7 +1416,7 @@ impl<'a> UnitOfWork<'a> {
             self.replayed_forgotten
                 .push((outcome.memory_id, EntityKind::Fact));
         }
-        Ok(outcome)
+        Ok(Ok(outcome))
     }
 
     async fn write_prepared_derived(
@@ -1973,7 +2029,8 @@ impl UnitOfWork<'_> {
             SeriesSelection::Ids(_)
             | SeriesSelection::AdmittedBefore { .. }
             | SeriesSelection::OccurredBefore { .. }
-            | SeriesSelection::ConversationTurnsBefore { .. } => None,
+            | SeriesSelection::ConversationTurnsBefore { .. }
+            | SeriesSelection::ConversationTurnsUntil { .. } => None,
             SeriesSelection::SidecarEquals { predicates, .. } if predicates.is_empty() => {
                 return Err(ProtocolError::invalid_argument(
                     "selection",
@@ -2049,6 +2106,17 @@ pub(super) fn admit_turn_selection(
 ) -> Result<(Vec<String>, Option<&'static str>), SeriesEraseError> {
     if !selection.names_conversation_turns() {
         return Err(ProtocolError::forbidden(CORE_CLOSED).into());
+    }
+    if let SeriesSelection::ConversationTurnsUntil {
+        conversation_id, ..
+    } = selection
+        && conversation_id.trim().is_empty()
+    {
+        return Err(ProtocolError::invalid_argument(
+            "selection",
+            "conversation_id must be non-empty",
+        )
+        .into());
     }
     admit_id_count(selection)?;
     let sidecar_table = match selection {
@@ -2564,7 +2632,16 @@ pub(crate) mod tests {
             let (route, selection) = input;
             let selections = match selection {
                 ErasedTurns::Ids => vec![ids()],
-                ErasedTurns::OneConversation => vec![equals(turn, "conversation_id")],
+                ErasedTurns::OneConversation => vec![
+                    equals(turn, "conversation_id"),
+                    SeriesSelection::ConversationTurnsUntil {
+                        conversation_id: "conversation_id".into(),
+                        erasure: crate::ConversationErasure {
+                            until: crate::MemoryId::new(uuid::Uuid::now_v7()),
+                            said_until: time::OffsetDateTime::UNIX_EPOCH,
+                        },
+                    },
+                ],
                 ErasedTurns::AgeKeepingConversations => {
                     vec![SeriesSelection::ConversationTurnsBefore {
                         cutoff: time::OffsetDateTime::now_utc(),

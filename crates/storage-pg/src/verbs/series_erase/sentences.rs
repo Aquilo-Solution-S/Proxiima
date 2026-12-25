@@ -20,12 +20,15 @@ use crate::verbs::decision_sentences::{blank, blank_words, given, write_search_t
 
 /// `going`: the sentences `$1` said that go with the turns `$2`
 /// (`Proxiima.Decisions.goesWithPage`). A sentence whose turn no longer stands
-/// in the space (`Proxiima.Decisions.a_gone_turn_counts_as_none`), or that
-/// never had one, goes with the conversation `$3` and only below the id `$4`,
-/// where the selection names them. The answers of a question go with it
-/// (`Proxiima.Decisions.goesWithQuestion`). Both were noted in one version, and
-/// whoever wrote a version said all it introduced. Of an answer deleted before,
-/// only the row another space holds names the question.
+/// in the space below the bound (`Proxiima.Decisions.a_gone_turn_counts_as_none`,
+/// or a late proof whose turn stands past the bound while `noted_in` is below
+/// it), or that never had one, goes with the conversation `$3` and only below
+/// the id `$4`, judged by the earlier of `o.turn` and `o.noted_in`
+/// (`Proxiima.Erased.earlierAgainstBound`), where the selection names them.
+/// The answers of a question go with it (`Proxiima.Decisions.goesWithQuestion`).
+/// Both were noted in one version, and whoever wrote a version said all it
+/// introduced. Of an answer deleted before, only the row another space holds
+/// names the question.
 macro_rules! going {
     () => {
         "WITH RECURSIVE going AS (
@@ -34,10 +37,11 @@ macro_rules! going {
               WHERE o.owner_id = $1 AND o.words IS NOT NULL
                 AND (o.turn = ANY($2::uuid[])
                      OR (o.conversation_id = $3::text
-                         AND ($4::uuid IS NULL OR COALESCE(o.turn, o.noted_in) < $4)
+                         AND ($4::uuid IS NULL OR LEAST(o.turn, o.noted_in) < $4)
                          AND NOT EXISTS (
                              SELECT 1 FROM proxiima_core.memory_including_forgotten m
-                              WHERE m.t = o.turn AND m.owner_id = $1)))
+                              WHERE m.t = o.turn AND m.owner_id = $1
+                                AND ($4::uuid IS NULL OR m.t < $4))))
              UNION
              SELECT answer.t, answer.slot
                FROM going question
@@ -119,6 +123,16 @@ async fn delete(
     named: Option<NamedConversation<'_>>,
     given: GivenWords,
 ) -> Result<Option<SeriesEraseRefusal>, StorageError> {
+    // Lock order: owner exclusive fence (held by caller) -> conversation
+    // advisory lock -> `decision_sentence_original` (t, slot) ->
+    // `decision_sentence` (slot).
+    if let Some(named) = named {
+        crate::verbs::erased_conversations::lock_conversation_tx(tx, owner, named.conversation_id)
+            .await?;
+    } else {
+        crate::verbs::erased_conversations::lock_conversations_of_turns_tx(tx, owner, turns)
+            .await?;
+    }
     let going = lock_going(tx, owner, turns, named).await?;
     if going.is_empty() {
         return Ok(None);
@@ -149,6 +163,9 @@ async fn delete(
         }
     }
     for statement in [
+        "SELECT 1 FROM proxiima_core.decision_sentence
+          WHERE slot = ANY($1::uuid[]) AND owner_id = $2
+          ORDER BY slot FOR UPDATE",
         concat!(
             "UPDATE proxiima_core.decision_sentence SET ",
             blank!(),
@@ -224,6 +241,20 @@ async fn selected_turns(
                 owner,
                 *cutoff,
                 kept_conversations,
+                Some(&series),
+                i64::MAX,
+            )
+            .await?
+        }
+        SeriesSelection::ConversationTurnsUntil {
+            conversation_id,
+            erasure,
+        } => {
+            crate::verbs::erased_conversations::conversation_turns_until_seeds(
+                tx,
+                owner,
+                conversation_id.trim(),
+                erasure.until.into_inner(),
                 Some(&series),
                 i64::MAX,
             )
@@ -471,19 +502,29 @@ mod tests {
         let rows = vectors("goesWithPage");
         assert_eq!(rows.len(), 16);
         for row in rows {
-            let (person, decision, [slot, _]) = decide(&pg).await;
+            let user = UserId::new(Uuid::now_v7());
+            create_user(pg.pool_for_tests(), user)
+                .await
+                .expect("a person");
+            let person = user.into_inner();
+            // Create the forgotten turn before the decision so `forgotten < decision`
+            // (a turn standing below the bound, rather than a late proof past it).
+            let forgotten = if row["in"][0].as_str() == Some("stands") {
+                let (forgotten, _) = decide_as(&pg, person).await;
+                let permit =
+                    OwnerWritePermit::new_for_tests(OwnerId::new(person), MemoryKind::Fact);
+                pg.forget_memory(&permit, MemoryId::new(forgotten))
+                    .await
+                    .expect("a forgotten turn");
+                Some(forgotten)
+            } else {
+                None
+            };
+            let (decision, [slot, _]) = decide_as(&pg, person).await;
             // A memory of the space takes the turn's part.
             let (turns, page) = match row["in"][0].as_str() {
                 Some("onThisPage") => (vec![Some(decision)], vec![decision]),
-                Some("stands") => {
-                    let (forgotten, _) = decide_as(&pg, person).await;
-                    let permit =
-                        OwnerWritePermit::new_for_tests(OwnerId::new(person), MemoryKind::Fact);
-                    pg.forget_memory(&permit, MemoryId::new(forgotten))
-                        .await
-                        .expect("a forgotten turn");
-                    (vec![Some(decision), Some(forgotten)], Vec::new())
-                }
+                Some("stands") => (vec![Some(decision), forgotten], Vec::new()),
                 Some("gone") => {
                     let (_, elsewhere, _) = decide(&pg).await;
                     (vec![Some(before(decision)), Some(elsewhere)], Vec::new())
@@ -493,7 +534,7 @@ mod tests {
             };
             for turn in turns {
                 set_turn(&pg, slot, turn).await;
-                let id = turn.unwrap_or(decision);
+                let id = turn.map_or(decision, |turn| turn.min(decision));
                 let named = |until: Option<Uuid>| {
                     Some(NamedConversation {
                         conversation_id: CONVERSATION,
@@ -578,5 +619,56 @@ mod tests {
             .await
             .expect("the given sentences");
         assert_eq!(given, Vec::<Uuid>::new());
+    }
+
+    /// Replays `Proxiima.Erased.earlierAgainstBound` against the real `going!`
+    /// SQL (`Proxiima.Erased.BoundSide`, `Proxiima.Erased.TurnAgainstBound`,
+    /// `Proxiima.Erased.late_proof_moves_no_sentence`,
+    /// `Proxiima.Erased.no_sentence_outlives_its_erased_turn`,
+    /// `Proxiima.Erased.a_sentence_from_the_bound_on_stays`).
+    #[tokio::test]
+    async fn erased_earlier_against_bound_matches_ledger_vectors() {
+        let (pg, _database) = fresh_pg("erased_earlier_against_bound").await;
+        let vectors: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../core/tests/ledger_vectors.json"))
+                .expect("ledger vectors are valid JSON");
+        let rows = vectors["Proxiima.Erased.earlierAgainstBound"]
+            .as_array()
+            .expect("earlierAgainstBound vectors");
+        assert_eq!(rows.len(), 6);
+        for row in rows {
+            let user = UserId::new(Uuid::now_v7());
+            let person = user.into_inner();
+            create_user(pg.pool_for_tests(), user)
+                .await
+                .expect("a person");
+            let (early_turn, _) = decide_as(&pg, person).await;
+            let (early_decision, [early_slot, _]) = decide_as(&pg, person).await;
+            let (bound, _) = decide_as(&pg, person).await;
+            let (late_decision, [late_slot, _]) = decide_as(&pg, person).await;
+            let (late_turn, _) = decide_as(&pg, person).await;
+            assert!(early_turn < early_decision && early_decision < bound);
+            assert!(bound < late_decision && late_decision < late_turn);
+
+            let slot = match row["in"][1].as_str() {
+                Some("belowBound") => early_slot,
+                Some("fromBoundOn") => late_slot,
+                other => panic!("unknown notedIn {other:?}"),
+            };
+            let (turn, page) = match row["in"][0].as_str() {
+                Some("noTurn") => (None, Vec::new()),
+                Some("belowBound") => (Some(early_turn), vec![early_turn]),
+                Some("fromBoundOn") => (Some(late_turn), Vec::new()),
+                other => panic!("unknown turn {other:?}"),
+            };
+            set_turn(&pg, slot, turn).await;
+            let named = Some(NamedConversation {
+                conversation_id: CONVERSATION,
+                until: Some(MemoryId::new(bound)),
+            });
+            let goes = going(&pg, person, &page, named).await.contains(&slot);
+            let side = if goes { "belowBound" } else { "fromBoundOn" };
+            assert_eq!(row["out"], side, "{row}");
+        }
     }
 }

@@ -208,32 +208,20 @@ async fn admit_fork(
     permit: &ForkCommandPermit,
     admission: ForkAdmission<'_>,
 ) -> Result<proxiima_core::verbs::fact_ingest::FactIngestOutcome, StorageError> {
-    let ForkAdmission {
-        source_owner,
-        target_owner,
-        cited_blob,
-        cited_uploads,
-        memory_kind,
-        schema_id,
-        draft,
-        origins,
-        references,
-        payload,
-    } = admission;
-    let payloads = [payload.clone()];
+    let payloads = [admission.payload.clone()];
     let tables = storage.sidecars.tables_for_payloads(&payloads)?;
     let scopes = storage.scopes.targets_for_payloads(&payloads)?;
-    let identity = proxiima_core::new_memory_uuid(storage.store_number);
+    let identity = storage.uuid_generator().new_uuid(storage.store_number);
     let prepared = super::memory_timeseries::prepare_memory_admission_at(
         tx,
         super::memory_timeseries::MemoryAdmissionDraft {
             store_number: storage.store_number,
             natural_key: None,
-            owner: &target_owner,
+            owner: &admission.target_owner,
             writer: permit.scope().writer(),
-            draft,
-            origins,
-            references,
+            draft: admission.draft,
+            origins: admission.origins,
+            references: admission.references,
             sidecar_tables: &tables,
             scopes: &scopes,
             payloads: &payloads,
@@ -246,65 +234,83 @@ async fn admit_fork(
             guided_by: &[],
             forked_from: Some(request.source.into_inner()),
             held: super::memory_timeseries::FencesHeld::default(),
+            utterance_conversation_id: None,
+            decision_conversation_ids: &[],
+            uuid_generator: storage.uuid_generator(),
         },
     )
     .await?;
     let locked = super::memory_timeseries::lock_prepared_memory_admission(tx, prepared).await?;
     let locked = super::memory_timeseries::claim_prepared_memory_admission(tx, locked).await?;
-    let outcome = match locked {
-        super::memory_timeseries::LockedPreparedMemoryAdmission::Replay(outcome) => outcome,
+    match locked {
+        super::memory_timeseries::LockedPreparedMemoryAdmission::Replay(outcome) => Ok(outcome),
         locked @ super::memory_timeseries::LockedPreparedMemoryAdmission::New(_) => {
-            // Copy citation metadata only on first admission, sharing the source object's bytes.
-            let blob_id = match cited_blob {
-                Some(blob_id) => Some(
-                    crate::access::cited_blobs::copy_cited_blob_for_owner(
-                        tx,
-                        &storage.surfaces,
-                        source_owner.into_inner(),
-                        target_owner.into_inner(),
-                        blob_id,
-                        cited_uploads,
-                    )
-                    .await?,
-                ),
-                None => None,
-            };
-            let content_row = super::content::ensure_content_from_payloads(
-                tx,
-                target_owner.into_inner(),
-                crate::pg_enums::PgMemoryKind::from(memory_kind),
-                schema_id,
-                &payloads,
-            )
-            .await?;
-            let outcome = super::memory_timeseries::materialize_locked_memory_admission(
-                tx,
-                locked,
-                blob_id,
-                content_row,
-            )
-            .await?;
-            storage
-                .sidecars
-                .writing(draft)
-                .insert_memory_sidecar(tx, outcome.memory_id, payload)
-                .await?;
-            super::fact_embeddings::enqueue_embedding_jobs_in_tx(
-                tx,
-                target_owner.into_inner(),
-                outcome.memory_id.into_inner(),
-                permit.queued_spaces().spaces(),
-            )
-            .await?;
-            if let ForkDestinationPermit::WorkingGoal(command) = permit.destination() {
-                sqlx::query("INSERT INTO proxiima_core.goal_work_binding(goal_handle,memory_handle,source_owner,source_generation,controller_generation,bound_by)
-                    SELECT $1,mh.handle,mh.owner_id,mh.authority_generation,gh.authority_generation,$3
-                    FROM proxiima_core.memory_head mh JOIN proxiima_core.goal_head gh ON gh.handle=$1 WHERE mh.handle=$2 AND mh.owner_id=gh.owner_id")
-                    .bind(command.goal().into_inner()).bind(outcome.handle).bind(permit.scope().subject().into_inner()).execute(&mut **tx).await.map_err(map_err)?;
-            }
-            outcome
+            persist_new_fork(storage, tx, permit, admission, &payloads, locked).await
         }
+    }
+}
+
+async fn persist_new_fork(
+    storage: &PgStorage,
+    tx: &mut Transaction<'_, Postgres>,
+    permit: &ForkCommandPermit,
+    admission: ForkAdmission<'_>,
+    payloads: &[proxiima_core::SidecarPayload],
+    locked: super::memory_timeseries::LockedPreparedMemoryAdmission,
+) -> Result<proxiima_core::verbs::fact_ingest::FactIngestOutcome, StorageError> {
+    // Copy citation metadata only on first admission, sharing the source object's bytes.
+    let blob_id = match admission.cited_blob {
+        Some(blob_id) => Some(
+            crate::access::cited_blobs::copy_cited_blob_for_owner(
+                tx,
+                &storage.surfaces,
+                admission.source_owner.into_inner(),
+                admission.target_owner.into_inner(),
+                blob_id,
+                admission.cited_uploads,
+            )
+            .await?,
+        ),
+        None => None,
     };
+    let content_row = super::content::ensure_content_from_payloads(
+        tx,
+        admission.target_owner.into_inner(),
+        crate::pg_enums::PgMemoryKind::from(admission.memory_kind),
+        admission.schema_id,
+        payloads,
+    )
+    .await?;
+    let outcome = super::memory_timeseries::materialize_locked_memory_admission(
+        tx,
+        locked,
+        blob_id,
+        content_row,
+    )
+    .await?;
+    storage
+        .sidecars
+        .writing(admission.draft)
+        .insert_memory_sidecar(tx, outcome.memory_id, admission.payload)
+        .await?;
+    super::fact_embeddings::enqueue_embedding_jobs_in_tx(
+        tx,
+        admission.target_owner.into_inner(),
+        outcome.memory_id.into_inner(),
+        permit.queued_spaces().spaces(),
+    )
+    .await?;
+    if let ForkDestinationPermit::WorkingGoal(command) = permit.destination() {
+        sqlx::query("INSERT INTO proxiima_core.goal_work_binding(goal_handle,memory_handle,source_owner,source_generation,controller_generation,bound_by)
+            SELECT $1,mh.handle,mh.owner_id,mh.authority_generation,gh.authority_generation,$3
+            FROM proxiima_core.memory_head mh JOIN proxiima_core.goal_head gh ON gh.handle=$1 WHERE mh.handle=$2 AND mh.owner_id=gh.owner_id")
+            .bind(command.goal().into_inner())
+            .bind(outcome.handle)
+            .bind(permit.scope().subject().into_inner())
+            .execute(&mut **tx)
+            .await
+            .map_err(map_err)?;
+    }
     Ok(outcome)
 }
 

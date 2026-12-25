@@ -232,8 +232,56 @@ all. A memory derived from an erased turn stays, as for every erased ground. A
 decision stays too, with the sentences it quotes from the turn, the ID of the
 conversation and the ID of the erased turn, unless the person
 [deleted the conversation](#a-deleted-conversation-and-its-sentences).
-The erase also removes the turn's request key, so a client that sends the turn
-again stores it again.
+An erase with `EraseCause::Aged` removes the turn's request key and keeps
+nothing of the erase, so a client that sends an aged turn again stores it
+again. An erase with `EraseCause::PersonDeleted` remembers what the person
+erased (below, [`Proxiima.Erased`](ledger.md#erased-conversations)).
+
+### What the store remembers after a person deletes a conversation
+
+When a person deletes a conversation, the host first calls
+`Engine::begin_conversation_erase` under its system authority. Under the
+owner's exclusive fence, the store mints a `MemoryId` (`until`) strictly above
+every id it holds, reads the database's `clock_timestamp()` (`said_until`) in
+the same transaction, and stores one row
+`(owner_id, conversation_id, until_t, said_until)`, returning
+`ConversationErasure { until, said_until }`. The host passes that value whole
+in `SeriesSelection::ConversationTurnsUntil { conversation_id, erasure }` to
+`Engine::given_words_of`, `Engine::take_back_given_words`, and
+`UnitOfWork::erase_conversation_turns` with `EraseCause::PersonDeleted`. Use
+`ConversationTurnsUntil` rather than `SidecarEquals` for `PersonDeleted`:
+`SidecarEquals` keeps erased request keys without recording the conversation's
+row, so older turns sent later would not be refused by it.
+
+After a `PersonDeleted` erase, the store keeps only the conversation row and
+the request-key digests (`r:...`) of the erased turns — no words and no title.
+A turn stored without an `idempotency_key` has no request row, so no key is
+remembered for it: if sent again without a time it can be stored again, while
+if sent again with its original time before `said_until` the conversation row
+still answers `{"erased": true}`. Moving a message to another space drops its
+request key, so the store does not remember the key of a moved message; its
+conversation row still keeps out what was said before `said_until`. Any later
+write of a turn under an erased request key (including under another
+conversation id or with changed text) or of a new key in that conversation
+said before `said_until` is not stored and answers `{"erased": true}` without a
+`handle`, both in `core_record_utterance` and at its position in
+`core_record_utterance_batch`. Nothing reads a wall-clock time out of `until`,
+so a fast writer cannot push `said_until` ahead of the database clock. A new
+message in that conversation said at or after `said_until`, or without a time,
+is stored with an id strictly above `until`, even when the writing process's
+clock runs behind.
+
+After a backup restore, the host must repeat every recorded erase with the same
+`ConversationErasure` before admitting new writes: a message written between
+the restore and the repeated erase gets an id above `until` (or arrives while
+the conversation row is absent) and stays, whereas repeating first puts the
+remembered rows back and spares newer messages written afterwards. A sentence
+noted with the conversation's id is judged by the earlier of its proving turn
+and the decision it was first noted in, unchanged by corrections or a later
+proof. Owner export carries both tables and owner import restores them, so an
+imported space still refuses erased turns. Erasing the whole owner removes both
+tables' rows for that owner
+([`Proxiima.Erased`](ledger.md#erased-conversations)).
 
 A turn that a client stored with a pointer in place of an earlier answer is a
 turn of its own conversation: it stays when the answer is erased, with the

@@ -174,6 +174,7 @@ struct PgWriteSession {
     /// (`verbs::goal_write::authority::begin_goal_work`); a set in any
     /// other session reads it when it fences the owner.
     role_read: bool,
+    uuid_generator: Arc<proxiima_core::MemoryUuidGenerator>,
 }
 
 impl PgWriteSession {
@@ -476,6 +477,7 @@ impl WriteSessionFactory for PgStorage {
             // A maintenance transaction whose erase reads the caller's
             // membership itself (`SeriesEraseState::membership`).
             role_read: true,
+            uuid_generator: Arc::clone(&self.uuid_generator),
         }))
     }
 }
@@ -509,6 +511,7 @@ impl PgStorage {
             membership: Vec::new(),
             goal_head_moves: Vec::new(),
             role_read: false,
+            uuid_generator: Arc::clone(&self.uuid_generator),
         }
     }
 }
@@ -630,6 +633,7 @@ impl WriteSession for PgWriteSession {
                 sidecar_tables: &tables,
                 scopes: &scopes,
                 publication: authorized.publication(),
+                uuid_generator: &self.uuid_generator,
             },
             move |tx, outcome| {
                 Box::pin(async move {

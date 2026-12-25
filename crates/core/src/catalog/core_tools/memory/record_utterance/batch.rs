@@ -147,7 +147,7 @@ impl RecordUtteranceBatchArgs {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct RecordUtteranceBatchOutput {
     /// One result per input turn, in the same order, after the whole batch commits.
-    results: Vec<RecordUtteranceOutput>,
+    pub(super) results: Vec<RecordUtteranceOutput>,
 }
 
 #[derive(Debug)]
@@ -181,14 +181,19 @@ impl Tool for RecordUtteranceBatchTool {
             let mut unit = engine.unit_of_work(&authz).await?;
             let mut results = Vec::with_capacity(turns.len());
             for (index, turn) in turns.iter().enumerate() {
-                let outcome =
-                    unit.ingest_fact(turn.fact(space.owner))
-                        .await
-                        .map_err(|mut error| {
-                            error.message = format!("turns[{index}]: {}", error.message);
-                            error
-                        })?;
-                results.push(outcome.into());
+                let outcome = unit
+                    .ingest_utterance(turn.fact(space.owner))
+                    .await
+                    .map_err(|mut error| {
+                        error.message = format!("turns[{index}]: {}", error.message);
+                        error
+                    })?;
+                results.push(match outcome {
+                    crate::engine::UtteranceIngestOutcome::Stored(stored) => stored.into(),
+                    crate::engine::UtteranceIngestOutcome::Erased => {
+                        RecordUtteranceOutput::erased()
+                    }
+                });
             }
             unit.commit().await?;
             Ok(RecordUtteranceBatchOutput { results })

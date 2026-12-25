@@ -610,6 +610,10 @@ pub struct PgStorage {
     /// [`proxiima_core::engine::UnitOfWork`] Fact behavior with no extra
     /// configuration.
     host_state: Option<RegisteredHostStateParticipant>,
+    /// Memory UUID generator used for admissions and erase cutoffs. Production
+    /// uses the process-global generator; under `testkit`, tests can shift the
+    /// clock with `with_clock_offset_for_tests` to simulate another process.
+    uuid_generator: Arc<proxiima_core::MemoryUuidGenerator>,
 }
 
 /// Migration-only connection. It has no serving authority and therefore does
@@ -1364,6 +1368,7 @@ impl PgStorage {
             vector_debt_renew_interval: vector_index::DEBT_LEASE_RENEW_INTERVAL,
             cold: Arc::new(verbs::forget::MemoryColdStore),
             host_state: None,
+            uuid_generator: Arc::new(proxiima_core::MemoryUuidGenerator::process_global()),
         })
     }
 
@@ -1453,6 +1458,23 @@ impl PgStorage {
             vector_index::StoreVectors::Local => VectorStorage::Local,
             vector_index::StoreVectors::Remote(_) => VectorStorage::HostIndex,
         }
+    }
+
+    pub(crate) fn uuid_generator(&self) -> &proxiima_core::MemoryUuidGenerator {
+        &self.uuid_generator
+    }
+
+    /// Clone this storage handle with an isolated memory UUID generator whose
+    /// clock is shifted by `offset`, simulating a second process with clock
+    /// skew against the same PostgreSQL store.
+    #[cfg(any(test, feature = "testkit"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_clock_offset_for_tests(&self, offset: time::Duration) -> Self {
+        let mut cloned = self.clone();
+        cloned.uuid_generator =
+            Arc::new(proxiima_core::MemoryUuidGenerator::with_clock_offset_for_tests(offset));
+        cloned
     }
 
     /// Replace the object store erase purges blob objects from (S3 in the

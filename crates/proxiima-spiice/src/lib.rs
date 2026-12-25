@@ -158,8 +158,9 @@ pub use proxiima_core::verbs::goal_write::{
 /// the mode, the receipt, the refusal, and the per-call caps a caller pages
 /// against.
 pub use proxiima_core::verbs::own_erase::{
-    EraseMode, MAX_ERASE_SERIES_PER_CALL, MAX_ERASE_VERSIONS_PER_CALL, SeriesEraseError,
-    SeriesEraseReceipt, SeriesEraseRefusal, SeriesEraseRefusalKind, SeriesSelection,
+    ConversationErasure, EraseMode, MAX_ERASE_SERIES_PER_CALL, MAX_ERASE_VERSIONS_PER_CALL,
+    SeriesEraseError, SeriesEraseReceipt, SeriesEraseRefusal, SeriesEraseRefusalKind,
+    SeriesSelection,
 };
 pub use proxiima_core::verbs::query::{
     GoalRow, MAX_SIDECAR_HEAD_PAGE_LIMIT, MemorySearchScope, QueryRequest, QueryResponse,

@@ -245,4 +245,19 @@ impl OwnerInversePort for PgStorage {
         tx.rollback().await.map_err(crate::error::map_err)?;
         Ok(given)
     }
+
+    async fn begin_conversation_erase(
+        &self,
+        owner: OwnerId,
+        conversation_id: &str,
+    ) -> Result<proxiima_core::ConversationErasure, StorageError> {
+        verbs::erased_conversations::begin_conversation_erase(
+            &self.platform_scope,
+            self.store_number,
+            self.uuid_generator(),
+            owner,
+            conversation_id,
+        )
+        .await
+    }
 }

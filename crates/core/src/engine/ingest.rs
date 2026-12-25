@@ -603,8 +603,27 @@ impl Engine {
             .map_err(super::errors::map_fact_ingest_error)
     }
 
+    /// Persist one authorized conversation turn, returning
+    /// [`super::unit_of_work::UtteranceIngestOutcome::Erased`] when storage
+    /// refused it because its person deleted the turn or conversation
+    /// (`Proxiima.Erased.answers`).
+    pub(crate) async fn ingest_authorized_utterance(
+        &self,
+        authorized: &AuthorizedFactWrite,
+    ) -> Result<super::unit_of_work::UtteranceIngestOutcome, ProtocolError> {
+        match self.ingest_authorized_fact_in_storage(authorized).await? {
+            Ok(outcome) => Ok(super::unit_of_work::UtteranceIngestOutcome::Stored(outcome)),
+            Err(StorageError::Refused {
+                rule: crate::StorageRule::UtteranceErased,
+                ..
+            }) => Ok(super::unit_of_work::UtteranceIngestOutcome::Erased),
+            Err(err) => Err(super::errors::map_fact_ingest_error(err)),
+        }
+    }
+
     /// [`Self::ingest_authorized_fact`] with the storage refusal unmapped, for
-    /// the upload verb, which refreshes a stale reuse proposal.
+    /// the upload verb (which refreshes a stale reuse proposal) and
+    /// [`Self::ingest_authorized_utterance`].
     pub(in crate::engine) async fn ingest_authorized_fact_in_storage(
         &self,
         authorized: &AuthorizedFactWrite,

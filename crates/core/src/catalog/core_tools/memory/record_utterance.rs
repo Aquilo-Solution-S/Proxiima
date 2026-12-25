@@ -7,11 +7,14 @@ use crate::{Tool, ToolCtx, ToolError};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::engine::unit_of_work::UtteranceIngestOutcome;
 use crate::{
     FactIngestOutcome, FactWrite, OwnerId, RequestKey, SidecarPayload, Speaker, UtteranceV1,
 };
 
 mod batch;
+#[cfg(test)]
+mod erased_tests;
 pub use batch::RecordUtteranceBatchTool;
 
 const SOURCE_ID: &str = crate::ledger!(Proxiima.Admission.utteranceSource);
@@ -46,14 +49,33 @@ pub struct RecordUtteranceArgs {
     pub language: Option<String>,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
-pub struct RecordUtteranceOutput {
-    pub handle: String,
-    pub idempotent_replay: bool,
-    /// Present (true) only on a replay of an utterance that has been
-    /// forgotten: the write was not repeated and the Fact stays forgotten.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub forgotten: bool,
+/// Outcome of recording one conversation turn (`Proxiima.Erased.Answered`,
+/// `Proxiima.Erased.answers`).
+///
+/// A turn that was stored (or replayed) carries its `handle`; one not stored
+/// because its person deleted it or its conversation answers `{"erased": true}`
+/// without a `handle`.
+#[derive(Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum RecordUtteranceOutput {
+    Stored {
+        handle: String,
+        idempotent_replay: bool,
+        /// Present (true) only on a replay of an utterance that has been
+        /// forgotten: the write was not repeated and the Fact stays forgotten.
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        forgotten: bool,
+    },
+    /// Present (`{"erased": true}`, with no `handle`) only when the turn was
+    /// not stored because its person deleted it or its conversation.
+    Erased { erased: bool },
+}
+
+impl RecordUtteranceOutput {
+    #[must_use]
+    pub(crate) const fn erased() -> Self {
+        Self::Erased { erased: true }
+    }
 }
 
 #[derive(Debug)]
@@ -90,16 +112,17 @@ impl Tool for RecordUtteranceTool {
             let authorized = engine
                 .authorize_fact_ingest(&authz, draft, &sidecars)
                 .await?;
-            let outcome = engine.ingest_authorized_fact(&authorized).await?;
-
-            Ok(outcome.into())
+            match engine.ingest_authorized_utterance(&authorized).await? {
+                UtteranceIngestOutcome::Stored(outcome) => Ok(outcome.into()),
+                UtteranceIngestOutcome::Erased => Ok(RecordUtteranceOutput::erased()),
+            }
         })
     }
 }
 
 impl From<FactIngestOutcome> for RecordUtteranceOutput {
     fn from(outcome: FactIngestOutcome) -> Self {
-        Self {
+        Self::Stored {
             handle: outcome.memory_id.into_inner().to_string(),
             idempotent_replay: outcome.idempotent_replay,
             forgotten: outcome.forgotten,

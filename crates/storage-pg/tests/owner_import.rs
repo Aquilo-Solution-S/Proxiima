@@ -4368,3 +4368,149 @@ async fn waits_crossed_past_each_others_ends_are_refused() -> TestResult {
         .await?;
     Ok(())
 }
+
+/// Erasing a conversation with `PersonDeleted`, exporting the owner, and
+/// importing into a fresh store preserves both `erased_conversation` and
+/// `erased_utterance_key`: in the imported store, re-sending the erased
+/// request key without a time and sending a new key said before `said_until`
+/// both answer `StorageRule::UtteranceErased`, while a message said after
+/// `said_until` is stored above `until`.
+#[tokio::test]
+async fn erased_conversation_and_keys_survive_export_and_import() -> TestResult {
+    use proxiima_core::storage_ports::FactIngestPort as _;
+    use proxiima_core::verbs::fact_ingest::{AuthorizedFactWrite, FactWriteCommand};
+    use proxiima_core::verbs::idempotency::{
+        ContentFingerprint, IdempotencyKey, KeyScope, RequestKey,
+    };
+    use proxiima_core::verbs::own_erase::{EraseCause, EraseMode, GivenWords, SeriesSelection};
+    use proxiima_core::{
+        FactPayload as _, SidecarPayload, Speaker, StorageError, StorageRule, UtteranceV1,
+        WriteSpaces,
+    };
+
+    const CONV: &str = "codex/imported-harbour";
+    let make_write =
+        |owner: OwnerId, key: &str, text: &str, occurred_at: Option<time::OffsetDateTime>| {
+            let payload = UtteranceV1 {
+                speaker: Speaker::User,
+                conversation_id: CONV.into(),
+                text: text.into(),
+            };
+            let fp = ContentFingerprint::builder(KeyScope::Utterance)
+                .text("body", text)
+                .bytes("speaker", Speaker::User.as_str().as_bytes())
+                .text("conversation_id", CONV)
+                .tags(std::iter::empty::<&str>())
+                .build();
+            let req = RequestKey::new(
+                KeyScope::Utterance,
+                IdempotencyKey::new(key).expect("valid key"),
+                fp,
+            );
+            let mut draft = FactWriteCommand::from_payload("core/conversation/1", &payload)
+                .with_lexical_language(Some("english".into()))
+                .request_key(req);
+            if let Some(at) = occurred_at {
+                draft = draft.occurred_at(at);
+            }
+            AuthorizedFactWrite::new_for_tests(
+                OwnerWritePermit::new_for_tests(owner, MemoryKind::Fact),
+                draft,
+                UtteranceV1::sidecar_table().map(str::to_owned),
+                Vec::new(),
+            )
+            .with_sidecar_payloads_for_tests(vec![SidecarPayload::fact(payload)])
+        };
+
+    let source = Store::new("owner_import_erased_src").await;
+    let user = UserId::new(Uuid::now_v7());
+    let owner = OwnerId::from(user);
+    create_user(source.pg.pool_for_tests(), user).await?;
+    source
+        .pg
+        .ingest_authorized_fact(
+            &make_write(owner, "imp-erased-k1", "erased before export", None),
+            &WriteSpaces::declined(),
+        )
+        .await?;
+    let erasure = source
+        .engine
+        .begin_conversation_erase(&source.witness, owner, CONV)
+        .await?;
+    let selection = SeriesSelection::ConversationTurnsUntil {
+        conversation_id: CONV.into(),
+        erasure,
+    };
+    let mut unit = source.engine.system_unit_of_work(&source.witness)?;
+    unit.erase_conversation_turns(
+        owner,
+        selection,
+        EraseCause::PersonDeleted {
+            given: GivenWords::Leave,
+        },
+        EraseMode::Erase,
+    )
+    .await?;
+    unit.commit().await?;
+
+    let stream = source
+        .export(OwnerExportTarget::PersonalOwner { user_id: user })
+        .await?;
+    let receiving = Store::new("owner_import_erased_dst").await;
+    receiving.import(&stream).await?;
+
+    // 1. Erased request key without a time -> refused as UtteranceErased.
+    let err_key = receiving
+        .pg
+        .ingest_authorized_fact(
+            &make_write(owner, "imp-erased-k1", "erased before export", None),
+            &WriteSpaces::declined(),
+        )
+        .await
+        .expect_err("imported erased key must be refused");
+    assert!(matches!(
+        err_key,
+        StorageError::Refused {
+            rule: StorageRule::UtteranceErased,
+            ..
+        }
+    ));
+
+    // 2. New key said before `said_until` -> refused as UtteranceErased.
+    let err_pre = receiving
+        .pg
+        .ingest_authorized_fact(
+            &make_write(
+                owner,
+                "imp-new-pre",
+                "said before the yes",
+                Some(erasure.said_until - time::Duration::seconds(30)),
+            ),
+            &WriteSpaces::declined(),
+        )
+        .await
+        .expect_err("imported pre-yes message must be refused");
+    assert!(matches!(
+        err_pre,
+        StorageError::Refused {
+            rule: StorageRule::UtteranceErased,
+            ..
+        }
+    ));
+
+    // 3. New key said after `said_until` -> stored with id > `until`.
+    let stored = receiving
+        .pg
+        .ingest_authorized_fact(
+            &make_write(
+                owner,
+                "imp-new-post",
+                "said after the yes",
+                Some(erasure.said_until + time::Duration::seconds(30)),
+            ),
+            &WriteSpaces::declined(),
+        )
+        .await?;
+    assert!(stored.memory_id.into_inner() > erasure.until.into_inner());
+    Ok(())
+}

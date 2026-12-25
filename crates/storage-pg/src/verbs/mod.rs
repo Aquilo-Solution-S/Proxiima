@@ -14,6 +14,7 @@ pub(crate) mod decision_sentences;
 // Nothing in here is API any more: the derive verb is the body of the
 // memory-write ports. The module stays visible to the crate only.
 pub(crate) mod derive_append;
+pub(crate) mod erased_conversations;
 pub mod fact_embeddings;
 pub(crate) mod fact_ingest;
 pub mod forget;
