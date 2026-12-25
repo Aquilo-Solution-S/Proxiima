@@ -135,6 +135,10 @@ pub enum OmittedSpace {
     /// the home and take its write permit itself: a handle read across
     /// spaces names no space.
     Memory,
+    /// The caller's [own space](crate::AuthzContext::own_space), whatever
+    /// space the session works in. The tool is listed and runs only for a
+    /// request that may write there.
+    Own,
 }
 
 /// What a key asks of the owner a call selects, beside what it does.

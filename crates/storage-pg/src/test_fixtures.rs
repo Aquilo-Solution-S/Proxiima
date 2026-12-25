@@ -180,6 +180,7 @@ pub async fn stage_previous_head(
     .execute(&mut *transaction)
     .await?;
     undo_upload_sidecar(&mut transaction).await?;
+    undo_decisions(&mut transaction).await?;
     sqlx::query("DROP INDEX proxiima_core.embedding_heads_sweep_key_idx")
         .execute(&mut *transaction)
         .await?;
@@ -350,6 +351,28 @@ pub async fn undo_upload_sidecar(connection: &mut sqlx::PgConnection) -> Result<
     sqlx::query("ALTER TABLE ONLY proxiima_core.spiice_surface FORCE ROW LEVEL SECURITY")
         .execute(&mut *connection)
         .await?;
+    Ok(())
+}
+
+/// Take 0101 back out of a store without decisions.
+async fn undo_decisions(connection: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
+    for statement in [
+        "DROP TRIGGER IF EXISTS memory_declares_proxiima_core_decision_v1 ON proxiima_core.memory",
+        "DROP TABLE proxiima_core.decision_sentence_original, proxiima_core.decision_sentence,
+                    proxiima_core.decision_v1, proxiima_core.decision_statement",
+        "DELETE FROM proxiima_core.owner_rls_installed
+          WHERE schema_name = 'proxiima_core'
+            AND table_name IN ('decision_v1', 'decision_statement', 'decision_sentence', 'decision_sentence_original')",
+        "DELETE FROM proxiima_core.owner_rls_table
+          WHERE schema_name = 'proxiima_core'
+            AND table_name IN ('decision_v1', 'decision_statement', 'decision_sentence', 'decision_sentence_original')",
+        "ALTER TABLE proxiima_core.spiice_surface NO FORCE ROW LEVEL SECURITY",
+        "DELETE FROM proxiima_core.spiice_surface
+          WHERE table_name = 'proxiima_core.decision_v1'",
+        "ALTER TABLE ONLY proxiima_core.spiice_surface FORCE ROW LEVEL SECURITY",
+    ] {
+        sqlx::query(statement).execute(&mut *connection).await?;
+    }
     Ok(())
 }
 

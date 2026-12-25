@@ -3,7 +3,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use futures::future::BoxFuture;
 
-use super::core_tools::memory_spaces::{SpaceDefault, resolve_space_owner};
+use super::core_tools::memory_spaces::{SpaceDefault, own_space_to_write, resolve_space_owner};
 use super::tool::{AdmittedToolInput, RegisteredInput, ResolvedToolInput};
 use super::{KeyDeclaration, OwnerNeed, Replay, ToolAnswer, ToolDescriptor, ToolEffect, ToolReply};
 use crate::{ActionName, OwnerAccess, ScopeKey, ToolCtx, ToolError};
@@ -416,8 +416,12 @@ impl ScopeGateBehavior {
         action: Option<&str>,
         ctx: &ToolCtx,
     ) -> Result<Option<crate::OwnerId>, ToolError> {
+        let omitted = descriptor.map(|descriptor| descriptor.omitted_space);
         let Some(properties) = Self::space_properties(descriptor, action) else {
-            return Ok(Some(ctx.owner()));
+            return match omitted {
+                Some(crate::catalog::OmittedSpace::Own) => own_space_to_write(ctx).map(Some),
+                _ => Ok(Some(ctx.owner())),
+            };
         };
         let mut normalized = args.clone();
         super::tool::coerce_space_aliases(tool, &mut normalized, &properties)?;
@@ -428,12 +432,12 @@ impl ScopeGateBehavior {
                     ToolError::InvalidInput("space must be a string or null".into())
                 })?),
             };
-        if raw.is_none()
-            && descriptor.is_some_and(|descriptor| {
-                descriptor.omitted_space == crate::catalog::OmittedSpace::Memory
-            })
-        {
-            return Ok(None);
+        match (raw, omitted) {
+            (None, Some(crate::catalog::OmittedSpace::Memory)) => return Ok(None),
+            (None, Some(crate::catalog::OmittedSpace::Own)) => {
+                return own_space_to_write(ctx).map(Some);
+            }
+            _ => {}
         }
         resolve_space_owner(ctx, raw, SpaceDefault::Current).map(|space| Some(space.owner))
     }

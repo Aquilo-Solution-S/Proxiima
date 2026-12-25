@@ -87,6 +87,7 @@ def requestVerdict : RequestRecord → RequestVerdict
 /-- The independent request-key namespaces of Memory writes. -/
 inductive MemoryRequestScope where
   | note
+  | decision
   | utterance
   | abstraction
   | perspective
@@ -95,7 +96,7 @@ inductive MemoryRequestScope where
 
 /-- The request ledger uses Goal and subject qualifiers only for Goal-work writes. -/
 def requestScopeUsesGoalAndSubject : MemoryRequestScope → Bool
-  | .note | .utterance | .abstraction | .perspective => false
+  | .note | .decision | .utterance | .abstraction | .perspective => false
   | .goalAbstraction | .goalPerspective => true
 
 /-- The normalization applied to unordered request fingerprint fields. -/

@@ -369,6 +369,149 @@ impl PgMemoryPayload for proxiima_core::GoalChangeV1 {
     }
 }
 
+/// A decision and the sentences its version introduces.
+///
+/// Hand-written because the sentences have two tables of their own, written
+/// in the same transaction: the row that follows the decision and the
+/// original that stays with its sayer. A decision is written to its sayer's
+/// own space, so both start with the memory's owner.
+#[derive(Debug, sqlx::FromRow)]
+struct DecisionPayloadRow {
+    t: uuid::Uuid,
+    statement: String,
+}
+
+impl PgMemorySidecar for proxiima_core::DecisionV1 {
+    fn insert_memory_sidecar<'t>(
+        &'t self,
+        tx: &'t mut Transaction<'_, Postgres>,
+        memory_id: MemoryId,
+        _permit: SidecarInsertPermit,
+    ) -> PgSidecarFuture<'t> {
+        Box::pin(async move {
+            let mut new: Vec<_> = self.basis.new.iter().collect();
+            new.sort_by(|a, b| (&a.place, a.slot).cmp(&(&b.place, b.slot)));
+            for (new, number) in new.into_iter().zip(1..) {
+                insert_sentence(tx, memory_id, new, number).await?;
+            }
+            let slots: Vec<_> = self
+                .basis
+                .kept
+                .iter()
+                .copied()
+                .chain(self.basis.new.iter().map(|new| new.slot))
+                .collect();
+            sqlx::query(
+                "WITH shown AS (
+                     INSERT INTO proxiima_core.decision_statement
+                        (t, statement, sentences)
+                     VALUES ($1, $2, ARRAY(SELECT unnest($3::uuid[]) ORDER BY 1))
+                 )
+                 INSERT INTO proxiima_core.decision_v1
+                    (t, statement, corrects, given_text)
+                 SELECT m.t, $2, $4,
+                        (SELECT string_agg(s.words, E'\n'
+                                           ORDER BY o.place, s.\"position\", s.slot)
+                           FROM proxiima_core.decision_sentence s
+                           LEFT JOIN proxiima_core.decision_sentence_original o
+                             ON o.t = s.t AND o.slot = s.slot
+                          WHERE s.slot = ANY($3::uuid[]) AND s.owner_id = m.owner_id)
+                   FROM proxiima_core.memory_including_forgotten m
+                  WHERE m.t = $1",
+            )
+            .bind(memory_id.into_inner())
+            .bind(&self.statement)
+            .bind(slots)
+            .bind(self.basis.corrects.map(MemoryId::into_inner))
+            .execute(tx.as_mut())
+            .await
+            .map_err(crate::error::map_err)?;
+            Ok(())
+        })
+    }
+}
+
+/// `number` counts the sentences this version introduces, in the order said.
+/// The row that follows the decision has it instead of the place.
+async fn insert_sentence(
+    tx: &mut Transaction<'_, Postgres>,
+    memory_id: MemoryId,
+    new: &proxiima_core::NewSentence,
+    number: i64,
+) -> Result<(), StorageError> {
+    let sentence = &new.sentence;
+    sqlx::query(
+        "WITH following AS (
+             INSERT INTO proxiima_core.decision_sentence
+                (t, slot, owner_id, words, speaker, proof, said_at, tool, answers,
+                 recorded_apart, \"position\")
+             SELECT m.t, $2, m.owner_id, $3, $4, $5, $6, $7, $8, $9, $10
+               FROM proxiima_core.memory_including_forgotten m
+              WHERE m.t = $1
+             RETURNING *
+         )
+         INSERT INTO proxiima_core.decision_sentence_original
+            (t, slot, owner_id, words, speaker, proof, said_at, tool, answers,
+             recorded_apart, place, turn, conversation_id, noted_in)
+         SELECT f.t, f.slot, f.owner_id, f.words, f.speaker, f.proof, f.said_at, f.tool,
+                f.answers, f.recorded_apart, $11, $12, $13, f.t
+           FROM following f",
+    )
+    .bind(memory_id.into_inner())
+    .bind(new.slot)
+    .bind(&sentence.words)
+    .bind(sentence.speaker.as_str())
+    .bind(sentence.proof.as_str())
+    .bind(sentence.said_at)
+    .bind(sentence.tool.name())
+    .bind(sentence.answers)
+    .bind(sentence.recorded_apart)
+    .bind(number)
+    .bind(new.place.as_bytes())
+    .bind(new.turn.map(MemoryId::into_inner))
+    .bind(&new.conversation_id)
+    .execute(tx.as_mut())
+    .await
+    .map_err(crate::error::map_err)?;
+    Ok(())
+}
+
+impl PgMemoryPayload for proxiima_core::DecisionV1 {
+    // Freeze holds the key column equal to the contract `Surface`'s
+    // `KeyShape::MemoryT { column }` for proxiima_core.decision_v1.
+    const OWNER: crate::sidecars::SidecarOwnerMode = crate::sidecars::SidecarOwnerMode::None;
+    const MEMORY_KEY_COLUMN: &'static str = "t";
+
+    fn load_batch<'t>(
+        ctx: PgSidecarReadCtx<'t>,
+        _kind: PayloadKind,
+        memory_ids: &'t [MemoryId],
+    ) -> PgMemoryPayloadBatchFuture<'t> {
+        Box::pin(async move {
+            let rows: Vec<DecisionPayloadRow> = ctx
+                .fetch_all_by_memory_ids(
+                    "SELECT t, statement
+                       FROM proxiima_core.decision_statement
+                      WHERE t = ANY($1::uuid[])",
+                    memory_ids,
+                )
+                .await?;
+            Ok(rows
+                .into_iter()
+                .map(|row| {
+                    (
+                        MemoryId::new(row.t),
+                        SidecarPayload::fact(proxiima_core::DecisionV1 {
+                            statement: row.statement,
+                            basis: proxiima_core::DecisionBasis::default(),
+                        }),
+                    )
+                })
+                .collect())
+        })
+    }
+}
+
 /// Frozen core sidecar registry used by plain substrate `PgStorage`.
 ///
 /// # Panics
@@ -392,6 +535,7 @@ pub fn register_core_pg_sidecars(registry: &mut PgSidecarRegistry) {
     registry.add_fact::<proxiima_core::WriteActV1>();
     registry.add_fact::<proxiima_core::GoalChangeV1>();
     registry.add_fact::<proxiima_core::AgentNoteV1>();
+    registry.add_fact::<proxiima_core::DecisionV1>();
     registry.add_fact::<proxiima_core::UtteranceV1>();
     registry.add_fact::<proxiima_core::UploadV1>();
     registry.add_abstraction::<proxiima_core::AgentDerivationV1>();

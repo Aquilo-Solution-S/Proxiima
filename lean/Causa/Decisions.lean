@@ -1,0 +1,222 @@
+import Proxiima.Decisions
+import Proxiima.OwnerAuthority
+import Proxiima.Search
+
+/-! Causa — Decisions: the quote of a sentence, over the rule of `Proxiima.Decisions.endsUnit` -/
+
+namespace Causa.Decisions
+
+open Proxiima.Decisions
+
+/-- Every sentence of a version fits the text one answer may carry, so no reader is told of a sentence that was cut away. -/
+theorem all_sentences_fit_one_answer :
+    sentenceMax * sentenceMaxChars ≤ Proxiima.Search.textMaxChars := by decide
+
+open Proxiima.OwnerAuthority in
+/-- A transfer withholds the sentences of a decision right after it moved the series, before it checks the roles and commits. -/
+theorem a_transfer_withholds_before_it_commits :
+    transferOrder.idxOf .withholdSentences = transferOrder.idxOf .moveSeries + 1 := by decide
+
+def closes (c : Char) : Bool := "\"')”’“]".toList.contains c
+
+def wordBefore (word : List Char) : WordBefore :=
+  if word.contains '.' then .innerStop
+  else if word.length ≤ 1 then .oneCharacter
+  else if word.length ≤ 3 && word.all Char.isDigit then .shortNumber
+  else if (shortForms.splitOn " ").contains (String.ofList (word.map Char.toLower)) then .shortForm
+  else .plain
+
+/-- The mark that ends the text read so far, given last character first. -/
+def endMark (before : List Char) : Option EndMark :=
+  match before.dropWhile closes with
+  | '.' :: word =>
+    some (.fullStop (wordBefore (word.takeWhile (fun c => !c.isWhitespace && c != '(')).reverse))
+  | c :: _ => if "!?…".toList.contains c then some .sure else none
+  | [] => none
+
+/-- Whether the text starts as a list item: with a sign, or with a counter as "2.", "1:", "b)" or "(3)". -/
+def startsItem (text : List Char) : Bool :=
+  let inner := match text with
+    | '(' :: rest => rest
+    | _ => text
+  let counter := inner.takeWhile Char.isAlphanum
+  let counts := !counter.isEmpty && match inner.drop counter.length with
+    | ')' :: _ => true
+    | '.' :: _ | ':' :: _ => counter.length == 1 || counter.all Char.isDigit
+    | _ => false
+  counts || (text.take 1).any "-*•·‣+–—".toList.contains
+
+def textAfter : List Char → TextAfter
+  | [] => .noSpace
+  | c :: rest =>
+    if !c.isWhitespace then .noSpace
+    else match rest.dropWhile Char.isWhitespace with
+      | [] => .nothing
+      | n :: more =>
+        if startsItem (n :: more) then .listItem
+        else if n.isLower then .lowercase
+        else if n.isDigit then .digit
+        else .other
+
+def ends (before rest : List Char) : Bool :=
+  match endMark before with
+  | some mark => endsUnit mark (textAfter rest)
+  | none => false
+
+/-- Cut a turn into its units of quotation. `seen` is the text before it, last character first. -/
+def units (seen : List Char) : List Char → List (List Char)
+  | [] => []
+  | c :: rest =>
+    if ends (c :: seen) rest then [c] :: units (c :: seen) rest
+    else match units (c :: seen) rest with
+      | [] => [[c]]
+      | u :: us => (c :: u) :: us
+
+-- An item of a list is never cut from the sentence that introduces it.
+#guard ["Please do none of these!\n1. Make it 15.\n2. Close early.",
+    "Please do none of these!\n1) Make it 15.", "Please do none of these!\n(1) Make it 15.",
+    "Please do none of these!\nA) Make it 15.\nB) Close early.",
+    "Please do none of these!\n+ Make it 15.", "Please do none of these.\n– Make it 15.",
+    "Please do none of these.\n— Make it 15.", "Please do none of these!\n100. Make it 15.",
+    "Please do none of these!\n1: Make it 15.", "Please do none of these!\n· Make it 15.",
+    "Please do none of these!\n‣ Make it 15."].all fun text => (units [] text.toList).length == 1
+
+#guard (units [] "Stop! Make it 15.".toList).length == 2
+
+/-- Nothing of the turn is lost or changed by cutting it. -/
+theorem units_flatten (seen turn : List Char) : (units seen turn).flatten = turn := by
+  induction turn generalizing seen with
+  | nil => rfl
+  | cons c rest ih =>
+    have h := ih (c :: seen)
+    simp only [units]
+    split
+    · simp [h]
+    · split <;> rename_i heq <;> rw [heq] at h <;> simp_all
+
+/-- The stored quote: `n` units from unit `i` on. -/
+def quote (us : List (List Char)) (i n : Nat) : List (List Char) := (us.drop i).take n
+
+theorem a_quote_is_whole_units (us : List (List Char)) (i n : Nat) :
+    ∃ pre post, us = pre ++ quote us i n ++ post :=
+  ⟨us.take i, (us.drop i).drop n, by
+    rw [quote, List.append_assoc, List.take_append_drop, List.take_append_drop]⟩
+
+/-- The stored words stand in the turn as one piece. -/
+theorem a_quote_stands_in_its_turn (seen turn : List Char) (i n : Nat) :
+    ∃ before after, turn = before ++ (quote (units seen turn) i n).flatten ++ after := by
+  obtain ⟨pre, post, h⟩ := a_quote_is_whole_units (units seen turn) i n
+  refine ⟨pre.flatten, post.flatten, ?_⟩
+  have h2 := congrArg List.flatten h
+  simp only [units_flatten, List.flatten_append] at h2
+  exact h2
+
+/-- A sentence a reader gets, by its slot, or one the reader only gets counted. -/
+abbrev Item (Slot : Type) := Option Slot
+
+/-- The position of a question among the sentences the reader gets. -/
+def answersAt {Slot : Type} [DecidableEq Slot] (question : Slot) (items : List (Item Slot)) :
+    Option Nat :=
+  (items.filterMap id).idxOf? question
+
+/-- A withheld sentence changes no position, so the position never shows where one is missing. -/
+theorem a_withheld_sentence_moves_no_position {Slot : Type} [DecidableEq Slot] (question : Slot)
+    (before after : List (Item Slot)) :
+    answersAt question (before ++ none :: after) = answersAt question (before ++ after) := by
+  simp [answersAt]
+
+/-- The sentences the next version of a decision rests on: those of the version it follows, but the ones the write drops by name, and its new ones. What the writer may read of a sentence is no input. -/
+def nextSentences {Slot : Type} [DecidableEq Slot] (before dropped new : List Slot) : List Slot :=
+  before.filter (· ∉ dropped) ++ new
+
+/-- A correction loses no sentence in silence: each one stays, or the write dropped it by name. -/
+theorem no_sentence_is_lost_in_silence {Slot : Type} [DecidableEq Slot]
+    (before dropped new : List Slot) (sentence : Slot) (stood : sentence ∈ before) :
+    sentence ∈ nextSentences before dropped new ∨ sentence ∈ dropped := by
+  by_cases named : sentence ∈ dropped
+  · exact .inr named
+  · exact .inl (by simp [nextSentences, stood, named])
+
+/-- The place of a sentence in the order said: numbers compared from the first on, and a longer place stands behind its own beginning. A sentence stands by its time (`Proxiima.Decisions.placedBy`), its turn and where it starts there. One an agent noted has no turn, and its number in the call that notes it. An answer whose own place is not behind its question stands directly behind the question, by its own place. Nothing else of the version is an input, so no other sentence moves a place. -/
+def place (time turn start : Nat) (question : Option (List Nat)) : List Nat :=
+  match question with
+  | none => [time, turn, start]
+  | some question =>
+    if question < [time, turn, start] then [time, turn, start] else question ++ [time, turn, start]
+
+theorem beginning_first (place : List Nat) (n : Nat) (more : List Nat) : place < place ++ n :: more := by
+  induction place with
+  | nil => exact List.nil_lt_cons ..
+  | cons a rest ih => simpa [List.cons_lt_cons_iff] using ih
+
+theorem an_answer_follows_its_question (time turn start : Nat) (question : List Nat) :
+    question < place time turn start (some question) := by
+  simp only [place]
+  split
+  · assumption
+  · exact beginning_first ..
+
+theorem never_before_its_own_place (time turn start : Nat) (question : Option (List Nat)) :
+    [time, turn, start] ≤ place time turn start question := by
+  unfold place
+  split
+  · exact List.le_refl _
+  · rename_i q
+    split
+    · exact List.le_refl _
+    · rename_i h
+      exact List.le_of_lt (List.lt_of_le_of_lt (List.not_lt.mp h) (beginning_first q _ _))
+
+/-- What stands in an earlier turn comes first, also among turns of one time, wherever in its turn it starts. -/
+theorem an_earlier_turn_comes_first (time turn start later other byte : Nat)
+    (question : Option (List Nat)) (earlier : time < later ∨ time = later ∧ turn < other) :
+    place time turn start none < place later other byte question := by
+  have own : [time, turn, start] < [later, other, byte] := by
+    simp only [List.cons_lt_cons_iff]
+    omega
+  exact Decidable.byContradiction fun behind =>
+    never_before_its_own_place later other byte question
+      (List.lt_of_le_of_lt (List.not_lt.mp behind) own)
+
+/-- Two sentences of one turn stand as the turn has them when they answer the same question or none. When only one of them answers a question and had to move behind it, that one can stand after a sentence the turn has later. In "Yes. Until five." from a turn before the question, only "Yes." answers it: the order is then "Until five.", the question, "Yes." -/
+theorem a_turn_reads_in_its_own_order (time turn start later : Nat) (question : Option (List Nat))
+    (before : start < later) : place time turn start question < place time turn later question := by
+  have own : [time, turn, start] < [time, turn, later] := by simp [List.cons_lt_cons_iff, before]
+  match question with
+  | none => exact own
+  | some q =>
+    simp only [place]
+    split
+    · rename_i h
+      rw [ite_eq_left (List.lt_trans h own)]
+      exact own
+    · rename_i h
+      split
+      · rename_i h2
+        have h1 := List.not_lt.mp h
+        match q with
+        | [] => simp at h
+        | [a] => simp [List.cons_lt_cons_iff] at h h2 ⊢; omega
+        | [a, b] => simp [List.cons_lt_cons_iff] at h h2 ⊢; omega
+        | a :: b :: c :: d => simp [List.cons_lt_cons_iff] at h h2 ⊢; omega
+      · exact List.append_left_lt own
+
+/-- Every place between a question and an answer that had to move begins with the question's place, so it was moved behind that question too. A rule that puts the answer a fixed distance behind its question breaks this: a later sentence of the question's turn then stands between the two. -/
+theorem only_answers_stand_between (time turn start : Nat) (question between : List Nat)
+    (moved : ¬question < [time, turn, start]) (behind : question < between)
+    (before : between < place time turn start (some question)) : question <+: between := by
+  simp only [place, ite_eq_right moved] at before
+  clear moved
+  induction question generalizing between with
+  | nil => exact List.nil_prefix
+  | cons a rest ih =>
+    match between with
+    | [] => simp at behind
+    | b :: tail =>
+      simp only [List.cons_append, List.cons_lt_cons_iff] at behind before
+      have : a = b := by omega
+      subst this
+      simp only [Nat.lt_irrefl, true_and, false_or] at behind before
+      exact List.cons_prefix_cons.mpr ⟨rfl, ih tail behind before⟩
+
+end Causa.Decisions

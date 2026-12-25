@@ -682,8 +682,11 @@ impl ForwarderRole {
 /// What the owner registry answers for a verified forwarded owner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ForwardedOwner {
-    /// The store holds the owner: the forwarder acts at this capped role.
-    Registered(ForwarderRole),
+    /// The store holds the owner as a person: the forwarder acts for them at
+    /// this capped role.
+    Person(ForwarderRole),
+    /// The store holds the owner as a group, at the same role.
+    Group(ForwarderRole),
     /// The store holds no such owner. Only the owner erase acts on it.
     Unregistered,
 }

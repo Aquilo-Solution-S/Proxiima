@@ -57,22 +57,33 @@ enum OwnerLevel {
     OwnerSettings,
     /// The original attribution of the owner's Facts that other owners hold.
     CopyProvenanceElsewhere,
+    /// The originals of the sentences the owner said, also where a group
+    /// holds the decision.
+    SentenceOriginal,
 }
 
 impl<'a> SelectionScope<'a> {
     /// Whether this scope's erase deletes the owner-level rows `level` names.
     /// A source erase reaches the cursors and copies of its source; a content
-    /// erase reaches none, so its owner stays a member, a grantee and an
-    /// attributed publisher (`Proxiima.ErasureExport.PersonalErase.erases`).
+    /// erase reaches the originals of the owner's sentences alone, so its owner
+    /// stays a member, a grantee and an attributed publisher
+    /// (`Proxiima.ErasureExport.PersonalErase.erases`).
     const fn reaches(self, level: OwnerLevel) -> bool {
         match (self, level) {
             (Self::Owner, _)
-            | (Self::Source(_), OwnerLevel::OwnerSettings | OwnerLevel::CopyProvenanceElsewhere) => {
-                true
-            }
-            (Self::Source(_), OwnerLevel::Membership | OwnerLevel::Grant) | (Self::Content, _) => {
-                false
-            }
+            | (Self::Source(_), OwnerLevel::OwnerSettings | OwnerLevel::CopyProvenanceElsewhere)
+            | (Self::Content, OwnerLevel::SentenceOriginal) => true,
+            (
+                Self::Source(_),
+                OwnerLevel::Membership | OwnerLevel::Grant | OwnerLevel::SentenceOriginal,
+            )
+            | (
+                Self::Content,
+                OwnerLevel::Membership
+                | OwnerLevel::Grant
+                | OwnerLevel::OwnerSettings
+                | OwnerLevel::CopyProvenanceElsewhere,
+            ) => false,
         }
     }
 
@@ -563,7 +574,8 @@ pub(crate) async fn owner_moves(tx: &mut Tx<'_>) -> Result<u64, StorageError> {
 /// Logical counts of a person's own-space content and the store's owner-move
 /// count in one MVCC snapshot: every memory and Goal version owned by
 /// `user_id` (forgotten versions included, of every kind and schema), the
-/// distinct files those memories cite, and `memory_owner_moves()`. Derived
+/// distinct files those memories cite, the original sentences of decisions,
+/// and `memory_owner_moves()`. Derived
 /// from the same SQL definitions as `SelectionScope::Content`
 /// (`Proxiima.ErasureExport.PersonalErase.erases`), never counting uncited
 /// uploads or pending external purge debt. An owner this store has never held
@@ -574,8 +586,9 @@ pub(crate) async fn person_content_counts(
     user_id: proxiima_core::UserId,
 ) -> Result<StoredPersonContentOutcome, StorageError> {
     let owner_id = user_id.into_inner();
-    let (kind, group_members, memory_rows, goal_rows, cited_files, moves): (
+    let (kind, group_members, memory_rows, goal_rows, cited_files, sentences, moves): (
         Option<String>,
+        i64,
         i64,
         i64,
         i64,
@@ -596,6 +609,7 @@ pub(crate) async fn person_content_counts(
              (SELECT count(*) FROM (",
         own_cited_blobs_select_sql!(),
         ") cited),
+             (SELECT count(*) FROM proxiima_core.decision_sentence_original WHERE owner_id = $1),
              proxiima_core.memory_owner_moves()",
     ))
     .bind(owner_id)
@@ -619,6 +633,7 @@ pub(crate) async fn person_content_counts(
         counts: PersonContentCounts {
             memories,
             cited_files,
+            sentences: int_to_u64(sentences, "decision_sentence_original")?,
         },
         owner_moves,
     })
@@ -740,6 +755,26 @@ async fn delete_goal_links(tx: &mut Tx<'_>, surfaces: &OwnerSurfaces) -> Result<
         }
     }
     Ok(())
+}
+
+/// Delete the originals of the owner's sentences, also where a group holds
+/// the decision, and those of the decisions the erase takes, which the delete
+/// of their sentences would otherwise cascade away uncounted.
+async fn delete_sentence_originals(
+    tx: &mut Tx<'_>,
+    owner: OwnerId,
+    scope: SelectionScope<'_>,
+) -> Result<u64, StorageError> {
+    Ok(sqlx::query(
+        "DELETE FROM proxiima_core.decision_sentence_original
+          WHERE ($2 AND owner_id = $1) OR t IN (SELECT memory_id FROM selected_memories)",
+    )
+    .bind(owner.into_inner())
+    .bind(scope.reaches(OwnerLevel::SentenceOriginal))
+    .execute(&mut **tx)
+    .await
+    .map_err(map_err)?
+    .rows_affected())
 }
 
 /// Delete every surface the contract keys on one selection set, tallying
@@ -956,6 +991,8 @@ async fn erase_selected(
     let source_cursors = delete_source_cursors(tx, owner, scope).await?;
     record_count(tx, "source_cursors", source_cursors).await?;
 
+    let sentence_originals = delete_sentence_originals(tx, owner, scope).await?;
+    record_count(tx, "decision_sentence_originals", sentence_originals).await?;
     delete_keyed_surfaces(tx, surfaces, KeyedSet::Memories).await?;
     delete_keyed_surfaces(tx, surfaces, KeyedSet::Goals).await?;
     delete_keyed_surfaces(tx, surfaces, KeyedSet::GoalHandles).await?;
@@ -2509,6 +2546,7 @@ mod tests {
                 "grant" => OwnerLevel::Grant,
                 "ownerSettings" => OwnerLevel::OwnerSettings,
                 "copyProvenanceElsewhere" => OwnerLevel::CopyProvenanceElsewhere,
+                "sentenceOriginal" => OwnerLevel::SentenceOriginal,
                 "ownSpaceMemory" | "citedFile" | "uncitedUpload" | "otherSpaceMemory"
                 | "registration" => continue,
                 other => panic!("unknown person row {other}"),

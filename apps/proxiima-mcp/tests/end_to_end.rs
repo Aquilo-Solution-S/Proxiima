@@ -63,7 +63,8 @@ const OUTPUT_SCHEMA_URL: &str = "https://proxiima.test/core-fact-output.json";
 /// line for all, the teaching in `proxiima://how-to`.
 /// 35,436 when `core_search_memories` and `core_recall` say that turns stand in
 /// `conversations` and that an answer names their tool and day where known.
-const TOOLS_LIST_BUDGET: usize = 35_436;
+/// 37,589 when `core_decide` arrived.
+const TOOLS_LIST_BUDGET: usize = 37_589;
 
 #[test]
 fn an_explicit_object_root_constrains_every_union_branch() {
@@ -156,21 +157,68 @@ fn mint(signing: &RsaKeyPair, sub: &str) -> String {
     format!("{}.{}", signing_input, URL_SAFE_NO_PAD.encode(signature))
 }
 
-/// What the server printed before its listening line; `None` when its output
-/// ended without one.
-fn lines_before_listening(output: std::process::ChildStdout) -> Option<Vec<String>> {
+/// What the server printed before its listening line, and the URL that line
+/// names; `None` when its output ended without one.
+fn lines_before_listening(output: std::process::ChildStdout) -> Option<(Vec<String>, String)> {
     use std::io::BufRead as _;
     let mut before = Vec::new();
     for line in std::io::BufReader::new(output)
         .lines()
         .map_while(Result::ok)
     {
-        if line.contains("proxiima-mcp listening") {
-            return Some(before);
+        if let Some((_, url)) = line.split_once("proxiima-mcp listening; POST ") {
+            return Some((before, url.split_whitespace().next()?.to_owned()));
         }
         before.push(line);
     }
     None
+}
+
+/// The server at `url` lists `core_decide` and stores a decision through it,
+/// in the space of `person`, whose client names no space.
+async fn decide_with_the_default_profile(
+    url: &str,
+    signing: &RsaKeyPair,
+    person: OwnerId,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let client = reqwest::Client::new();
+    let bearer = format!("Bearer {}", mint(signing, "migrate-cli"));
+    let session = initialize(&client, url, &bearer, None).await?;
+    initialized(&client, url, &session, &bearer).await?;
+    let request = async |id: u64, method: &str, params: serde_json::Value| {
+        let body = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        post_rpc(&client, url, Some(&session), &bearer, body).await
+    };
+    let listed = request(2, "tools/list", json!({})).await?;
+    let names: Vec<_> = listed["result"]["tools"]
+        .as_array()
+        .ok_or("tools")?
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    if !names.contains(&"core_decide") {
+        return Err(format!("core_decide is not offered by default: {names:?}").into());
+    }
+    let decide = json!({"name": "core_decide", "arguments": {
+        "statement": "Every observation is kept",
+        "rests_on": [{"said": "Keep them all.", "speaker": "person"}],
+    }});
+    let decided = request(3, "tools/call", decide).await?;
+    let handle = decided["result"]["structuredContent"]["handle"]
+        .as_str()
+        .ok_or_else(|| format!("no decision was stored: {decided}"))?;
+    let uri = format!("proxiima://memory/{handle}/why");
+    let why = request(4, "resources/read", json!({"uri": uri})).await?;
+    let text = why["result"]["contents"][0]["text"].as_str().ok_or("why")?;
+    if !text.contains("Keep them all.") {
+        return Err(format!("the decision lost its sentence: {why}").into());
+    }
+    let why: serde_json::Value = serde_json::from_str(text)?;
+    let own = json!({"kind": "person", "owner": person.into_inner()});
+    if why["decision"]["visible_to"] != own {
+        return Err(format!("the decision is not in the person's own space: {why}").into());
+    }
+    Ok(())
 }
 
 /// Answer every request `listener` receives with 200 until one is an OTLP
@@ -215,8 +263,9 @@ async fn accept_export_naming(
 /// `proxiima-mcp migrate`, end to end through the binary: a server refuses a
 /// fresh database and names the migrate step, `migrate` brings the database
 /// current, and a server then starts on it and pushes its metrics to the
-/// OTLP endpoint its environment names. A misspelled `PROXIIMA_*` variable in
-/// the environment is named in a warning, its value is not, and neither
+/// OTLP endpoint its environment names. With no tool profile set, it offers an
+/// agent `core_decide` and stores a decision. A misspelled `PROXIIMA_*` variable
+/// in the environment is named in a warning, its value is not, and neither
 /// command is refused for it.
 #[tokio::test]
 async fn migrate_brings_a_fresh_database_current_for_a_serving_start()
@@ -236,8 +285,9 @@ async fn migrate_brings_a_fresh_database_current_for_a_serving_start()
         "e": URL_SAFE_NO_PAD.encode(public.exponent().big_endian_without_leading_zero()),
     }]})
     .to_string();
+    let subject = UserId::new(Uuid::now_v7());
     let subject_map =
-        json!([{"iss": ISSUER, "sub": "migrate-cli", "user_id": Uuid::now_v7()}]).to_string();
+        json!([{"iss": ISSUER, "sub": "migrate-cli", "user_id": subject.into_inner()}]).to_string();
     let command = |subcommand: &str| {
         let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_proxiima-mcp"));
         command
@@ -302,11 +352,20 @@ async fn migrate_brings_a_fresh_database_current_for_a_serving_start()
         accept_export_naming(&collector, "proxiima.embedding.jobs"),
     )
     .await;
+    let decided = match &listening {
+        Ok(Ok(Some((_, url)))) => {
+            decide_with_the_default_profile(url, &signing, OwnerId::from(subject))
+                .await
+                .map_err(|error| error.to_string())
+        }
+        _ => Err("the server never listened".to_owned()),
+    };
     server.kill()?;
     server.wait()?;
-    let Ok(Ok(Some(log))) = listening else {
+    let Ok(Ok(Some((log, _)))) = listening else {
         panic!("the server starts on the migrated database: {listening:?}");
     };
+    decided?;
     let log = log.join("\n");
     assert!(log.contains(UNKNOWN), "the unknown name is logged: {log}");
     assert!(!log.contains(UNKNOWN_VALUE), "its value is not: {log}");
@@ -368,7 +427,7 @@ async fn oidc_host_auth_serves_tools_list() -> Result<(), Box<dyn std::error::Er
     let client = reqwest::Client::new();
     let url = format!("http://{addr}/mcp");
     let bearer = format!("Bearer {}", mint(&signing, "operator-sub"));
-    let session_id = initialize(&client, &url, &bearer, &owner_key).await?;
+    let session_id = initialize(&client, &url, &bearer, Some(&owner_key)).await?;
     initialized(&client, &url, &session_id, &bearer).await?;
     let body = post_rpc(
         &client,
@@ -747,7 +806,8 @@ async fn assert_a_turn_stands_apart(
     assert_reply_matches_registered_schema(registry, "core_record_utterance_batch", output);
     assert_eq!(output["results"][0]["idempotent_replay"], false);
     assert_the_conversation_is_served(client, url, session_id, bearer, &turn, &turn_hit["turn"])
-        .await
+        .await?;
+    assert_a_decision_is_served_with_its_why(client, url, session_id, bearer, registry).await
 }
 
 /// The conversation read is listed as a resource template and answers over
@@ -795,17 +855,89 @@ async fn assert_the_conversation_is_served(
     Ok(())
 }
 
+/// A client records a decision with a proven and a noted sentence and reads
+/// its why. Runs after the turn above is stored.
+async fn assert_a_decision_is_served_with_its_why(
+    client: &reqwest::Client,
+    url: &str,
+    session_id: &str,
+    bearer: &str,
+    registry: &proxiima_core::SpiiceRegistryFrozen,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let request = |id: u64, method: &str, params: serde_json::Value| {
+        let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        async move { post_rpc(client, url, Some(session_id), bearer, request).await }
+    };
+    let decide = |id, rests_on: serde_json::Value| {
+        request(
+            id,
+            "tools/call",
+            json!({"name": "core_decide", "arguments": {
+                "statement": "Every observation is kept", "rests_on": rests_on,
+            }}),
+        )
+    };
+    let listed = request(29, "tools/list", json!({})).await?;
+    let tools = listed["result"]["tools"].as_array().ok_or("tools")?;
+    assert!(tools.iter().any(|tool| tool["name"] == "core_decide"));
+    let stored = "a third observation, said in a turn";
+    let decided = decide(
+        30,
+        json!([
+            {"said": stored, "speaker": "person", "conversation_id": "schema-check"},
+            {"said": "Keep them all.", "speaker": "person"},
+        ]),
+    )
+    .await?;
+    let output = &decided["result"]["structuredContent"];
+    assert_reply_matches_registered_schema(registry, "core_decide", output);
+    let decision = output["handle"].as_str().ok_or("handle")?;
+    let refused = decide(
+        31,
+        json!([{"turn": Uuid::now_v7(), "anchor": "observation"}]),
+    )
+    .await?;
+    let output = &refused["result"]["structuredContent"];
+    assert_reply_matches_registered_schema(registry, "core_decide", output);
+    assert_eq!(output["refusals"][0]["code"], "turn_not_usable");
+
+    let read = request(
+        32,
+        "resources/read",
+        json!({"uri": format!("proxiima://memory/{decision}/why")}),
+    )
+    .await?;
+    let text = read["result"]["contents"][0]["text"]
+        .as_str()
+        .ok_or("the why is served")?;
+    let why: serde_json::Value = serde_json::from_str(text)?;
+    let sentences: Vec<_> = why["sentences"]["items"]
+        .as_array()
+        .ok_or("sentences")?
+        .iter()
+        .map(|item| json!([item["text"], item["proof"], item["tool"]]))
+        .collect();
+    assert_eq!(
+        json!(sentences),
+        json!([[stored, "proven", null], ["Keep them all.", "noted", null]]),
+        "{why}"
+    );
+    Ok(())
+}
+
 async fn initialize(
     client: &reqwest::Client,
     url: &str,
     bearer: &str,
-    owner_key: &str,
+    owner_key: Option<&str>,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let response = client
-        .post(url)
+    let mut request = client.post(url);
+    if let Some(owner) = owner_key {
+        request = request.header("X-Proxiima-Owner", owner);
+    }
+    let response = request
         .header("Origin", "http://localhost")
         .header("Authorization", bearer)
-        .header("X-Proxiima-Owner", owner_key)
         .header("MCP-Protocol-Version", "2025-03-26")
         .header("Content-Type", "application/json")
         .header("Accept", "application/json, text/event-stream")
@@ -960,7 +1092,7 @@ async fn a_version_conflict_names_existing_on_mcp_and_rest()
     let client = reqwest::Client::new();
     let mcp_url = format!("http://{addr}/mcp");
     let bearer = format!("Bearer {}", mint(&signing, "idem-operator-sub"));
-    let session_id = initialize(&client, &mcp_url, &bearer, &owner_key).await?;
+    let session_id = initialize(&client, &mcp_url, &bearer, Some(&owner_key)).await?;
     initialized(&client, &mcp_url, &session_id, &bearer).await?;
 
     let first = post_rpc(

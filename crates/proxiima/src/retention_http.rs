@@ -331,6 +331,7 @@ struct OwnerContentAnswer {
     owner: String,
     memories: u64,
     cited_files: u64,
+    sentences: u64,
     decision: String,
 }
 
@@ -526,6 +527,7 @@ async fn read_owner_content(
                 owner: owner.to_string(),
                 memories: counts.memories,
                 cited_files: counts.cited_files,
+                sentences: counts.sentences,
                 decision: ContentEraseDecision::for_owner(store_number, owner, owner_moves)
                     .encode(),
             },

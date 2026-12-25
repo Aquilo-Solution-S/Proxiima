@@ -259,11 +259,8 @@ impl OwnerAccessPort for ForwardedOwnerRegistry {
         owner: OwnerId,
     ) -> Result<Option<proxiima_core::ForwardedOwner>, AccessError> {
         self.probes.fetch_add(1, Ordering::SeqCst);
-        Ok(
-            (subject == self.subject && self.owners.contains(&owner)).then_some(
-                proxiima_core::ForwardedOwner::Registered(ForwarderRole::Editor),
-            ),
-        )
+        Ok((subject == self.subject && self.owners.contains(&owner))
+            .then_some(proxiima_core::ForwardedOwner::Person(ForwarderRole::Editor)))
     }
 }
 
@@ -1955,7 +1952,7 @@ async fn owner_selection_matches_ledger_vectors() {
                 return Ok(None);
             }
             Ok(Some(if self.registered.contains(&owner) {
-                ForwardedOwner::Registered(ForwarderRole::Editor)
+                ForwardedOwner::Person(ForwarderRole::Editor)
             } else {
                 ForwardedOwner::Unregistered
             }))

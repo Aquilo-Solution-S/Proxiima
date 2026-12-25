@@ -102,8 +102,8 @@ pub fn resolve_space_for_write(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpaceDefault {
+    /// The session's bound owner.
     Current,
-    Identity,
 }
 
 /// Resolve a public space key to a server-issued Owner. The key is a selector
@@ -119,10 +119,8 @@ pub fn resolve_space_owner(
     raw: Option<&str>,
     default: SpaceDefault,
 ) -> Result<ResolvedMemorySpace, ToolError> {
-    // An omitted key uses the session's bound owner or the authenticated principal.
     let default_owner = match default {
         SpaceDefault::Current => ctx.owner(),
-        SpaceDefault::Identity => ctx.authz().principal(),
     };
     let owner = match raw {
         Some(key) => MemorySpaceKey::parse(key).and_then(|parsed| match parsed {
@@ -143,6 +141,28 @@ pub fn resolve_space_owner(
             |key| format!("unknown memory space: {key}"),
         ))
     })
+}
+
+/// The caller's own space, for a call that writes there
+/// ([`crate::catalog::OmittedSpace::Own`]).
+///
+/// # Errors
+///
+/// Returns `InvalidInput` when the request has no own space, or may not write
+/// Facts there.
+pub(crate) fn own_space_to_write(ctx: &ToolCtx) -> Result<OwnerId, ToolError> {
+    // `Proxiima.OwnerAuthority.ownSpace`.
+    let own = ctx.authz().own_space().ok_or_else(|| {
+        ToolError::InvalidInput(
+            "this sign-in has no own space: it acts for a group, not for a person".into(),
+        )
+    })?;
+    if !own.is_writable() {
+        return Err(ToolError::InvalidInput(
+            "this sign-in may not write to your own space".into(),
+        ));
+    }
+    Ok(own.owner())
 }
 
 /// The one key builder: `current` for the session's own owner, otherwise
@@ -213,8 +233,8 @@ pub(super) fn readable_spaces(ctx: &ToolCtx, owners: &[OwnerId]) -> Vec<Resolved
 
 fn sorted_accessible_principals(ctx: &ToolCtx) -> Vec<OwnerId> {
     let mut owners = ctx.authz().accessible_owners().collect::<Vec<_>>();
-    let own = ctx.authz().principal();
-    owners.sort_by_key(|owner| (*owner != ctx.owner(), *owner != own, *owner));
+    let own = ctx.authz().own_space().map(crate::OwnSpace::owner);
+    owners.sort_by_key(|owner| (*owner != ctx.owner(), Some(*owner) != own, *owner));
     owners
 }
 
@@ -391,7 +411,7 @@ mod tests {
     }
 
     #[test]
-    fn identity_default_resolves_to_principal_not_space_owner() {
+    fn an_omitted_key_follows_the_session_not_the_principal() {
         let subject = UserId::new(uuid::Uuid::now_v7());
         let shared = OwnerId::from(GroupId::new(uuid::Uuid::now_v7()));
         let authz = crate::AuthzContext::for_subject_with_role(
@@ -401,15 +421,9 @@ mod tests {
         );
         let ctx = super::test_ctx::make_ctx(shared, authz);
 
-        // An omitted key with the Current default follows the session's
-        // space owner (here a group)...
         let current = resolve_space_owner(&ctx, None, SpaceDefault::Current).unwrap();
         assert_eq!(current.owner, shared);
         assert_eq!(current.key, "current");
-        // ...while the Identity default follows the authenticated
-        // principal regardless of which space the session is bound to.
-        let identity = resolve_space_owner(&ctx, None, SpaceDefault::Identity).unwrap();
-        assert_eq!(identity.owner, OwnerId::from(subject));
     }
 
     #[test]

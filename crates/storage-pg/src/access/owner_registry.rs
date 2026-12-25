@@ -92,26 +92,6 @@ pub(super) async fn insert_group_row(
     Ok(())
 }
 
-/// Whether `owner` is registered, regardless of its owner kind.
-///
-/// # Errors
-///
-/// Storage errors from the probe.
-pub(crate) async fn registered_owner_on_connection(
-    conn: &mut PgConnection,
-    owner: OwnerId,
-) -> Result<bool, StorageError> {
-    sqlx::query_scalar(
-        "SELECT EXISTS (
-             SELECT 1 FROM proxiima_core.owners WHERE owner_id = $1
-         )",
-    )
-    .bind(owner.into_inner())
-    .fetch_one(&mut *conn)
-    .await
-    .map_err(map_err)
-}
-
 /// Whether `group` is registered as a group in `proxiima_core.owners`.
 ///
 /// # Errors

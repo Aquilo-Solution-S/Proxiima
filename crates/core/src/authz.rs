@@ -631,6 +631,32 @@ impl BoundReadSet {
 struct ForwardedClaim {
     owner: OwnerId,
     reach: ForwardedReach,
+    /// Whether the owner registry holds `owner` as a person. The credential
+    /// does not say it, so it is false until the claim is bound.
+    person: bool,
+}
+
+/// The caller's own space: the personal space of the person a request acts
+/// for, as [`AuthzContext::own_space`] finds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OwnSpace {
+    owner: OwnerId,
+    writable: bool,
+}
+
+impl OwnSpace {
+    #[must_use]
+    pub const fn owner(self) -> OwnerId {
+        self.owner
+    }
+
+    /// Whether this request may write Facts there
+    /// (`Proxiima.OwnerAuthority.writesOwnSpace`). It then reads them too,
+    /// since no role writes above what it reads.
+    #[must_use]
+    pub const fn is_writable(self) -> bool {
+        self.writable
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1213,6 +1239,27 @@ impl AuthzContext {
         }
     }
 
+    /// The caller's own space: the principal's personal space, or for a
+    /// forwarded request that of its `owner`, never the forwarder's nor that
+    /// of the writer in `by`.
+    /// `None` for a request that acts for a group, and for one confined to
+    /// another owner although its principal is a person.
+    #[must_use]
+    pub fn own_space(&self) -> Option<OwnSpace> {
+        // `Proxiima.OwnerAuthority.ownSpace`,
+        // `Proxiima.OwnerAuthority.a_forwarders_space_is_never_the_callers`,
+        // `Proxiima.OwnerAuthority.a_request_for_a_group_has_no_own_space`.
+        let owner = match self.forwarded {
+            None => self.principal(),
+            Some(claim) if claim.person => claim.owner,
+            Some(_) => return None,
+        };
+        self.role_for_owner(&owner).map(|_| OwnSpace {
+            owner,
+            writable: self.may_write(&owner, MemoryKind::Fact),
+        })
+    }
+
     /// Whether the subject sets, modifies and transitions `owner`'s Goals:
     /// its role [works Goals](crate::Role::works_goals)
     /// (`request_may_work_goals` in `lean/Causa/Authorization.lean`).
@@ -1340,7 +1387,11 @@ impl AuthzContext {
             AuthProvenance::HostBearer,
             writer,
         );
-        context.forwarded = Some(ForwardedClaim { owner, reach });
+        context.forwarded = Some(ForwardedClaim {
+            owner,
+            reach,
+            person: false,
+        });
         context
     }
 
@@ -1392,7 +1443,7 @@ impl AuthzContext {
         })? {
             return Err(AuthError::InvalidCredentials);
         }
-        let role = match port
+        let (role, person) = match port
             .resolve_forwarded_owner_role(subject, owner)
             .await
             .inspect_err(|error| {
@@ -1400,7 +1451,8 @@ impl AuthzContext {
             })?
             .ok_or(AuthError::InvalidCredentials)?
         {
-            ForwardedOwner::Registered(role) => role,
+            ForwardedOwner::Person(role) => (role, true),
+            ForwardedOwner::Group(role) => (role, false),
             ForwardedOwner::Unregistered => {
                 return Ok(ForwardedBinding::Unregistered(self.clone()));
             }
@@ -1412,6 +1464,7 @@ impl AuthzContext {
         let roles =
             OwnerRoles::scoped_to(subject, owner, role.role().meet(Role::within(claim.reach)));
         let mut next = self.clone();
+        next.forwarded = Some(ForwardedClaim { person, ..claim });
         next.owner_scope = OwnerScopeState::Sealed(OwnerScope::from_verified_roles(
             roles,
             scope.expires_at(),
@@ -1525,7 +1578,7 @@ impl AuthzContext {
     /// the context the host authenticated.
     ///
     /// Additive like [`Self::with_publication_extensions`]: a second call
-    /// merges, and there is no call that clears the set.
+    /// merges, and no public call clears the set.
     ///
     /// # Errors
     ///
@@ -1534,6 +1587,14 @@ impl AuthzContext {
     /// passes [`crate::ReadSet::MAX_PINS`].
     pub fn with_read_set(self, reads: crate::ReadSet) -> Result<Self, crate::ReadSetError> {
         self.bind_read_set(reads, ReadSetPolicy::Strict)
+    }
+
+    /// This context without the memories the session read, for a write that
+    /// keeps no read. The row of a decision tells nobody what the caller had
+    /// read.
+    pub(crate) fn without_read_set(mut self) -> Self {
+        self.read_set = BoundReadSet::default();
+        self
     }
 
     /// Bind a held write's frozen read set on the host-authenticated context.

@@ -405,6 +405,60 @@ impl Engine {
             .map_err(|e| ProtocolError::internal(e.to_string()))
     }
 
+    /// The turns of one conversation the context's writer recorded in
+    /// `owner`'s space, in the order said (see
+    /// [`crate::storage_ports::MemoryReadPort::conversation_turns`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Forbidden` when the context reads no Facts of `owner`, or
+    /// `Internal` when storage fails.
+    pub(crate) async fn conversation_turns(
+        &self,
+        authz: &AuthzContext,
+        owner: OwnerId,
+        wanted: crate::verbs::decision::TurnsWanted<'_>,
+    ) -> Result<Vec<crate::verbs::decision::StoredTurn>, ProtocolError> {
+        self.authorize_owner_read(authz, &owner, MemoryKind::Fact)
+            .await?;
+        let read_owners = self.authorize_read(authz).await?;
+        self.storage
+            .query
+            .memory_read
+            .conversation_turns(
+                authz.owner_scope(),
+                &owner,
+                &read_owners,
+                authz.writer().by,
+                wanted,
+            )
+            .await
+            .map_err(|err| super::errors::internal_storage_error("conversation_turns", &err))
+    }
+
+    /// What stands around one memory the caller already read
+    /// (see [`crate::storage_ports::MemoryReadPort::why_rows`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Forbidden` when the context authorizes no reads, or
+    /// `Internal` when storage fails.
+    pub(crate) async fn why_rows(
+        &self,
+        authz: &AuthzContext,
+        memory_id: crate::MemoryId,
+    ) -> Result<crate::verbs::decision::WhyRows, ProtocolError> {
+        // A Goal the memory is published to opens the memory, not its space
+        // (`Proxiima.Decisions.Reader`).
+        let read_owners = self.authorize_read(authz).await?;
+        self.storage
+            .query
+            .memory_read
+            .why_rows(authz.owner_scope(), &read_owners, memory_id)
+            .await
+            .map_err(|err| super::errors::internal_storage_error("why_rows", &err))
+    }
+
     /// Lineage nodes (kind, schema, snippet; distance 0) of the readable
     /// `memory_ids`, under the same auth shape as `Query`.
     ///

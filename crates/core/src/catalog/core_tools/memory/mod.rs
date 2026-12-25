@@ -1,3 +1,4 @@
+pub mod decide;
 pub mod derive;
 pub mod forget;
 pub mod fork;
@@ -8,6 +9,7 @@ pub mod restore;
 pub mod search;
 pub(crate) mod util;
 
+pub use decide::DecideTool;
 pub use derive::DeriveTool;
 pub use forget::ForgetTool;
 pub use fork::ForkTool;

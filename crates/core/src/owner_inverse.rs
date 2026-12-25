@@ -926,7 +926,8 @@ impl VouchedContentErase {
 
 /// Logical counts of a person's own-space content in this store: every memory
 /// and Goal version owned by the person (of every kind and schema, forgotten
-/// versions included) and the distinct files those memories cite. Matches the
+/// versions included), the distinct files those memories cite and the
+/// original sentences of decisions, whoever holds the decision. Matches the
 /// selection of [`crate::Engine::erase_person_content`]
 /// (`Proxiima.ErasureExport.PersonalErase.erases`): uncited uploads, memories
 /// the person wrote into another owner's space, and pending external purge
@@ -935,6 +936,7 @@ impl VouchedContentErase {
 pub struct PersonContentCounts {
     pub memories: u64,
     pub cited_files: u64,
+    pub sentences: u64,
 }
 
 /// The answer to reading a person's own-space content counts together with the

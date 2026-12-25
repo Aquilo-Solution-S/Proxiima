@@ -47,7 +47,13 @@ async fn a_forwarded_context_cannot_borrow_the_destination_membership() {
         h.pool.clone(),
         pg.platform_scope_for_host(),
     ));
-    assert!(resolver.is_registered_owner(source).await.expect("probe"));
+    assert!(
+        resolver
+            .registered_owner(source)
+            .await
+            .expect("probe")
+            .is_some()
+    );
     let port = ForwarderPolicy::new([forwarder], ForwarderRole::Editor)
         .expect("policy")
         .wrap(resolver.clone(), resolver);
