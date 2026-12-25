@@ -17,6 +17,11 @@ open Proxiima.OwnerAuthority in
 theorem a_transfer_withholds_before_it_commits :
     transferOrder.idxOf .withholdSentences = transferOrder.idxOf .moveSeries + 1 := by decide
 
+/-- A decision looks again whether its turns stand once it holds the fence, and before it writes a word. A deletion that committed first is seen, and one that comes later finds the decision. -/
+theorem a_decision_checks_its_turns_under_the_fence :
+    decideOrder.takeWhile (· ≠ .writeSentences) = [.readTurns, .holdOwnerFence, .holdTurns] := by
+  decide
+
 def closes (c : Char) : Bool := "\"')”’“]".toList.contains c
 
 def wordBefore (word : List Char) : WordBefore :=

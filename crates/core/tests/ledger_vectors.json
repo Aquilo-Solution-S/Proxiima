@@ -2946,6 +2946,10 @@
  [{"out": null, "in": ["same"]},
   {"out": true, "in": ["different"]},
   {"out": null, "in": ["unattested"]}],
+ "Proxiima.Decisions.readSentenceEnd":
+ [{"out": "writtenAsRead", "in": ["stands"]},
+  {"out": "callRefused", "in": ["forgotten"]},
+  {"out": "callRefused", "in": ["erased"]}],
  "Proxiima.Decisions.quotedProof":
  [{"out": "proven", "in": ["standsInOwnTurn"]},
   {"out": "noted", "in": ["inNoTurn"]},

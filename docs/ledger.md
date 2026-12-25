@@ -3492,6 +3492,25 @@ stateDiagram-v2
 - recordedByQuotingSession: The turn was recorded by the attested session that quotes it.
 - notTheNextTurn: An answer from another turn than the person's directly after its question. Any other turn between them breaks the link, also an agent's turn with the same time as the answer, a forgotten one and one the caller recorded that another space they read holds now.
 
+**Turn at commit**: What became of a stored turn between the moment a sentence was read in it and the commit of the decision.
+
+- stands
+- forgotten
+- erased: The turn is erased, by its person or by age.
+
+**Read sentence end**: What the write does with a sentence that was read in a stored turn, whether the turn proves it or not.
+
+- writtenAsRead
+- writtenAsNoted
+- callRefused: The whole call is refused with `turn_not_usable` and stores nothing.
+
+**Decide step**: The steps of `core_decide` that touch the turns it quotes.
+
+- readTurns: Before the write transaction, without a lock.
+- holdOwnerFence: The person's owner fence, shared. An erase of a conversation's turns holds it exclusively until it commits.
+- holdTurns: Read again which of the turns stand, and hold those until the commit (`readSentenceEnd`). An erase by source holds the fence only shared, so this step waits for it.
+- writeSentences
+
 **Sessions**: The attested sessions of the call that recorded a turn and the call that quotes it.
 
 - same
@@ -3590,6 +3609,8 @@ stateDiagram-v2
 
 **short forms** = "approx ca etc vs dr mr mrs ms prof st fr hr nr bzw evtl ggf inkl max min usw tel str": The words after which a full stop is no sure end, in lower case and with a space between two.
 
+**decide order** = \[readTurns, holdOwnerFence, holdTurns, writeSentences]: Steps of a decision's write, in order. All but the first are one transaction.
+
 | end mark | text after | ends unit |
 | --- | --- | --- |
 | sure | noSpace | no |
@@ -3654,6 +3675,14 @@ stateDiagram-v2
 | notTheNextTurn | noted |
 
 - quoted proof: The proof an agent's sentence gets.
+
+| turn at commit | read sentence end |
+| --- | --- |
+| stands | writtenAsRead |
+| forgotten | callRefused |
+| erased | callRefused |
+
+- read sentence end: Words read in a turn are written only while that turn stands.
 
 | sessions | recorded apart |
 | --- | --- |
@@ -3802,6 +3831,14 @@ stateDiagram-v2
 ✓ **an agent cannot mark typed**: No agent can pass its own words off as typed by the person.
 
 `∀ (quoted : Proxiima.Decisions.Quoted), Proxiima.Decisions.quotedProof quoted ≠ Proxiima.Decisions.Proof.typed`
+
+✓ **a lost turn stores nothing**: The words of a turn that was deleted meanwhile come back in no form, as noted ones neither.
+
+`∀ (turn : Proxiima.Decisions.TurnAtCommit), turn ≠ Proxiima.Decisions.TurnAtCommit.stands → Proxiima.Decisions.readSentenceEnd turn = Proxiima.Decisions.ReadSentenceEnd.callRefused`
+
+✓ **a standing turn changes nothing**: The look before the commit takes nothing from a sentence whose turn stands.
+
+`Proxiima.Decisions.readSentenceEnd Proxiima.Decisions.TurnAtCommit.stands = Proxiima.Decisions.ReadSentenceEnd.writtenAsRead`
 
 ✓ **an unattested session is not called apart**: Without two attested sessions the reader is told nothing.
 
@@ -12904,6 +12941,10 @@ Causa — Decisions: the quote of a sentence, over the rule of `Proxiima.Decisio
 ✓ **a transfer withholds before it commits** (axioms: none): A transfer withholds the sentences of a decision right after it moved the series, before it checks the roles and commits.
 
 `List.idxOf Proxiima.OwnerAuthority.TransferStep.withholdSentences Proxiima.OwnerAuthority.transferOrder = List.idxOf Proxiima.OwnerAuthority.TransferStep.moveSeries Proxiima.OwnerAuthority.transferOrder + 1`
+
+✓ **a decision checks its turns under the fence** (axioms: none): A decision looks again whether its turns stand once it holds the fence, and before it writes a word. A deletion that committed first is seen, and one that comes later finds the decision.
+
+`List.takeWhile (fun x => decide (x ≠ Proxiima.Decisions.DecideStep.writeSentences)) Proxiima.Decisions.decideOrder = [Proxiima.Decisions.DecideStep.readTurns, Proxiima.Decisions.DecideStep.holdOwnerFence, Proxiima.Decisions.DecideStep.holdTurns]`
 
 - Definition **closes**: `Char → Bool`
 

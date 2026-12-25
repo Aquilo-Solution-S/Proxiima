@@ -389,6 +389,7 @@ impl PgMemorySidecar for proxiima_core::DecisionV1 {
         _permit: SidecarInsertPermit,
     ) -> PgSidecarFuture<'t> {
         Box::pin(async move {
+            hold_quoted_turns(tx, &self.basis.new).await?;
             let mut new: Vec<_> = self.basis.new.iter().collect();
             new.sort_by(|a, b| (&a.place, a.slot).cmp(&(&b.place, b.slot)));
             for (new, number) in new.into_iter().zip(1..) {
@@ -424,6 +425,45 @@ impl PgMemorySidecar for proxiima_core::DecisionV1 {
             .map_err(crate::error::map_err)?;
             Ok(())
         })
+    }
+}
+
+/// Hold the turns the sentences were read from until the decision commits.
+/// One that was forgotten or erased since then refuses the write; row security
+/// hides a forgotten one. The memory row came first, so the owner's fence is
+/// held here.
+// `Proxiima.Decisions.decideOrder`, `Proxiima.Decisions.DecideStep`,
+// `Proxiima.Decisions.readSentenceEnd`,
+// `Proxiima.Decisions.a_lost_turn_stores_nothing`,
+// `Proxiima.Decisions.a_standing_turn_changes_nothing`.
+async fn hold_quoted_turns(
+    tx: &mut Transaction<'_, Postgres>,
+    new: &[proxiima_core::NewSentence],
+) -> Result<(), StorageError> {
+    let mut turns: Vec<_> = new
+        .iter()
+        .filter_map(|new| new.turn.map(MemoryId::into_inner))
+        .collect();
+    turns.sort_unstable();
+    turns.dedup();
+    if turns.is_empty() {
+        return Ok(());
+    }
+    // An erase by source and `core_forget` hold the owner's fence only shared: the
+    // lock waits for them.
+    let held: Vec<uuid::Uuid> = sqlx::query_scalar(
+        "SELECT t FROM proxiima_core.memory
+          WHERE t = ANY($1::uuid[]) ORDER BY t FOR SHARE",
+    )
+    .bind(&turns)
+    .fetch_all(tx.as_mut())
+    .await
+    .map_err(crate::error::map_err)?;
+    match turns.into_iter().find(|turn| !held.contains(turn)) {
+        Some(lost) => Err(StorageError::UnreadableRead {
+            memory: MemoryId::new(lost),
+        }),
+        None => Ok(()),
     }
 }
 
@@ -464,7 +504,7 @@ async fn insert_sentence(
     .bind(sentence.recorded_apart)
     .bind(number)
     .bind(new.place.as_bytes())
-    .bind(new.turn.map(MemoryId::into_inner))
+    .bind(new.proving_turn().map(MemoryId::into_inner))
     .bind(&new.conversation_id)
     .execute(tx.as_mut())
     .await
