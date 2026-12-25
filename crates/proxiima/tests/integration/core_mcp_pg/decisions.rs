@@ -1525,6 +1525,52 @@ async fn decision_answer_after_another_agent_turn_is_noted() -> TestResult {
     Ok(())
 }
 
+/// A question that is not proven itself proves no answer, although a stored
+/// "Yes." comes next.
+#[tokio::test]
+async fn decision_answer_to_a_noted_question_is_noted() -> TestResult {
+    const PIECES: &str = "codex/noted-question";
+    let shop = Shop::new("proxiima_decision_noted_question").await?;
+    let mut turns = Vec::new();
+    // Without a time, the second turn may go on from the first.
+    for (speaker, text) in [
+        ("agent", "The evening is slow."),
+        (
+            "agent",
+            "It rains. Shall we close early? Shall I tell the others?",
+        ),
+        ("user", "Yes."),
+    ] {
+        let stored = shop
+            .call(
+                "core_record_utterance",
+                json!({"conversation_id": PIECES, "speaker": speaker, "text": text,
+                       "idempotency_key": text}),
+            )
+            .await?;
+        turns.push(handle_of(&stored)?);
+    }
+    for (anchor, proof) in [("early", "proven"), ("others", "noted")] {
+        for answer in [
+            json!({"said": "Yes.", "speaker": "person", "conversation_id": PIECES, "answers": 0}),
+            json!({"turn": turns[2], "anchor": "Yes", "answers": 0}),
+        ] {
+            let made = shop
+                .call(
+                    DECIDE,
+                    json!({"statement": "Close early", "rests_on": [
+                        {"turn": turns[1], "anchor": anchor}, answer]}),
+                )
+                .await?;
+            for sentence in made["sentences"].as_array().ok_or("sentences")? {
+                assert_eq!(sentence["proof"], proof, "{anchor}: {made}");
+            }
+        }
+    }
+    shop.env.shutdown().await;
+    Ok(())
+}
+
 #[tokio::test]
 async fn decision_replay_answers_the_same_call_alone() -> TestResult {
     let shop = Shop::new("proxiima_decision_replay").await?;

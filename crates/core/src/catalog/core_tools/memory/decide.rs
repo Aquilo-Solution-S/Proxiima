@@ -148,7 +148,8 @@ pub enum RefusalCode {
     QuoteNotFound,
     /// The anchor stands in the turn more than once. Give more words.
     QuoteAmbiguous,
-    /// No turn you recorded in your own space.
+    /// No turn you recorded in your own space, or one that was deleted or
+    /// forgotten while this call ran.
     TurnNotUsable,
     SentenceTooLong,
     /// The version would rest on too many sentences, the kept ones included.
@@ -512,6 +513,7 @@ async fn write(
     }
     let now = OffsetDateTime::now_utc();
     let found = find_all(ctx, owner, &decision.items, now).await?;
+    let turns: Vec<_> = found.iter().map(|found| found.turn).collect();
     let new = arrange(found);
     let payload = DecisionV1 {
         statement: decision.statement.clone(),
@@ -542,8 +544,26 @@ async fn write(
             RefusalCode::HeadMoved,
             error.existing.map(MemoryId::new),
         )),
-        Err(error) => Err(error.into()),
+        Err(error) => Err(lost_turn(&turns, &error).unwrap_or_else(|| error.into())),
     }
+}
+
+/// The refusal of every item whose turn the write no longer found. `turns`
+/// names the turn each item was read in.
+// `Proxiima.Decisions.ReadSentenceEnd`.
+fn lost_turn(turns: &[Option<MemoryId>], error: &ProtocolError) -> Option<Stop> {
+    let lost = error.unreadable_source()?;
+    let refusals: Vec<_> = turns
+        .iter()
+        .enumerate()
+        .filter(|(_, turn)| **turn == Some(lost))
+        .map(|(at, _)| DecideRefusal {
+            item: Some(at),
+            code: RefusalCode::TurnNotUsable,
+            head: None,
+        })
+        .collect();
+    (!refusals.is_empty()).then_some(Stop::Refused(refusals))
 }
 
 /// A decision version the caller reads.
@@ -766,6 +786,7 @@ fn quote(
         },
         Moment::Noted => Found {
             proof,
+            turn: Some(turn.memory),
             ..Found::noted(
                 words,
                 turn.speaker,
@@ -786,6 +807,7 @@ struct Found {
     place: SentencePlace,
     conversation_id: Option<String>,
     recorded_apart: bool,
+    /// The stored turn the words were read in, whether it proves them or not.
     turn: Option<MemoryId>,
     answers: Option<usize>,
 }
@@ -861,7 +883,10 @@ async fn find(
     let me = authz.writer();
     let read =
         async |wanted: TurnsWanted<'_>| ctx.engine().conversation_turns(authz, owner, wanted).await;
-    let answer = match question.and_then(|question| question.turn) {
+    let asked = question
+        .filter(|question| question.proof == SentenceProof::Proven)
+        .and_then(|question| question.turn);
+    let answer = match asked {
         Some(asked) => read(TurnsWanted::Next(asked))
             .await?
             .into_iter()
@@ -879,8 +904,8 @@ async fn find(
                 (None, Some(conversation)) => read(TurnsWanted::Newest(conversation)).await?,
                 (None, None) => Vec::new(),
             };
-            let noted = || Found::noted(words, *speaker, conversation_id.clone(), written.clone());
-            Ok(Ok(candidates
+            let mut read_in = None;
+            let proven = candidates
                 .iter()
                 .rev()
                 .filter(|turn| {
@@ -893,8 +918,12 @@ async fn find(
                     let stored = as_whole_units(&turn.text, words)?;
                     Some(quote(turn, stored, me, true, written.clone()))
                 })
-                .find(|found| found.proof == SentenceProof::Proven)
-                .unwrap_or_else(noted)))
+                .inspect(|found| read_in = read_in.or(found.turn))
+                .find(|found| found.proof == SentenceProof::Proven);
+            Ok(Ok(proven.unwrap_or_else(|| Found {
+                turn: read_in,
+                ..Found::noted(words, *speaker, conversation_id.clone(), written.clone())
+            })))
         }
         Source::Turn { turn, anchor } => {
             let Some(turn) = read(TurnsWanted::Turn(*turn)).await?.pop() else {
@@ -1059,9 +1088,9 @@ mod tests {
                         if found.proof == SentenceProof::Proven {
                             (true, true)
                         } else {
-                            (false, false)
+                            (true, false)
                         },
-                        "a noted sentence names no turn and no time"
+                        "a noted sentence names the turn it was read in, and no time"
                     );
                     found.proof
                 }

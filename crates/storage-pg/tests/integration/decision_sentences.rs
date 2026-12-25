@@ -10,7 +10,7 @@ use proxiima_core::verbs::fact_ingest::{AuthorizedFactWrite, FactWriteCommand};
 use proxiima_core::{
     ConversationTool, DecisionBasis, DecisionV1, EntityId, FactPayload, GroupId, MemoryId,
     MemoryKind, NewSentence, OwnerId, Sentence, SentencePlace, SentenceProof, SentenceSpeaker,
-    SidecarPayload, SpiiceRegistry, UserId, WriteSpaces,
+    SidecarPayload, SpiiceRegistry, StorageError, UserId, WriteSpaces,
 };
 use proxiima_pg_testkit::{db_url, drop_db};
 use proxiima_storage_pg::test_fixtures::{create_core_db, create_group, create_user};
@@ -466,6 +466,108 @@ async fn erase(pg: &PgStorage, owner: OwnerId, decision: MemoryId) -> TestResult
         erase_memory_series(&mut tx, &core_pg_sidecars(), &context, &owner, &series).await?;
     assert_eq!(erased, 1);
     tx.commit().await?;
+    Ok(())
+}
+
+/// Replays `Proxiima.Decisions.readSentenceEnd` for a turn that proves the
+/// words and for one that does not. A refused call leaves no row, and only a
+/// proving turn is stored.
+#[tokio::test]
+async fn decision_turn_at_commit_matches_ledger_vectors() -> TestResult {
+    let (name, pg) = fresh().await?;
+    let pool = pg.pool_for_tests();
+    let vectors: serde_json::Value =
+        serde_json::from_str(include_str!("../../../core/tests/ledger_vectors.json"))?;
+    let cases = vectors["Proxiima.Decisions.readSentenceEnd"]
+        .as_array()
+        .ok_or("no vectors of readSentenceEnd")?;
+    assert_eq!(cases.len(), 3);
+    for case in cases {
+        for proof in [SentenceProof::Proven, SentenceProof::Noted] {
+            let person = owner(pool, "personal").await?;
+            // Another memory of the space takes the turn's part.
+            let turn = decide(&pg, person).await?;
+            match case["in"][0].as_str() {
+                Some("stands") => {}
+                Some("forgotten") => pg.forget_memory(&sayer_permit(person), turn).await?,
+                Some("erased") => erase(&pg, person, turn).await?,
+                other => panic!("unknown turn {other:?}"),
+            }
+            let mut read = sentence(WORDS, 1, None);
+            read.sentence.proof = proof;
+            read.turn = Some(turn);
+            let slot = read.slot;
+            let written = decide_on(&pg, person, vec![read], None).await;
+            let stored: Option<Option<Uuid>> = sqlx::query_scalar(
+                "SELECT turn FROM proxiima_core.decision_sentence_original WHERE slot = $1",
+            )
+            .bind(slot)
+            .fetch_optional(pool)
+            .await?;
+            match case["out"].as_str() {
+                Some("writtenAsRead") => {
+                    written?;
+                    let proving = (proof == SentenceProof::Proven).then(|| turn.into_inner());
+                    assert_eq!(stored, Some(proving), "{case} {proof:?}");
+                }
+                Some("callRefused") => {
+                    let refused = written.expect_err("the turn is gone");
+                    assert!(
+                        matches!(
+                            refused.downcast_ref::<StorageError>(),
+                            Some(StorageError::UnreadableRead { memory }) if *memory == turn
+                        ),
+                        "{case} {proof:?}: {refused}"
+                    );
+                    assert_eq!(stored, None, "{case} {proof:?}");
+                }
+                other => panic!("unknown end {other:?}"),
+            }
+        }
+    }
+    drop_db(&name).await?;
+    Ok(())
+}
+
+/// `Proxiima.Decisions.DecideStep.holdTurns`: an erase by source holds the
+/// owner's fence only shared, so it deletes a turn beside a decision. The
+/// decision waits for it and is refused.
+#[tokio::test]
+async fn decision_turn_at_commit_waits_for_an_erase_by_source() -> TestResult {
+    let (name, pg) = fresh().await?;
+    let pool = pg.pool_for_tests();
+    let person = owner(pool, "personal").await?;
+    let turn = decide(&pg, person).await?;
+    let mut deletion = pool.begin().await?;
+    sqlx::query("SELECT proxiima_core.lock_owner_fence_shared_for_erase($1)")
+        .bind(person.into_inner())
+        .execute(&mut *deletion)
+        .await?;
+    for table in ["decision_statement", "decision_v1", "memory"] {
+        let mut sql = proxiima_core::SqlText::new("DELETE FROM proxiima_core.");
+        sql.push(table).push(" WHERE t = $1");
+        sqlx::query(sql)
+            .bind(turn.into_inner())
+            .execute(&mut *deletion)
+            .await?;
+    }
+    let mut read = sentence(WORDS, 1, None);
+    read.turn = Some(turn);
+    let (written, deleted) = tokio::join!(decide_on(&pg, person, vec![read], None), async {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        deletion.commit().await
+    });
+    deleted?;
+    let refused = written.expect_err("the turn is gone");
+    assert!(
+        matches!(
+            refused.downcast_ref::<StorageError>(),
+            Some(StorageError::UnreadableRead { memory }) if *memory == turn
+        ),
+        "{refused}"
+    );
+    assert_eq!(words_left(pool).await?.matches("forty").count(), 0);
+    drop_db(&name).await?;
     Ok(())
 }
 

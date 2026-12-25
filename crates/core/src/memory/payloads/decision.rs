@@ -37,10 +37,22 @@ pub struct NewSentence {
     /// For the original alone.
     pub place: SentencePlace,
     pub sentence: Sentence,
-    /// The stored turn that proves the words, for the original alone.
+    /// The stored turn the words were read in, whether it proves them or not.
+    /// It must still stand when the decision commits.
     pub turn: Option<MemoryId>,
     /// The conversation the words were said in, for the original alone.
     pub conversation_id: Option<String>,
+}
+
+impl NewSentence {
+    /// The stored turn that proves the words, for the original alone.
+    #[must_use]
+    pub const fn proving_turn(&self) -> Option<MemoryId> {
+        match self.sentence.proof {
+            SentenceProof::Proven => self.turn,
+            SentenceProof::Noted | SentenceProof::Typed => None,
+        }
+    }
 }
 
 /// Where a sentence stands in the order said: its time, its turn and the byte

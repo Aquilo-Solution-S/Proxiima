@@ -142,6 +142,49 @@ theorem only_a_stored_unit_is_proven (quoted : Quoted) :
 theorem an_agent_cannot_mark_typed (quoted : Quoted) : quotedProof quoted ≠ .typed := by
   cases quoted <;> decide
 
+/-- What became of a stored turn between the moment a sentence was read in it and the commit of the decision. -/
+inductive TurnAtCommit where
+  | stands
+  | forgotten
+  /-- The turn is erased, by its person or by age. -/
+  | erased
+  deriving DecidableEq
+
+/-- What the write does with a sentence that was read in a stored turn, whether the turn proves it or not. -/
+inductive ReadSentenceEnd where
+  | writtenAsRead
+  | writtenAsNoted
+  /-- The whole call is refused with `turn_not_usable` and stores nothing. -/
+  | callRefused
+  deriving DecidableEq
+
+/-- Words read in a turn are written only while that turn stands. -/
+def readSentenceEnd : TurnAtCommit → ReadSentenceEnd
+  | .stands => .writtenAsRead
+  | .forgotten | .erased => .callRefused
+
+/-- The words of a turn that was deleted meanwhile come back in no form, as noted ones neither. -/
+theorem a_lost_turn_stores_nothing (turn : TurnAtCommit) (lost : turn ≠ .stands) :
+    readSentenceEnd turn = .callRefused := by
+  cases turn <;> first | exact absurd rfl lost | rfl
+
+/-- The look before the commit takes nothing from a sentence whose turn stands. -/
+theorem a_standing_turn_changes_nothing : readSentenceEnd .stands = .writtenAsRead := rfl
+
+/-- The steps of `core_decide` that touch the turns it quotes. -/
+inductive DecideStep where
+  /-- Before the write transaction, without a lock. -/
+  | readTurns
+  /-- The person's owner fence, shared. An erase of a conversation's turns holds it exclusively until it commits. -/
+  | holdOwnerFence
+  /-- Read again which of the turns stand, and hold those until the commit (`readSentenceEnd`). An erase by source holds the fence only shared, so this step waits for it. -/
+  | holdTurns
+  | writeSentences
+  deriving DecidableEq
+
+/-- Steps of a decision's write, in order. All but the first are one transaction. -/
+def decideOrder : List DecideStep := [.readTurns, .holdOwnerFence, .holdTurns, .writeSentences]
+
 /-- The attested sessions of the call that recorded a turn and the call that quotes it. -/
 inductive Sessions where
   | same
