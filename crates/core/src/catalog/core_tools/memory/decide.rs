@@ -16,14 +16,17 @@ use super::util::{
 };
 use crate::catalog::{OmittedSpace, Replay, ToolEffect, validate_trimmed_len};
 use crate::error::{ErrorCode, ProtocolError};
-use crate::memory::quote::{AnchorRefusal, around_anchor, as_whole_units, normalized};
+use crate::memory::proof::{
+    NOT_FOUND, Proven, Question, Quotation, Quoting, Standing, proven, start_in,
+};
+use crate::memory::quote::{AnchorRefusal, around_anchor, normalized};
 use crate::protocol::tool as protocol_tool;
 use crate::verbs::decision::{DecisionRows, Original, SentenceOriginal, StoredTurn, TurnsWanted};
 use crate::verbs::fact_ingest::FactWriteCommand;
 use crate::{
     AuthzContext, ConversationTool, DecisionBasis, DecisionV1, FactPayload, MemoryId, MemoryKind,
-    NewSentence, OwnerId, RequestKey, RevisedVersion, SaidAt, Sentence, SentencePlace,
-    SentenceProof, SentenceSpeaker, SidecarPayload, Tool, ToolCtx, ToolError, WriterAttribution,
+    NewSentence, OwnerId, RequestKey, RevisedVersion, Sentence, SentencePlace, SentenceProof,
+    SentenceSpeaker, SidecarPayload, Tool, ToolCtx, ToolError, WriterAttribution,
 };
 
 const STATEMENT_MAX: usize = crate::ledger!(Proxiima.Memory.claimMax);
@@ -696,54 +699,6 @@ const fn keeps_answer(question: bool, answer: bool) -> bool {
     question || !answer
 }
 
-/// How a quoted sentence stands to the stored turns.
-// `Proxiima.Decisions.Quoted`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Quoted {
-    StandsInOwnTurn,
-    InNoTurn,
-    MayGoOnElsewhere,
-    RecordedByQuotingSession,
-    NotTheNextTurn,
-}
-
-// `Proxiima.Decisions.quotedProof`,
-// `Proxiima.Decisions.only_a_stored_unit_is_proven`,
-// `Proxiima.Decisions.an_agent_cannot_mark_typed`.
-const fn quoted_proof(quoted: Quoted) -> SentenceProof {
-    match quoted {
-        Quoted::StandsInOwnTurn => SentenceProof::Proven,
-        Quoted::InNoTurn
-        | Quoted::MayGoOnElsewhere
-        | Quoted::RecordedByQuotingSession
-        | Quoted::NotTheNextTurn => SentenceProof::Noted,
-    }
-}
-
-// `Proxiima.Decisions.Sessions`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Sessions {
-    Same,
-    Different,
-    Unattested,
-}
-
-impl Sessions {
-    const fn of(recorded: Option<Uuid>, quoted: Option<Uuid>) -> Self {
-        match (recorded, quoted) {
-            (Some(recorded), Some(quoted)) if recorded.as_u128() == quoted.as_u128() => Self::Same,
-            (Some(_), Some(_)) => Self::Different,
-            _ => Self::Unattested,
-        }
-    }
-
-    // `Proxiima.Decisions.recordedApart`,
-    // `Proxiima.Decisions.an_unattested_session_is_not_called_apart`.
-    const fn recorded_apart(self) -> bool {
-        matches!(self, Self::Different)
-    }
-}
-
 /// The moment a sentence has its place by.
 // `Proxiima.Decisions.Moment`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -758,55 +713,6 @@ const fn placed_by(proof: SentenceProof) -> Moment {
     match proof {
         SentenceProof::Proven => Moment::Said,
         SentenceProof::Noted | SentenceProof::Typed => Moment::Noted,
-    }
-}
-
-/// A sentence of `turn`, as `me` quotes it. `words` is a slice of its text.
-/// `answers` says whether the turn answers the question the sentence names,
-/// if it names one.
-fn quote(
-    turn: &StoredTurn,
-    words: &str,
-    me: WriterAttribution,
-    answers: bool,
-    written: SentencePlace,
-) -> Found {
-    let start = words.as_ptr() as usize - turn.text.as_ptr() as usize;
-    let (before, after) = (&turn.text[..start], &turn.text[start + words.len()..]);
-    let at_an_edge = before.trim().is_empty() || after.trim().is_empty();
-    let sessions = Sessions::of(turn.writer.via, me.via);
-    let stands = if turn.may_be_a_piece && at_an_edge {
-        Quoted::MayGoOnElsewhere
-    } else if sessions == Sessions::Same {
-        Quoted::RecordedByQuotingSession
-    } else if !answers {
-        Quoted::NotTheNextTurn
-    } else {
-        Quoted::StandsInOwnTurn
-    };
-    let proof = quoted_proof(stands);
-    match placed_by(proof) {
-        Moment::Said => Found {
-            words: words.to_owned(),
-            speaker: turn.speaker,
-            proof,
-            said_at: SaidAt::of(turn.occurred_at, turn.created_at).known(),
-            place: SentencePlace::new(turn.occurred_at, Some(turn.memory), start),
-            conversation_id: Some(turn.conversation_id.clone()),
-            recorded_apart: sessions.recorded_apart(),
-            turn: Some(turn.memory),
-            answers: None,
-        },
-        Moment::Noted => Found {
-            proof,
-            turn: Some(turn.memory),
-            ..Found::noted(
-                words,
-                turn.speaker,
-                Some(turn.conversation_id.clone()),
-                written,
-            )
-        },
     }
 }
 
@@ -826,6 +732,36 @@ struct Found {
 }
 
 impl Found {
+    /// `words` as they stand in `turn`, which proves them or does not.
+    fn in_turn(
+        turn: &StoredTurn,
+        words: &str,
+        proven: Option<Proven>,
+        written: SentencePlace,
+    ) -> Self {
+        let (proof, said_at, recorded_apart) = match proven {
+            Some(proven) => (SentenceProof::Proven, proven.said_at, proven.recorded_apart),
+            None => (SentenceProof::Noted, None, false),
+        };
+        let place = match placed_by(proof) {
+            Moment::Said => {
+                SentencePlace::new(turn.occurred_at, Some(turn.memory), start_in(turn, words))
+            }
+            Moment::Noted => written,
+        };
+        Self {
+            words: words.to_owned(),
+            speaker: turn.speaker,
+            proof,
+            said_at,
+            place,
+            conversation_id: Some(turn.conversation_id.clone()),
+            recorded_apart,
+            turn: Some(turn.memory),
+            answers: None,
+        }
+    }
+
     fn noted(
         words: &str,
         speaker: SentenceSpeaker,
@@ -835,7 +771,7 @@ impl Found {
         Self {
             words: words.to_owned(),
             speaker,
-            proof: quoted_proof(Quoted::InNoTurn),
+            proof: NOT_FOUND,
             said_at: None,
             place: written,
             conversation_id,
@@ -857,7 +793,7 @@ async fn find_all(
     for (at, item) in items.iter().enumerate() {
         let question = item.answers.map(|question| &found[question]);
         let written = SentencePlace::new(now, None, at);
-        let mut sentence = match find(ctx, owner, item, question, &written).await? {
+        let mut sentence = match find(ctx, owner, item, question, now, written.clone()).await? {
             Ok(sentence) if sentence.words.chars().count() > SENTENCE_MAX_CHARS => {
                 Err(RefusalCode::SentenceTooLong)
             }
@@ -882,29 +818,29 @@ async fn find_all(
     }
 }
 
-/// Look one sentence up. An answer is looked for in the person's turn directly
-/// after its proven question alone, so no other "Yes." ever fits.
+/// Look one sentence up.
 async fn find(
     ctx: &ToolCtx,
     owner: OwnerId,
     item: &Item,
     question: Option<&Found>,
-    written: &SentencePlace,
+    now: OffsetDateTime,
+    written: SentencePlace,
 ) -> Result<Result<Found, RefusalCode>, ToolError> {
     // All spaces the caller reads: a turn they moved to a group still counts.
     let authz = ctx.authz();
-    let me = authz.writer();
+    let quoting = Quoting {
+        writer: authz.writer(),
+        at: now,
+    };
     let read =
         async |wanted: TurnsWanted<'_>| ctx.engine().conversation_turns(authz, owner, wanted).await;
-    let asked = question
-        .filter(|question| question.proof == SentenceProof::Proven)
-        .and_then(|question| question.turn);
-    let answer = match asked {
-        Some(asked) => read(TurnsWanted::Next(asked))
-            .await?
-            .into_iter()
-            .find(|turn| turn.speaker == SentenceSpeaker::Person),
-        None => None,
+    let asked = match question {
+        None => Question::None,
+        Some(question) => match (question.proof, question.turn) {
+            (SentenceProof::Proven, Some(turn)) => Question::AskedIn(turn),
+            _ => Question::Unproven,
+        },
     };
     match &item.source {
         Source::Said {
@@ -912,31 +848,33 @@ async fn find(
             speaker,
             conversation_id,
         } => {
-            let candidates = match (question, conversation_id) {
-                (Some(_), _) => answer.into_iter().collect(),
-                (None, Some(conversation)) => read(TurnsWanted::Newest(conversation)).await?,
-                (None, None) => Vec::new(),
+            let quotation = Quotation {
+                words,
+                speaker: *speaker,
+                conversation_id: conversation_id.as_deref(),
+                question: asked,
             };
-            let mut read_in = None;
-            let proven = candidates
-                .iter()
-                .rev()
-                .filter(|turn| {
-                    turn.speaker == *speaker
-                        && conversation_id
-                            .as_ref()
-                            .is_none_or(|id| turn.conversation_id == *id)
-                })
-                .filter_map(|turn| {
-                    let stored = as_whole_units(&turn.text, words)?;
-                    Some(quote(turn, stored, me, true, written.clone()))
-                })
-                .inspect(|found| read_in = read_in.or(found.turn))
-                .find(|found| found.proof == SentenceProof::Proven);
-            Ok(Ok(proven.unwrap_or_else(|| Found {
-                turn: read_in,
-                ..Found::noted(words, *speaker, conversation_id.clone(), written.clone())
-            })))
+            let turns = match quotation.wanted() {
+                Some(wanted) => read(wanted).await?,
+                None => Vec::new(),
+            };
+            Ok(Ok(match quotation.stands_in(&turns, quoting) {
+                Some(Standing {
+                    turn,
+                    words,
+                    proven: Some(proven),
+                }) => Found::in_turn(turn, words, Some(proven), written),
+                unproven => {
+                    // An answer stands in the conversation of its question.
+                    let conversation_id = conversation_id
+                        .clone()
+                        .or_else(|| question?.conversation_id.clone());
+                    Found {
+                        turn: unproven.map(|stands| stands.turn.memory),
+                        ..Found::noted(words, *speaker, conversation_id, written)
+                    }
+                }
+            }))
         }
         Source::Turn { turn, anchor } => {
             let Some(turn) = read(TurnsWanted::Turn(*turn)).await?.pop() else {
@@ -947,9 +885,17 @@ async fn find(
                 Err(AnchorRefusal::NotFound) => return Ok(Err(RefusalCode::QuoteNotFound)),
                 Err(AnchorRefusal::Ambiguous) => return Ok(Err(RefusalCode::QuoteAmbiguous)),
             };
-            let answers =
-                question.is_none() || answer.is_some_and(|answer| answer.memory == turn.memory);
-            Ok(Ok(quote(&turn, words, me, answers, written.clone())))
+            let answers = match asked {
+                Question::None => true,
+                Question::Unproven => false,
+                Question::AskedIn(asked) => {
+                    read(TurnsWanted::Next(asked)).await?.iter().any(|next| {
+                        next.memory == turn.memory && next.speaker == SentenceSpeaker::Person
+                    })
+                }
+            };
+            let proven = proven(&turn, words, quoting, answers);
+            Ok(Ok(Found::in_turn(&turn, words, proven, written)))
         }
     }
 }
@@ -989,7 +935,7 @@ fn arrange(found: Vec<Found>) -> Vec<NewSentence> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::{Value, json};
+    use serde_json::Value;
 
     fn rows(rule: &str) -> Vec<Value> {
         let vectors: Value =
@@ -1012,6 +958,16 @@ mod tests {
         by: ME.by,
         via: Some(Uuid::from_u128(11)),
     };
+
+    /// `words`, a slice of the text of `turn`, as a call in minute 9 quotes them.
+    fn quote(turn: &StoredTurn, words: &str, answers: bool, start: usize) -> Found {
+        let quoting = Quoting {
+            writer: ME,
+            at: at(9),
+        };
+        let proven = proven(turn, words, quoting, answers);
+        Found::in_turn(turn, words, proven, written(9, start))
+    }
 
     /// The place of the sentence `start` of a call in `minute`.
     fn written(minute: i64, start: usize) -> SentencePlace {
@@ -1062,81 +1018,6 @@ mod tests {
     }
 
     #[test]
-    fn decision_sessions_match_ledger_vectors() {
-        let (one, other) = (Some(Uuid::from_u128(1)), Some(Uuid::from_u128(2)));
-        for row in rows("recordedApart") {
-            let pairs = match row["in"][0].as_str().unwrap() {
-                "same" => vec![(one, one)],
-                "different" => vec![(one, other)],
-                "unattested" => vec![(None, None), (one, None), (None, other)],
-                other => panic!("unknown sessions {other}"),
-            };
-            for (recorded, quoted) in pairs {
-                let apart = Sessions::of(recorded, quoted).recorded_apart();
-                assert_eq!(row["out"], json!(apart.then_some(true)), "{row}");
-            }
-        }
-    }
-
-    #[test]
-    fn decision_quotes_match_ledger_vectors() {
-        let text = "Make it 15.";
-        let person = SentenceSpeaker::Person;
-        for row in rows("quotedProof") {
-            let mut stored = turn(1, person, 1, text);
-            let mut answers = true;
-            let proof = match row["in"][0].as_str().unwrap() {
-                "inNoTurn" => Found::noted(text, person, None, written(1, 0)).proof,
-                case => {
-                    match case {
-                        "standsInOwnTurn" => {}
-                        "mayGoOnElsewhere" => stored.may_be_a_piece = true,
-                        "recordedByQuotingSession" => stored.writer = ME,
-                        "notTheNextTurn" => answers = false,
-                        other => panic!("unknown quote {other}"),
-                    }
-                    let found = quote(&stored, &stored.text, ME, answers, written(9, 0));
-                    assert_eq!(
-                        (found.turn.is_some(), found.said_at.is_some()),
-                        if found.proof == SentenceProof::Proven {
-                            (true, true)
-                        } else {
-                            (true, false)
-                        },
-                        "a noted sentence names the turn it was read in, and no time"
-                    );
-                    found.proof
-                }
-            };
-            assert_eq!(row["out"], proof.as_str(), "{row}");
-        }
-    }
-
-    #[test]
-    fn decision_sentence_inside_a_piece_is_whole() {
-        let mut piece = turn(
-            1,
-            SentenceSpeaker::Person,
-            1,
-            " make it fifteen. We open at ten.\nThanks ",
-        );
-        piece.may_be_a_piece = true;
-        for (anchor, proof) in [
-            ("make it", SentenceProof::Noted),
-            ("We open", SentenceProof::Proven),
-            ("Thanks", SentenceProof::Noted),
-            ("fifteen. We", SentenceProof::Noted),
-        ] {
-            let words = around_anchor(&piece.text, anchor).unwrap();
-            assert_eq!(
-                quote(&piece, words, ME, true, written(9, 0)).proof,
-                proof,
-                "{anchor}"
-            );
-        }
-    }
-
-    #[test]
     fn decision_moments_match_ledger_vectors() {
         let stored = turn(1, SentenceSpeaker::Person, 1, "Hello. Make it 15.");
         for row in rows("placedBy") {
@@ -1153,7 +1034,7 @@ mod tests {
             };
             assert_eq!(row["out"], moment, "{row}");
             if let Some(stands) = stands {
-                let found = quote(&stored, &stored.text[7..], ME, stands, written(9, 3));
+                let found = quote(&stored, &stored.text[7..], stands, 3);
                 assert_eq!((found.proof, found.place), (proof, place), "{row}");
             }
         }
@@ -1184,11 +1065,11 @@ mod tests {
             let mut found = before;
             found.push(Found {
                 answers,
-                ..quote(turn, words, ME, true, written(9, 0))
+                ..quote(turn, words, true, 0)
             });
             arrange(found).pop().unwrap().place
         };
-        let question = || quote(&asked, &asked.text[12..24], ME, true, written(9, 0));
+        let question = || quote(&asked, &asked.text[12..24], true, 0);
         let own = |anchor| place(&early, anchor, None, Vec::new());
         assert_eq!(own("five"), place(&early, "five", None, vec![question()]));
         assert!(own("Yes") < own("five") && own("five") < own("do"));

@@ -116,7 +116,7 @@ pub struct WhySentence {
     /// `person` or `agent`, as the recorder of the turn declared it.
     pub speaker: SentenceSpeaker,
     /// `proven`: stands in a stored turn. `noted`: the agent wrote it down
-    /// and no stored turn holds it. `typed`: the person typed it into the
+    /// and no stored turn holds it yet. `typed`: the person typed it into the
     /// card, attested by the host. `proven` does not say who said it.
     pub proof: SentenceProof,
     /// Null when unknown, never the time of storing.

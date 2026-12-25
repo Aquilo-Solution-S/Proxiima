@@ -3497,6 +3497,40 @@ stateDiagram-v2
 - mayGoOnElsewhere: They touch an edge of their turn, and another turn may hold the rest (`mayHoldTheRest`).
 - recordedByQuotingSession: The turn was recorded by the attested session that quotes it.
 - notTheNextTurn: An answer from another turn than the person's directly after its question. Any other turn between them breaks the link, also an agent's turn with the same time as the answer, a forgotten one and one the caller recorded that another space they read holds now.
+- saidAfterTheDecision: A turn said later than the decision, by more than `Proxiima.Memory.futureOccurrenceMinutes`. A turn without a supplied time counts as said when it was stored.
+
+**Stored with**: What is stored of a noted sentence, apart from its words.
+
+- proof
+- turn: The turn that proves it.
+- saidAt
+- tool
+- recordedApart
+- place: Its place among the sentences stays, so nobody reads them in another order (`Moment`).
+- conversation: The conversation it was noted in. A deletion finds it by this.
+- notedIn: The version it was noted in. A deletion with a bound asks it, and so does the limit of `Quoted.saidAfterTheDecision`.
+- notedBy: Who noted it, and in which session. A proof that arrives compares its turn with both.
+
+**Noted with**: Where a turn is looked for that proves a noted sentence.
+
+- conversation: The agent named its conversation, or that of its question.
+- writerUnknown: The conversation is named, and nobody knows any more who noted the sentence. Its version was erased before the original kept the writer.
+- noConversation
+
+**Proof lock**: The locks of the two writes that meet in a conversation: the one that records a decision and the one that stores a turn.
+
+- admission: All that any write takes for its own memory: the request key, the fences and the series. An erase of a conversation holds the person's fence exclusively, so it meets neither write behind this lock.
+- conversations: The conversations it touched, in the order of their IDs.
+- listedRows: A decision alone: the rows in its own space whose words it copies into its search text.
+- originals: The originals of the noted sentences, by version and slot.
+- followingRows: The rows of those sentences that follow their decisions, by slot, as a decision holds the ones it lists.
+
+**Proof step**: What both writes do in their one transaction, once their own turn or sentences are stored.
+
+- holdConversations
+- lookForNotedSentences
+- prove
+- commit
 
 **Turn at commit**: What became of a stored turn between the moment a sentence was read in it and the commit of the decision.
 
@@ -3523,7 +3557,7 @@ stateDiagram-v2
 - different
 - unattested: A host attested one of them or none.
 
-**Moment**: The moment a sentence has its place by. It is kept with the original from the write on and never changes.
+**Moment**: The moment a sentence has its place by, from the proof it is written with. It is kept with the original from then on and never changes, also when a turn proves the sentence later.
 
 - said: When its stored turn was said.
 - noted: When it was written down. Nobody knows when it was said.
@@ -3697,6 +3731,10 @@ stateDiagram-v2
 
 **short forms** = "approx ca etc vs dr mr mrs ms prof st fr hr nr bzw evtl ggf inkl max min usw tel str": The words after which a full stop is no sure end, in lower case and with a space between two.
 
+**proof lock order** = \[admission, conversations, listedRows, originals, followingRows]: Each lock is taken after the ones before it. Of two writes that meet in a conversation, one waits for it and holds nothing behind it.
+
+**proof order** = \[holdConversations, lookForNotedSentences, prove, commit]: Both writes look only once they hold the conversation, and hold it until they commit. `Causa.Decisions.one_of_two_writers_sees_the_other` says what for.
+
 **decide order** = \[readTurns, holdOwnerFence, holdTurns, writeSentences]: Steps of a decision's write, in order. All but the first are one transaction.
 
 **join order** = \[appendVersion, rekeySentences, setSentences, erasePrivateSeries]: Join steps, in order.
@@ -3778,8 +3816,91 @@ stateDiagram-v2
 | mayGoOnElsewhere | noted |
 | recordedByQuotingSession | noted |
 | notTheNextTurn | noted |
+| saidAfterTheDecision | noted |
 
 - quoted proof: The proof an agent's sentence gets.
+
+**answer proof**: The proof of a sentence that answers a question. It is looked up only when a stored turn proves the question, so a question whose turn arrives last proves both.
+
+```mermaid
+stateDiagram-v2
+  state "proven" as s0
+  state "noted" as s1
+  state "typed" as s2
+  s0 --> s0 : standsInOwnTurn
+  s0 --> s1 : inNoTurn
+  s0 --> s1 : mayGoOnElsewhere
+  s0 --> s1 : recordedByQuotingSession
+  s0 --> s1 : notTheNextTurn
+  s0 --> s1 : saidAfterTheDecision
+  s1 --> s1 : standsInOwnTurn
+  s1 --> s1 : inNoTurn
+  s1 --> s1 : mayGoOnElsewhere
+  s1 --> s1 : recordedByQuotingSession
+  s1 --> s1 : notTheNextTurn
+  s1 --> s1 : saidAfterTheDecision
+  s2 --> s1 : standsInOwnTurn
+  s2 --> s1 : inNoTurn
+  s2 --> s1 : mayGoOnElsewhere
+  s2 --> s1 : recordedByQuotingSession
+  s2 --> s1 : notTheNextTurn
+  s2 --> s1 : saidAfterTheDecision
+```
+
+**arrive**: The proof of a sentence once a turn of its conversation is stored. A noted sentence is looked up again as a decision recorded now would look it up, and nothing else changes.
+
+```mermaid
+stateDiagram-v2
+  state "proven" as s0
+  state "noted" as s1
+  state "typed" as s2
+  s0 --> s0 : standsInOwnTurn
+  s0 --> s0 : inNoTurn
+  s0 --> s0 : mayGoOnElsewhere
+  s0 --> s0 : recordedByQuotingSession
+  s0 --> s0 : notTheNextTurn
+  s0 --> s0 : saidAfterTheDecision
+  s1 --> s0 : standsInOwnTurn
+  s1 --> s1 : inNoTurn
+  s1 --> s1 : mayGoOnElsewhere
+  s1 --> s1 : recordedByQuotingSession
+  s1 --> s1 : notTheNextTurn
+  s1 --> s1 : saidAfterTheDecision
+  s2 --> s2 : standsInOwnTurn
+  s2 --> s2 : inNoTurn
+  s2 --> s2 : mayGoOnElsewhere
+  s2 --> s2 : recordedByQuotingSession
+  s2 --> s2 : notTheNextTurn
+  s2 --> s2 : saidAfterTheDecision
+```
+
+| stored with | arrival writes |
+| --- | --- |
+| proof | yes |
+| turn | yes |
+| saidAt | yes |
+| tool | yes |
+| recordedApart | yes |
+| place | no |
+| conversation | no |
+| notedIn | no |
+| notedBy | no |
+
+- arrival writes: What a proof that arrives writes. The words and all else stay as they were noted.
+
+| noted with | proof | awaits a turn |
+| --- | --- | --- |
+| conversation | proven | no |
+| conversation | noted | yes |
+| conversation | typed | no |
+| writerUnknown | proven | no |
+| writerUnknown | noted | no |
+| writerUnknown | typed | no |
+| noConversation | proven | no |
+| noConversation | noted | no |
+| noConversation | typed | no |
+
+- awaits a turn: Whether an arriving turn can prove the sentence.
 
 | turn at commit | read sentence end |
 | --- | --- |
@@ -4079,13 +4200,37 @@ stateDiagram-v2
 
 `Proxiima.Decisions.mayHoldTheRest true Proxiima.Decisions.OtherTurn.nextToItUntimed = true`
 
-✓ **only a stored unit is proven**: Only a stored unit is proven: what may go on in another turn, a turn the quoting session recorded itself and a "Yes." to another question all prove nothing.
+✓ **only a stored unit is proven**: Only a stored unit is proven: what may go on in another turn, a turn the quoting session recorded itself, a "Yes." to another question and what was said later all prove nothing.
 
 `∀ (quoted : Proxiima.Decisions.Quoted), Proxiima.Decisions.quotedProof quoted = Proxiima.Decisions.Proof.proven ↔ quoted = Proxiima.Decisions.Quoted.standsInOwnTurn`
 
 ✓ **an agent cannot mark typed**: No agent can pass its own words off as typed by the person.
 
 `∀ (quoted : Proxiima.Decisions.Quoted), Proxiima.Decisions.quotedProof quoted ≠ Proxiima.Decisions.Proof.typed`
+
+✓ **an answer is quoted like any sentence**: After its proven question, an answer is proven like any sentence.
+
+`∀ (quoted : Proxiima.Decisions.Quoted), Proxiima.Decisions.answerProof Proxiima.Decisions.Proof.proven quoted = Proxiima.Decisions.quotedProof quoted`
+
+✓ **a yes waits for its question**: A "yes" proves nothing before its question is proven.
+
+`∀ (quoted : Proxiima.Decisions.Quoted), Proxiima.Decisions.answerProof Proxiima.Decisions.Proof.noted quoted = Proxiima.Decisions.Proof.noted`
+
+✓ **a late turn proves what a late decision would**: A turn that is stored late proves what a decision recorded after it would prove, and nothing more.
+
+`∀ (quoted : Proxiima.Decisions.Quoted), Proxiima.Decisions.arrive Proxiima.Decisions.Proof.noted quoted = Proxiima.Decisions.quotedProof quoted`
+
+✓ **a proof never weakens**: No turn takes a proof away.
+
+`∀ (proof : Proxiima.Decisions.Proof) (quoted : Proxiima.Decisions.Quoted), Proxiima.Decisions.arrive proof quoted = Proxiima.Decisions.Proof.noted → proof = Proxiima.Decisions.Proof.noted`
+
+✓ **a proof leaves the sentence where it was**: What finds a sentence for a deletion, and what orders it, no arrival changes.
+
+`Proxiima.Decisions.arrivalWrites Proxiima.Decisions.StoredWith.place = false ∧ Proxiima.Decisions.arrivalWrites Proxiima.Decisions.StoredWith.conversation = false ∧ Proxiima.Decisions.arrivalWrites Proxiima.Decisions.StoredWith.notedIn = false ∧ Proxiima.Decisions.arrivalWrites Proxiima.Decisions.StoredWith.notedBy = false`
+
+✓ **an unnamed conversation is never searched**: Words that name no conversation are never proven later, since nothing says which turn to ask.
+
+`∀ (proof : Proxiima.Decisions.Proof), Proxiima.Decisions.awaitsATurn Proxiima.Decisions.NotedWith.noConversation proof = false`
 
 ✓ **a lost turn stores nothing**: The words of a turn that was deleted meanwhile come back in no form, as noted ones neither.
 
@@ -13476,6 +13621,42 @@ Causa — Decisions: the quote of a sentence, over the rule of `Proxiima.Decisio
 ✓ **a quote stands in its turn** (axioms: `propext`, `Classical.choice`, `Quot.sound`): The stored words stand in the turn as one piece.
 
 `∀ (seen turn : List Char) (i n : Nat), ∃ before after, turn = before ++ (Causa.Decisions.quote (Causa.Decisions.units seen turn) i n).flatten ++ after`
+
+- Definition **proven after**: Whether a sentence is proven after `later` arrived one by one on top of `stored`. `proves` is the lookup over the turns stored so far.
+
+✓ **arrival misses nothing** (axioms: `propext`): Whatever the order of arrival, a sentence is proven when a decision recorded after the last turn would have it proven.
+
+`∀ {Turn : Type} (proves : List Turn → Bool) (stored later : List Turn), proves (stored ++ later) = true → Causa.Decisions.provenAfter proves stored later = true`
+
+- Definition **join**: A private correction joins the group's decision. The version of the sharing call takes the sentence over (`JoinStep.rekeySentences`), and the version that noted it is erased.
+
+- Definition **late proof**: The proof of a noted sentence once a turn is stored that stands to each call as `seen` says.
+
+✓ **sharing first changes no proof** (axioms: none): A share before the turn is stored changes no proof. A turn the quoting session recorded itself proves nothing, also when another session of the person shared.
+
+`∀ {Call : Type} (seen : Call → Proxiima.Decisions.Quoted) (sharing : Call) (sentence : Causa.Decisions.NotedSentence Call), Causa.Decisions.lateProof seen (Causa.Decisions.join sharing sentence) = Causa.Decisions.lateProof seen sentence`
+
+**Writer**: When a writer did each step, in the order of `Proxiima.Decisions.proofOrder`.
+
+- Premise **in order**: List.Pairwise (fun before after =\> stepAt before \< stepAt after) Proxiima.Decisions.proofOrder
+
+✓ **one of two writers sees the other** (axioms: `propext`, `Quot.sound`): Of a decision and a turn written at the same time, the one that gets the lock second looks after the first committed, so no sentence is missed by both.
+
+`∀ (decision turn : Causa.Decisions.Writer), decision.stepAt Proxiima.Decisions.ProofStep.commit < turn.stepAt Proxiima.Decisions.ProofStep.holdConversations ∨ turn.stepAt Proxiima.Decisions.ProofStep.commit < decision.stepAt Proxiima.Decisions.ProofStep.holdConversations → decision.stepAt Proxiima.Decisions.ProofStep.commit < turn.stepAt Proxiima.Decisions.ProofStep.lookForNotedSentences ∨ turn.stepAt Proxiima.Decisions.ProofStep.commit < decision.stepAt Proxiima.Decisions.ProofStep.lookForNotedSentences`
+
+✓ **a write proves what it finds before it commits** (axioms: `propext`, `Classical.choice`, `Quot.sound`): What a write finds it proves before it commits, so nobody reads its turn beside a sentence it left `noted`.
+
+`∀ (writer : Causa.Decisions.Writer), writer.stepAt Proxiima.Decisions.ProofStep.lookForNotedSentences < writer.stepAt Proxiima.Decisions.ProofStep.prove ∧ writer.stepAt Proxiima.Decisions.ProofStep.prove < writer.stepAt Proxiima.Decisions.ProofStep.commit`
+
+✓ **a decision holds its conversations first** (axioms: none): A decision waits for its conversations while it holds no row a proof writes. A turn that proves a sentence the decision keeps holds the conversation and then waits for that row, and the two never wait for each other.
+
+`List.idxOf Proxiima.Decisions.ProofLock.conversations Proxiima.Decisions.proofLockOrder < List.idxOf Proxiima.Decisions.ProofLock.listedRows Proxiima.Decisions.proofLockOrder`
+
+- Definition **after meeting**: What an act leaves of the original. A proof gives it no words.
+
+✓ **no word comes back in either order** (axioms: none): A deletion and an arriving turn leave no word of the sentence, whichever comes first.
+
+`∀ (before : Proxiima.Decisions.Original), Causa.Decisions.afterMeeting Causa.Decisions.Meeting.arrival (Causa.Decisions.afterMeeting Causa.Decisions.Meeting.deletion before) = Proxiima.Decisions.Original.deleted ∧ Causa.Decisions.afterMeeting Causa.Decisions.Meeting.deletion (Causa.Decisions.afterMeeting Causa.Decisions.Meeting.arrival before) = Proxiima.Decisions.Original.deleted`
 
 - Definition **item**: A sentence a reader gets, by its slot, or one the reader only gets counted.
 

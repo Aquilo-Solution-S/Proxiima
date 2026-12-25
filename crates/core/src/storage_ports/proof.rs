@@ -49,6 +49,8 @@ pub struct OwnerWritePermit {
     delegated: Option<DelegatedWriteGuard>,
     /// The host's read set, minted from the authorizing context (#677).
     reads: crate::authz::BoundReadSet,
+    /// What the caller reads beside the owner this write is narrowed to.
+    read_scope: Option<Box<OwnerScope>>,
     /// Whether the role on `owner` is held through the subject's stored
     /// Group membership ([`Self::held_through_membership`]).
     held_through_membership: bool,
@@ -408,6 +410,7 @@ impl OwnerWritePermit {
             transfer_destination: None,
             delegated: None,
             reads: crate::authz::BoundReadSet::default(),
+            read_scope: None,
             held_through_membership: false,
             _private: (),
         }
@@ -458,6 +461,7 @@ impl OwnerWritePermit {
             }),
             delegated: None,
             reads: crate::authz::BoundReadSet::default(),
+            read_scope: None,
             held_through_membership: false,
             _private: (),
         }
@@ -472,6 +476,7 @@ impl OwnerWritePermit {
     ) -> Self {
         Self {
             held_through_membership: role_held_through_membership(authz, owner),
+            read_scope: authz.read_scope().map(Box::new),
             ..Self::new(
                 owner,
                 authority,
@@ -497,6 +502,7 @@ impl OwnerWritePermit {
             transfer_destination: None,
             delegated: None,
             reads,
+            read_scope: None,
             held_through_membership: false,
             _private: (),
         }
@@ -537,6 +543,13 @@ impl OwnerWritePermit {
     #[must_use]
     pub const fn reads(&self) -> &crate::authz::BoundReadSet {
         &self.reads
+    }
+
+    /// The scope the caller reads in, or the write's own where nothing wider
+    /// is known. It admits no write.
+    #[must_use]
+    pub fn read_scope(&self) -> Option<&OwnerScope> {
+        self.read_scope.as_deref().or(self.owner_scope.as_ref())
     }
 
     pub(crate) fn validate_for_engine(
@@ -703,6 +716,7 @@ impl GroupMovePermit {
             transfer_destination: None,
             delegated: None,
             reads: crate::authz::BoundReadSet::default(),
+            read_scope: None,
             held_through_membership: false,
             _private: (),
         };

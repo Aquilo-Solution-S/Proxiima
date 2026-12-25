@@ -157,7 +157,7 @@ async fn delete(
         concat!(
             "UPDATE proxiima_core.decision_sentence_original o SET ",
             blank_words!(),
-            ", turn = NULL, conversation_id = NULL, ",
+            ", turn = NULL, conversation_id = NULL, noted_by = NULL, noted_via = NULL, ",
             given!("still.given", "false"),
             " FROM (SELECT named.slot,
                            EXISTS (SELECT 1 FROM proxiima_core.decision_sentence s

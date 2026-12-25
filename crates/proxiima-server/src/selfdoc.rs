@@ -578,9 +578,10 @@ fn push_deciding(out: &mut String, s: Surface) {
          message: look for it there. If the user gave none, quote the choice alone. Add the \
          `conversation_id` only when you know it, never a made-up one. After a \"yes\" to your \
          question, give your question first and the \"yes\" with `answers`. A sentence that \
-         stands in a stored turn is marked `proven`, any other `noted`. An exchange an agent \
-         started by itself is never stored, so its sentences stay `noted`. A turn recorded in a \
-         group's space cannot be quoted by its ID, and its words become `noted`.\n\n\
+         stands in a stored turn is marked `proven`, any other `noted`; with a `conversation_id`, \
+         it is `proven` once its turn is stored. An exchange an agent started by itself is never \
+         stored, so its sentences stay `noted`. A turn recorded in a group's space cannot be \
+         quoted by its ID, and its words become `noted`.\n\n\
          - **Not a decision:** an idea, a wish, an open question, a supposition, an exception for \
          one time, a task you are given, what somebody else decided and the user only passes on, a \
          preference about style, or something already recorded.\n\
