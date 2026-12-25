@@ -10,7 +10,7 @@ use proxiima_core::storage_ports::{
 };
 use proxiima_core::test_fixtures::owner_scope_for_tests;
 use proxiima_core::verbs::query::{
-    EntityKind, MemorySearchRequest, SearchMode, SupersessionStatus, TagMatch,
+    EntityKind, MemorySearchRequest, SearchCursor, SearchMode, SupersessionStatus, TagMatch,
 };
 use proxiima_core::{
     AccessCeiling, EmbeddableEntityRef, EmbeddingDim, EmbeddingSpace, GoalAccess, MemoryId,
@@ -633,6 +633,46 @@ async fn semantic_port_expands_past_stale_foreign_and_filtered_candidates() -> T
     Ok(())
 }
 
+/// Hits no unread candidate can rank before fill a page: the rows the store
+/// drops behind them ask for no wider window.
+#[tokio::test]
+async fn a_page_its_first_window_settles_reads_no_wider_one() -> TestResult {
+    let index = Arc::new(RecordingIndex::default());
+    let (pg, _database) = fresh_pg_host_index("semantic_settled_page", index.clone()).await;
+    let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
+    let best = seed_note(&pg, owner, "wanted").await?;
+    let next = seed_note(&pg, owner, "wanted").await?;
+    for (memory, score) in [(best, 1.0), (next, 0.9)] {
+        put_committed_vector(
+            &pg,
+            index.as_ref(),
+            fact(memory),
+            owner,
+            1,
+            &[vector(score)],
+        )
+        .await?;
+    }
+    for _ in 0..30 {
+        index
+            .put(fact(Uuid::now_v7()), owner, 1, 1, true, &[vector(0.5)])
+            .await?;
+    }
+    let registry = proxiima_core::SpiiceRegistry::new().freeze_or_panic_for_tests();
+    let page = pg
+        .search_memories(
+            Some(&owner_scope_for_tests(&[owner])),
+            &request(owner),
+            registry.search_projections(),
+        )
+        .await?;
+    assert_eq!(page.results.len(), 1);
+    assert_eq!(page.results[0].memory_id.into_inner(), best);
+    assert!(page.has_more);
+    assert_eq!(*index.windows.lock().unwrap(), vec![20]);
+    Ok(())
+}
+
 /// A semantic page is the last widening round's admission alone. A memory
 /// the first round admits and a commit supersedes before the second round
 /// leaves the page; the round that saw it as a head does not keep it.
@@ -660,10 +700,10 @@ async fn a_version_superseded_between_widening_rounds_leaves_the_page() -> TestR
     )
     .await?;
     put_committed_vector(&pg, index.as_ref(), entity(kept), owner, 1, &[vector(0.9)]).await?;
-    // Erased ids fill the first window, so it admits two of twenty and widens.
-    for _ in 0..18 {
+    // Erased ids fill the first window ahead of `kept`, so it widens.
+    for _ in 0..19 {
         index
-            .put(entity(Uuid::now_v7()), owner, 1, 1, true, &[vector(0.5)])
+            .put(entity(Uuid::now_v7()), owner, 1, 1, true, &[vector(0.95)])
             .await?;
     }
     *index.before_window.lock().unwrap() = Some(BeforeWindow {
@@ -918,6 +958,74 @@ async fn readable_goal_semantic_search_reaches_a_far_published_fact() -> TestRes
         !private.contains(&page.results[0].memory_id.into_inner()),
         "private source-owner memories must remain omitted"
     );
+    Ok(())
+}
+
+/// A reader's own memories and those a Goal shows them are two reads of the
+/// index. Paging must not pass an own memory whose read has not reached it,
+/// however many the Goal's read already found below it.
+#[tokio::test]
+async fn paging_waits_for_a_read_that_has_not_reached_the_next_hit() -> TestResult {
+    let index = Arc::new(InMemoryVectorIndex::default());
+    let (pg, _database) = fresh_pg_host_index("semantic_two_routes", index.clone()).await;
+    let reader = UserId::new(Uuid::now_v7());
+    let own = OwnerId::from(reader);
+    let source = OwnerId::from(UserId::new(Uuid::now_v7()));
+    let mut ranked = Vec::new();
+    for (owner, score) in [
+        (source, 0.9),
+        (own, 0.6),
+        (source, 0.5),
+        (source, 0.4),
+        (source, 0.3),
+    ] {
+        let memory = seed_note(&pg, owner, "wanted").await?;
+        put_committed_vector(
+            &pg,
+            index.as_ref(),
+            fact(memory),
+            owner,
+            1,
+            &[vector(score)],
+        )
+        .await?;
+        if owner == source {
+            publish_semantic_fixture(&pg, source, reader, memory, AccessCeiling::Fact).await?;
+        }
+        ranked.push(memory);
+    }
+    // More than a window of nearer entries the store does not admit.
+    for _ in 0..30 {
+        index
+            .put(fact(Uuid::now_v7()), own, 1, 1, true, &[vector(0.99)])
+            .await?;
+    }
+    let registry = proxiima_core::SpiiceRegistry::new().freeze_or_panic_for_tests();
+    let scope = proxiima_core::test_fixtures::authenticated_context(
+        proxiima_core::AuthzContext::for_subject(reader, proxiima_core::AuthPath::HostBearer),
+    )
+    .owner_scope()
+    .expect("the reader's scope")
+    .clone();
+    let mut req = readable_request(source);
+    req.read_owners.push(own);
+    let mut shown = Vec::new();
+    loop {
+        let page = pg
+            .search_memories(Some(&scope), &req, registry.search_projections())
+            .await?;
+        shown.extend(page.results.iter().map(|hit| hit.memory_id.into_inner()));
+        let Some(last) = page.results.last().filter(|_| page.has_more) else {
+            break;
+        };
+        req.after = Some(SearchCursor::Relevance {
+            time_basis: req.time_basis,
+            score_bits: last.score.to_bits(),
+            memory_id: last.memory_id,
+            seen: u32::try_from(shown.len())?,
+        });
+    }
+    assert_eq!(shown, ranked);
     Ok(())
 }
 
