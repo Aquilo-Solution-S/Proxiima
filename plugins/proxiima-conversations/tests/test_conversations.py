@@ -610,6 +610,8 @@ class Writes(unittest.TestCase):
         self.assertEqual(conversations.outcome_of(said('{"handle":"h","idempotent_replay":false}')), (Outcome.WRITTEN, ""))
         self.assertEqual(conversations.outcome_of(said('{"handle":"h","idempotent_replay":true}')), (Outcome.REPLAYED, ""))
         self.assertEqual(conversations.outcome_of({"result": {"structuredContent": {"handle": "h", "idempotent_replay": True}}}), (Outcome.REPLAYED, ""))
+        self.assertEqual(conversations.outcome_of(said('{"erased":true}')), (Outcome.ERASED, ""))
+        self.assertEqual(conversations.outcome_of({"result": {"structuredContent": {"erased": True}}}), (Outcome.ERASED, ""))
         for conflict in (failed(-32600, "IdempotencyConflict: the key names other content", code="idempotency_conflict"),
                          said("conflict: the key names other content", True), said("idempotency_conflict: other content", True),
                          {"result": {"isError": True, "content": [{"type": "text", "text": "the key names other content"}],
@@ -646,6 +648,20 @@ class Writes(unittest.TestCase):
     def test_an_answer_that_names_no_stored_turn_is_no_write(self):
         answered = lambda **fields: {"result": {"structuredContent": fields}}
         for answer, why in ((answered(status="held", question="q-1"), r"names no stored turn \(held\)"),
+                            (answered(status="erased"), r"names no stored turn \(erased\)"),
+                            (answered(status="pending"), r"names no stored turn \(pending\)"),
+                            (answered(erased=False), r"with `erased` must be"),
+                            (answered(erased=None), r"with `erased` must be"),
+                            (answered(erased="true"), r"with `erased` must be"),
+                            (answered(handle="h-1", erased=True), r"with `erased` must be"),
+                            (answered(handle="h-1", erased=False), r"with `erased` must be"),
+                            (answered(handle="h-1", erased=None), r"with `erased` must be"),
+                            (answered(handle="h-1", erased="true"), r"with `erased` must be"),
+                            (answered(handle="", erased=True), r"with `erased` must be"),
+                            (answered(handle=None, erased=True), r"with `erased` must be"),
+                            (answered(handle=""), r"names no stored turn \(no handle\)"),
+                            (answered(handle="", idempotent_replay=False), r"names no stored turn \(no handle\)"),
+                            (answered(handle="", erased=False), r"with `erased` must be"),
                             (answered(idempotent_replay=True), r"names no stored turn \(no handle\)"),
                             (answered(handle=7), "names no stored turn"),
                             ({"result": {"content": [{"type": "text", "text": "done"}]}}, "no object"),
@@ -1057,6 +1073,21 @@ class Calls(unittest.TestCase):
             with self.assertRaises(TryLater, msg=results):
                 self.signed_in(reply(1, structuredContent={"results": results})).write(self.writes("one", "two"))
 
+    def test_a_batch_answer_with_an_erased_turn_returns_all_outcomes_in_order(self):
+        server = self.signed_in(reply(1, structuredContent={"results": [
+            {"handle": "h-1", "idempotent_replay": False}, {"erased": True}, {"handle": "h-3", "idempotent_replay": True}]}))
+        self.assertEqual(server.write(self.writes("one", "two", "three")),
+                         [(Outcome.WRITTEN, ""), (Outcome.ERASED, ""), (Outcome.REPLAYED, "")])
+        self.assertEqual([call["name"] for call in self.called()], ["core_record_utterance_batch"])
+
+    def test_a_batch_answer_with_an_invalid_erased_shape_is_tried_later(self):
+        for bad in ({"status": "erased"}, {"erased": False}, {"erased": None}, {"erased": "true"},
+                    {"handle": "h-2", "erased": True}, {"handle": "h-2", "erased": False},
+                    {"handle": "h-2", "erased": None}, {"handle": "h-2", "erased": "true"},
+                    {"handle": "", "erased": True}, {"handle": ""}, {"handle": "", "idempotent_replay": False}):
+            with self.assertRaises(TryLater, msg=bad):
+                self.signed_in(reply(1, structuredContent={"results": [{"handle": "h-1"}, bad]})).write(self.writes("one", "two"))
+
 
 class Redirects(unittest.TestCase):
     def test_a_redirect_is_not_followed_so_the_sign_in_stays_with_the_address_it_was_for(self):
@@ -1119,7 +1150,7 @@ class Taking:
                 held = self.holds.get(write.key)
                 answers[number] = Outcome.WRITTEN if held is None else Outcome.REPLAYED if held == write.text else Outcome.CONFLICT
                 self.holds.setdefault(write.key, write.text)
-        self.written += [write.text for write, answer in zip(writes, answers) if answer is not Outcome.REFUSED]
+        self.written += [write.text for write, answer in zip(writes, answers) if answer not in (Outcome.REFUSED, Outcome.ERASED)]
         self.given += [write.arguments() for write in writes]
         return [(answer, "") for answer in answers]
 
@@ -1869,8 +1900,8 @@ class Exchanges(Apps):
 
     def test_an_answer_stays_where_the_server_does_not_take_its_question(self):
         for batch in (None, conversations.Batch(items=10, bytes=10**6)):
-            for outcome, since in ((Outcome.REFUSED, None), (Outcome.CONFLICT, 5.0)):
-                with self.subTest(batch=batch, outcome=outcome):
+            for outcome, since in ((Outcome.REFUSED, None), (Outcome.CONFLICT, 5.0), (Outcome.ERASED, None), (Outcome.ERASED, 5.0)):
+                with self.subTest(batch=batch, outcome=outcome, since=since):
                     self.server = Taking(batch)
                     (self.sessions / "s-1.jsonl").unlink(missing_ok=True)
                     (self.state / "stream.json").unlink(missing_ok=True)
@@ -1882,6 +1913,146 @@ class Exchanges(Apps):
                     self.assertEqual(self.send(since=since), [])
                     if since:
                         self.assertIn(f"but for 1 exchange that stayed here (1 {outcome.name.lower()})", self.told())
+
+    def test_a_stored_question_whose_answer_is_erased_finishes_without_remembering_it(self):
+        long_answer = ("The deployment succeeded and every check passed. " * 6).strip()
+        for batch in (None, conversations.Batch(items=10, bytes=10**6)):
+            for since in (None, 5.0):
+                with self.subTest(batch=batch, since=since):
+                    self.server = Taking(batch)
+                    for path in (self.sessions / "s-1.jsonl", self.sessions / "s-2.jsonl", self.state / "stream.json",
+                                 self.state / "offsets.json", self.state / "history.json", self.state / "answers.json"):
+                        path.unlink(missing_ok=True)
+                    self.ask("deploy it", long_answer, session="s-1")
+                    self.server.answers[long_answer] = Outcome.ERASED
+                    self.assertEqual(self.send(since=since), ["deploy it"])
+                    self.assertEqual([write["text"] for write in self.server.given], ["deploy it", long_answer])
+                    self.server.given.clear()
+                    # Next run posts nothing again: the exchange is done.
+                    self.assertEqual(self.send(since=since), [])
+                    self.assertEqual(self.server.given, [])
+                    # The erased answer was not added to known answers.
+                    self.say("quoted: " + long_answer, session="s-2")
+                    self.assertEqual(self.send(since=since), ["quoted: " + long_answer])
+
+    def test_a_known_answer_that_is_erased_later_is_removed_from_known_answers(self):
+        long_answer = ("The deployment succeeded and every check passed. " * 6).strip()
+        self.ask("deploy it", long_answer, session="s-1")
+        self.assertEqual(self.send(since=5.0), ["deploy it", long_answer])
+        # While stored, a quote points to s-1.
+        self.say("first quote: " + long_answer, session="s-2")
+        self.assertEqual(self.send(since=5.0), ["first quote: [copy of an answer in claude-code/s-1]"])
+        # Later the home erases s-1; when s-1's answer gets `erased`, it is forgotten from known answers.
+        (self.sessions / "s-2.jsonl").unlink()
+        self.server.answers[long_answer] = Outcome.ERASED
+        self.assertEqual(self.send(since=6.0), ["deploy it"])
+        # A subsequent quote goes whole instead of pointing to the erased conversation.
+        self.say("later quote: " + long_answer, session="s-3")
+        self.assertEqual(self.send(since=6.0), ["later quote: " + long_answer])
+
+    def test_an_erased_question_forgets_its_unsent_known_answer_for_later_quotes(self):
+        long_answer = ("The deployment succeeded and every check passed. " * 6).strip()
+        self.ask("deploy it", long_answer, session="s-1")
+        self.assertEqual(self.send(since=5.0), ["deploy it", long_answer])
+        # While stored, a quote points to s-1.
+        self.say("while stored: " + long_answer, session="s-2")
+        self.assertEqual(self.send(since=5.0), ["while stored: [copy of an answer in claude-code/s-1]"])
+        # Now the whole conversation s-1 is erased on the home: the question comes back `erased`,
+        # so the answer is not sent this time, yet it must still be forgotten from `answers.json`.
+        (self.sessions / "s-2.jsonl").unlink()
+        self.server.given.clear()
+        self.server.answers["deploy it"] = Outcome.ERASED
+        self.assertEqual(self.send(since=6.0), [])
+        self.assertEqual([write["text"] for write in self.server.given], ["deploy it"])
+        # A later conversation quoting s-1's answer goes whole instead of pointing to the erased conversation.
+        self.say("after erase: " + long_answer, session="s-3")
+        self.assertEqual(self.send(since=6.0), ["after erase: " + long_answer])
+
+    def test_an_erased_question_forgets_answers_even_when_a_no_rule_holds_the_answer_back(self):
+        long_answer = ("The deployment succeeded and every check passed. " * 6).strip()
+        self.ask("deploy it", long_answer, session="s-1")
+        self.assertEqual(self.send(since=5.0), ["deploy it", long_answer])
+        # Add a `no` rule that holds back only the answer, then erase s-1 on the home and send again.
+        self.settings(sources=[self.claude_code(self.sessions)], rules=[{"speaker": "agent", "store": "no"}])
+        self.server.given.clear()
+        self.server.answers["deploy it"] = Outcome.ERASED
+        self.assertEqual(self.send(since=6.0), [])
+        self.assertEqual([write["text"] for write in self.server.given], ["deploy it"])
+        # Quote the answer in another conversation: it must go whole (s-1 was forgotten despite the rule).
+        self.say("after ruled erase: " + long_answer, session="s-2")
+        self.assertEqual(self.send(since=6.0), ["after ruled erase: " + long_answer])
+
+    def test_a_batch_of_three_with_one_erased_moves_past_all_three_and_remembers_only_stored(self):
+        answers = [f"Answer {n}: " + ("all tests passed and the build is green. " * 6).strip() for n in (1, 2, 3)]
+        for since in (None, 5.0):
+            with self.subTest(since=since):
+                for path in list(self.sessions.glob("*.jsonl")) + [
+                        self.state / name for name in ("stream.json", "offsets.json", "history.json", "answers.json")]:
+                    path.unlink(missing_ok=True)
+                for n, answer in enumerate(answers, start=1):
+                    self.ask(f"question {n}", answer, session="s-1")
+                # Stand-in HTTP MCP server over real HTTP + JSON wire protocol.
+                calls = []
+                erased_text = answers[1]
+
+                class Home(http.server.BaseHTTPRequestHandler):
+                    def log_message(self, *args):
+                        pass
+
+                    def do_POST(self):
+                        body = json.loads(self.rfile.read(int(self.headers["content-length"])))
+                        method = body.get("method")
+                        if method == "notifications/initialized":
+                            self.send_response(202)
+                            self.end_headers()
+                            return
+                        if method == "initialize":
+                            result = {}
+                        elif method == "tools/list":
+                            result = {"tools": [
+                                {"name": "core_record_utterance", "inputSchema": {"properties": {"text": {"maxLength": 20000}}}},
+                                {"name": "core_record_utterance_batch", "inputSchema": {
+                                    "properties": {"turns": {"maxItems": 3, "x-proxiima-max-bytes": 10**6}}}}]}
+                        elif method == "tools/call" and body["params"]["name"] == "core_record_utterance_batch":
+                            turns = body["params"]["arguments"]["turns"]
+                            calls.append([t["text"] for t in turns])
+                            results = [{"erased": True} if t["text"] == erased_text
+                                       else {"handle": f"h-{i}", "idempotent_replay": False}
+                                       for i, t in enumerate(turns)]
+                            result = {"structuredContent": {"results": results}}
+                        else:
+                            raise AssertionError(body)
+                        payload = json.dumps({"jsonrpc": "2.0", "id": body["id"], "result": result}).encode()
+                        self.send_response(200)
+                        self.send_header("content-type", "application/json")
+                        self.send_header("content-length", str(len(payload)))
+                        self.end_headers()
+                        self.wfile.write(payload)
+
+                httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Home)
+                thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+                thread.start()
+                self.addCleanup(httpd.server_close)
+                self.addCleanup(httpd.shutdown)
+                conversations.save(self.state / "credentials.json", {
+                    "access_token": "t", "mcp": f"http://127.0.0.1:{httpd.server_address[1]}/mcp"})
+                if since is None:
+                    stream = conversations.Stream.begin(0.0)
+                    chosen = stream.chosen(conversations.settings_here())
+                    dataclasses.replace(stream, started=tuple((source, 0.0) for source in chosen)).save()
+                    conversations.save(self.state / "offsets.json", {"read": {}})
+                self.assertEqual(conversations.run(since, conversations.Server(), None, 1e9), 0)
+                self.assertEqual(calls, [["question 1", "question 2", "question 3"], answers])
+                # Next run posts none of the three again.
+                calls.clear()
+                self.assertEqual(conversations.run(since, conversations.Server(), None, 1e9), 0)
+                self.assertEqual(calls, [])
+                # Only the two stored answers are in answers.json, not the erased one.
+                held = conversations.Answers(self.state / "answers.json",
+                                             conversations.destination(conversations.load(self.state / "credentials.json"), None))
+                self.assertEqual(held.without_copies(said(answers[0], "user", "claude-code/other"))[1], 1)
+                self.assertEqual(held.without_copies(said(answers[1], "user", "claude-code/other"))[1], 0)
+                self.assertEqual(held.without_copies(said(answers[2], "user", "claude-code/other"))[1], 1)
 
     def test_a_batch_holds_an_answer_back_until_its_question_is_held(self):
         self.server = Taking(conversations.Batch(items=10, bytes=10**6))
