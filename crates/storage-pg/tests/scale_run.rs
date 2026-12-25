@@ -15,7 +15,7 @@
 //!
 //! | Variable | Default | Meaning |
 //! |---|---|---|
-//! | `PROXIIMA_SCALE_EMBEDDINGS` | 3000 | embeddings in the search corpus |
+//! | `PROXIIMA_SCALE_EMBEDDINGS` | 4000 | embeddings in the search corpus |
 //! | `PROXIIMA_SCALE_QUERIES` | 5 | queries per owner and tuning setting |
 //! | `PROXIIMA_SCALE_ERASE_MEMORIES` | 500 | Facts of the owner that is erased |
 //! | `PROXIIMA_SCALE_GROUP_MOVE_MEMORIES` | 500 | Facts of the group that is moved |
@@ -26,9 +26,11 @@
 //! retrieval quality looks on real text. The JSON line says so.
 //!
 //! Each query is one production `search_memories` call, so the candidate
-//! window is the one the search asks for. The candidate function scores the
-//! owner's chunks exactly when they fit its exact-scan budget, and falls back
-//! to that scan when the index walk returns fewer memories than the window.
+//! window is the one the search asks for. The candidate function scans the
+//! owner's memories when their chunks fit its scan budget, by signature first
+//! when they are more than four signature windows, as the second owner's are at
+//! the default size. It falls back to that scan when the index walk returns
+//! fewer memories than the window.
 //! The harness does not record which path the candidate function selected.
 #![allow(clippy::doc_markdown, clippy::too_many_lines)]
 
@@ -454,7 +456,7 @@ fn round3(value: f64) -> f64 {
 
 #[tokio::test]
 async fn filtered_vector_search_recall_and_latency_by_owner_share() -> TestResult {
-    let total = env_count("PROXIIMA_SCALE_EMBEDDINGS", 3_000);
+    let total = env_count("PROXIIMA_SCALE_EMBEDDINGS", 4_000);
     let queries = env_count("PROXIIMA_SCALE_QUERIES", 5);
     assert!(
         total >= 100 && queries > 0,

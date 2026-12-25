@@ -2715,13 +2715,6 @@
   {"out": "refuse", "in": [false, true, false]},
   {"out": "refuse", "in": [false, false, true]},
   {"out": "disabled", "in": [false, false, false]}],
- "Proxiima.Embeddings.indexEncoding":
- [{"out": "vector", "in": ["d384"]},
-  {"out": "vector", "in": ["d768"]},
-  {"out": "vector", "in": ["d1024"]},
-  {"out": "vector", "in": ["d1536"]},
-  {"out": "halfvec", "in": ["d2048"]},
-  {"out": "halfvec", "in": ["d3072"]}],
  "Proxiima.Embeddings.failedPutStep":
  [{"out": "oweDelete", "in": ["uncertain", "unlocked"]},
   {"out": "leaveToLease", "in": ["uncertain", "heldOrSuperseded"]},

@@ -262,7 +262,7 @@ pub(crate) async fn insert_embedding(
         .bind(dim)
         .bind(embedding_version)
         .bind(chunk_ordinal)
-        .bind(crate::pgvector::vector(vector.values()))
+        .bind(crate::pgvector::vector(vector.values())?)
         .bind(owner_id)
         .execute(tx.as_mut())
         .await

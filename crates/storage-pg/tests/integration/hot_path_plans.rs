@@ -869,6 +869,14 @@ async fn candidate_head_checks_read_the_owners_heads() {
             .iter()
             .map(|projection| projection.schema_id.as_str())
             .collect();
+        // What the exact scores and admission check: a few hundred hits.
+        let batch: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT t FROM proxiima_core.memory WHERE owner_id = $1 ORDER BY t LIMIT $2",
+        )
+        .bind(reader)
+        .bind(ADMIT_BATCH)
+        .fetch_all(pool)
+        .await?;
         let mut tx = pool.begin().await?;
         sqlx::query("SET LOCAL ROLE proxiima_search")
             .execute(&mut *tx)
@@ -892,9 +900,7 @@ async fn candidate_head_checks_read_the_owners_heads() {
             ),
             (
                 "exact vector scores",
-                proxiima_storage_pg::vector_index::best_chunk_scores_sql_for_tests(
-                    EmbeddingDim::D384,
-                ),
+                proxiima_storage_pg::vector_index::exact_scores_sql_for_tests(EmbeddingDim::D384),
             ),
         ] {
             let plan: serde_json::Value = sqlx::query_scalar(explain_json(statement))
@@ -905,6 +911,7 @@ async fn candidate_head_checks_read_the_owners_heads() {
                 .bind(true)
                 .bind(&schema_ids)
                 .bind(Some("fact"))
+                .bind(&batch)
                 .fetch_one(&mut *tx)
                 .await?;
             plans.push((label, plan));
@@ -965,15 +972,7 @@ async fn candidate_head_checks_read_the_owners_heads() {
         }
         tx.rollback().await?;
 
-        // Admission runs on the runtime role under the reader's owner scope,
-        // over a batch of a few hundred hits.
-        let batch: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT t FROM proxiima_core.memory WHERE owner_id = $1 ORDER BY t LIMIT $2",
-        )
-        .bind(reader)
-        .bind(ADMIT_BATCH)
-        .fetch_all(pool)
-        .await?;
+        // Admission runs on the runtime role under the reader's owner scope.
         let runtime = pg.clone_pool_for_backend();
         let mut tx = begin_owner_transaction(
             &runtime,

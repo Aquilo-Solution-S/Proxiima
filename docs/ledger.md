@@ -4625,20 +4625,6 @@ stateDiagram-v2
 
 ## Embeddings
 
-**Width**: The widths the store indexes.
-
-- d384
-- d768
-- d1024
-- d1536
-- d2048
-- d3072
-
-**Index encoding**: Types of the HNSW expression over the stored vector.
-
-- vector
-- halfvec
-
 **Vector storage part**: Parts of the selected vector storage lane.
 
 - heads
@@ -5028,17 +5014,6 @@ stateDiagram-v2
 **recall comparison** = \[exact, approximate]: Compare exact and approximate chunk neighbors.
 
 **worker start** = \[reconcile, gatedDrain]: Startup reconciles before the first gated claim. A transaction PostgreSQL has not confirmed settled leaves its backend, named by `pg_backend_pid()` and `backend_start`, possibly holding locks; the worker ends that backend with `pg_terminate_backend` and probes `pg_stat_activity`, with backoff, until no row names it. Only that absence settles it: not a later pass, a stop, a failed probe or a pass over other Owners. Neither the drain nor quiescence proceeds before then, and a pass whose work did not settle runs again, with backoff. Each pass resumes each Owner's sweep where the process's earlier passes settled every candidate, and a sweep that reaches the end starts again at the first memory; a restart starts at the first memory.
-
-| width | index encoding |
-| --- | --- |
-| d384 | vector |
-| d768 | vector |
-| d1024 | vector |
-| d1536 | vector |
-| d2048 | halfvec |
-| d3072 | halfvec |
-
-- index encoding: Wider lanes use half precision for the index, keeping full precision in storage.
 
 | vector lane | vector storage parts |
 | --- | --- |
