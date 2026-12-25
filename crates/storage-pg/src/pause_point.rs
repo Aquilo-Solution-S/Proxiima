@@ -15,6 +15,10 @@ pub(crate) const AFTER_SERIES_MINT: &str = "after-series-mint";
 /// right before the group-tree lock. Keyed by the group id.
 pub(crate) const BEFORE_GROUP_LOCK: &str = "before-group-lock";
 
+/// In a write that touched a conversation, after it looked for noted sentences
+/// and before it commits. Keyed by the owner.
+pub(crate) const AFTER_NOTED_LOOKUP: &str = "after-noted-lookup";
+
 type Armed = (&'static str, Uuid, Arc<Barrier>, Arc<Barrier>);
 
 static ARMED: Mutex<Vec<Armed>> = Mutex::new(Vec::new());

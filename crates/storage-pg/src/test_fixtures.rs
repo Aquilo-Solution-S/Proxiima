@@ -370,7 +370,7 @@ pub async fn undo_upload_sidecar(connection: &mut sqlx::PgConnection) -> Result<
     Ok(())
 }
 
-/// Take 0101 back out of a store without decisions.
+/// Take 0101 and 0102 back out of a store without decisions.
 async fn undo_decisions(connection: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
     for statement in [
         "DROP TRIGGER IF EXISTS memory_declares_proxiima_core_decision_v1 ON proxiima_core.memory",

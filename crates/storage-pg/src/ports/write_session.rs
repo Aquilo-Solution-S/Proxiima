@@ -981,6 +981,7 @@ impl WriteSession for PgWriteSession {
                 membership.admit(&mut tx).await?;
             }
         }
+        session.fact_writes.conversations.prove(&mut tx).await?;
         for membership in &session.membership {
             membership.admit(&mut tx).await?;
         }

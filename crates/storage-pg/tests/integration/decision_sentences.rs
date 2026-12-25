@@ -13,12 +13,15 @@ use proxiima_core::verbs::fact_ingest::{AuthorizedFactWrite, FactWriteCommand};
 use proxiima_core::{
     ConversationTool, DecisionBasis, DecisionV1, EntityId, FactPayload, GroupId, MemoryId,
     MemoryKind, NewSentence, OwnerId, Sentence, SentencePlace, SentenceProof, SentenceSpeaker,
-    SidecarPayload, SpiiceRegistry, StorageError, UserId, WriteSpaces,
+    SidecarPayload, Speaker, SpiiceRegistry, StorageError, UserId, UtteranceV1, WriteSpaces,
 };
 use proxiima_pg_testkit::{db_url, drop_db};
 use proxiima_storage_pg::test_fixtures::{create_core_db, create_group, create_user};
 use proxiima_storage_pg::verbs::forget::{erase_memory, erase_memory_series};
-use proxiima_storage_pg::{PgHostStateEraseContext, PgStorage, core_pg_sidecars};
+use proxiima_storage_pg::{
+    PgHostStateEraseContext, PgMigrationStorage, PgPoolConfig, PgStorage, PgTuning,
+    core_pg_sidecars,
+};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
@@ -190,7 +193,8 @@ async fn delete_original(pool: &sqlx::PgPool, slot: Uuid) -> TestResult {
     sqlx::query(
         "UPDATE proxiima_core.decision_sentence_original
             SET words = NULL, speaker = NULL, proof = NULL, said_at = NULL, tool = NULL,
-                answers = NULL, recorded_apart = NULL, turn = NULL, conversation_id = NULL
+                answers = NULL, recorded_apart = NULL, turn = NULL, conversation_id = NULL,
+                noted_by = NULL, noted_via = NULL
           WHERE slot = $1 AND given",
     )
     .bind(slot)
@@ -221,6 +225,28 @@ async fn place_of(pool: &sqlx::PgPool, slot: Uuid) -> TestResult<Option<String>>
         .ok_or("no vector of keepsPlace")?;
     assert_eq!(row["out"], place.is_some(), "{row}");
     Ok(place)
+}
+
+/// Store a turn the person `sayer` said long before now.
+async fn store_turn(pg: &PgStorage, sayer: OwnerId, text: String) -> TestResult {
+    let turn = UtteranceV1 {
+        speaker: Speaker::User,
+        conversation_id: "codex/7f3a".into(),
+        text,
+    };
+    let mut draft = FactWriteCommand::from_payload("core/conversation", &turn)
+        .with_lexical_language(Some("english".into()));
+    draft.occurred_at = Some(OffsetDateTime::UNIX_EPOCH);
+    let write = AuthorizedFactWrite::new_for_tests(
+        OwnerWritePermit::written_by_for_tests(sayer, MemoryKind::Fact, sayer.as_user()),
+        draft,
+        UtteranceV1::sidecar_table().map(str::to_owned),
+        Vec::new(),
+    )
+    .with_sidecar_payloads_for_tests(vec![SidecarPayload::fact(turn)]);
+    pg.ingest_authorized_fact(&write, &WriteSpaces::declined())
+        .await?;
+    Ok(())
 }
 
 fn sayer_permit(sayer: OwnerId) -> OwnerWritePermit {
@@ -319,7 +345,7 @@ async fn decision_sentence_is_whole_or_blank() -> TestResult {
         (
             "decision_sentence_original",
             "place = NULL",
-            ", turn = NULL, conversation_id = NULL",
+            ", turn = NULL, conversation_id = NULL, noted_by = NULL, noted_via = NULL",
         ),
     ] {
         for part in [
@@ -359,6 +385,103 @@ async fn decision_sentence_is_whole_or_blank() -> TestResult {
     }
     assert_eq!(update(original, &["given = false"]).await, "23514");
     assert_eq!(update(original, &["noted_in = NULL"]).await, "23502");
+    // A session belongs to a writer.
+    assert_eq!(
+        update(original, &["noted_by = NULL, noted_via = uuidv7()"]).await,
+        "23514"
+    );
+    drop_db(&name).await?;
+    Ok(())
+}
+
+/// Migration 0102 gives an original the writer of its version, a forgotten one
+/// included. One whose version is erased, as by the share of a correction, has
+/// none, and a deleted one gets none. The next turn proves the sentences of
+/// known writers and leaves the others
+/// (`Proxiima.Decisions.NotedWith.writerUnknown`).
+#[tokio::test]
+async fn decision_sentences_get_their_writer_from_its_migration() -> TestResult {
+    let (name, pg) = fresh().await?;
+    let pool = pg.pool_for_tests();
+    let person = owner(pool, "personal").await?;
+    let [living, forgotten, erased, deleted] = [
+        decide(&pg, person).await?,
+        decide(&pg, person).await?,
+        decide(&pg, person).await?,
+        decide(&pg, person).await?,
+    ];
+    let session = Uuid::now_v7();
+    // The store as 0102 finds it.
+    let mut before = pool.begin().await?;
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *before)
+        .await?;
+    for (statement, t) in [
+        (
+            "UPDATE proxiima_core.memory SET via = $2 WHERE t = $1",
+            living,
+        ),
+        (
+            "UPDATE proxiima_core.memory SET forgotten_at = now(), via = $2 WHERE t = $1",
+            forgotten,
+        ),
+        (
+            "UPDATE proxiima_core.decision_sentence_original SET noted_in = $2 WHERE t = $1",
+            erased,
+        ),
+        (
+            "UPDATE proxiima_core.decision_sentence_original
+                SET words = NULL, speaker = NULL, proof = NULL, said_at = NULL, tool = NULL,
+                    answers = NULL, recorded_apart = NULL, turn = NULL, conversation_id = NULL,
+                    place = NULL, noted_by = NULL, noted_via = NULL
+              WHERE t = $1 AND $2::uuid IS NOT NULL",
+            deleted,
+        ),
+    ] {
+        let done = sqlx::query(statement)
+            .bind(t.into_inner())
+            .bind(session)
+            .execute(&mut *before)
+            .await?;
+        assert_eq!(done.rows_affected(), 1, "{statement}");
+    }
+    sqlx::raw_sql(
+        "ALTER TABLE proxiima_core.decision_sentence_original
+             DROP COLUMN noted_by, DROP COLUMN noted_via;
+         DELETE FROM public._sqlx_migrations WHERE version = 102;",
+    )
+    .execute(&mut *before)
+    .await?;
+    before.commit().await?;
+
+    // The role a host migrates with, under its row security.
+    let (_, platform_url) = proxiima_pg_testkit::split_role_urls(&name).await?;
+    PgMigrationStorage::connect_with_config(
+        &platform_url,
+        PgPoolConfig::default(),
+        PgTuning::default(),
+    )
+    .await?
+    .run_migrations()
+    .await?;
+
+    store_turn(&pg, person, WORDS.into()).await?;
+    let writer = Some(person.into_inner());
+    for (t, expected) in [
+        (living, (writer, Some(session), Some("proven".to_owned()))),
+        (forgotten, (writer, Some(session), Some("proven".into()))),
+        (erased, (None, None, Some("noted".into()))),
+        (deleted, (None, None, None)),
+    ] {
+        let kept: (Option<Uuid>, Option<Uuid>, Option<String>) = sqlx::query_as(
+            "SELECT noted_by, noted_via, proof FROM proxiima_core.decision_sentence_original
+              WHERE t = $1",
+        )
+        .bind(t.into_inner())
+        .fetch_one(pool)
+        .await?;
+        assert_eq!(kept, expected);
+    }
     drop_db(&name).await?;
     Ok(())
 }
@@ -932,7 +1055,7 @@ async fn beside_a_deletion<T>(
         .await?;
     sqlx::query(gone!(
         "decision_sentence_original",
-        "place = NULL, turn = NULL, conversation_id = NULL"
+        "place = NULL, turn = NULL, conversation_id = NULL, noted_by = NULL, noted_via = NULL"
     ))
     .bind(slot)
     .execute(&mut *deletion)

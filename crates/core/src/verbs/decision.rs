@@ -3,6 +3,8 @@
 
 use crate::{MemoryId, OwnerId, Sentence, SentenceSpeaker, WriterAttribution};
 
+pub use crate::memory::proof::{Proven, Question, Quotation, Quoting, Standing};
+
 /// The most turns of one conversation a quote is looked for in.
 pub const CONVERSATION_WINDOW: u32 = crate::ledger!(Proxiima.Decisions.conversationWindow);
 
