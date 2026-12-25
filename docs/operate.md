@@ -77,6 +77,31 @@ Old instances keep running against the new schema until the rollout replaces
 them. A migration therefore stays compatible with the previous release, or the
 deployment stops the old instances before it migrates.
 
+A migration that rebuilds the vector indexes, as `0103` does, locks
+`proxiima_core.embeddings` until they are built, and searches and embedding
+writes wait. The builds use the migrating role's `maintenance_work_mem` and
+`max_parallel_maintenance_workers`. On one machine 162,000 vectors of 1,024
+components took 34 seconds with 8 GB and seven workers, 80 with 1 GB and two,
+and 282 with PostgreSQL's default of 64 MB and two. Raise both for the migrating
+role before the step (`ALTER ROLE .. SET maintenance_work_mem = '4GB'`) and reset
+them after it. A parallel build takes that much shared memory, so a container
+needs a `/dev/shm` at least as large (`--shm-size`; Docker gives 64 MB). The old
+table and graphs stay on disk until the migration commits: keep the size of
+`proxiima_core.embeddings` with its indexes free, and as much again for WAL.
+Then run `VACUUM (ANALYZE) proxiima_core.embeddings`, because a rewritten table
+starts without its visibility map.
+
+`0103` fails, and changes nothing, if a stored vector has a component beyond
+±65,504, the range of half precision. No text embedding model gives one; to be
+sure, run this as the table's owner: 0 rules it out. Without the first line row
+security hides every row from it:
+
+```sql
+SET app.proxiima_scope = 'platform';
+SELECT count(*) FROM proxiima_core.embeddings
+ WHERE public.vector_norm(vec) > 65504;
+```
+
 Before migrating, an administrator provisions the fixed read-only function
 owners and grants the platform role permission to switch to them. Replace
 `platform_role` below with the deployment's migration role:
@@ -122,9 +147,10 @@ series without widening the principal's owner roles.
 
 Released migrations are immutable. The core migrations start at
 `0069_baseline.sql`; the pgvector column and indexes are
-`0070_pgvector_local_vectors.sql`, which a store with a host vector index never
-applies (`RuntimeBuilder::vector_index`, or `--host-vector-index` for
-`dev-migrate`). The migrate step installs the baseline into a blank database
+`0070_pgvector_local_vectors.sql` and `0103_pgvector_embedding_signature.sql`,
+which a store with a host vector index never applies
+(`RuntimeBuilder::vector_index`, or `--host-vector-index` for `dev-migrate`).
+The migrate step installs the baseline into a blank database
 and adopts, in place and with its data, a store whose core ledger is exactly
 the head the baseline replaced; until it runs, the plan lists that adoption and
 boot refuses the store as not migrated. A store that records the baseline
@@ -439,7 +465,9 @@ and bounds the number of exact/index comparisons. `sample_count` against
 Per-space counts and minimum sampled recall expose degradation within an
 aggregate. No embeddings produces no canary; it is not perfect recall.
 Inspect the actual query plan before treating an index comparison as evidence
-about HNSW: a small fixture can choose another index path.
+about HNSW: a small fixture can choose another index path. The canary compares
+the HNSW index alone with the stored vectors; it does not measure the signature
+ranking that serves owners below the walk.
 
 Neighbor overlap measures the sampled vector index, not usefulness for an
 agent's question. The offline fixture command
@@ -487,34 +515,42 @@ PROXIIMA_SCALE_ERASE_MEMORIES=11000 \
 Each search is one `search_memories` call with a limit of 10 for one of three
 owners holding 1 %, 10 % and 89 % of the corpus; recall is the overlap with the
 exact ten nearest of that owner. One run on PostgreSQL 18.6 with pgvector
-0.8.7, `max_connections` 200 and `fsync` off, on a machine that did other work,
+0.8.3, `max_connections` 300 and `fsync` off, on a machine that did other work,
 after `VACUUM ANALYZE`, with 200,000 embeddings and 50 queries per cell:
 
 | Owner rows | `ef_search` | Iterative scan | Recall@10 | Mean ms | p95 ms |
 |---|---|---|---|---|---|
-| 2,000 | 100 | relaxed order | 1.000 | 13.9 | 15.8 |
-| 20,000 | 100 | relaxed order | 1.000 | 51.2 | 54.9 |
-| 20,000 | 400 | relaxed order | 1.000 | 51.3 | 55.8 |
-| 178,000 | 100 | relaxed order | 0.862 | 29.3 | 34.0 |
-| 178,000 | 100 | strict order | 0.654 | 30.2 | 34.2 |
-| 178,000 | 100 | off | 1.000 | 285.4 | 296.6 |
-| 178,000 | 400 | relaxed order | 0.886 | 30.6 | 37.4 |
-| 178,000 | 400 | off | 0.886 | 30.4 | 37.7 |
+| 2,000 | 100 | relaxed order | 0.998 | 7.0 | 8.4 |
+| 20,000 | 100 | relaxed order | 1.000 | 27.2 | 29.4 |
+| 20,000 | 400 | relaxed order | 1.000 | 27.3 | 29.6 |
+| 178,000 | 100 | relaxed order | 0.866 | 15.3 | 18.1 |
+| 178,000 | 100 | strict order | 0.666 | 15.0 | 18.6 |
+| 178,000 | 100 | off | 1.000 | 235.3 | 261.8 |
+| 178,000 | 400 | relaxed order | 0.904 | 15.5 | 20.5 |
+| 178,000 | 400 | off | 0.904 | 15.6 | 19.2 |
 
 The first, second and fourth rows are the default tuning. The vectors are
 synthetic (16 cluster centers plus seeded noise, 384 wide), not text
 embeddings, and this is one run: the table shows how the filtered index scan
 behaves on that geometry and says nothing about retrieval quality on real text.
-The candidate function scores the owner's chunks directly in one exact pass
-when they fit its exact-scan budget (expected for the 2,000- and 20,000-row
-owners here, which both reach recall 1.000 at every setting), and walks the
-HNSW index past that budget, falling back to the exact scan when the walk
-returns fewer memories than the search asked for (here 200). With iterative
-scan off, an HNSW scan at `ef_search` 100 returns at most 100 rows and is
-therefore expected to fall back to the exact scan (consistent with the 285.4 ms,
-recall 1.000 row); at `ef_search` 400 it can still underfill after owner
-filtering, though here the walk is expected to fill the window. The harness
-records recall and latency only and does not record which path ran.
+Every build draws its HNSW graph at random: over 20 builds on such corpora the
+178,000-row owner's recall at the default tuning lay between 0.83 and 0.90.
+The candidate function scans the owner's memories when their chunks fit its scan
+budget (expected for the 2,000- and 20,000-row owners here) and walks the HNSW
+index past that budget, falling back to the scan when the walk returns fewer
+memories than the search asked for (here 200). A scan first gathers the memories
+of the schemas and kind asked for. Up to four signature windows of them (here
+3,200) are scored exactly outright. More are ranked by signature, one bit per
+vector component against the query rounded to eight levels, and scored exactly in
+that order, in windows that double until few of the answer lie in the far half. A
+scan that ranks is approximate, like the walk: it can miss a near memory whose
+signature is far. A search that pages asks for more as it goes on; a memory only
+the wider request finds, nearer than the last one shown, appears on no page. With
+iterative scan off, an HNSW scan at `ef_search` 100 returns at most 100 rows and
+is therefore expected to fall back to the scan; at `ef_search` 400 it can still
+underfill after owner filtering, though here the walk is expected to fill the
+window. The harness records recall and latency only and does not record which path
+ran.
 
 A cosine similarity below zero is reported as a score of 0, and candidates that
 tie on their score are ordered by descending id. When the retrieved candidates

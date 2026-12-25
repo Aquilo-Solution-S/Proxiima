@@ -295,14 +295,14 @@ async fn measure_recall_sample(
     sample: RecallSampleRow,
 ) -> Result<EmbeddingRecallStratum, StorageError> {
     let lane = crate::pgvector::Lane::from_stored(sample.dim)?;
-    let query = lane.query_vector(sample.vec.as_slice());
+    let query = sample.vec.as_slice();
     let k = i64::from(RECALL_CANARY_NEIGHBORS);
     let exact_ids = current_embedding_ids_by_distance(
         pool,
         sample.owner_id,
         &sample.model_id,
         lane,
-        &query,
+        query,
         k,
         DistancePlan::Exact,
     )
@@ -312,7 +312,7 @@ async fn measure_recall_sample(
         sample.owner_id,
         &sample.model_id,
         lane,
-        &query,
+        query,
         k,
         DistancePlan::Ann,
     )
@@ -404,7 +404,7 @@ async fn current_embedding_ids_by_distance(
     owner_id: uuid::Uuid,
     model_id: &str,
     lane: crate::pgvector::Lane,
-    vec: &crate::pgvector::QueryVector,
+    query: &[f32],
     k: i64,
     plan: DistancePlan,
 ) -> Result<Vec<(uuid::Uuid, i32, i32)>, StorageError> {
@@ -437,6 +437,8 @@ async fn current_embedding_ids_by_distance(
     }
     // The canary measures ANN recall over vector rows. Distinguish chunks
     // so another chunk of the same memory cannot count as an exact match.
+    // The exact leg orders by the stored vector, so what the index loses to
+    // half precision counts against it.
     let mut sql = SqlText::new(
         "SELECT emb.entity_id, emb.embedding_version, emb.chunk_ordinal
            FROM proxiima_core.embeddings emb
@@ -449,16 +451,20 @@ async fn current_embedding_ids_by_distance(
             AND emb.owner_id = $2
             AND ",
     );
-    sql.push(lane.predicate)
-        .push("\n          ORDER BY ")
-        .push(lane.vec)
-        .push(" <=> $3")
-        .push(lane.cast)
-        .push(", emb.entity_id, emb.chunk_ordinal\n          LIMIT $4");
-    let rows = sqlx::query_as::<_, (uuid::Uuid, i32, i32)>(sql)
+    sql.push(lane.predicate).push("\n          ORDER BY ");
+    match plan {
+        DistancePlan::Exact => sql.push("emb.vec <=> $3"),
+        DistancePlan::Ann => sql.push(lane.vec).push(" <=> $3").push(lane.cast),
+    };
+    sql.push(", emb.entity_id, emb.chunk_ordinal\n          LIMIT $4");
+    let nearest = sqlx::query_as::<_, (uuid::Uuid, i32, i32)>(sql)
         .bind(model_id)
-        .bind(owner_id)
-        .bind(vec)
+        .bind(owner_id);
+    let nearest = match plan {
+        DistancePlan::Exact => nearest.bind(crate::pgvector::vector(query)?),
+        DistancePlan::Ann => nearest.bind(crate::pgvector::half_vector(query)),
+    };
+    let rows = nearest
         .bind(k)
         .fetch_all(tx.as_mut())
         .await
@@ -654,7 +660,7 @@ mod recall_tests {
         let before = planner_settings(outer.as_mut()).await;
         let dim = proxiima_core::EmbeddingDim::D384;
         let lane = crate::pgvector::Lane::of(dim);
-        let query = lane.query_vector(&vec![1.0; dim.width()]);
+        let query = vec![1.0; dim.width()];
         let owner = uuid::Uuid::now_v7();
         for plan in [super::DistancePlan::Exact, super::DistancePlan::Ann] {
             super::current_embedding_ids_by_distance(

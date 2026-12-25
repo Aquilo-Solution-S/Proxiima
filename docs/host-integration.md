@@ -1347,8 +1347,8 @@ other score fails the search. Keep the source's claim through local admission;
 fewer authorized results do not prove that the source was exhausted. The
 existing HTTP wire carries only candidates, so `VectorIndexClient` reports
 `Unknown` even for a short answer. The local index reports a short nonempty
-memory page as `Unknown` too, although only its exact scan of the owners'
-chunks returns one.
+memory page as `Unknown` too, although it returns one only after it scored
+every eligible memory exactly.
 
 Rust callers receive this metadata as `MemorySearchPage::candidate_bound` and
 `SearchReadResponse::candidate_bound`. A known candidate budget takes

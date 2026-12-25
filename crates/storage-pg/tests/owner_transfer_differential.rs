@@ -714,6 +714,7 @@ pub async fn dump_database(
                 && let Some(object) = row.as_object_mut()
             {
                 object.remove("vec");
+                object.remove("signature");
             }
             if table == "projection"
                 && let Some(object) = row.as_object_mut()

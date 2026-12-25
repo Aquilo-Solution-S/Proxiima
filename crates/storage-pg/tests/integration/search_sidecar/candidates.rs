@@ -1569,9 +1569,9 @@ async fn local_vector_candidates_read_only_the_admitted_schemas_and_kind() -> Te
         tx.rollback().await?;
     }
 
-    // The two statements the function runs, each limited to one memory: the
-    // restriction is applied before the limit, and without it the nearest of
-    // all comes first.
+    // The statements of the function that end in a limit, each limited to one
+    // memory: the restriction is applied before the limit, and without it the
+    // nearest of all comes first.
     for (label, statement) in [
         (
             "index walk",
@@ -1580,8 +1580,8 @@ async fn local_vector_candidates_read_only_the_admitted_schemas_and_kind() -> Te
             ),
         ),
         (
-            "exact scan",
-            proxiima_storage_pg::vector_index::best_chunk_scores_sql_for_tests(
+            "exact scores",
+            proxiima_storage_pg::vector_index::exact_scores_sql_for_tests(
                 proxiima_core::EmbeddingDim::D1024,
             ),
         ),
@@ -1603,6 +1603,7 @@ async fn local_vector_candidates_read_only_the_admitted_schemas_and_kind() -> Te
                 .bind(true)
                 .bind(schemas.as_deref())
                 .bind(kind)
+                .bind(vec![upload, abstraction])
                 .fetch_one(tx.as_mut())
                 .await?;
             assert_eq!(found, expected, "{label}, schemas {schemas:?}");

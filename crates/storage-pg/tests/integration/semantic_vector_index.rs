@@ -18,7 +18,7 @@ use proxiima_core::{
 };
 use proxiima_storage_pg::test_fixtures::{
     TestDerived, TestGoal, TestNote, create_embedding_of, create_user, enqueue_embedding_job,
-    fresh_pg_host_index, insert_goal_grant,
+    fresh_pg, fresh_pg_host_index, insert_goal_grant,
 };
 use proxiima_storage_pg::{PgStorage, begin_owner_transaction};
 use sqlx::PgPool;
@@ -1583,16 +1583,30 @@ async fn goal_published_superseded_version_survives_heads_only_on_host_index() -
     let index = Arc::new(InMemoryVectorIndex::default());
     let (pg, _database) =
         fresh_pg_host_index("semantic_goal_published_superseded", index.clone()).await;
+    check_goal_published_superseded_version(&pg, Some(&index)).await
+}
+
+/// The same with the vectors in the store.
+#[tokio::test]
+async fn goal_published_superseded_version_survives_heads_only_in_the_store() -> TestResult {
+    let (pg, _database) = fresh_pg("semantic_goal_published_superseded_local").await;
+    check_goal_published_superseded_version(&pg, None).await
+}
+
+async fn check_goal_published_superseded_version(
+    pg: &PgStorage,
+    index: Option<&InMemoryVectorIndex>,
+) -> TestResult {
     let source_owner = OwnerId::from(UserId::new(Uuid::now_v7()));
     let guest = UserId::new(Uuid::now_v7());
 
     let published = TestNote::new("Index result", "Published v1")
         .tags(&["wanted"])
-        .create(&pg, source_owner)
+        .create(pg, source_owner)
         .await?;
-    embed(&pg, source_owner, published.memory_id.into_inner(), 1).await?;
+    embed(pg, source_owner, published.memory_id.into_inner(), 1).await?;
     publish_semantic_fixture(
-        &pg,
+        pg,
         source_owner,
         guest,
         published.memory_id.into_inner(),
@@ -1605,16 +1619,18 @@ async fn goal_published_superseded_version_survives_heads_only_on_host_index() -
     let successor = TestNote::new("Index result", "Private v2")
         .handle(published.handle)
         .tags(&["wanted"])
-        .create(&pg, source_owner)
+        .create(pg, source_owner)
         .await?;
-    embed(&pg, source_owner, successor.memory_id.into_inner(), 1).await?;
-    assert_eq!(pg.drain_vector_index_debt(100).await?, 1);
-    let entries = index.entries(None, 10).await?.entries;
-    let published_entry = entries
-        .iter()
-        .find(|entry| entry.key.entity_id == published.memory_id.into_inner())
-        .expect("published entry present");
-    assert!(!published_entry.is_head);
+    embed(pg, source_owner, successor.memory_id.into_inner(), 1).await?;
+    if let Some(index) = index {
+        assert_eq!(pg.drain_vector_index_debt(100).await?, 1);
+        let entries = index.entries(None, 10).await?.entries;
+        let published_entry = entries
+            .iter()
+            .find(|entry| entry.key.entity_id == published.memory_id.into_inner())
+            .expect("published entry present");
+        assert!(!published_entry.is_head);
+    }
 
     let registry = proxiima_core::SpiiceRegistry::new().freeze_or_panic_for_tests();
     let scope = proxiima_core::test_fixtures::authenticated_context(

@@ -15,9 +15,8 @@ macro_rules! embedding_dims {
         /// `embeddings` table. A width outside this set has no index to be
         /// searched through; it is refused where a client is bound
         /// ([`BoundEmbeddingClient::bind`]), not discovered on the first
-        /// write. Widths above pgvector's 2,000-dimension HNSW cap for
-        /// `vector` are indexed as `halfvec`; the stored vector keeps full
-        /// precision.
+        /// write. The indexes hold their vectors as `halfvec`; the stored vector
+        /// keeps full precision.
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
         pub enum EmbeddingDim {
             $($variant),+
