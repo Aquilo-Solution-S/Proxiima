@@ -335,7 +335,7 @@ impl PgSidecarRegistryFrozen {
                 fork: crate::sidecars::ForkPolicy::Refuse,
                 memory_key_column: Some(memory_key_column),
                 natural_key_declaration: proxiima_core::NaturalKeyDeclaration::EMPTY,
-                memory_insert: Some(|_, _, _, _| Box::pin(async { Ok(()) })),
+                memory_insert: Some(|_, _, _| Box::pin(async { Ok(()) })),
                 memory_load: None,
                 memory_load_batch: Some(|_, _, _| Box::pin(async { Ok(Vec::new()) })),
                 goal_insert: None,
@@ -515,7 +515,9 @@ impl PgSidecarRegistryFrozen {
         let Some(insert) = &entry.projection_insert else {
             return Ok(());
         };
-        insert.run(tx, memory_id, lexical_language, schema_id).await
+        insert
+            .run(tx, &[(memory_id, lexical_language)], schema_id)
+            .await
     }
 
     /// Rebuild the search projection of every live memory among `versions`
@@ -974,7 +976,12 @@ impl PgSidecarRegistryFrozen {
                 entry.key.schema_id.as_str()
             ))
         })?;
-        insert(tx, memory_id, payload, super::SidecarInsertPermit::new()).await
+        insert(
+            tx,
+            &[(memory_id, payload)],
+            super::SidecarInsertPermit::new(),
+        )
+        .await
     }
 
     pub(crate) async fn insert_migration_goal_sidecar_entry(
@@ -1070,7 +1077,36 @@ impl PgSidecarWriter {
         memory_id: MemoryId,
         payload: &SidecarPayload,
     ) -> Result<(), StorageError> {
-        let Some(entry) = self.registry.entry_for_write(payload)? else {
+        let row = NewSidecarRow {
+            memory_id,
+            payload,
+            language: self.draft_language.as_deref(),
+        };
+        self.registry.insert_memory_sidecars(tx, &[row]).await
+    }
+}
+
+/// One new memory's typed payload and the lexical language its write names.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct NewSidecarRow<'a> {
+    pub(crate) memory_id: MemoryId,
+    pub(crate) payload: &'a SidecarPayload,
+    pub(crate) language: Option<&'a str>,
+}
+
+impl PgSidecarRegistryFrozen {
+    /// [`PgSidecarWriter::insert_memory_sidecar`] for the payloads of several
+    /// memories, all of one schema.
+    // Both writes use one frozen entry and one transaction (`Proxiima.Payloads.sidecarWrite`).
+    pub(crate) async fn insert_memory_sidecars(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        rows: &[NewSidecarRow<'_>],
+    ) -> Result<(), StorageError> {
+        let Some(first) = rows.first() else {
+            return Ok(());
+        };
+        let Some(entry) = self.entry_for_write(first.payload)? else {
             return Ok(());
         };
         let key = &entry.key;
@@ -1082,56 +1118,60 @@ impl PgSidecarWriter {
                 key.kind,
             ))
         })?;
-        insert(tx, memory_id, payload, super::SidecarInsertPermit::new()).await?;
+        let payloads: Vec<_> = rows
+            .iter()
+            .map(|row| (row.memory_id, row.payload))
+            .collect();
+        insert(tx, &payloads, super::SidecarInsertPermit::new()).await?;
         if let Some(insert) = &entry.projection_insert {
-            let language = self.language_bind(entry, key)?;
-            insert
-                .run(tx, memory_id, language, key.schema_id.as_str())
-                .await?;
+            let projected = rows
+                .iter()
+                .map(|row| Ok((row.memory_id, language_bind(entry, row.language)?)))
+                .collect::<Result<Vec<_>, StorageError>>()?;
+            insert.run(tx, &projected, key.schema_id.as_str()).await?;
         }
         Ok(())
     }
+}
 
-    /// What the generated statement's language bind carries, decided by the
-    /// schema's declared policy.
-    ///
-    /// `None` means "the statement does not read it": a pinned policy's
-    /// configuration is a literal in the SQL, and the deployment default is
-    /// what an explicit [`LEXICAL_LANGUAGE_DEPLOYMENT_DEFAULT`] request
-    /// resolves to through the statement's own `COALESCE`.
-    fn language_bind(
-        &self,
-        entry: &PgSidecarEntry,
-        key: &PgSidecarKey,
-    ) -> Result<Option<&str>, StorageError> {
-        match entry.projection_language {
-            // Not a projected schema, or a policy that fixes the
-            // configuration: the statement has no language bind to read.
-            None | Some(LanguagePolicy::Pinned(_) | LanguagePolicy::PinnedUnion(_)) => Ok(None),
-            Some(LanguagePolicy::PerRow { .. }) => match self.draft_language.as_deref() {
-                Some(LEXICAL_LANGUAGE_DEPLOYMENT_DEFAULT) => Ok(None),
-                Some(config) => Ok(Some(config)),
-                // Explicit over implicit: the schema says the row's
-                // language is the writer's, so a writer that named none
-                // made no choice, and stamping the deployment default here
-                // would make its own row unmatchable by its own words
-                // without anyone having decided that.
-                None => Err(StorageError::ConstraintViolation(format!(
-                    "{} declares LanguagePolicy::PerRow, so its projection row is stamped with \
-                     the writing draft's lexical language, and this draft carries none: resolve \
-                     the write's language with proxiima_core::lexical_language::\
-                     resolve_lexical_language (an omitted argument asks for the deployment \
-                     configuration), or declare a pinned language policy on the schema",
-                    key.schema_id.as_str()
-                ))),
-            },
-        }
+/// What the generated statement's language bind carries, decided by the
+/// schema's declared policy.
+///
+/// `None` means "the statement does not read it": a pinned policy's
+/// configuration is a literal in the SQL, and the deployment default is
+/// what an explicit [`LEXICAL_LANGUAGE_DEPLOYMENT_DEFAULT`] request
+/// resolves to through the statement's own `COALESCE`.
+fn language_bind<'a>(
+    entry: &PgSidecarEntry,
+    draft_language: Option<&'a str>,
+) -> Result<Option<&'a str>, StorageError> {
+    match entry.projection_language {
+        // Not a projected schema, or a policy that fixes the
+        // configuration: the statement has no language bind to read.
+        None | Some(LanguagePolicy::Pinned(_) | LanguagePolicy::PinnedUnion(_)) => Ok(None),
+        Some(LanguagePolicy::PerRow { .. }) => match draft_language {
+            Some(LEXICAL_LANGUAGE_DEPLOYMENT_DEFAULT) => Ok(None),
+            Some(config) => Ok(Some(config)),
+            // Explicit over implicit: the schema says the row's
+            // language is the writer's, so a writer that named none
+            // made no choice, and stamping the deployment default here
+            // would make its own row unmatchable by its own words
+            // without anyone having decided that.
+            None => Err(StorageError::ConstraintViolation(format!(
+                "{} declares LanguagePolicy::PerRow, so its projection row is stamped with \
+                 the writing draft's lexical language, and this draft carries none: resolve \
+                 the write's language with proxiima_core::lexical_language::\
+                 resolve_lexical_language (an omitted argument asks for the deployment \
+                 configuration), or declare a pinned language policy on the schema",
+                entry.key.schema_id.as_str()
+            ))),
+        },
     }
 }
 
 #[cfg(test)]
 mod language_bind_tests {
-    use super::{LanguagePolicy, PgSidecarEntry, PgSidecarKey, PgSidecarWriter};
+    use super::{LanguagePolicy, PgSidecarEntry, PgSidecarKey};
     use proxiima_core::lexical_language::LEXICAL_LANGUAGE_DEPLOYMENT_DEFAULT;
     use proxiima_core::verbs::schema::PayloadKind;
     use proxiima_core::{SchemaId, SchemaVersion};
@@ -1167,13 +1207,6 @@ mod language_bind_tests {
         }
     }
 
-    fn writer(draft_language: Option<&str>) -> PgSidecarWriter {
-        PgSidecarWriter {
-            registry: super::PgSidecarRegistryFrozen::default(),
-            draft_language: draft_language.map(str::to_owned),
-        }
-    }
-
     /// A pinned policy's configuration is a literal in the generated
     /// statement, so there is no bind to fill and nothing the write could
     /// say that would change the row — including a value that disagrees
@@ -1190,8 +1223,7 @@ mod language_bind_tests {
                 Some(LEXICAL_LANGUAGE_DEPLOYMENT_DEFAULT),
             ] {
                 assert_eq!(
-                    writer(draft)
-                        .language_bind(&entry(Some(policy)), &key())
+                    super::language_bind(&entry(Some(policy)), draft)
                         .expect("a pinned policy never refuses"),
                     None,
                     "{policy:?} with draft {draft:?}"
@@ -1204,9 +1236,7 @@ mod language_bind_tests {
     #[test]
     fn an_unprojected_schema_reads_nothing_off_the_write() {
         assert_eq!(
-            writer(None)
-                .language_bind(&entry(None), &key())
-                .expect("an unprojected schema never refuses"),
+            super::language_bind(&entry(None), None).expect("an unprojected schema never refuses"),
             None
         );
     }
@@ -1217,17 +1247,18 @@ mod language_bind_tests {
             column: "lexical_language",
         };
         assert_eq!(
-            writer(Some("german"))
-                .language_bind(&entry(Some(per_row)), &key())
+            super::language_bind(&entry(Some(per_row)), Some("german"))
                 .expect("a named configuration is bound"),
             Some("german")
         );
         // The deployment-default REQUEST is a choice the write made, and
         // the statement's own COALESCE is where it resolves.
         assert_eq!(
-            writer(Some(LEXICAL_LANGUAGE_DEPLOYMENT_DEFAULT))
-                .language_bind(&entry(Some(per_row)), &key())
-                .expect("an explicit deployment-default request is not a refusal"),
+            super::language_bind(
+                &entry(Some(per_row)),
+                Some(LEXICAL_LANGUAGE_DEPLOYMENT_DEFAULT)
+            )
+            .expect("an explicit deployment-default request is not a refusal"),
             None
         );
     }
@@ -1239,8 +1270,7 @@ mod language_bind_tests {
         let per_row = LanguagePolicy::PerRow {
             column: "lexical_language",
         };
-        let err = writer(None)
-            .language_bind(&entry(Some(per_row)), &key())
+        let err = super::language_bind(&entry(Some(per_row)), None)
             .expect_err("a PerRow schema refuses a write that named no language");
         let message = err.to_string();
         assert!(

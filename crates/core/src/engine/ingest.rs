@@ -10,12 +10,38 @@ use crate::error::ProtocolError;
 use crate::storage_ports::OwnerWritePermit;
 use crate::verbs::fact_ingest::{
     AuthorizedCitation, AuthorizedFactCore, AuthorizedFactWrite, AuthorizedInlineCitedObject,
-    AuthorizedNodeLinks, FactIngestOutcome, FactWriteCommand, InlineCitedObjectDraft,
-    check_occurred_at,
+    AuthorizedNodeLinks, AuthorizedTurns, FactIngestOutcome, FactWriteCommand,
+    InlineCitedObjectDraft, Turn, TurnConflict, check_occurred_at,
 };
 use crate::verbs::idempotency::KeySpace;
 use crate::verbs::schema::{PayloadKind, ProtocolPayload, SchemaInfo};
-use crate::{EntityKind, MemoryId, OwnerId, SidecarPayload};
+use crate::{EntityKind, FactPayload as _, MemoryId, OwnerId, SidecarPayload};
+
+/// Why a set of conversation turns was not stored.
+#[derive(Debug)]
+pub(crate) struct TurnsRefused {
+    /// The turn the refusal is about; `None` when it is about all of them.
+    pub(crate) turn: Option<usize>,
+    pub(crate) refusal: ProtocolError,
+}
+
+impl TurnsRefused {
+    const fn of(turn: usize, refusal: ProtocolError) -> Self {
+        Self {
+            turn: Some(turn),
+            refusal,
+        }
+    }
+}
+
+impl From<ProtocolError> for TurnsRefused {
+    fn from(refusal: ProtocolError) -> Self {
+        Self {
+            turn: None,
+            refusal,
+        }
+    }
+}
 
 /// Capture only the values which can select a natural series; body replay semantics are unchanged.
 fn bind_fact_natural_key(
@@ -612,27 +638,77 @@ impl Engine {
         let permit = authorized.owner_write_permit();
         self.validate_write_permit(permit)?;
         let fact_ingest = &self.storage().ingest.fact_ingest;
-        let schema = authorized.draft().schema_id.as_str();
+        self.in_write_spaces(
+            permit.owner(),
+            authorized.draft().schema_id.as_str(),
+            |spaces| async move {
+                fact_ingest
+                    .ingest_authorized_fact(authorized, &spaces)
+                    .await
+            },
+        )
+        .await
+    }
+
+    /// Run `write`, one storage transaction of a new `schema_id` memory of
+    /// `owner`, with the spaces its memories are queued for.
+    async fn in_write_spaces<T, F>(
+        &self,
+        owner: &OwnerId,
+        schema_id: &str,
+        write: impl Fn(crate::WriteSpaces) -> F,
+    ) -> Result<Result<T, StorageError>, ProtocolError>
+    where
+        F: Future<Output = Result<T, StorageError>>,
+    {
         // The write's own transaction checks the Owner's minimum revision
         // under its lock, so the route this process holds needs no read of
         // that minimum first. One below it is refused with nothing written,
         // and the write runs again as any other route does.
-        if let Some((spaces, _write_guard)) = self.held_write_spaces(permit.owner(), schema).await?
-        {
-            match fact_ingest
-                .ingest_authorized_fact(authorized, &spaces)
-                .await
-            {
+        if let Some((spaces, _write_guard)) = self.held_write_spaces(owner, schema_id).await? {
+            match write(spaces).await {
                 Err(StorageError::RouteRevisionStale(_)) => {}
                 outcome => return Ok(outcome),
             }
         }
-        let (embedding_spaces, _write_guard) = self
-            .embedding_spaces_for_fact(permit, authorized.draft(), None)
+        let (spaces, _write_guard) = self.embedding_spaces_for_write(owner, schema_id).await?;
+        Ok(write(spaces).await)
+    }
+
+    /// Store conversation `turns` of `owner` in one transaction: one outcome
+    /// per turn in their order, or nothing stored.
+    ///
+    /// # Errors
+    ///
+    /// `Forbidden` when the context may not write Facts on `owner`; a turn's
+    /// own refusal, which names it, when it occurred too far in the future or
+    /// its idempotency key names other content; otherwise storage faults.
+    pub(crate) async fn record_turns<A>(
+        &self,
+        authority: &A,
+        owner: OwnerId,
+        turns: Vec<Turn>,
+    ) -> Result<Vec<FactIngestOutcome>, TurnsRefused>
+    where
+        A: EngineAuthority + ?Sized,
+    {
+        // `Proxiima.Admission.factOwnerOrder`. A turn's key is judged among
+        // its writer's keys, and a turn names nothing committed.
+        let permit = self
+            .authorize_write(authority, &owner, MemoryKind::Fact, Naming::NewEntries)
             .await?;
-        Ok(fact_ingest
-            .ingest_authorized_fact(authorized, &embedding_spaces)
-            .await)
+        let turns = AuthorizedTurns::new(permit, turns, normalize_fact_draft)
+            .map_err(|(turn, refusal)| TurnsRefused::of(turn, refusal))?;
+        self.validate_write_permit(turns.owner_write_permit())?;
+        let (fact_ingest, turns) = (&self.storage().ingest.fact_ingest, &turns);
+        self.in_write_spaces(&owner, crate::UtteranceV1::SCHEMA_ID, |spaces| async move {
+            fact_ingest.ingest_turns(turns, &spaces).await
+        })
+        .await?
+        .map_err(super::errors::map_fact_ingest_error)?
+        .map_err(|TurnConflict { turn, conflict }| {
+            TurnsRefused::of(turn, super::errors::map_fact_ingest_error(conflict.into()))
+        })
     }
 
     fn authorize_inline_citation(

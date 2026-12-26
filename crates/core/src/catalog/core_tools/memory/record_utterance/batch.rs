@@ -3,8 +3,10 @@ use std::collections::HashSet;
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 
-use super::{AUTHORING_BODY_MAX, PreparedTurn, RecordUtteranceArgs, RecordUtteranceOutput};
+use super::{AUTHORING_BODY_MAX, RecordUtteranceArgs, RecordUtteranceOutput};
 use crate::catalog::core_tools::memory_spaces::resolve_space_for_write;
+use crate::engine::TurnsRefused;
+use crate::verbs::fact_ingest::Turn;
 use crate::{Replay, Tool, ToolCtx, ToolEffect, ToolError};
 
 const MAX_TURNS: usize = crate::ledger!(Proxiima.Admission.utteranceBatchMax);
@@ -110,7 +112,7 @@ impl BatchTurn {
 }
 
 impl RecordUtteranceBatchArgs {
-    fn prepare(self) -> Result<Vec<PreparedTurn>, ToolError> {
+    fn prepare(self) -> Result<Vec<Turn>, ToolError> {
         let bytes = self.space.as_ref().map_or(0, String::len)
             + self.turns.iter().map(BatchTurn::bytes).sum::<usize>();
         if bytes > MAX_BYTES {
@@ -177,20 +179,17 @@ impl Tool for RecordUtteranceBatchTool {
         Box::pin(async move {
             let (space, authz) = resolve_space_for_write(&ctx, args.space.as_deref())?;
             let turns = args.prepare()?;
-            let engine = ctx.engine();
-            let mut unit = engine.unit_of_work(&authz).await?;
-            let mut results = Vec::with_capacity(turns.len());
-            for (index, turn) in turns.iter().enumerate() {
-                let outcome =
-                    unit.ingest_fact(turn.fact(space.owner))
-                        .await
-                        .map_err(|mut error| {
-                            error.message = format!("turns[{index}]: {}", error.message);
-                            error
-                        })?;
-                results.push(outcome.into());
-            }
-            unit.commit().await?;
+            let outcomes = ctx
+                .engine()
+                .record_turns(&authz, space.owner, turns)
+                .await
+                .map_err(|TurnsRefused { turn, mut refusal }| {
+                    if let Some(index) = turn {
+                        refusal.message = format!("turns[{index}]: {}", refusal.message);
+                    }
+                    refusal
+                })?;
+            let results = outcomes.into_iter().map(Into::into).collect();
             Ok(RecordUtteranceBatchOutput { results })
         })
     }

@@ -61,19 +61,33 @@ pub async fn upsert_sketch(
     kind: PgSketchKind,
     text: &str,
 ) -> Result<(), StorageError> {
-    let text = truncate_sketch(text);
+    upsert_sketches(tx, owner_id, kind, &[(t, text)]).await
+}
+
+/// Write the sketches of `rows`, entries of one kind and owner.
+pub(crate) async fn upsert_sketches(
+    tx: &mut Transaction<'_, Postgres>,
+    owner_id: Uuid,
+    kind: PgSketchKind,
+    rows: &[(Uuid, &str)],
+) -> Result<(), StorageError> {
+    let (ts, texts): (Vec<Uuid>, Vec<String>) = rows
+        .iter()
+        .map(|(t, text)| (*t, truncate_sketch(text)))
+        .unzip();
     sqlx::query(
         "INSERT INTO proxiima_core.sketch (t, owner_id, kind, text)
-         VALUES ($1, $2, $3::proxiima_core.sketch_kind, $4)
+         SELECT new.t, $2, $3::proxiima_core.sketch_kind, new.text
+           FROM unnest($1::uuid[], $4::text[]) AS new(t, text)
          ON CONFLICT (t) DO UPDATE
            SET owner_id = EXCLUDED.owner_id,
                kind = EXCLUDED.kind,
                text = EXCLUDED.text",
     )
-    .bind(t)
+    .bind(&ts)
     .bind(owner_id)
     .bind(kind)
-    .bind(&text)
+    .bind(&texts)
     .execute(tx.as_mut())
     .await
     .map_err(map_err)?;

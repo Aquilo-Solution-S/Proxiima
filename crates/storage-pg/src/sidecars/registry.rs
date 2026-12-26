@@ -1,5 +1,5 @@
 use super::dispatch::{
-    copy_goal_sidecar, insert_goal_sidecar, insert_memory_sidecar, load_memory_payload,
+    copy_goal_sidecar, insert_goal_sidecar, insert_memory_sidecars, load_memory_payload,
     load_memory_payload_batch,
 };
 use super::{
@@ -88,7 +88,7 @@ impl PgSidecarRegistry {
                 fork: <P as PgMemoryPayload>::FORK,
                 memory_key_column: Some(<P as PgMemoryPayload>::MEMORY_KEY_COLUMN),
                 natural_key_declaration: proxiima_core::NaturalKeyDeclaration::of::<P>(),
-                memory_insert: Some(insert_memory_sidecar::<P>),
+                memory_insert: Some(insert_memory_sidecars::<P>),
                 memory_load: Some(load_memory_payload::<P>),
                 memory_load_batch: Some(load_memory_payload_batch::<P>),
                 goal_insert: None,
@@ -191,7 +191,7 @@ impl PgSidecarRegistry {
                 fork: <P as PgMemoryPayload>::FORK,
                 memory_key_column: Some(<P as PgMemoryPayload>::MEMORY_KEY_COLUMN),
                 natural_key_declaration: proxiima_core::NaturalKeyDeclaration::EMPTY,
-                memory_insert: Some(insert_memory_sidecar::<P>),
+                memory_insert: Some(insert_memory_sidecars::<P>),
                 memory_load: Some(load_memory_payload::<P>),
                 memory_load_batch: Some(load_memory_payload_batch::<P>),
                 goal_insert: None,
@@ -702,7 +702,7 @@ mod memory_key_agreement_tests {
             fork: crate::sidecars::ForkPolicy::Refuse,
             memory_key_column: Some(key_column),
             natural_key_declaration: proxiima_core::NaturalKeyDeclaration::EMPTY,
-            memory_insert: Some(|_, _, _, _| Box::pin(async { Ok(()) })),
+            memory_insert: Some(|_, _, _| Box::pin(async { Ok(()) })),
             memory_load: None,
             memory_load_batch: Some(|_, _, _| Box::pin(async { Ok(Vec::new()) })),
             goal_insert: None,

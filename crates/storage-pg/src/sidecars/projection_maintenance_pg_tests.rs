@@ -453,8 +453,8 @@ async fn a_projection_row_cannot_claim_a_schema_its_memory_is_not() {
 
         // A real, declared schema id — and not this memory's.
         let wrong = sqlx::query(sql.clone())
-            .bind(t.into_inner())
-            .bind(None::<&str>)
+            .bind([t.into_inner()])
+            .bind([None::<&str>])
             .bind("core/interpretation-v1")
             .execute(pool)
             .await?;
@@ -474,8 +474,8 @@ async fn a_projection_row_cannot_claim_a_schema_its_memory_is_not() {
         // Without it, a guard that rejected EVERYTHING would pass the half
         // above.
         let right = sqlx::query(sql)
-            .bind(t.into_inner())
-            .bind(None::<&str>)
+            .bind([t.into_inner()])
+            .bind([None::<&str>])
             .bind(AgentNoteV1::SCHEMA_ID)
             .execute(pool)
             .await?;
@@ -589,8 +589,8 @@ async fn a_sidecar_keyed_on_its_own_column_name_still_files_its_projection_row()
         );
 
         let filed = sqlx::query(sql)
-            .bind(t.into_inner())
-            .bind(Some("german"))
+            .bind([t.into_inner()])
+            .bind([Some("german")])
             .bind(AgentNoteV1::SCHEMA_ID)
             .execute(pool)
             .await?;

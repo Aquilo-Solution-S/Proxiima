@@ -12,11 +12,12 @@
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use proxiima_core::storage_ports::OwnerWritePermit;
 use proxiima_core::verbs::decision::{Proven, Question, Quotation, Quoting, StoredTurn};
-use proxiima_core::verbs::fact_ingest::{AuthorizedFactWrite, FactIngestOutcome};
+use proxiima_core::verbs::fact_ingest::FactIngestOutcome;
 use proxiima_core::{
     ConversationTool, DecisionV1, MemoryId, MemoryKind, NewSentence, OCCURRED_AT_FUTURE_BOUND,
-    OwnerId, OwnerScope, SentenceProof, SentenceSpeaker, StorageError, UtteranceV1,
+    OwnerId, OwnerScope, SentenceProof, SentenceSpeaker, SidecarPayload, StorageError, UtteranceV1,
     WriterAttribution,
 };
 use sqlx::{Acquire, Postgres, Transaction};
@@ -37,32 +38,33 @@ pub(crate) struct TouchedConversations {
 }
 
 impl TouchedConversations {
-    /// Keep the conversations of a Fact this transaction stored.
-    pub(crate) fn note(&mut self, authorized: &AuthorizedFactWrite, outcome: &FactIngestOutcome) {
+    /// Keep the conversations a payload of a Fact this transaction stored
+    /// under `permit` is part of.
+    pub(crate) fn note(
+        &mut self,
+        permit: &OwnerWritePermit,
+        payload: &SidecarPayload,
+        occurred_at: Option<OffsetDateTime>,
+        outcome: &FactIngestOutcome,
+    ) {
         if outcome.idempotent_replay {
             return;
         }
-        let permit = authorized.owner_write_permit();
-        for payload in authorized.sidecar_payloads() {
-            if let Some(turn) = payload.downcast_ref::<UtteranceV1>() {
-                let said = authorized
-                    .draft()
-                    .occurred_at
-                    .unwrap_or_else(|| outcome.memory_id.created_at());
+        if let Some(turn) = payload.downcast_ref::<UtteranceV1>() {
+            let said = occurred_at.unwrap_or_else(|| outcome.memory_id.created_at());
+            self.earliest
+                .entry((*permit.owner(), turn.conversation_id.clone()))
+                .and_modify(|earliest| *earliest = earliest.map(|time| time.min(said)))
+                .or_insert(Some(said));
+        } else if let Some(decision) = payload.downcast_ref::<DecisionV1>() {
+            for conversation in awaited(&decision.basis.new) {
                 self.earliest
-                    .entry((*permit.owner(), turn.conversation_id.clone()))
-                    .and_modify(|earliest| *earliest = earliest.map(|time| time.min(said)))
-                    .or_insert(Some(said));
-            } else if let Some(decision) = payload.downcast_ref::<DecisionV1>() {
-                for conversation in awaited(&decision.basis.new) {
-                    self.earliest
-                        .insert((*permit.owner(), conversation.clone()), None);
-                }
-            } else {
-                continue;
+                    .insert((*permit.owner(), conversation.clone()), None);
             }
-            self.read_scope = permit.read_scope().cloned();
+        } else {
+            return;
         }
+        self.read_scope = permit.read_scope().cloned();
     }
 
     /// Prove what the stored turns prove, as the last work of the

@@ -292,7 +292,7 @@ async fn admit_fork(
             super::fact_embeddings::enqueue_embedding_jobs_in_tx(
                 tx,
                 target_owner.into_inner(),
-                outcome.memory_id.into_inner(),
+                &[outcome.memory_id.into_inner()],
                 permit.queued_spaces().spaces(),
             )
             .await?;

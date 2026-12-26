@@ -273,8 +273,8 @@ async fn project(
         proxiima_storage_pg::projection::projection_insert_sql(&proxiima_core::SPIICE_0, schema)
             .expect("the generator emits a valid statement");
     sqlx::query(sql)
-        .bind(t)
-        .bind(language)
+        .bind([t])
+        .bind([language])
         .bind(schema_id)
         .execute(&mut *conn)
         .await?;

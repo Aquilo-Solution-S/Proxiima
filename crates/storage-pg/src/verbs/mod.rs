@@ -38,3 +38,4 @@ pub(crate) mod retention;
 pub(crate) mod series_erase;
 pub(crate) mod sketch;
 pub(crate) mod source_cursors;
+pub(crate) mod turn_ingest;

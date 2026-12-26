@@ -4,25 +4,30 @@ use super::{
     SidecarInsertPermit, SidecarPayload, StorageError, Transaction,
 };
 
-pub(super) fn insert_memory_sidecar<'t, P>(
+pub(super) fn insert_memory_sidecars<'t, P>(
     tx: &'t mut Transaction<'_, Postgres>,
-    memory_id: MemoryId,
-    payload: &'t SidecarPayload,
+    rows: &'t [(MemoryId, &'t SidecarPayload)],
     permit: SidecarInsertPermit,
 ) -> PgSidecarFuture<'t>
 where
     P: PgMemorySidecar,
 {
     Box::pin(async move {
-        let typed = payload.downcast_ref::<P>().ok_or_else(|| {
-            StorageError::ConstraintViolation(format!(
-                "sidecar payload type mismatch for {} v{} {:?}",
-                payload.schema_id.as_str(),
-                payload.schema_version.into_inner(),
-                payload.kind,
-            ))
-        })?;
-        typed.insert_memory_sidecar(tx, memory_id, permit).await
+        let typed = rows
+            .iter()
+            .map(|(memory_id, payload)| {
+                let typed = payload.downcast_ref::<P>().ok_or_else(|| {
+                    StorageError::ConstraintViolation(format!(
+                        "sidecar payload type mismatch for {} v{} {:?}",
+                        payload.schema_id.as_str(),
+                        payload.schema_version.into_inner(),
+                        payload.kind,
+                    ))
+                })?;
+                Ok((*memory_id, typed))
+            })
+            .collect::<Result<Vec<_>, StorageError>>()?;
+        P::insert_memory_sidecars(&typed, tx, permit).await
     })
 }
 

@@ -1350,7 +1350,7 @@ async fn restore_in_lifecycle(
             crate::verbs::fact_embeddings::enqueue_embedding_jobs_in_tx(
                 tx,
                 reach.owner_id,
-                t,
+                &[t],
                 embeddings.spaces.spaces(),
             )
             .await?;

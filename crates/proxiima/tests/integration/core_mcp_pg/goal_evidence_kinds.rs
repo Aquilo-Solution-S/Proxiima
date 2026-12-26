@@ -40,13 +40,22 @@ impl Env {
     }
 
     /// An env that embeds through `client`.
-    #[cfg(feature = "openai-compat-embed")]
     pub(super) async fn embedding(
         prefix: &str,
         client: std::sync::Arc<dyn proxiima_core::embedding::EmbeddingClient>,
     ) -> TestResult<Self> {
         let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
         Self::built(prefix, owner, owner, None, Some(client)).await
+    }
+
+    /// Stop the env's embedding worker, so queued jobs stay queued.
+    pub(super) async fn hold_embedding_jobs(&self) -> TestResult<()> {
+        self.built
+            .feature_control(proxiima::Feature::EmbeddingWorker)
+            .ok_or("no embedding worker")?
+            .quiesce()
+            .await?;
+        Ok(())
     }
 
     pub(super) async fn in_owner(

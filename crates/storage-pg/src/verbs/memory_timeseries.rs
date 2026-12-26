@@ -201,7 +201,7 @@ impl HeldOwnerFences {
 }
 
 /// The source whose ledger rows a write's request key claims.
-fn request_source(draft: &FactWriteCommand) -> Option<String> {
+pub(super) fn request_source(draft: &FactWriteCommand) -> Option<String> {
     let request = draft.request.as_ref()?;
     Some(request.scope().ledger_source())
 }
@@ -435,6 +435,14 @@ async fn decide_admission_replay(
     )
 }
 
+/// When the Fact of `draft`, admitted at `t`, happened: the instant it names,
+/// or else its admission (`Proxiima.Memory.occurrenceSource`).
+pub(super) fn fact_occurrence(draft: &FactWriteCommand, t: Uuid) -> time::OffsetDateTime {
+    draft
+        .occurred_at
+        .unwrap_or_else(|| MemoryId::new(t).created_at())
+}
+
 async fn inherited_fork_source(
     tx: &mut Transaction<'_, Postgres>,
     source: Option<Uuid>,
@@ -505,12 +513,7 @@ pub(crate) async fn prepare_memory_admission_at(
     };
     #[cfg(test)]
     crate::pause_point::reach(crate::pause_point::AFTER_SERIES_MINT, handle).await;
-    // `Proxiima.Memory.occurrenceSource`.
-    let occurred_at = (kind == PgMemoryKind::Fact).then(|| {
-        draft
-            .occurred_at
-            .unwrap_or_else(|| MemoryId::new(t).created_at())
-    });
+    let occurred_at = (kind == PgMemoryKind::Fact).then(|| fact_occurrence(draft, t));
 
     let guided_by: Vec<Uuid> = options.guided_by.iter().map(|id| id.into_inner()).collect();
     let targets: Vec<Uuid> = std::iter::once(t)
@@ -564,14 +567,33 @@ pub(crate) async fn prepare_memory_admission_at(
     )))
 }
 
-/// Take the owner, source and scope fences of a new admission, and its
-/// `owners` row, except those `held` names as already this transaction's.
+/// Take the fences and the `owners` row of a new admission, except those
+/// `held` names as already this transaction's.
 async fn take_admission_fences(
     tx: &mut Transaction<'_, Postgres>,
     admission: MemoryAdmissionDraft<'_>,
     held: FencesHeld,
 ) -> Result<(), StorageError> {
-    let owner = admission.owner;
+    let source = admission.draft.source_id.clone();
+    // The request key's claim needs its ledger's fence too, and every lock an
+    // admission takes later comes after the fences.
+    let sources = [
+        source.filter(|_| !held.source),
+        request_source(admission.draft).filter(|_| !held.request),
+    ];
+    let sources = sources.into_iter().flatten().collect();
+    take_write_fences(tx, admission.owner, held.owner, sources, admission.scopes).await
+}
+
+/// Take `owner`'s fence, unless this transaction holds it, then the fences of
+/// `sources` and `scopes`, and ensure the `owners` row.
+pub(super) async fn take_write_fences(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: &OwnerId,
+    owner_held: bool,
+    sources: std::collections::BTreeSet<String>,
+    scopes: &[ScopeFenceTarget],
+) -> Result<(), StorageError> {
     // A new admission takes the owner fence BEFORE arbitrating the owner row.
     // This is the absent-owner half of the transfer order: a transfer may
     // already hold the destination fence while it creates that row, so an
@@ -579,22 +601,14 @@ async fn take_admission_fences(
     // behind its own uncommitted owner row.
     // A fence an earlier admission of this transaction holds is held until
     // commit, and so is the `owners` row it ensured.
-    if !held.owner {
+    if !owner_held {
         crate::access::fences::lock_owner_fence_shared_tx(tx, owner).await?;
     }
-    // The request key's claim needs its ledger's fence too, and every lock an
-    // admission takes later comes after the fences.
-    let source = admission.draft.source_id.clone();
-    let sources = [
-        source.filter(|_| !held.source),
-        request_source(admission.draft).filter(|_| !held.request),
-    ];
-    let mut sources: Vec<String> = sources.into_iter().flatten().collect();
-    sources.sort_unstable();
+    let sources: Vec<String> = sources.into_iter().collect();
     crate::access::fences::lock_source_fences_shared_tx(tx, owner, &sources).await?;
     // `Proxiima.Payloads.scopeAdmissionOrder` avoids a lock cycle with scope erase.
-    fence_declared_scopes(tx, owner, admission.scopes).await?;
-    if !held.owner {
+    fence_declared_scopes(tx, owner, scopes).await?;
+    if !owner_held {
         crate::access::owner_registry::ensure_owner_row(tx.as_mut(), owner).await?;
     }
     // These fences are held through commit, so a whole-owner/source erase
@@ -774,7 +788,7 @@ async fn load_ingest_replay(
     // Missing refs refuse replay because an empty default could bless a changed declaration.
     let lifecycle = crate::lifecycle_scope::PgLifecycleScope::enter(tx.as_mut()).await?;
     let replay_row: Result<Option<ReplayRow>, StorageError> = sqlx::query_as(
-        "SELECT handle, refs, goal_refs, forgotten_at IS NOT NULL
+        "SELECT handle, refs, goal_refs, forgotten_at IS NOT NULL, blob_id
            FROM proxiima_core.memory_including_forgotten WHERE t = $1 AND owner_id = $2",
     )
     .bind(replay_t)
@@ -798,15 +812,22 @@ async fn load_ingest_replay(
         receipt_id: None,
         memory_id: MemoryId::new(replay_t),
         idempotent_replay: true,
-        cited_object_id: None,
+        cited_object_id: replay_row.4,
         handle: replay_row.0,
         forgotten: replay_row.3,
         displaced: None,
     }))
 }
 
-/// `(handle, refs, goal_refs, forgotten)` of a replayed admission.
-type ReplayRow = (Uuid, Option<Vec<Uuid>>, Option<Vec<Uuid>>, bool);
+/// `(handle, refs, goal_refs, forgotten, cited object)` of a replayed
+/// admission; a forgotten one's citation is still its own.
+type ReplayRow = (
+    Uuid,
+    Option<Vec<Uuid>>,
+    Option<Vec<Uuid>>,
+    bool,
+    Option<Uuid>,
+);
 
 /// What a sourced admission's replay key resolves to, before any fence.
 #[derive(Debug)]
@@ -824,12 +845,12 @@ enum ReplayDecision {
 /// The replay key a sourced admission arrived under, with the pins a replay
 /// must match.
 #[derive(Debug, Clone, Copy)]
-struct IngestReceipt<'a> {
-    owner_id: Uuid,
-    source_id: &'a str,
-    key: &'a str,
-    refs: &'a [Uuid],
-    goal_refs: &'a [Uuid],
+pub(super) struct IngestReceipt<'a> {
+    pub(super) owner_id: Uuid,
+    pub(super) source_id: &'a str,
+    pub(super) key: &'a str,
+    pub(super) refs: &'a [Uuid],
+    pub(super) goal_refs: &'a [Uuid],
 }
 
 async fn replay_decision(
@@ -984,15 +1005,32 @@ async fn claim_replay(
     ) else {
         return Ok(None);
     };
+    let receipt = IngestReceipt {
+        owner_id: prepared.owner_id,
+        source_id,
+        key,
+        refs: &prepared.refs,
+        goal_refs: &prepared.goal_refs,
+    };
+    claim_receipt(tx, receipt, prepared.t).await
+}
+
+/// Claim a sourced replay key for `t`: `None` when it was free, else the
+/// replay of the admission that holds it.
+pub(super) async fn claim_receipt(
+    tx: &mut Transaction<'_, Postgres>,
+    receipt: IngestReceipt<'_>,
+    t: Uuid,
+) -> Result<Option<FactIngestOutcome>, StorageError> {
     let claimed = sqlx::query(
         "INSERT INTO proxiima_core.ingest_keys (owner_id, source_id, ingest_key, t)
          VALUES ($1, $2, $3, $4)
          ON CONFLICT (owner_id, source_id, ingest_key) DO NOTHING",
     )
-    .bind(prepared.owner_id)
-    .bind(source_id)
-    .bind(key)
-    .bind(prepared.t)
+    .bind(receipt.owner_id)
+    .bind(receipt.source_id)
+    .bind(receipt.key)
+    .bind(t)
     .execute(tx.as_mut())
     .await
     .map_err(map_err)?;
@@ -1001,11 +1039,11 @@ async fn claim_replay(
     }
     load_ingest_replay(
         tx,
-        prepared.owner_id,
-        source_id,
-        key,
-        &prepared.refs,
-        &prepared.goal_refs,
+        receipt.owner_id,
+        receipt.source_id,
+        receipt.key,
+        receipt.refs,
+        receipt.goal_refs,
     )
     .await?
     .ok_or_else(|| internal("ingest key conflict had no replay row".to_owned()))
@@ -1196,17 +1234,36 @@ async fn materialize_validated(
         ],
     );
     let content_id = resolve_admission_content_id(tx, &prepared, content_id).await?;
-    advance_memory_head(tx, &prepared).await?;
-    insert_memory_revision(tx, &prepared, content_id, &read_pins).await?;
-    record_other_store_reads(tx, prepared.t, &reads.other_store).await?;
-    super::sketch::upsert_sketch(
-        tx,
-        prepared.owner_id,
-        prepared.t,
-        prepared.kind.into(),
-        &prepared.sketch,
-    )
-    .await?;
+    let shared = SharedColumns {
+        owner_id: prepared.owner_id,
+        writer: prepared.writer,
+        kind: prepared.kind,
+        schema_id: prepared.draft.schema_id.as_str(),
+        origins: &prepared.origins,
+        refs: &prepared.refs,
+        goal_refs: &prepared.goal_refs,
+        guided_by: &prepared.guided_by,
+        sidecar_tables: &prepared.sidecar_tables,
+        forked_from: prepared.forked_from,
+        read_pins: &read_pins,
+    };
+    let version = NewVersion {
+        handle: prepared.handle,
+        t: prepared.t,
+        source_id: prepared.draft.source_id.as_deref(),
+        ingest_key: prepared.draft.ingest_key.as_deref(),
+        blob_id: prepared.draft.blob_id,
+        content_id,
+        occurred_at: prepared.occurred_at,
+        lexical_language: prepared.draft.lexical_language.as_deref(),
+        sketch: &prepared.sketch,
+    };
+    if prepared.handle_origin.starts_series() {
+        start_series(tx, shared, &[version]).await?;
+    } else {
+        advance_series(tx, &prepared).await?;
+    }
+    insert_versions(tx, shared, &[version], &reads.other_store).await?;
     Ok(FactIngestOutcome {
         receipt_id: None,
         memory_id: MemoryId::new(prepared.t),
@@ -1226,9 +1283,9 @@ fn stored_local_reads(reads: Vec<Uuid>, stronger: &[&[Uuid]]) -> Vec<Uuid> {
         .collect()
 }
 
-struct ValidatedReads {
-    local: Vec<Uuid>,
-    other_store: Vec<Uuid>,
+pub(super) struct ValidatedReads {
+    pub(super) local: Vec<Uuid>,
+    pub(super) other_store: Vec<Uuid>,
 }
 
 /// Resolve local pins under the bound reader's scope in the write transaction,
@@ -1236,7 +1293,7 @@ struct ValidatedReads {
 /// refuses a strict write and is omitted on replay (`Proxiima.Edges.admitLocalRead`,
 /// `Proxiima.Edges.only_a_replayed_read_is_omitted`).
 /// Other-store pins still require evidence from the other-stores port.
-async fn validate_read_set(
+pub(super) async fn validate_read_set(
     tx: &mut Transaction<'_, Postgres>,
     bound: &BoundReadSet,
 ) -> Result<ValidatedReads, StorageError> {
@@ -1270,12 +1327,12 @@ async fn validate_read_set(
     Ok(ValidatedReads { local, other_store })
 }
 
-/// Record the other-store reads of a fresh row in `memory_external_origin`
+/// Record the other-store reads of fresh rows in `memory_external_origin`
 /// with kind `read`. An origin or reference this write records for the same
 /// memory afterwards replaces the row ([`super::derive_append::record_external_edges`]).
 async fn record_other_store_reads(
     tx: &mut Transaction<'_, Postgres>,
-    t: Uuid,
+    ts: &[Uuid],
     reads: &[Uuid],
 ) -> Result<(), StorageError> {
     if reads.is_empty() {
@@ -1283,10 +1340,10 @@ async fn record_other_store_reads(
     }
     sqlx::query(
         "INSERT INTO proxiima_core.memory_external_origin (t, memory, edge_kind)
-         SELECT $1, read.memory, $3 FROM unnest($2::uuid[]) AS read(memory)
+         SELECT t, memory, $3 FROM unnest($1::uuid[]) AS t CROSS JOIN unnest($2::uuid[]) AS memory
          ON CONFLICT DO NOTHING",
     )
-    .bind(t)
+    .bind(ts)
     .bind(reads)
     .bind(proxiima_core::EdgeKind::Read.as_str())
     .execute(tx.as_mut())
@@ -1326,27 +1383,70 @@ async fn resolve_admission_content_id(
     ))
 }
 
+/// What the new versions of one write have in common.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct SharedColumns<'a> {
+    pub(super) owner_id: Uuid,
+    pub(super) writer: proxiima_core::WriterAttribution,
+    pub(super) kind: PgMemoryKind,
+    pub(super) schema_id: &'a str,
+    pub(super) origins: &'a [Uuid],
+    pub(super) refs: &'a [Uuid],
+    pub(super) goal_refs: &'a [Uuid],
+    pub(super) guided_by: &'a [Uuid],
+    pub(super) sidecar_tables: &'a [String],
+    pub(super) forked_from: Option<Uuid>,
+    pub(super) read_pins: &'a [Uuid],
+}
+
+/// One new version of a write, beside its [`SharedColumns`].
+#[derive(Debug, Clone, Copy)]
+pub(super) struct NewVersion<'a> {
+    pub(super) handle: Uuid,
+    pub(super) t: Uuid,
+    pub(super) source_id: Option<&'a str>,
+    pub(super) ingest_key: Option<&'a str>,
+    pub(super) blob_id: Option<Uuid>,
+    pub(super) content_id: Option<Uuid>,
+    pub(super) occurred_at: Option<time::OffsetDateTime>,
+    pub(super) lexical_language: Option<&'a str>,
+    /// The one line recall and think show for it.
+    pub(super) sketch: &'a str,
+}
+
+/// Open the series of `versions`, each at its first version. A handle that is
+/// already a series is refused by `memory_head_pkey`.
+pub(super) async fn start_series(
+    tx: &mut Transaction<'_, Postgres>,
+    shared: SharedColumns<'_>,
+    versions: &[NewVersion<'_>],
+) -> Result<(), StorageError> {
+    let (handles, ts): (Vec<Uuid>, Vec<Uuid>) = versions
+        .iter()
+        .map(|version| (version.handle, version.t))
+        .unzip();
+    sqlx::query(
+        "INSERT INTO proxiima_core.memory_head (handle, kind, schema_id, owner_id, t)
+         SELECT new.handle, $2::proxiima_core.memory_kind, $3, $4, new.t
+           FROM unnest($1::uuid[], $5::uuid[]) AS new(handle, t)",
+    )
+    .bind(&handles)
+    .bind(shared.kind)
+    .bind(shared.schema_id)
+    .bind(shared.owner_id)
+    .bind(&ts)
+    .execute(tx.as_mut())
+    .await
+    .map_err(map_err)?;
+    Ok(())
+}
+
 /// Move the series head to this admission's `t`, refusing a handle already
 /// held under a different kind, schema or owner.
-async fn advance_memory_head(
+async fn advance_series(
     tx: &mut Transaction<'_, Postgres>,
     prepared: &PreparedMemoryAdmissionNew,
 ) -> Result<(), StorageError> {
-    let kind = prepared.kind;
-    if prepared.handle_origin.starts_series() {
-        sqlx::query(
-            "INSERT INTO proxiima_core.memory_head (handle, kind, schema_id, owner_id, t) VALUES ($1, $2::proxiima_core.memory_kind, $3, $4, $5)",
-        )
-        .bind(prepared.handle)
-        .bind(kind)
-        .bind(prepared.draft.schema_id.as_str())
-        .bind(prepared.owner_id)
-        .bind(prepared.t)
-        .execute(tx.as_mut())
-        .await
-        .map_err(map_err)?;
-        return Ok(());
-    }
     // Preparation mints strictly above the expected head, and the locked
     // comparison rejects a changed head. Reserved lifecycle identities use
     // fresh handles. A successful admission therefore becomes the head even
@@ -1361,7 +1461,7 @@ async fn advance_memory_head(
          RETURNING handle",
     )
     .bind(prepared.handle)
-    .bind(kind)
+    .bind(prepared.kind)
     .bind(prepared.draft.schema_id.as_str())
     .bind(prepared.owner_id)
     .bind(prepared.t)
@@ -1386,50 +1486,60 @@ fn stamped_language(draft_language: Option<&str>) -> Option<&str> {
     })
 }
 
-/// Append the immutable Memory revision row itself.
-async fn insert_memory_revision(
+/// Append the immutable Memory rows of `versions`, the other-store reads
+/// they share and their sketches. Their series heads are there already.
+pub(super) async fn insert_versions(
     tx: &mut Transaction<'_, Postgres>,
-    prepared: &PreparedMemoryAdmissionNew,
-    content_id: Option<Uuid>,
-    read_pins: &[Uuid],
+    shared: SharedColumns<'_>,
+    versions: &[NewVersion<'_>],
+    other_store_reads: &[Uuid],
 ) -> Result<(), StorageError> {
     // `Proxiima.Memory.versionAction`.
-    let draft = &prepared.draft;
-    let kind = prepared.kind;
+    fn column<'a, T>(versions: &[NewVersion<'a>], of: impl Fn(&NewVersion<'a>) -> T) -> Vec<T> {
+        versions.iter().map(of).collect()
+    }
+    let ts = column(versions, |version| version.t);
     sqlx::query(
         "INSERT INTO proxiima_core.memory
             (handle, t, kind, owner_id, schema_id, source_id, ingest_key, blob_id,
              content_id, origins, refs, goal_refs, guided_by, sidecar_tables, occurred_at, \"by\", via, forked_from,
              lexical_language, reads)
-         VALUES ($1, $2, $3::proxiima_core.memory_kind, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
-                 $14, $15, $16, $17, $18,
-                 COALESCE($19::regconfig, proxiima_core.lexical_config()), $20)",
+         SELECT new.handle, new.t, $3::proxiima_core.memory_kind, $4, $5, new.source_id,
+                new.ingest_key, new.blob_id, new.content_id, $10, $11, $12, $13, $14,
+                new.occurred_at, $16, $17, $18,
+                COALESCE(new.lexical_language::regconfig, proxiima_core.lexical_config()), $20
+           FROM unnest($1::uuid[], $2::uuid[], $6::text[], $7::text[], $8::uuid[], $9::uuid[],
+                       $15::timestamptz[], $19::text[])
+                AS new(handle, t, source_id, ingest_key, blob_id, content_id, occurred_at,
+                       lexical_language)",
     )
-    .bind(prepared.handle)
-    .bind(prepared.t)
-    .bind(kind)
-    .bind(prepared.owner_id)
-    .bind(draft.schema_id.as_str())
-    .bind(draft.source_id.as_deref())
-    .bind(draft.ingest_key.as_deref())
-    .bind(draft.blob_id)
-    .bind(content_id)
-    .bind(&prepared.origins)
-    .bind(&prepared.refs)
-    .bind(&prepared.goal_refs)
-    .bind(&prepared.guided_by)
-    .bind(&prepared.sidecar_tables)
-    .bind(prepared.occurred_at)
+    .bind(column(versions, |version| version.handle))
+    .bind(&ts)
+    .bind(shared.kind)
+    .bind(shared.owner_id)
+    .bind(shared.schema_id)
+    .bind(column(versions, |version| version.source_id))
+    .bind(column(versions, |version| version.ingest_key))
+    .bind(column(versions, |version| version.blob_id))
+    .bind(column(versions, |version| version.content_id))
+    .bind(shared.origins)
+    .bind(shared.refs)
+    .bind(shared.goal_refs)
+    .bind(shared.guided_by)
+    .bind(shared.sidecar_tables)
+    .bind(column(versions, |version| version.occurred_at))
     // `Proxiima.Identity.versionWriter`.
-    .bind(prepared.writer.by)
-    .bind(prepared.writer.via)
-    .bind(prepared.forked_from)
-    .bind(stamped_language(draft.lexical_language.as_deref()))
-    .bind(read_pins)
+    .bind(shared.writer.by)
+    .bind(shared.writer.via)
+    .bind(shared.forked_from)
+    .bind(column(versions, |version| stamped_language(version.lexical_language)))
+    .bind(shared.read_pins)
     .execute(tx.as_mut())
     .await
     .map_err(map_err)?;
-    Ok(())
+    record_other_store_reads(tx, &ts, other_store_reads).await?;
+    let sketches = column(versions, |version| (version.t, version.sketch));
+    super::sketch::upsert_sketches(tx, shared.owner_id, shared.kind.into(), &sketches).await
 }
 
 /// Project authorized endpoints to the UUID array stored by Postgres while

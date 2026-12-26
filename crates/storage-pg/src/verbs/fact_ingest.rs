@@ -441,24 +441,6 @@ async fn persist_draft_citation(
     .map(Some)
 }
 
-async fn citation_object_for_t(
-    tx: &mut Transaction<'_, Postgres>,
-    owner_id: uuid::Uuid,
-    memory_id: MemoryId,
-) -> Result<Option<uuid::Uuid>, StorageError> {
-    // A replay may answer a forgotten Fact; its citation is still its own.
-    let lifecycle = crate::lifecycle_scope::PgLifecycleScope::enter(tx.as_mut()).await?;
-    let blob_id: Result<Option<Option<uuid::Uuid>>, StorageError> = sqlx::query_scalar(
-        "SELECT blob_id FROM proxiima_core.memory_including_forgotten WHERE t = $1 AND owner_id = $2",
-    )
-    .bind(memory_id.into_inner())
-    .bind(owner_id)
-    .fetch_optional(tx.as_mut())
-    .await
-    .map_err(map_err);
-    Ok(lifecycle.finish(tx.as_mut(), blob_id).await?.flatten())
-}
-
 /// Verify a by-ref citation target: the cited object must exist for the
 /// Fact's owner. The failure is a caller-fixable `ConstraintViolation`
 /// whose message the MCP surface passes through verbatim.
@@ -584,7 +566,14 @@ where
         sidecar,
     )
     .await?;
-    cache.conversations.note(authorized, &outcome);
+    for payload in authorized.sidecar_payloads() {
+        cache.conversations.note(
+            authorized.owner_write_permit(),
+            payload,
+            authorized.draft().occurred_at,
+            &outcome,
+        );
+    }
     // `Proxiima.Citations.uploadPublicationOrder`.
     if let Some(settlement) = upload {
         let cited_object_id = outcome.cited_object_id.ok_or_else(|| {
@@ -675,15 +664,12 @@ where
             .await?;
         }
     }
-    if outcome.idempotent_replay {
-        outcome.cited_object_id =
-            citation_object_for_t(tx, owner.into_inner(), outcome.memory_id).await?;
-    } else {
+    if !outcome.idempotent_replay {
         outcome.cited_object_id = blob_id;
         crate::verbs::fact_embeddings::enqueue_embedding_jobs_in_tx(
             tx,
             owner.into_inner(),
-            outcome.memory_id.into_inner(),
+            &[outcome.memory_id.into_inner()],
             options.embedding_spaces.spaces(),
         )
         .await?;
@@ -737,9 +723,7 @@ async fn admit_fact(
     .await?;
     let locked = super::memory_timeseries::lock_prepared_memory_admission(tx, prepared).await?;
     let locked = super::memory_timeseries::claim_prepared_memory_admission(tx, locked).await?;
-    if let super::memory_timeseries::LockedPreparedMemoryAdmission::Replay(mut outcome) = locked {
-        outcome.cited_object_id =
-            citation_object_for_t(tx, owner.into_inner(), outcome.memory_id).await?;
+    if let super::memory_timeseries::LockedPreparedMemoryAdmission::Replay(outcome) = locked {
         return Ok((outcome, None, draft.blob_id));
     }
 

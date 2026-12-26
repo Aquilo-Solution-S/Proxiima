@@ -203,7 +203,10 @@ test templates must supply the same frozen sidecars; see
 Use `PgMemorySidecar` directly for computed or multi-row sidecars. A
 hand-written insert of one row calls `insert_memory_sidecar_row`, which
 stamps `owner_id` as the macro does
-([SQL contract](host-integration.md#sql-contract)). Authorized
+([SQL contract](host-integration.md#sql-contract)). A set of memories written
+together inserts its rows through `insert_memory_sidecars`: the macro sends one
+statement for all of them, and a hand-written sidecar one per row unless it
+overrides that method. Authorized
 helpers and private permits bind reads/writes to admitted rows; do not query
 `proxiima_core` from spiice SQL. A generic JSON column is not a typed sidecar.
 

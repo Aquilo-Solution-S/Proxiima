@@ -2,14 +2,12 @@ use super::AUTHORING_BODY_MAX;
 use crate::catalog::validate_trimmed_len;
 use crate::catalog::{Replay, ToolEffect};
 use crate::protocol::tool as protocol_tool;
-use crate::verbs::fact_ingest::FactWriteCommand;
+use crate::verbs::fact_ingest::Turn;
 use crate::{Tool, ToolCtx, ToolError};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    FactIngestOutcome, FactWrite, OwnerId, RequestKey, SidecarPayload, Speaker, UtteranceV1,
-};
+use crate::{FactIngestOutcome, RequestKey, Speaker, UtteranceV1};
 
 mod batch;
 pub use batch::RecordUtteranceBatchTool;
@@ -74,23 +72,15 @@ impl Tool for RecordUtteranceTool {
     ) -> futures::future::BoxFuture<'static, Result<RecordUtteranceOutput, ToolError>> {
         Box::pin(async move {
             let turn = args.prepare()?;
-            let (_, authz) =
+            let (space, authz) =
                 super::super::memory_spaces::resolve_space_for_write(&ctx, args.space.as_deref())?;
-            // Keep the single-write port and its transaction retry policy.
-            let mut draft = FactWriteCommand {
-                occurred_at: turn.occurred_at,
-                ..FactWriteCommand::from_payload(turn.source_id, &turn.payload)
-            }
-            .with_lexical_language(Some(turn.lexical_language));
-            if let Some(request) = turn.request {
-                draft = draft.request_key(request);
-            }
-            let engine = ctx.engine();
-            let sidecars = [SidecarPayload::fact(turn.payload)];
-            let authorized = engine
-                .authorize_fact_ingest(&authz, draft, &sidecars)
-                .await?;
-            let outcome = engine.ingest_authorized_fact(&authorized).await?;
+            let [outcome]: [FactIngestOutcome; 1] = ctx
+                .engine()
+                .record_turns(&authz, space.owner, vec![turn])
+                .await
+                .map_err(|refused| refused.refusal)?
+                .try_into()
+                .map_err(|_| crate::ProtocolError::internal("one turn answers one outcome"))?;
 
             Ok(outcome.into())
         })
@@ -107,16 +97,8 @@ impl From<FactIngestOutcome> for RecordUtteranceOutput {
     }
 }
 
-struct PreparedTurn {
-    source_id: String,
-    payload: UtteranceV1,
-    occurred_at: Option<time::OffsetDateTime>,
-    lexical_language: String,
-    request: Option<RequestKey>,
-}
-
 impl RecordUtteranceArgs {
-    fn prepare(&self) -> Result<PreparedTurn, ToolError> {
+    fn prepare(&self) -> Result<Turn, ToolError> {
         let conversation_id = super::util::parse_conversation_id(&self.conversation_id)?;
         let text = validate_trimmed_len("text", &self.text, AUTHORING_BODY_MAX)?;
         let idempotency_key = super::util::parse_idempotency_key(self.idempotency_key.as_deref())?;
@@ -147,26 +129,12 @@ impl RecordUtteranceArgs {
                 .build();
             RequestKey::new(crate::KeyScope::Utterance, key, fp)
         });
-        Ok(PreparedTurn {
+        Ok(Turn {
             source_id,
             payload,
             occurred_at,
             lexical_language,
             request,
         })
-    }
-}
-
-impl PreparedTurn {
-    fn fact(&self, owner: OwnerId) -> FactWrite<'_, UtteranceV1> {
-        let mut write = FactWrite::new(owner, &self.source_id, &self.payload)
-            .lexical_language(&self.lexical_language);
-        if let Some(at) = self.occurred_at {
-            write = write.observed_at(at);
-        }
-        if let Some(request) = &self.request {
-            write = write.request_key(request.clone());
-        }
-        write
     }
 }
