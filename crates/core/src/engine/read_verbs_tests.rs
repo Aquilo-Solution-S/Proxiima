@@ -735,3 +735,23 @@ async fn facts_citing_object_denies_a_context_without_access() {
         .expect_err("a context without access must fail");
     assert_forbidden(&err);
 }
+
+/// `Proxiima.Search.showsNextTurn` as the search read applies it.
+#[test]
+fn shows_next_turn_matches_ledger_vectors() {
+    let vectors: serde_json::Value =
+        serde_json::from_str(include_str!("../../tests/ledger_vectors.json"))
+            .expect("ledger vectors are valid JSON");
+    let rows = vectors["Proxiima.Search.showsNextTurn"]
+        .as_array()
+        .expect("ledger rows");
+    assert_eq!(rows.len(), 4);
+    for row in rows {
+        let [ranked, readable] = [0, 1].map(|at| row["in"][at].as_bool().expect("a flag"));
+        assert_eq!(
+            row["out"],
+            super::shows_next_turn(ranked, readable),
+            "{row}"
+        );
+    }
+}

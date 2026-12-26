@@ -4,6 +4,7 @@ use proxiima_core::{MemoryId, MemoryKind, OwnerId, SchemaId, SchemaVersion, SqlT
 use proxiima_pg_testkit::{DbGuard, db_url, split_role_urls};
 use proxiima_storage_pg::test_fixtures::create_core_db;
 use proxiima_storage_pg::{PgMigrationStorage, PgPlatformScope, PgPoolConfig, PgStorage, PgTuning};
+use sqlx::Connection as _;
 use uuid::Uuid;
 
 const UUID_TIMESTAMP_BITS: usize = proxiima_core::ledger!(Proxiima.Identity.uuidTimestampBits);
@@ -53,6 +54,40 @@ async fn assert_store_number_bounds(
             );
         }
         tx.rollback().await?;
+    }
+    Ok(())
+}
+
+/// A statement asks the time of every row it reads, so the planner inlines the
+/// function, and inlined it answers the id's time whatever the session's zone.
+#[tokio::test]
+async fn a_read_of_many_rows_asks_the_time_of_each_without_a_function_call()
+-> Result<(), Box<dyn std::error::Error>> {
+    let name = format!("proxiima_test_{}", Uuid::now_v7().simple());
+    create_core_db(&name).await?;
+    let _guard = DbGuard::adopt(name.clone());
+    let mut connection = sqlx::PgConnection::connect(&db_url(&name)).await?;
+    sqlx::query("SET TIME ZONE 'Europe/Berlin'")
+        .execute(&mut connection)
+        .await?;
+    let plan: Vec<String> = sqlx::query_scalar(
+        "EXPLAIN (VERBOSE, COSTS OFF)
+         SELECT proxiima_core.memory_created_at(one) FROM unnest(ARRAY[gen_random_uuid()]) AS one",
+    )
+    .fetch_all(&mut connection)
+    .await?;
+    let plan = plan.join("\n");
+    assert!(!plan.contains("memory_created_at"), "{plan}");
+    for millis in [0_u64, 999] {
+        let mut bytes = proxiima_core::new_memory_uuid(3).into_bytes();
+        bytes[..6].copy_from_slice(&millis.to_be_bytes()[2..]);
+        let id = Uuid::from_bytes(bytes);
+        let sql_time: time::OffsetDateTime =
+            sqlx::query_scalar("SELECT proxiima_core.memory_created_at($1)")
+                .bind(id)
+                .fetch_one(&mut connection)
+                .await?;
+        assert_eq!(sql_time, MemoryId::new(id).created_at(), "{millis}");
     }
     Ok(())
 }

@@ -17,7 +17,7 @@ use crate::verbs::query::{
     EntityKind, GoalMotivationFilter, MemorySearchRequest, QueryRequest, SearchMode,
     SupersessionStatus,
 };
-use crate::{FactPayload, Tool, ToolCtx, ToolError, UtteranceV1};
+use crate::{FactPayload, NextTurn, Tool, ToolCtx, ToolError, UtteranceV1};
 use uuid::Uuid;
 
 use super::turn::{
@@ -111,6 +111,10 @@ pub struct RecallTurn {
     pub space: String,
     pub sketch: String,
     pub turn: Turn,
+    /// The first line of the turn after this one in its conversation. Absent
+    /// when no readable turn follows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_turn: Option<NextTurn>,
     /// The other turns that store this message, as a forked conversation
     /// leaves them, by admission. Absent when there are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -465,9 +469,9 @@ fn recalled_turns(
         .collect();
     let mut listed = Vec::with_capacity(page.memories.len());
     for row in page.memories {
-        let (words, text) = payloads
+        let (words, text, next_turn) = payloads
             .remove(&row.memory_id)
-            .and_then(|payload| Some((payload.turn?, payload.body?)))
+            .and_then(|payload| Some((payload.turn?, payload.body?, payload.next_turn)))
             .ok_or_else(|| ToolError::Other("a recalled turn has no payload".into()))?;
         let turn = Turn::of(&words, row.occurred_at, row.created_at);
         let memory = row.memory_id.into_inner();
@@ -476,6 +480,7 @@ fn recalled_turns(
             space: super::memory_spaces::space_key_for_owner(ctx, row.owner_id),
             sketch: truncate_sketch(&text),
             turn: turn.clone(),
+            next_turn,
             copies: Vec::new(),
         };
         listed.push(Listed::turn(

@@ -196,19 +196,29 @@ impl MemoryReadPort for PgStorage {
         identities: &[MemoryGraphIdentity],
         schemas: &[MemorySchemaSpec],
         include_body: bool,
+        next_of: &[MemoryId],
     ) -> Result<Vec<MemoryGraphPayloadRow>, StorageError> {
         // One snapshot: a memory forgotten during the read is wholly there or
         // wholly absent, never a row without its payload.
         let mut read =
             crate::owner_scope::begin_owner_read_snapshot(&self.pool, owner_scope).await?;
-        verbs::consolidate::load_memory_graph_payloads_on_connection(
+        let mut rows = verbs::consolidate::load_memory_graph_payloads_on_connection(
             &mut read,
             &self.sidecars,
             identities,
             schemas,
             include_body,
         )
-        .await
+        .await?;
+        if !next_of.is_empty() {
+            // In the payloads' snapshot: a turn and its next are judged
+            // together.
+            let mut next = verbs::query::load_next_turns_on_connection(&mut read, next_of).await?;
+            for row in &mut rows {
+                row.next_turn = next.remove(&row.memory_id);
+            }
+        }
+        Ok(rows)
     }
 
     async fn load_sketches(

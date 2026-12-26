@@ -157,7 +157,7 @@ async fn uploads_written_before_the_sidecar_are_adopted_by_its_migration() {
             })
             .collect();
         let graph = pg
-            .load_memory_graph_payloads(Some(&scope), &identities, &specs, true)
+            .load_memory_graph_payloads(Some(&scope), &identities, &specs, true, &[])
             .await?;
         assert_eq!(graph.len(), 2, "the graph read answers both uploads");
         let mut request = QueryRequest::readable();

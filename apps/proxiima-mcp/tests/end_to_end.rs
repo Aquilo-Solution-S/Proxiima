@@ -68,7 +68,8 @@ const OUTPUT_SCHEMA_URL: &str = "https://proxiima.test/core-fact-output.json";
 /// 39,645 when `core_decide` says that a change of one's own is a decision and
 /// asks for its reason, and `core_remember` points to it.
 /// 40,065 when `preview` left `core_share` for its own `core_preview_share`.
-const TOOLS_LIST_BUDGET: usize = 40_065;
+/// 40,233 when `core_search_memories` says how a query reads turns and their next line.
+const TOOLS_LIST_BUDGET: usize = 40_233;
 
 #[test]
 fn an_explicit_object_root_constrains_every_union_branch() {

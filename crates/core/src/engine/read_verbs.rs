@@ -15,6 +15,7 @@ use crate::verbs::query::{
     MemorySearchResult, SearchCursor, SearchMode, SearchOrder, SearchTimeBasis,
 };
 use crate::verbs::schema::{MemorySearchProjection, payload_entity_kind};
+use crate::{FactPayload as _, UtteranceV1};
 use crate::{MemoryId, OwnerId, SchemaId, SchemaVersion};
 
 use super::Engine;
@@ -837,6 +838,17 @@ pub(in crate::engine) async fn search_authorized(
             schema_id: row.schema_id.clone(),
         })
         .collect::<Vec<_>>();
+    // A found turn carries the line after it, read only where the caller
+    // reads the turn's space (`Proxiima.Search.showsNextTurn`).
+    let ranked = req.search.query.is_some();
+    let next_of = memories
+        .iter()
+        .filter(|row| {
+            row.schema_id.as_str() == UtteranceV1::SCHEMA_ID
+                && shows_next_turn(ranked, read_owners.contains(&row.owner_id))
+        })
+        .map(|row| row.memory_id)
+        .collect::<Vec<_>>();
     let mut payloads = if identities.is_empty() {
         Vec::new()
     } else {
@@ -847,6 +859,7 @@ pub(in crate::engine) async fn search_authorized(
                 &identities,
                 schemas,
                 req.include_body,
+                &next_of,
             ),
         )
         .await
@@ -897,6 +910,13 @@ pub(in crate::engine) async fn search_authorized(
         neighbor_edges,
         citations,
     })
+}
+
+/// A turn a query found shows the next one only to a reader of its space.
+/// `Proxiima.Search.showsNextTurn`,
+/// `Proxiima.Search.a_next_turn_needs_what_reading_on_needs`.
+const fn shows_next_turn(ranked: bool, owner_readable: bool) -> bool {
+    ranked && owner_readable
 }
 
 async fn hydrate_search_neighbors(

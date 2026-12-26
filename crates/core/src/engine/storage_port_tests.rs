@@ -215,6 +215,7 @@ impl crate::MemoryReadPort for ReadOnlyFake {
         identities: &[crate::MemoryGraphIdentity],
         _schemas: &[crate::read_models::MemorySchemaSpec],
         _include_body: bool,
+        _next_of: &[crate::MemoryId],
     ) -> Result<Vec<crate::MemoryGraphPayloadRow>, StorageError> {
         Ok(identities
             .iter()
@@ -225,6 +226,7 @@ impl crate::MemoryReadPort for ReadOnlyFake {
                 title: None,
                 body: None,
                 turn: None,
+                next_turn: None,
                 citation: self.cited.clone(),
             })
             .collect())

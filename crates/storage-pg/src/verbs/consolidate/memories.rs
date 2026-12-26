@@ -255,6 +255,7 @@ pub(crate) async fn load_memory_graph_payloads_on_connection(
                     .then(|| spec.display_body(payload, sketch.map(String::as_str)))
                     .flatten(),
                 turn: display.as_ref().and_then(|display| display.turn.clone()),
+                next_turn: None,
                 citation: by_id[&identity.memory_id.into_inner()].citation(),
             })
         })

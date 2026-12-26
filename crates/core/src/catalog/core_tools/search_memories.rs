@@ -14,7 +14,7 @@ use crate::verbs::query::{
     EntityKind, MemorySearchRequest, SearchCursor, SearchMode, SearchOrder, SearchTimeBasis,
     SupersessionStatus, TagMatch, search_page_limit,
 };
-use crate::{MemoryId, MemoryKind, SchemaId, Tool};
+use crate::{MemoryId, MemoryKind, NextTurn, SchemaId, Tool};
 use crate::{ToolCtx, ToolError};
 
 use super::citation_of_fact::{FactCitationOutput, fact_citation_output};
@@ -320,6 +320,11 @@ pub struct SearchMemoryOutput {
     /// when the memory is no turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn: Option<Turn>,
+    /// On a turn a query found: the first line of the turn after it in its
+    /// conversation, so that a question shows its answer. Absent when no
+    /// readable turn follows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_turn: Option<NextTurn>,
     /// Mode score. Local lexical and semantic searches retain their raw scores;
     /// hybrid and federated relevance searches use reciprocal ranks
     /// (`Proxiima.Search.rankOffset`, k=20), comparable within this result list.
@@ -361,7 +366,7 @@ impl Tool for SearchMemoriesTool {
         crate::ledger!(Proxiima.Search.pageSizeMax),
         ", or ",
         crate::ledger!(Proxiima.Search.listingPageSizeMax),
-        " in a listing. Hybrid score uses weighted RRF (k=20) over fixed candidate windows, comparable within its result list. With a query, conversation turns come apart in `conversations`; to page them pass schema_id core/utterance-v1. `turn` names the tool and the day (`said_at`): say those known in an answer drawn from one. Read on from a turn with proxiima://conversation?from=<memory>."
+        " in a listing. Hybrid score uses weighted RRF (k=20) over fixed candidate windows, comparable within its result list. With a query, conversation turns come apart in `conversations`; to page them pass schema_id core/utterance-v1. With a query, their since, until and recency mean when each was said, whatever time_basis; an untimed turn is in no window. `next_turn` is the first line said after it. `turn` names the tool and the day (`said_at`): say those known in an answer drawn from one. Read on from a turn with proxiima://conversation?from=<memory>."
     );
     const EFFECT: Option<ToolEffect> = Some(ToolEffect::ReadOnly);
     // `stores` is rendered per caller (see `caller_input_schema`).
@@ -385,8 +390,6 @@ impl Tool for SearchMemoriesTool {
             validate_body_max_chars(args.body_max_chars)?;
             crate::reject_zero_limit(Some(args.limit))?;
             validate_list_caps(&args)?;
-            let since = parse_rfc3339(args.since.as_deref(), "since", args.time_basis)?;
-            let until = parse_rfc3339(args.until.as_deref(), "until", args.time_basis)?;
             // Fold the filter the way the write side folds a stored tag, and
             // before anything reads `args.tags`: both the storage request and
             // the cursor fingerprint consume it, and a cursor must rebind to
@@ -397,6 +400,18 @@ impl Tool for SearchMemoriesTool {
                 .search_kind(args.kind.map(EntityKind::from))
                 .map_err(|why| ToolError::InvalidInput(why.into()))?
                 .and_then(MemoryKind::of);
+
+            // Read before any store is asked, so that a bad bound reaches none.
+            let place = conversations::turns_answered_in(&args, query.is_some());
+            // A bound is judged by the finest clock that reads it: the turns
+            // a query answers go by the time said, whatever the rest do.
+            let bounds_basis = if query.is_some() && place != TurnPlace::Absent {
+                conversations::clock_of_turns(&args)
+            } else {
+                args.time_basis
+            };
+            let since = parse_rfc3339(args.since.as_deref(), "since", bounds_basis)?;
+            let until = parse_rfc3339(args.until.as_deref(), "until", bounds_basis)?;
 
             let stores = search_stores(&ctx, &args).await?;
             if !stores.route.local && args.cursor.is_some() {
@@ -410,7 +425,11 @@ impl Tool for SearchMemoriesTool {
                 .as_deref()
                 .filter(|_| !stores.route.remotes.is_empty() && args.cursor.is_none());
             let (mut spaces, authorized) = resolve_search_spaces(&ctx, &args).await?;
-            let place = conversations::turns_answered_in(&args, query.is_some());
+            // A search that names the turns' schema answers them here. The
+            // stores above were chosen by the clock the caller sent.
+            if query.is_some() && place == TurnPlace::Memories {
+                args.time_basis = conversations::clock_of_turns(&args);
+            }
             let turn_search = match place {
                 TurnPlace::Conversations => Some(conversations::TurnSearch::of(&args)),
                 TurnPlace::Memories | TurnPlace::Absent => None,
@@ -806,7 +825,22 @@ fn fuse_store_hits(
     match request.order {
         SearchOrder::Relevance => {}
         SearchOrder::Recency => {
-            merged.sort_by_key(|(hit, _)| std::cmp::Reverse(hit.shown().created_at));
+            // A question over the turns orders them by the time said
+            // (`Proxiima.Search.turnTimeBasis`).
+            let by_said = request.query.is_some()
+                && request
+                    .schema_id
+                    .as_deref()
+                    .is_some_and(conversations::is_turns);
+            // A turn sent without a time comes last.
+            merged.sort_by_key(|(hit, _)| {
+                let shown = hit.shown();
+                std::cmp::Reverse(if by_said {
+                    shown.turn.as_ref().and_then(|turn| turn.said_at)
+                } else {
+                    Some(shown.created_at)
+                })
+            });
         }
     }
     let ranked = page.output.mode.is_some();
@@ -868,6 +902,10 @@ fn remote_hit_output(
         snippet: hit.snippet,
         title: hit.title,
         turn: hit.turn,
+        // Cut here too: another store's line is read where it enters.
+        next_turn: hit
+            .next_turn
+            .map(|next| NextTurn::of(next.speaker, &next.line)),
         score: 0.0,
         lexical_score: 0.0,
         similarity_score: 0.0,
@@ -2512,11 +2550,14 @@ async fn search_statement(
                 })?;
             let memory_id = row.memory_id;
             let citation = citations.remove(&memory_id);
-            let recency_at = args.time_basis.timestamp(&row).ok_or_else(|| {
-                ToolError::Storage(crate::StorageError::Internal(
-                    "observed search returned a memory without an occurrence".into(),
-                ))
-            })?;
+            let recency_at = args
+                .time_basis
+                .recency_at(&row, args.query.is_some())
+                .ok_or_else(|| {
+                    ToolError::Storage(crate::StorageError::Internal(
+                        "observed search returned a memory without an occurrence".into(),
+                    ))
+                })?;
             let payload = payloads.get(&memory_id.into_inner());
             Ok(RankedMemoryOutput {
                 turn_text: payload
@@ -3267,6 +3308,7 @@ fn ranked_hit(
     let turn = payload
         .and_then(|payload| payload.turn.as_ref())
         .map(|words| Turn::of(words, row.occurred_at, row.created_at));
+    let next_turn = payload.and_then(|payload| payload.next_turn.clone());
     let hydrated = include_body
         .then(|| {
             payload
@@ -3283,6 +3325,7 @@ fn ranked_hit(
         recency_at,
         output: SearchMemoryOutput {
             turn,
+            next_turn,
             ..search_memory_output(space, row, tags, title, body, body_truncated, citation)
         },
         turn_text: None,
@@ -3314,6 +3357,7 @@ fn search_memory_output(
         snippet: row.snippet,
         title,
         turn: None,
+        next_turn: None,
         score: row.score,
         lexical_score: row.lexical_score,
         similarity_score: row.similarity_score,

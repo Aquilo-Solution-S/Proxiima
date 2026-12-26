@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use futures::future::BoxFuture;
 use proxiima::host::{
-    OtherStores, OtherStoresError, OtherStoresService, ReadAt, RemoteAncestors,
+    NextTurn, OtherStores, OtherStoresError, OtherStoresService, ReadAt, RemoteAncestors,
     RemoteAncestorsPage, RemoteBody, RemoteEdge, RemoteGraphRead, RemoteHit, RemoteMemory,
     RemoteRead, RemoteSearch, RemoteSearchResult, StoreCaller, StoreInfo, Turn, TurnCopy,
 };
@@ -43,6 +43,8 @@ struct FakeStore {
     schema_ids: Vec<String>,
     degraded_to_lexical: bool,
     unsupported_search: Option<String>,
+    /// The line a search answers after each turn named here.
+    next_turns: BTreeMap<Uuid, NextTurn>,
 }
 
 /// In-memory stores. A `Denied` entry answers `NotFound`, exactly as a
@@ -121,6 +123,17 @@ impl FakeStores {
             .or_default()
             .schema_ids
             .push(schema_id.into());
+        self
+    }
+
+    fn follows(self, store: u16, handle: Uuid, next: NextTurn) -> Self {
+        self.stores
+            .lock()
+            .expect("lock")
+            .entry(store)
+            .or_default()
+            .next_turns
+            .insert(handle, next);
         self
     }
 
@@ -231,6 +244,7 @@ impl OtherStores for FakeStores {
                         occurred_at: memory.occurred_at,
                         turn,
                         copies,
+                        next_turn: fake.next_turns.get(&memory.handle).cloned(),
                         ..RemoteHit::fixture(memory.handle)
                     })
                     .collect();
@@ -1276,6 +1290,96 @@ async fn another_stores_turns_stand_apart_and_carry_their_turn() {
     }
     .await;
     result.expect("another store's turns stand apart");
+}
+
+/// Newest first, another store's turn stands by when it was said, not by when
+/// that store got it, and its next line is cut as this store's are.
+#[tokio::test]
+async fn another_stores_turn_is_ordered_by_the_time_said_and_its_line_cut() {
+    use time::format_description::well_known::Rfc3339;
+
+    let split_db = clone_split_core_db("proxiima_other_stores_said")
+        .await
+        .expect("PG required for tests");
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
+        let turn = remote_id(1, "late");
+        let now = time::OffsetDateTime::now_utc();
+        // Said ten days ago, and the newest thing either store holds.
+        let imported = Box::new(RemoteMemory {
+            created_at: now + time::Duration::minutes(1),
+            occurred_at: Some(now - time::Duration::days(10)),
+            ..*remote_turn(turn, "codex/far", "a zebra long ago")
+        });
+        let said: Turn = serde_json::from_value(serde_json::json!({
+            "speaker": "agent", "conversation_id": "codex/far", "tool": "codex",
+            "said_at": (now - time::Duration::days(10)).format(&Rfc3339)?
+        }))?;
+        let long = "word ".repeat(80);
+        let fake = Arc::new(
+            FakeStores::default()
+                .with(1, turn, Entry::Turn(imported, said, Vec::new()))
+                .follows(
+                    1,
+                    turn,
+                    NextTurn {
+                        speaker: proxiima_core::Speaker::User,
+                        line: format!("{long}\nand a second line"),
+                    },
+                )
+                .declares(1, "core/utterance-v1"),
+        );
+        let built = Proxiima::<AgentMemoryApp>::app()
+            .configure(|b| {
+                b.database_url(split_db.runtime_url())
+                    .store_number(0)
+                    .platform_database_url(split_db.platform_url())
+                    .owner(owner)
+                    .served_surface(proxiima_core::ServedSurface::All)
+                    .services(SpiiceServices::with(OtherStoresService::new(fake.clone())))
+            })
+            .build()
+            .await?;
+        let tools = built.host().core_mcp_tools();
+        let authz = space_authz(owner, vec![owner], Role::admin());
+        let call = |name: &'static str, args: serde_json::Value| {
+            call_test_model_tool(&tools, authz.clone(), owner, name, args)
+        };
+        let local = call(
+            "core_record_utterance",
+            serde_json::json!({"speaker": "user", "conversation_id": "grok/near",
+                "text": "a zebra yesterday",
+                "observed_at": (now - time::Duration::days(1)).format(&Rfc3339)?}),
+        )
+        .await?;
+        let local = local["handle"].as_str().ok_or("handle")?.to_owned();
+
+        let found = call(
+            "core_search_memories",
+            serde_json::json!({"query": "zebra", "mode": "lexical", "order": "recency",
+                "schema_id": "core/utterance-v1"}),
+        )
+        .await?;
+        let order: Vec<_> = found["memories"]
+            .as_array()
+            .ok_or("memories")?
+            .iter()
+            .filter_map(|hit| hit["memory"].as_str())
+            .collect();
+        assert_eq!(order, [local, turn.to_string()], "{found}");
+        assert_eq!(
+            found["memories"][1]["next_turn"],
+            serde_json::json!({
+                "speaker": "user",
+                "line": long.chars().take(160).collect::<String>(),
+            }),
+            "{found}"
+        );
+        built.shutdown().await;
+        Ok(())
+    }
+    .await;
+    result.expect("another store's turn, newest first");
 }
 
 /// A listing that skips its newest rows is a window over this store, as a

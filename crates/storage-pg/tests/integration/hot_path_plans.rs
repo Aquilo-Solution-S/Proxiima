@@ -29,11 +29,11 @@ use proxiima_storage_pg::verbs::fact_embeddings::{
 use proxiima_storage_pg::verbs::query::{
     ancestor_hop_sql_for_tests, conversation_listing_sql_for_tests, descendant_hop_sql_for_tests,
     explain_owned_head_handle_for_tests, goal_visible_memories_sql_for_tests,
-    inbound_pin_sql_for_tests, memory_page_sql_for_tests, ranked_candidate_sql_for_tests,
-    ranked_projection_sql_for_tests, search_admit_sql_for_tests, search_owners_sql_for_tests,
-    semantic_candidate_admission_sql_for_tests, set_hnsw_search_sql_for_tests,
-    staged_candidate_sql_for_tests, staged_probe_sql_for_tests, substring_candidate_sql_for_tests,
-    substring_sql_for_tests,
+    inbound_pin_sql_for_tests, memory_page_sql_for_tests, next_turns_sql_for_tests,
+    ranked_candidate_sql_for_tests, ranked_projection_sql_for_tests, search_admit_sql_for_tests,
+    search_owners_sql_for_tests, semantic_candidate_admission_sql_for_tests,
+    set_hnsw_search_sql_for_tests, staged_candidate_sql_for_tests, staged_probe_sql_for_tests,
+    substring_candidate_sql_for_tests, substring_sql_for_tests,
 };
 use proxiima_storage_pg::verbs::{
     fresh_backlog_estimate_sql_for_tests, noted_sentences_sql_for_tests,
@@ -2713,6 +2713,41 @@ async fn every_forget_leg_has_an_index_led_by_its_key() {
     result.expect("forget leg index check failed");
 }
 
+const LONG_TALK_TURNS: i32 = 400;
+
+/// The rows a node of an analyzed plan handled over all its loops, those it
+/// filtered out counted.
+fn rows_through(node: &serde_json::Value) -> f64 {
+    let of = |key: &str| node[key].as_f64().unwrap_or(0.0);
+    (of("Actual Rows") + of("Rows Removed by Filter") + of("Rows Removed by Join Filter"))
+        * of("Actual Loops")
+}
+
+/// The turn rows the nodes of an analyzed plan read, together.
+fn turns_read(node: &serde_json::Value) -> f64 {
+    let here = if node["Relation Name"] == "utterance_v1" {
+        rows_through(node)
+    } else {
+        0.0
+    };
+    node["Plans"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(turns_read)
+        .fold(here, std::ops::Add::add)
+}
+
+/// The most rows any one node of an analyzed plan handled.
+fn most_rows_through_a_node(node: &serde_json::Value) -> f64 {
+    node["Plans"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(most_rows_through_a_node)
+        .fold(rows_through(node), f64::max)
+}
+
 /// A page of one conversation is driven by the hash index on its ID, under
 /// the reader's row security, however many turns other conversations hold.
 #[tokio::test]
@@ -2759,11 +2794,14 @@ async fn a_conversation_page_reads_the_conversation_index() {
         sqlx::query(
             "INSERT INTO proxiima_core.utterance_v1 (t, speaker, conversation_id, text)
              SELECT m.t, 'user',
-                    'conversation ' || (row_number() OVER (ORDER BY m.t)) % 200, 'said'
-               FROM proxiima_core.memory m
-              WHERE m.owner_id = $1",
+                    CASE WHEN m.n <= $2 THEN 'long talk' ELSE 'conversation ' || m.n % 180 END,
+                    'said'
+               FROM (SELECT t, row_number() OVER (ORDER BY t) AS n
+                       FROM proxiima_core.memory
+                      WHERE owner_id = $1) m",
         )
         .bind(reader)
+        .bind(i64::from(LONG_TALK_TURNS))
         .execute(&mut *stamped)
         .await?;
         stamped.commit().await?;
@@ -2794,6 +2832,43 @@ async fn a_conversation_page_reads_the_conversation_index() {
         assert!(
             plan.contains("utterance_v1_conversation_idx"),
             "the conversation index drives the page: {plan}"
+        );
+        let next: serde_json::Value = sqlx::query_scalar(explain_json(next_turns_sql_for_tests()))
+            .bind(vec![Uuid::nil()])
+            .bind("core/utterance-v1")
+            .fetch_one(&mut *tx)
+            .await?;
+        let next = next.to_string();
+        assert!(
+            next.contains("utterance_v1_conversation_idx"),
+            "the conversation index finds the next turn: {next}"
+        );
+        // Several hits of one long conversation read it once between them, and
+        // no turn of another.
+        let hits: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT t FROM proxiima_core.utterance_v1
+              WHERE conversation_id = 'long talk' ORDER BY t LIMIT 8",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut explain = SqlText::new("EXPLAIN (ANALYZE, FORMAT JSON, COSTS OFF, TIMING OFF) ");
+        explain.push_text(&next_turns_sql_for_tests());
+        let run: serde_json::Value = sqlx::query_scalar(explain)
+            .bind(hits.clone())
+            .bind("core/utterance-v1")
+            .fetch_one(&mut *tx)
+            .await?;
+        // The conversation once, and each hit and the turn after it by key.
+        let turns = turns_read(&run[0]["Plan"]);
+        let by_key = 2.0 * f64::from(u32::try_from(hits.len())?);
+        assert!(
+            turns <= f64::from(LONG_TALK_TURNS) + by_key,
+            "no node reads turns outside the conversation ({turns} rows): {run}"
+        );
+        let most = most_rows_through_a_node(&run[0]["Plan"]);
+        assert!(
+            most <= f64::from(2 * LONG_TALK_TURNS),
+            "no node handles the conversation once per hit ({most} rows): {run}"
         );
         tx.rollback().await?;
         Ok(())

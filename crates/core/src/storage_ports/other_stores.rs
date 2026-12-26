@@ -17,7 +17,7 @@ use uuid::Uuid;
 use crate::catalog::core_tools::memory_spaces::ResolvedMemorySpace;
 use crate::catalog::core_tools::turn::{Turn, TurnCopy};
 use crate::verbs::query::{EntityKind, SearchMode, SearchOrder, SupersessionStatus, TagMatch};
-use crate::{AuthzContext, EdgeKind, OwnerId, SchemaVersion, WriterAttribution};
+use crate::{AuthzContext, EdgeKind, NextTurn, OwnerId, SchemaVersion, WriterAttribution};
 
 /// How long a search waits for one other store before reporting it as
 /// unanswered.
@@ -132,6 +132,12 @@ pub struct RemoteSearch {
     pub tag_match: TagMatch,
     /// Requested mode; each store resolves its own embedding availability.
     pub mode: SearchMode,
+    /// The window. With a `query` and the turns' `schema_id`, `since`,
+    /// `until` and recency order mean the time a turn was said, and a turn
+    /// sent without a time is in no window (`Proxiima.Search.turnTimeBasis`,
+    /// `Proxiima.Search.windowHoldsTurn`). With `order=recency` such a turn
+    /// stands after every dated one, also when no window is set
+    /// (`Proxiima.Search.standsAfterDatedTurns`).
     pub since: Option<time::OffsetDateTime>,
     pub until: Option<time::OffsetDateTime>,
     pub order: SearchOrder,
@@ -199,6 +205,9 @@ pub struct RemoteHit {
     /// of schema `core/utterance-v1` without it is left out of the answer and
     /// its store reported as unanswered.
     pub turn: Option<Turn>,
+    /// The first line of the turn after this one, as
+    /// `Proxiima.Search.showsNextTurn` allows; `None` when no turn follows.
+    pub next_turn: Option<NextTurn>,
     /// The other turns that store this turn's message, as the store joined
     /// them.
     pub copies: Vec<TurnCopy>,
@@ -227,6 +236,7 @@ impl RemoteHit {
             title: memory.title,
             occurred_at: memory.occurred_at,
             turn: None,
+            next_turn: None,
             copies: Vec::new(),
         }
     }

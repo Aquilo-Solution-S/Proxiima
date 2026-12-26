@@ -10,7 +10,9 @@ use uuid::Uuid;
 pub use crate::edge::EdgeTargetProjection;
 use crate::edge::{Edge, EdgeKind};
 use crate::entity::EntityRef;
+use crate::memory::SaidAt;
 use crate::verbs::goal_write::GoalState;
+use crate::{FactPayload, UtteranceV1};
 use crate::{
     GoalId, MemoryId, MemoryKind, OwnerId, SchemaId, SchemaVersion, SidecarPayload,
     WriterAttribution,
@@ -131,6 +133,20 @@ pub enum SearchTimeBasis {
     Observed,
 }
 
+/// The recency of a turn sent without a time: before any time a turn is said
+/// at, and one PostgreSQL holds, for the cursor that passes it.
+const UNDATED_TURN_RECENCY: time::OffsetDateTime = match time::Date::from_ordinal_date(1, 1) {
+    Ok(first) => first.midnight().assume_utc(),
+    Err(_) => panic!("the first day of year 1 is a date"),
+};
+
+/// A query listing turns newest first puts one sent without a time after
+/// every dated one (`Proxiima.Search.standsAfterDatedTurns`,
+/// `Proxiima.Search.an_undated_turn_ranks_below_every_dated_one`).
+const fn stands_after_dated_turns(ranked: bool, time_sent: bool) -> bool {
+    ranked && !time_sent
+}
+
 impl SearchTimeBasis {
     #[expect(
         clippy::trivially_copy_pass_by_ref,
@@ -154,6 +170,28 @@ impl SearchTimeBasis {
                 }
             },
         }
+    }
+
+    /// The time `row` takes in the order of recency: of its clock, and for a
+    /// turn a query lists by the time said, after every dated one if nobody
+    /// sent one.
+    #[must_use]
+    pub fn recency_at(
+        self,
+        row: &MemorySearchResult,
+        ranked: bool,
+    ) -> Option<time::OffsetDateTime> {
+        let at = self.timestamp(row)?;
+        let said_clock = self == Self::Observed
+            && row.schema_id.as_str() == <UtteranceV1 as FactPayload>::SCHEMA_ID;
+        let time_sent = SaidAt::of(at, row.created_at).known().is_some();
+        Some(
+            if said_clock && stands_after_dated_turns(ranked, time_sent) {
+                UNDATED_TURN_RECENCY
+            } else {
+                at
+            },
+        )
     }
 
     /// An absent occurrence is never replaced with the version's creation time.
@@ -1467,6 +1505,26 @@ mod tests {
                 };
                 assert_eq!(req.answers_stream(stream), row.out, "{:?}", row.input);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod turn_recency_tests {
+    use super::stands_after_dated_turns;
+
+    #[test]
+    fn stands_after_dated_turns_matches_ledger_vectors() {
+        let vectors: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/ledger_vectors.json"))
+                .expect("ledger vectors are valid JSON");
+        let rows = vectors["Proxiima.Search.standsAfterDatedTurns"]
+            .as_array()
+            .expect("ledger rows");
+        assert_eq!(rows.len(), 4);
+        for row in rows {
+            let [ranked, sent] = [0, 1].map(|at| row["in"][at].as_bool().expect("a flag"));
+            assert_eq!(row["out"], stands_after_dated_turns(ranked, sent), "{row}");
         }
     }
 }

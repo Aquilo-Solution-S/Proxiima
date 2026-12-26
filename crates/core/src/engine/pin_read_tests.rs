@@ -259,6 +259,7 @@ impl MemoryReadPort for FakePins {
         _identities: &[crate::storage::MemoryGraphIdentity],
         _schemas: &[crate::read_models::MemorySchemaSpec],
         _include_body: bool,
+        _next_of: &[crate::MemoryId],
     ) -> Result<Vec<crate::storage::MemoryGraphPayloadRow>, StorageError> {
         Ok(Vec::new())
     }
