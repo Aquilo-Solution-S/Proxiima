@@ -665,6 +665,34 @@ class Writes(unittest.TestCase):
             with self.assertRaisesRegex(TryLater, why, msg=answer):
                 conversations.outcome_of(answer)
 
+    def test_a_write_past_a_plan_says_the_plan_its_number_and_that_what_is_new_waits_here(self):
+        refusals = (({"code": "planMemories", "plan": "Free", "memories": 1000},
+                     "a full plan: the Free plan holds no more than 1,000 memories, so new conversations wait on this Mac"
+                     " (holder_cap_memories)"),
+                    ({"code": "planSpace", "memories": 50000},
+                     "a full plan: a team space holds no more than 50,000 memories, under a plan the server does not name,"
+                     " so new conversations wait on this Mac (space_cap_memories)"),
+                    ({"code": "planMemories", "plan": "P" * 41, "memories": 1},
+                     f"a full plan: the {'P' * 41} plan holds no more than 1 memory, so new conversations wait on this Mac"
+                     " (holder_cap_memories)"),
+                    ({"code": "planSpace", "memories": 1},
+                     "a full plan: a team space holds no more than 1 memory, under a plan the server does not name,"
+                     " so new conversations wait on this Mac (space_cap_memories)"))
+        for data, sentence in refusals:
+            answer = {"error": {"code": -32600, "message": "the server's own words", "data": data}}
+            for read in (conversations.outcome_of, lambda reply: conversations.outcomes_of(reply, 2)):
+                with self.subTest(data["code"]), unittest.mock.patch.object(sys, "platform", "darwin"):
+                    with self.assertRaises(TryLater) as refused:
+                        read(answer)
+                    self.assertEqual(str(refused.exception), sentence)
+
+    def test_a_refusal_of_a_word_or_number_not_known_is_only_tried_later(self):
+        for data in ({"code": "planSeats", "plan": "Free", "memories": 1000}, {"code": "planMemories", "plan": "Free"},
+                     {"code": "planSpace", "memories": "many"}):
+            with self.assertRaises(TryLater, msg=data) as refused:
+                conversations.outcome_of({"error": {"code": -32600, "message": "no", "data": data}})
+            self.assertEqual(str(refused.exception), data["code"].lower())
+
     def test_an_answer_that_names_no_stored_turn_is_no_write(self):
         answered = lambda **fields: {"result": {"structuredContent": fields}}
         for answer, why in ((answered(status="held", question="q-1"), r"names no stored turn \(held\)"),
@@ -1531,6 +1559,64 @@ class Sending(Machine):
             self.assertEqual(conversations.send(None, None, 5.0, None, None, background=True), 0)
             self.assertFalse((self.state / "last-send.json").exists())
             self.assertFalse((self.state / "send.lock").exists())
+
+
+class PlanHome(http.server.BaseHTTPRequestHandler):
+    """A home on this machine that holds `room` memories and refuses a write past them as a home with plans does."""
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["content-length"])))
+        if body["method"] == "notifications/initialized":
+            self.send_response(202)
+            self.end_headers()
+            return
+        answer = {"result": {}}
+        if body["method"] == "tools/list":
+            answer = {"result": {"tools": [{"name": "core_record_utterance",
+                                            "inputSchema": {"properties": {"text": {"maxLength": 20000}}}}]}}
+        elif body["method"] == "tools/call":
+            turn, home = body["params"]["arguments"], self.server
+            if len(home.stored) < home.room:
+                home.stored.append(turn["text"])
+                answer = {"result": {"structuredContent": {"handle": f"h-{len(home.stored)}"}}}
+            else:
+                answer = {"error": {"code": -32600, "message": "the server's own words", "data": home.refusal}}
+        payload = json.dumps({"jsonrpc": "2.0", "id": body["id"], **answer}).encode()
+        self.send_response(200)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+
+class FullPlan(Machine):
+    def test_the_stream_ends_as_full_and_what_waited_arrives_once_there_is_room(self):
+        home = http.server.ThreadingHTTPServer(("127.0.0.1", 0), PlanHome)
+        home.stored, home.room = [], 1
+        home.refusal = {"code": "planMemories", "plan": "Free", "memories": 1}
+        threading.Thread(target=home.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+        self.addCleanup(home.server_close)
+        self.addCleanup(home.shutdown)
+        conversations.save(self.state / "credentials.json",
+                           {"access_token": "t", "mcp": f"http://127.0.0.1:{home.server_address[1]}/mcp"})
+        self.assertEqual(conversations.turn_on(), 0)
+        self.say("first")
+        self.say("second")
+        send = lambda: conversations.run(None, conversations.Server(), None, 1e9, as_json=True)
+        for _ in range(2):  # a full home is asked again, and nothing is passed
+            self.told()
+            self.assertEqual(send(), 75)
+            final = json.loads(self.told().splitlines()[-1])
+            self.assertRegex(final["failure"], r"^a full plan: the Free plan holds no more than 1 memory, so new "
+                                               r"conversations wait on this (Mac|machine) \(holder_cap_memories\)$")
+            self.assertEqual((final["waiting"], home.stored), (1, ["first"]))
+        home.room = 10
+        self.assertEqual(send(), 0)
+        self.assertEqual(send(), 0)
+        self.assertEqual(home.stored, ["first", "second"])
 
 
 class Apps(Machine):
