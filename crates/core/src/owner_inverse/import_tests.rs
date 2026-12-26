@@ -608,6 +608,56 @@ fn a_version_minted_under_another_store_number_is_refused() {
 }
 
 #[test]
+fn import_id_times_at_the_bound_and_one_millisecond_past_it_match_ledger_vectors() {
+    #[derive(serde::Deserialize)]
+    struct Vector {
+        #[serde(rename = "in")]
+        input: (String, bool),
+        out: bool,
+    }
+
+    let vectors: Value = serde_json::from_str(include_str!("../../tests/ledger_vectors.json"))
+        .expect("ledger vectors are valid JSON");
+    let cases: Vec<Vector> =
+        serde_json::from_value(vectors["Proxiima.Identity.importIdTimeAllowed"].clone())
+            .expect("the ledger emits the import clock decision");
+    assert_eq!(cases.len(), 8);
+    for case in cases {
+        let (kind, past_bound) = case.input;
+        let (mut fixture, source) = Fixture::new().note();
+        let id = crate::MemoryUuidGenerator::with_clock_offset_for_tests(time::Duration::DAY)
+            .new_uuid(STORE);
+        let owner = fixture.owner();
+        match kind.as_str() {
+            "memoryVersion" => fixture.push(MEMORY, json!({"t": id, "owner_id": owner})),
+            "goalVersion" => {
+                fixture.push("proxiima_core.goal", json!({"t": id, "owner_id": owner}));
+            }
+            "conversationEraseBound" => fixture.push(
+                "proxiima_core.erased_conversation",
+                json!({"until_t": id, "owner_id": owner}),
+            ),
+            "pinEndpoint" => fixture = fixture.pin(source, id),
+            other => panic!("unknown imported ID kind {other}"),
+        }
+        let mut now = crate::MemoryId::new(id).created_at() - crate::OCCURRED_AT_FUTURE_BOUND;
+        if past_bound {
+            now -= time::Duration::MILLISECOND;
+        }
+        let import = fixture.stage().expect("the stream stages without a clock");
+        assert_eq!(
+            import.check_mint_floor(now),
+            if case.out {
+                Ok(())
+            } else {
+                Err(OwnerImportRefusal::FutureId { id })
+            },
+            "{kind}, past bound: {past_bound}"
+        );
+    }
+}
+
+#[test]
 fn a_pin_from_outside_the_stream_is_refused() {
     let (fixture, t) = Fixture::new().note();
     let outside = crate::new_memory_uuid(STORE);

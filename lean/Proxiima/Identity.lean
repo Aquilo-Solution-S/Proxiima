@@ -148,6 +148,20 @@ def monotonicMint : MintClock → CounterSpace → MintRange → Except MintRefu
   | .atOrBehind, .available, .fits => .ok .incrementCounter
   | .atOrBehind, .exhausted, .fits => .ok .reseedNextMillisecond
 
+/-- An ID an owner import brings, including a pin target absent from the stream. -/
+inductive ImportedId where
+  | memoryVersion
+  | goalVersion
+  | conversationEraseBound
+  | pinEndpoint
+  deriving DecidableEq
+
+/-- An owner import is refused before any of its rows is written if a mint floor it brings lies more than `Proxiima.Memory.futureOccurrenceMinutes` ahead of the database clock, and the refusal names the greatest one. An absent pin target sets no floor. -/
+def importIdTimeAllowed : ImportedId → (pastBound : Bool) → Bool
+  | .memoryVersion, true | .goalVersion, true | .conversationEraseBound, true => false
+  | .memoryVersion, false | .goalVersion, false | .conversationEraseBound, false
+  | .pinEndpoint, false | .pinEndpoint, true => true
+
 /-- The persisted store number relative to the configured number. -/
 inductive StoreNumberState where
   | absent

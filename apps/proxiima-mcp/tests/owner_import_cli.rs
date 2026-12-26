@@ -83,6 +83,17 @@ async fn imports_a_core_archive_and_leaves_prior_rows_intact_on_refusal() -> Tes
     assert_refusal(&import()?, "the stream has no trailer");
     assert_eq!(imported_rows(&pool).await?, before);
 
+    let future =
+        proxiima_core::MemoryUuidGenerator::with_clock_offset_for_tests(time::Duration::days(365))
+            .new_uuid(engine.store_number());
+    let ahead = std::str::from_utf8(&stream)?.replace(
+        &note.memory_id.into_inner().to_string(),
+        &future.to_string(),
+    );
+    common::write_owner_archive(&archive, ahead.as_bytes())?;
+    assert_refusal(&import()?, &future.to_string());
+    assert_eq!(imported_rows(&pool).await?, before);
+
     let mut home_first = b"{\"record\":\"home\",\"name\":\"Ada\"}\n".to_vec();
     home_first.extend_from_slice(&stream);
     common::write_owner_archive(&archive, &home_first)?;

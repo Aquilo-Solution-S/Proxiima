@@ -119,6 +119,11 @@ async fn read(
         fenced => fenced?,
     }
     refuse_on!(owner_kind_admits(tx, import.target()).await?);
+    let now = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(tx.as_mut())
+        .await
+        .map_err(map_err)?;
+    refuse_on!(import.check_mint_floor(now));
     refuse_on!(objects_kept(tx, objects).await?);
     // The rows left out are read like every other, and none is written.
     for staged in import.left() {

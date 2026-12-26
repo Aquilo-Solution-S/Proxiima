@@ -1619,6 +1619,15 @@
    "in": ["atOrBehind", "exhausted", "fits"]},
   {"out": {"error": "timestampOverflow"},
    "in": ["atOrBehind", "exhausted", "overflow"]}],
+ "Proxiima.Identity.importIdTimeAllowed":
+ [{"out": false, "in": ["memoryVersion", true]},
+  {"out": true, "in": ["memoryVersion", false]},
+  {"out": false, "in": ["goalVersion", true]},
+  {"out": true, "in": ["goalVersion", false]},
+  {"out": false, "in": ["conversationEraseBound", true]},
+  {"out": true, "in": ["conversationEraseBound", false]},
+  {"out": true, "in": ["pinEndpoint", true]},
+  {"out": true, "in": ["pinEndpoint", false]}],
  "Proxiima.Identity.collectContent":
  [{"out": false, "in": ["live"]},
   {"out": false, "in": ["forgottenOnly"]},

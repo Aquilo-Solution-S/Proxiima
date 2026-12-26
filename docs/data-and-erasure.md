@@ -269,9 +269,9 @@ said before `said_until` is not stored and answers `{"erased": true}` without a
 `handle`, both in `core_record_utterance` and at its position in
 `core_record_utterance_batch`. A host that writes through
 `UnitOfWork::ingest_fact` gets an invalid-argument error for an erased turn,
-not the typed `erased` answer, and nothing is stored. Nothing reads a
-wall-clock time out of `until`, so a fast writer cannot push `said_until` ahead
-of the database clock. A sender's time is compared as given, so a message
+not the typed `erased` answer, and nothing is stored. The time in `until`
+never says which message came before the yes, so a fast writer cannot push
+`said_until` ahead of the database clock. A sender's time is compared as given, so a message
 stamped in whole seconds can fall before `said_until` even if it was said just
 after the yes. A new message in that conversation said at or after
 `said_until`, or without a time, is stored with an id strictly above `until`,
@@ -624,6 +624,10 @@ in the header, which must be this store's. It then computes the order the
 versions are admitted in from what they depend on: each version after the
 versions it pins and the earlier versions of its series, since ids alone do
 not order a history minted by more than one process.
+
+If the import reports `OwnerImportRefusal::FutureId`, check the source
+writers' clocks and the destination database clock before retrying. The refusal
+names the ID that exceeded the [import time bound](ledger.md#identity).
 
 Storage reads every row through the store's row contract before it writes
 one, the rows an import leaves out included. Each column the export carries

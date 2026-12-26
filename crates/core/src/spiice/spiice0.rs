@@ -612,6 +612,10 @@ const UPLOADED_BLOB_V1: SchemaContract = citation_schema(
 pub(crate) const BLOBS_TABLE: &str = "proxiima_core.blob";
 pub(crate) const UPLOADS_TABLE: &str = "proxiima_core.blob_uploads";
 
+/// The mint floor an owner import carries outside the two version spines.
+pub(crate) const CONVERSATION_ERASE_BOUND: (&str, &str) =
+    ("proxiima_core.erased_conversation", "until_t");
+
 const STATE_SURFACES: &[Surface] = &[
     Surface {
         table: "proxiima_core.goal",
@@ -1414,7 +1418,7 @@ const KERNEL_SURFACES: &[Surface] = &[
         completeness: None,
     },
     Surface {
-        table: "proxiima_core.erased_conversation",
+        table: CONVERSATION_ERASE_BOUND.0,
         key: KeyShape::Custom(&["owner_id", "conversation_id"]),
         owner_column: Some("owner_id"),
         transfer: TransferRule::StaysOnKey,
