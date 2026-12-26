@@ -1177,6 +1177,10 @@ macro_rules! ledger {
     (Proxiima.Search.copiesReadPerHit) => {
         4
     };
+    // Maximum characters of the line a found turn carries of the turn after it.
+    (Proxiima.Search.nextTurnLineMaxChars) => {
+        160
+    };
     // The maximum number of search space selectors before deduplication.
     (Proxiima.Search.spacesMax) => {
         16

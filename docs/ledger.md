@@ -12075,6 +12075,12 @@ A queryless recency listing pages by keyset and ranks nothing, so its page is
 bounded by the response it builds, not by a candidate horizon. A client that
 lists a whole window takes a few pages, not one per `pageSizeMax` rows.
 
+### A turn answers for the day it was said
+
+A search with a query is the question of what was said. A listing is how a
+reader takes up what was stored since it last read, so it keeps the clock it
+is asked for.
+
 ### Why `spacesMax` bounds a list and not a reader
 
 An explicit `spaces` list is a client's own enumeration, so it is bounded: the
@@ -12302,6 +12308,8 @@ a search takes, never what it answers.
 
 **copies read per hit** = 4: Turns read for each one shown, so that copies are merged before the list is cut.
 
+**next turn line max chars** = 160: Maximum characters of the line a found turn carries of the turn after it.
+
 **spaces max** = 16: The maximum number of search space selectors before deduplication.
 
 **lane concurrency** = 8: The most per-space route lookups, query embeddings and vector statements one search runs at once.
@@ -12410,6 +12418,46 @@ a search takes, never what it answers.
 | Goal | — |
 
 - search kind: A search kind is a Memory layer. A Goal is not a search kind: the search statement reads Memory, and a Goal is its own spine.
+
+| ranked | asked | turn time basis |
+| --- | --- | --- |
+| yes | created | observed |
+| yes | observed | observed |
+| no | created | created |
+| no | observed | observed |
+
+- turn time basis: The clock a search bounds and orders conversation turns by: with a query the time each was said, whatever the request asks for its other memories.
+
+| ranked | windowed | time sent | window holds turn |
+| --- | --- | --- | --- |
+| yes | yes | yes | yes |
+| yes | yes | no | no |
+| yes | no | yes | yes |
+| yes | no | no | yes |
+| no | yes | yes | yes |
+| no | yes | no | yes |
+| no | no | yes | yes |
+| no | no | no | yes |
+
+- window holds turn: Whether a window can hold a turn. A turn sent without a time was said on no known day, so a search with a query and a window leaves it out rather than count the day it was stored.
+
+| ranked | time sent | stands after dated turns |
+| --- | --- | --- |
+| yes | yes | no |
+| yes | no | yes |
+| no | yes | no |
+| no | no | no |
+
+- stands after dated turns: Whether a turn stands after every dated one when turns are listed newest first. A search with a query puts a turn sent without a time there, as a recall does (`Proxiima.Query.standsBefore`); a listing keeps its own clock.
+
+| ranked | owner readable | shows next turn |
+| --- | --- | --- |
+| yes | yes | yes |
+| yes | no | no |
+| no | yes | no |
+| no | no | no |
+
+- shows next turn: Whether a turn a search or a recall found carries the first line of the turn after it in its conversation, in the order `Proxiima.Query.conversationPageKeys`: the next one the caller reads there, so a turn that is gone is passed over.
 
 | candidate bound | candidate bound | combine bounds |
 | --- | --- | --- |
@@ -12692,6 +12740,26 @@ stateDiagram-v2
 ✓ **search kind eq memory kind**: Search kinds are the Memory layers.
 
 `∀ (kind : Proxiima.Memory.EntityKind), Proxiima.Search.searchKind kind = Proxiima.Memory.memoryKind kind`
+
+✓ **a ranked search reads turns by the time said**: A question for last week is about what was said last week, however late it was stored.
+
+`∀ (asked : Proxiima.Query.SearchTimeBasis), Proxiima.Search.turnTimeBasis true asked = Proxiima.Query.SearchTimeBasis.observed`
+
+✓ **a listing keeps its clock**: A listing answers the clock it is asked for.
+
+`∀ (asked : Proxiima.Query.SearchTimeBasis), Proxiima.Search.turnTimeBasis false asked = asked`
+
+✓ **no window holds every turn**: Without a window a search finds a turn whether or not its time was sent.
+
+`∀ (ranked timeSent : Bool), Proxiima.Search.windowHoldsTurn ranked false timeSent = true`
+
+✓ **an undated turn ranks below every dated one**: An import that sent no times never pushes a dated turn out of the newest of a search.
+
+`Proxiima.Search.standsAfterDatedTurns true false = true ∧ Proxiima.Search.standsAfterDatedTurns true true = false`
+
+✓ **a next turn needs what reading on needs**: The line is a read on from the turn, so it needs what that read needs: a turn a Goal shows from a space the caller may not read carries none.
+
+`∀ (ranked ownerReadable : Bool), Proxiima.Search.showsNextTurn ranked ownerReadable = true → Proxiima.Query.conversationAdmitted Proxiima.Query.ConversationStart.turn ownerReadable true = true`
 
 ✓ **excluded schema never ranked**: Excluded schemas never spend a vector slot, even when the kind matches.
 
