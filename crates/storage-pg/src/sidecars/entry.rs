@@ -8,8 +8,7 @@ use super::{
 
 type PgMemorySidecarInserter = for<'t> fn(
     &'t mut Transaction<'_, Postgres>,
-    MemoryId,
-    &'t SidecarPayload,
+    &'t [(MemoryId, &'t SidecarPayload)],
     SidecarInsertPermit,
 ) -> PgSidecarFuture<'t>;
 type PgMemoryPayloadLoader =

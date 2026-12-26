@@ -3,7 +3,9 @@ use crate::storage::StorageError;
 use crate::storage_ports::OwnerWritePermit;
 #[cfg(any(test, feature = "testkit"))]
 use crate::verbs::fact_ingest::FactWriteCommand;
-use crate::verbs::fact_ingest::{AuthorizedFactWrite, FactIngestOutcome};
+use crate::verbs::fact_ingest::{
+    AuthorizedFactWrite, AuthorizedTurns, FactIngestOutcome, TurnConflict, TurnOutcome,
+};
 
 #[async_trait::async_trait]
 pub trait FactIngestPort: Send + Sync {
@@ -98,4 +100,20 @@ pub trait FactIngestPort: Send + Sync {
         authorized: &AuthorizedFactWrite,
         embedding_spaces: &crate::WriteSpaces,
     ) -> Result<FactIngestOutcome, StorageError>;
+
+    /// Persist `turns` in one transaction, each with its sidecar row, and
+    /// answer one outcome per turn in their order. The number of statements
+    /// does not grow with the number of turns. A turn that is not stored yet
+    /// and that its person erased answers [`TurnOutcome::Erased`]
+    /// (`Proxiima.Erased.answers`); the others are stored.
+    ///
+    /// # Errors
+    ///
+    /// The inner [`TurnConflict`] when a turn's idempotency key names other
+    /// content, with nothing stored; otherwise storage faults.
+    async fn ingest_turns(
+        &self,
+        turns: &AuthorizedTurns,
+        embedding_spaces: &crate::WriteSpaces,
+    ) -> Result<Result<Vec<TurnOutcome>, TurnConflict>, StorageError>;
 }

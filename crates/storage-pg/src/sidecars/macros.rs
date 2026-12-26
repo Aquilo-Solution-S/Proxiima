@@ -748,25 +748,37 @@ macro_rules! pg_sidecar {
                 permit: $crate::sidecars::SidecarInsertPermit,
             ) -> $crate::sidecars::PgSidecarFuture<'t> {
                 ::std::boxed::Box::pin(async move {
-                    // `table` and the column names are macro literals the
-                    // helper checks as identifiers; every value is bound.
-                    $crate::sidecars::insert_memory_sidecar_row::<Self>(
+                    <Self as $crate::sidecars::PgMemorySidecar>::insert_memory_sidecars(
+                        &[(memory_id, self)],
                         tx,
-                        memory_id,
                         permit,
-                        $table,
-                        &[$(
-                            (::std::stringify!($column), $crate::pg_sidecar_cast! $column_kind),
-                        )+],
-                        |query| {
-                            ::std::result::Result::Ok(query
-                                $(
-                                    .bind($crate::pg_sidecar_bind!($column_kind, self, $field))
-                                )+)
-                        },
                     )
                     .await
                 })
+            }
+
+            fn insert_memory_sidecars<'t>(
+                rows: &'t [($crate::core::MemoryId, &'t Self)],
+                tx: &'t mut $crate::__private::sqlx::Transaction<'_, $crate::__private::sqlx::Postgres>,
+                permit: $crate::sidecars::SidecarInsertPermit,
+            ) -> $crate::sidecars::PgSidecarFuture<'t> {
+                // `table` and the column names are macro literals the helper
+                // checks as identifiers; every value is bound.
+                ::std::boxed::Box::pin($crate::sidecars::insert_memory_sidecar_rows::<Self>(
+                    tx,
+                    rows,
+                    permit,
+                    $table,
+                    const { &[$(
+                        (::std::stringify!($column), $crate::pg_sidecar_cast! $column_kind),
+                    )+] },
+                    |query, row| {
+                        ::std::result::Result::Ok(query
+                            $(
+                                .bind($crate::pg_sidecar_bind!($column_kind, row, $field))
+                            )+)
+                    },
+                ))
             }
         }
 

@@ -19,6 +19,10 @@ pub(crate) const BEFORE_GROUP_LOCK: &str = "before-group-lock";
 /// and before it commits. Keyed by the owner.
 pub(crate) const AFTER_NOTED_LOOKUP: &str = "after-noted-lookup";
 
+/// In the reading of a request key that is claimed, between its ledger row
+/// and the memory the row names. Keyed by the owner.
+pub(crate) const AFTER_LEDGER_READ: &str = "after-ledger-read";
+
 type Armed = (&'static str, Uuid, Arc<Barrier>, Arc<Barrier>);
 
 static ARMED: Mutex<Vec<Armed>> = Mutex::new(Vec::new());

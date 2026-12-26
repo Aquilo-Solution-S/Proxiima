@@ -100,7 +100,7 @@ pub(super) async fn rebuild(
         crate::verbs::fact_embeddings::enqueue_embedding_jobs_in_tx(
             tx,
             input.owner.into_inner(),
-            target,
+            &[target],
             &spaces,
         )
         .await?;

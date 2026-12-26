@@ -1830,6 +1830,62 @@ async fn a_memory_committed_after_the_catch_up_sweep_is_embedded_by_the_drain() 
     result.expect("a memory committed after the catch-up sweep was not embedded");
 }
 
+/// A turn queued for no space makes its Owner owe a catch-up, and a call
+/// whose only turn was erased stored nothing to catch up on.
+#[tokio::test]
+async fn a_call_of_erased_turns_owes_no_catch_up() {
+    use proxiima_core::embedding::EmbeddingRoute;
+    let split_db = clone_split_core_db("proxiima_core_catch_up_erased")
+        .await
+        .expect("PG required for tests");
+    let db_name = split_db.name().to_owned();
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let fixture = TwoOwnerFixture::boot(&db_name).await?;
+        let owner = fixture.personal;
+        fixture.router.set_route(owner, EmbeddingRoute::none());
+        fixture
+            .built
+            .host()
+            .engine()
+            .begin_conversation_erase(fixture.built.system_authority(), owner, "gone")
+            .await?;
+        let old = serde_json::json!({
+            "idempotency_key": "old", "conversation_id": "gone", "speaker": "user",
+            "text": "Said long ago", "observed_at": "2026-01-01T00:00:00Z",
+        });
+        let new = serde_json::json!({
+            "idempotency_key": "new", "conversation_id": "kept", "speaker": "user",
+            "text": "Said just now",
+        });
+        for (turns, owed) in [(vec![old.clone()], 0_i64), (vec![old, new], 1)] {
+            let reply = call_test_model_tool(
+                &fixture.tools,
+                fixture.authz.clone(),
+                owner,
+                "core_record_utterance_batch",
+                serde_json::json!({"turns": turns}),
+            )
+            .await?;
+            assert_eq!(
+                reply["results"][0],
+                serde_json::json!({"erased": true}),
+                "{reply}"
+            );
+            let catch_ups: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM proxiima_core.embedding_catch_ups WHERE owner_id = $1",
+            )
+            .bind(owner.into_inner())
+            .fetch_one(&fixture.admin_pool)
+            .await?;
+            assert_eq!(catch_ups, owed, "{reply}");
+        }
+        fixture.shutdown().await;
+        Ok(())
+    }
+    .await;
+    result.expect("a call of erased turns left its Owner's route rows alone");
+}
+
 /// The minimum route revision and retired spaces of `owner`.
 async fn route_row(
     admin: &sqlx::PgPool,

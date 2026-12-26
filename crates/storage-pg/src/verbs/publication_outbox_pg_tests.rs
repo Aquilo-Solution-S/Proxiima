@@ -633,7 +633,7 @@ async fn a_failure_after_the_capture_takes_the_captured_record_with_it() {
     let err = crate::verbs::fact_embeddings::enqueue_embedding_jobs_in_tx(
         &mut tx,
         stranger,
-        t,
+        &[t],
         [&proxiima_core::EmbeddingSpace::new(
             "probe/model",
             proxiima_core::EmbeddingDim::D1024,

@@ -552,6 +552,15 @@ pub struct KeyConflict {
     pub existing: Uuid,
 }
 
+impl From<KeyConflict> for crate::StorageError {
+    fn from(conflict: KeyConflict) -> Self {
+        Self::IdempotencyConflict {
+            request_id: conflict.key,
+            existing: Some(conflict.existing),
+        }
+    }
+}
+
 /// The rule: no record → Fresh; equal fingerprint → Replay; other fingerprint → Conflict.
 ///
 /// # Errors

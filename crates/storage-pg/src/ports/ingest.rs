@@ -1,8 +1,12 @@
 use proxiima_core::StorageError;
 use proxiima_core::storage_ports::FactIngestPort;
-use proxiima_core::verbs::fact_ingest::{AuthorizedFactWrite, FactIngestOutcome};
+use proxiima_core::verbs::fact_ingest::{
+    AuthorizedFactWrite, AuthorizedTurns, FactIngestOutcome, TurnConflict, TurnOutcome,
+};
 
 use crate::error::with_bounded_retry;
+use crate::verbs::decision_proof::TouchedConversations;
+use crate::verbs::turn_ingest::Stop;
 use crate::{PgStorage, verbs};
 
 #[async_trait::async_trait]
@@ -90,6 +94,34 @@ impl FactIngestPort for PgStorage {
                 tx.commit().await?;
                 Ok(outcome)
             }
+        })
+        .await
+    }
+    async fn ingest_turns(
+        &self,
+        turns: &AuthorizedTurns,
+        embedding_spaces: &proxiima_core::WriteSpaces,
+    ) -> Result<Result<Vec<TurnOutcome>, TurnConflict>, StorageError> {
+        with_bounded_retry(move || async move {
+            let permit = turns.owner_write_permit();
+            let mut tx =
+                crate::platform_scope::begin_owner_write_transaction(&self.pool, permit).await?;
+            let stored =
+                verbs::turn_ingest::ingest_turns_in_tx(&mut tx, self, turns, embedding_spaces);
+            let outcomes = match stored.await {
+                Ok(outcomes) => outcomes,
+                Err(Stop::Conflict(conflict)) => return Ok(Err(conflict)),
+                Err(Stop::Storage(error)) => return Err(error),
+            };
+            let mut conversations = TouchedConversations::default();
+            for (turn, outcome) in turns.turns().iter().zip(&outcomes) {
+                if let TurnOutcome::Stored(stored) = outcome {
+                    conversations.note(permit, turn.payload(), turn.draft().occurred_at, stored);
+                }
+            }
+            conversations.prove(&mut tx).await?;
+            tx.commit().await?;
+            Ok(Ok(outcomes))
         })
         .await
     }

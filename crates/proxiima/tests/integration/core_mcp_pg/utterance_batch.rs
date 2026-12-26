@@ -1,10 +1,11 @@
 //! A turn keeps its own identity across single writes, batches and retries.
 
 use super::goal_evidence_kinds::{Env, handle_of};
+use super::goal_prerequisites_audience::waiting_on;
 use super::{
     AgentMemoryApp, CoreMcpErrorKind, GroupId, OwnerId, Proxiima, Relation, Role, UserId, Uuid,
     call_test_model_tool, clone_split_core_db, seed_group_membership,
-    server_issued_group_space_selector, space_authz, storage,
+    server_issued_group_space_selector, space_authz, storage, test_embedding,
 };
 use proxiima_core::error::ErrorCode;
 use proxiima_core::{ConversationTool, SaidAt, UtteranceV1};
@@ -265,6 +266,255 @@ async fn a_stored_turn_tells_its_tool_and_a_time_only_where_one_was_sent() -> Te
             "{read}"
         );
     }
+    env.shutdown().await;
+    Ok(())
+}
+
+/// Counts the statements sqlx sends while it is the thread's subscriber.
+#[derive(Clone, Default)]
+struct Statements(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Statements {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _context: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        if event.metadata().target() == "sqlx::query" {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_longer_batch_sends_no_more_statements() -> TestResult {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    let env = Env::embedding("proxiima_turn_statements", test_embedding()).await?;
+    env.hold_embedding_jobs().await?;
+    let batch = |tag: &str, turns: usize| {
+        let turns: Vec<_> = (0..turns)
+            .map(|n| turn(&format!("{tag}-{n}"), tag, &format!("Turn {n} of {tag}")))
+            .collect();
+        json!({"turns": turns})
+    };
+    env.call(BATCH, batch("warm", 1)).await?;
+    let statements = Statements::default();
+    let counting =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(statements.clone()));
+    let mut sent = Vec::new();
+    for (tag, turns) in [("short", 2), ("long", 60), ("short", 2), ("long", 60)] {
+        let before = statements.0.load(std::sync::atomic::Ordering::Relaxed);
+        env.call(BATCH, batch(tag, turns)).await?;
+        sent.push(statements.0.load(std::sync::atomic::Ordering::Relaxed) - before);
+    }
+    drop(counting);
+    let [short, long, short_again, long_again] = sent[..] else {
+        panic!("four batches: {sent:?}")
+    };
+    assert!(short > 0, "the counter sees sqlx: {sent:?}");
+    assert!(long <= short, "stored: {sent:?}");
+    assert!(long_again <= short_again, "replayed: {sent:?}");
+    let admin = env.admin().await?;
+    let queued: i64 = sqlx::query_scalar("SELECT count(*) FROM proxiima_core.embedding_jobs")
+        .fetch_one(&admin)
+        .await?;
+    admin.close().await;
+    assert_eq!(queued, 1 + 2 + 60, "every stored turn waits for its vector");
+    env.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn equal_turns_stay_apart_and_each_keeps_its_own_language() -> TestResult {
+    let env = Env::new("proxiima_turn_equal").await?;
+    let said = |key: &str, language: &str| {
+        let mut said = turn(key, "gate", "Yes");
+        said["language"] = json!(language);
+        said
+    };
+    let stored = handle_of(&env.call(SINGLE, said("earlier", "english")).await?)?;
+    let turns = [
+        said("one", "english"),
+        said("two", "german"),
+        said("three", "french"),
+    ];
+    let batch = env.call(BATCH, json!({"turns": turns})).await?;
+    let mut handles = vec![Uuid::parse_str(&stored)?];
+    for result in batch["results"].as_array().ok_or("missing results")? {
+        assert_eq!(result["idempotent_replay"], false);
+        handles.push(Uuid::parse_str(&handle_of(result)?)?);
+    }
+
+    let admin = env.admin().await?;
+    let rows: Vec<(String, String, String, Uuid)> = sqlx::query_as(
+        "SELECT u.text, m.lexical_language::text, p.lexical_language::text, m.content_id
+           FROM unnest($1::uuid[]) WITH ORDINALITY AS asked(t, n)
+           JOIN proxiima_core.memory m USING (t)
+           JOIN proxiima_core.utterance_v1 u USING (t)
+           JOIN proxiima_core.projection p ON p.memory_id = asked.t
+          ORDER BY asked.n",
+    )
+    .bind(&handles)
+    .fetch_all(&admin)
+    .await?;
+    admin.close().await;
+    let languages: Vec<_> = rows
+        .iter()
+        .map(|row| (row.1.as_str(), row.2.as_str()))
+        .collect();
+    assert_eq!(
+        languages,
+        [
+            ("english", "english"),
+            ("english", "english"),
+            ("german", "german"),
+            ("french", "french")
+        ]
+    );
+    assert!(rows.iter().all(|row| row.0 == "Yes"));
+    assert!(
+        rows.iter().all(|row| row.3 == rows[0].3),
+        "equal payloads share one content row: {rows:?}"
+    );
+    env.shutdown().await;
+    Ok(())
+}
+
+/// A writer who reads Facts alone cannot see the content row of a turn it has
+/// not stored yet, only the ones stored before.
+#[tokio::test]
+async fn an_ingest_writer_repeats_stored_words_beside_new_ones() -> TestResult {
+    let person = || OwnerId::from(UserId::new(Uuid::now_v7()));
+    let group = OwnerId::from(GroupId::new(Uuid::now_v7()));
+    let env = Env::in_owner("proxiima_turn_ingest_role", group, person()).await?;
+    env.call(BATCH, json!({"turns": [turn("a", "words", "Yes.")]}))
+        .await?;
+    let writer = env.stored_member(person(), Role::ingest()).await?;
+    let turns = json!({"turns": [turn("b", "words", "Yes."), turn("c", "words", "No.")]});
+    let batch = env.call_as_member(group, &writer, BATCH, turns).await?;
+    let stored = batch["results"].as_array().ok_or("missing results")?;
+    assert_eq!(stored.len(), 2);
+    for result in stored {
+        assert_eq!(result["idempotent_replay"], false, "{result}");
+    }
+    env.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn two_imports_of_the_same_turns_at_once_store_each_turn_once() -> TestResult {
+    let env = Env::new("proxiima_turn_race").await?;
+    let turns: Vec<_> = (0..20)
+        .map(|n| turn(&format!("k{n}"), "race", &format!("Turn {n}")))
+        .collect();
+    let mut reversed = turns.clone();
+    reversed.reverse();
+    let (forward, backward) = tokio::join!(
+        env.call(BATCH, json!({"turns": turns})),
+        env.call(BATCH, json!({"turns": reversed})),
+    );
+    let results = |batch: Value| -> Result<Vec<(String, bool)>, Box<dyn std::error::Error>> {
+        batch["results"]
+            .as_array()
+            .ok_or("missing results")?
+            .iter()
+            .map(|result| Ok((handle_of(result)?, result["idempotent_replay"] == true)))
+            .collect()
+    };
+    let (forward, mut backward) = (results(forward?)?, results(backward?)?);
+    backward.reverse();
+    for (one, other) in forward.iter().zip(&backward) {
+        assert_eq!(one.0, other.0, "both answer the one stored turn");
+        assert_ne!(one.1, other.1, "one of them stored it");
+    }
+    env.shutdown().await;
+    Ok(())
+}
+
+/// An erase holds the owner's fence while a set waits for it: a turn the erase
+/// took is stored again beside the new one, and both are admitted after it.
+#[tokio::test]
+async fn a_set_that_waited_for_an_erase_answers_what_the_erase_left() -> TestResult {
+    let env = Env::new("proxiima_turn_erased").await?;
+    let turns = |keys: &[&str]| {
+        let turns: Vec<_> = keys.iter().map(|key| turn(key, "erase", key)).collect();
+        json!({"turns": turns})
+    };
+    let kept = env.call(BATCH, turns(&["old"])).await?;
+    let kept = Uuid::parse_str(&handle_of(&kept["results"][0])?)?;
+
+    let admin = env.admin().await?;
+    let mut erase = admin.begin().await?;
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(erase.as_mut())
+        .await?;
+    sqlx::query("SELECT proxiima_core.lock_owner_fences(ARRAY[$1::uuid], true)")
+        .bind(env.owner.into_inner())
+        .execute(erase.as_mut())
+        .await?;
+    let decide = async {
+        waiting_on(&admin, holder).await?;
+        // The ledger rows are what a repeated turn is found by.
+        sqlx::query("DELETE FROM proxiima_core.ingest_keys WHERE t = $1")
+            .bind(kept)
+            .execute(erase.as_mut())
+            .await?;
+        let cutoff: time::OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
+            .fetch_one(erase.as_mut())
+            .await?;
+        erase.commit().await?;
+        Ok::<_, Box<dyn std::error::Error>>(cutoff)
+    };
+    let (batch, cutoff) = tokio::join!(env.call(BATCH, turns(&["new", "old"])), decide);
+    let (batch, cutoff) = (batch?, cutoff?);
+    let cutoff = cutoff - time::Duration::milliseconds(1);
+    for result in batch["results"].as_array().ok_or("missing results")? {
+        assert_eq!(result["idempotent_replay"], false, "{result}");
+        let stored = proxiima_core::MemoryId::new(Uuid::parse_str(&handle_of(result)?)?);
+        assert!(stored.created_at() >= cutoff, "admitted after the erase");
+    }
+    admin.close().await;
+    env.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn every_turn_keeps_what_the_session_read_or_none_is_stored() -> TestResult {
+    let env = Env::new("proxiima_turn_reads").await?;
+    let read = env.remember("The gate opens at nine").await?;
+    let reading = |memory: Uuid| {
+        let pin = proxiima::ReadPin::Local {
+            memory: proxiima_core::MemoryId::new(memory),
+            space: env.owner,
+        };
+        env.member(env.owner, Role::admin())
+            .with_read_set(proxiima::ReadSet::new([pin]).expect("one space per memory"))
+            .expect("the read set binds")
+    };
+    let turns = json!({"turns": [turn("a", "gate", "When?"), turn("b", "gate", "At nine.")]});
+
+    env.call_as_member(env.owner, &reading(Uuid::now_v7()), BATCH, turns.clone())
+        .await
+        .expect_err("a memory nobody can read refuses the write");
+    let batch = env
+        .call_as_member(env.owner, &reading(Uuid::parse_str(&read)?), BATCH, turns)
+        .await?;
+    let mut handles = Vec::new();
+    for result in batch["results"].as_array().ok_or("missing results")? {
+        assert_eq!(
+            result["idempotent_replay"], false,
+            "the refused call kept nothing"
+        );
+        handles.push(Uuid::parse_str(&handle_of(result)?)?);
+    }
+    let admin = env.admin().await?;
+    let pinned: Vec<Vec<Uuid>> =
+        sqlx::query_scalar("SELECT reads FROM proxiima_core.memory WHERE t = ANY($1)")
+            .bind(&handles)
+            .fetch_all(&admin)
+            .await?;
+    admin.close().await;
+    assert_eq!(pinned, vec![vec![Uuid::parse_str(&read)?]; 2]);
     env.shutdown().await;
     Ok(())
 }

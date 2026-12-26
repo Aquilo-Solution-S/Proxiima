@@ -30,6 +30,25 @@ pub trait PgMemorySidecar: Send + Sync + 'static {
         memory_id: MemoryId,
         permit: SidecarInsertPermit,
     ) -> PgSidecarFuture<'t>;
+
+    /// Insert the rows of several memories. `pg_sidecar!` writes them in one
+    /// statement; a hand-written sidecar writes one row after another unless
+    /// it overrides this.
+    fn insert_memory_sidecars<'t>(
+        rows: &'t [(MemoryId, &'t Self)],
+        tx: &'t mut Transaction<'_, Postgres>,
+        permit: SidecarInsertPermit,
+    ) -> PgSidecarFuture<'t>
+    where
+        Self: Sized,
+    {
+        Box::pin(async move {
+            for (memory_id, row) in rows {
+                row.insert_memory_sidecar(tx, *memory_id, permit).await?;
+            }
+            Ok(())
+        })
+    }
 }
 
 /// Read-back of a memory's typed sidecar payload.

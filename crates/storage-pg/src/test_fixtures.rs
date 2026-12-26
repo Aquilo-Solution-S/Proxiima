@@ -1330,7 +1330,7 @@ pub async fn enqueue_embedding_job(
     crate::verbs::fact_embeddings::enqueue_embedding_jobs_in_tx(
         &mut tx,
         owner.into_inner(),
-        entity_id,
+        &[entity_id],
         [&space],
     )
     .await?;

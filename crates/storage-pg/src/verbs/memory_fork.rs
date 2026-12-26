@@ -296,7 +296,7 @@ async fn persist_new_fork(
     super::fact_embeddings::enqueue_embedding_jobs_in_tx(
         tx,
         admission.target_owner.into_inner(),
-        outcome.memory_id.into_inner(),
+        &[outcome.memory_id.into_inner()],
         permit.queued_spaces().spaces(),
     )
     .await?;

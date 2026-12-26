@@ -598,7 +598,7 @@ async fn enqueue_derived_embedding_jobs(
     crate::verbs::fact_embeddings::enqueue_embedding_jobs_in_tx(
         tx,
         draft.owner.into_inner(),
-        memory_id.into_inner(),
+        &[memory_id.into_inner()],
         draft.queued_spaces.spaces(),
     )
     .await

@@ -46,6 +46,7 @@ mod tests;
 pub use core_sidecars::{core_pg_sidecars, register_core_pg_sidecars};
 pub use entry::{PgSidecarEntry, PgSidecarKey};
 pub use evolution::{PgMigrationSchemas, PgSchemaEvolution};
+pub(crate) use frozen::NewSidecarRow;
 pub use frozen::PgSidecarRegistryFrozen;
 pub use owner_mode::SidecarOwnerMode;
 pub use permit::SidecarInsertPermit;
@@ -58,8 +59,8 @@ pub use registry::PgSidecarRegistry;
 pub use retired::PgRetiredFactSidecar;
 use search_definitions::SearchDefinitions;
 pub use sql::{
-    SidecarRowQuery, bytes32, insert_memory_sidecar_row, int_to_u32, int_to_u64, memory_insert_sql,
-    memory_select_batch_owner_pinned_sql, memory_select_batch_sql,
+    SidecarRowQuery, bytes32, insert_memory_sidecar_row, insert_memory_sidecar_rows, int_to_u32,
+    int_to_u64, memory_insert_sql, memory_select_batch_owner_pinned_sql, memory_select_batch_sql,
 };
 pub use traits::{ForkPolicy, PgGoalSidecar, PgMemoryPayload, PgMemorySidecar};
 

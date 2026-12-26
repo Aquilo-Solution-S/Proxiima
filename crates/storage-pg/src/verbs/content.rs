@@ -1,5 +1,7 @@
 //! Owner-scoped Content upsert.
 
+use std::collections::BTreeMap;
+
 use proxiima_core::count_u64;
 use proxiima_core::{SidecarPayload, StorageError};
 use sqlx::{Postgres, Transaction};
@@ -65,34 +67,67 @@ pub async fn ensure_content(
     schema_id: &str,
     content_hash: &[u8; CONTENT_HASH_BYTES],
 ) -> Result<Uuid, StorageError> {
-    let content_id = Uuid::now_v7();
+    let ids = ensure_contents(tx, owner_id, schema_id, &[*content_hash]).await?;
+    ids.into_iter()
+        .next()
+        .ok_or_else(|| StorageError::Internal("a content hash has no row".into()))
+}
+
+/// Insert or reuse the Content rows of `hashes` for this owner and schema:
+/// one id per hash in their order, the same one for equal hashes.
+pub(crate) async fn ensure_contents(
+    tx: &mut Transaction<'_, Postgres>,
+    owner_id: Uuid,
+    schema_id: &str,
+    hashes: &[[u8; CONTENT_HASH_BYTES]],
+) -> Result<Vec<Uuid>, StorageError> {
+    // In hash order, so two sets that share hashes wait for each other's rows
+    // in one order.
+    let mut rows: BTreeMap<[u8; CONTENT_HASH_BYTES], Uuid> =
+        hashes.iter().map(|hash| (*hash, Uuid::now_v7())).collect();
+    let (keys, ids): (Vec<&[u8]>, Vec<Uuid>) =
+        rows.iter().map(|(hash, id)| (hash.as_slice(), *id)).unzip();
     // `Proxiima.Identity.OwnerScopedContent`. Admissions may share immutable Content
     // while keeping distinct admission IDs. Omit `RETURNING` and a conflict target to avoid reading the new row.
     let inserted = sqlx::query(
         "INSERT INTO proxiima_core.content (content_id, owner_id, schema_id, content_hash)
-         VALUES ($1, $2, $3, $4)
+         SELECT new.content_id, $2, $3, new.content_hash
+           FROM unnest($1::uuid[], $4::bytea[]) AS new(content_id, content_hash)
          ON CONFLICT DO NOTHING",
     )
-    .bind(content_id)
+    .bind(&ids)
     .bind(owner_id)
     .bind(schema_id)
-    .bind(content_hash.as_slice())
+    .bind(&keys)
     .execute(tx.as_mut())
     .await
     .map_err(map_err)?;
-    if inserted.rows_affected() == 1 {
-        return Ok(content_id);
+    let taken = count_u64(ids.len()) - inserted.rows_affected();
+    if taken > 0 {
+        // A row just inserted has no Memory yet, so a writer who reads Facts
+        // alone cannot see it: only the rows other writes stored are read.
+        let stored: Vec<(Vec<u8>, Uuid)> = sqlx::query_as(
+            "SELECT content_hash, content_id FROM proxiima_core.content
+              WHERE owner_id = $1 AND schema_id = $2 AND content_hash = ANY($3::bytea[])
+                AND content_id <> ALL($4::uuid[])",
+        )
+        .bind(owner_id)
+        .bind(schema_id)
+        .bind(&keys)
+        .bind(&ids)
+        .fetch_all(tx.as_mut())
+        .await
+        .map_err(map_err)?;
+        if count_u64(stored.len()) != taken {
+            return Err(StorageError::Internal(
+                "a content row that refused an insert cannot be read".into(),
+            ));
+        }
+        for (hash, id) in stored {
+            rows.insert(crate::sidecars::bytes32(&hash, "content_hash")?, id);
+        }
     }
-    sqlx::query_scalar(
-        "SELECT content_id FROM proxiima_core.content
-          WHERE owner_id = $1 AND schema_id = $2 AND content_hash = $3",
-    )
-    .bind(owner_id)
-    .bind(schema_id)
-    .bind(content_hash.as_slice())
-    .fetch_one(tx.as_mut())
-    .await
-    .map_err(map_err)
+    Ok(hashes.iter().map(|hash| rows[hash]).collect())
 }
 
 /// A/P without a hashed sidecar still get an owner-scoped Content row.

@@ -23,7 +23,9 @@ use crate::owner_inverse::OwnerEraseTarget;
 use crate::read_models::{ActiveGoalSummary, MemorySchemaSpec, MemorySnapshot};
 use crate::storage::{AuthorDerivedOutcome, AuthorDerivedRequest, EmbeddingJobClaim, StorageError};
 
-use crate::verbs::fact_ingest::{AuthorizedFactWrite, FactIngestOutcome};
+use crate::verbs::fact_ingest::{
+    AuthorizedFactWrite, AuthorizedTurns, FactIngestOutcome, TurnConflict, TurnOutcome,
+};
 use crate::verbs::goal_write::{
     AchieveGoalAtomicRequest, CreateGoalAtomicRequest, DecomposeGoalAtomicRequest,
     DecomposeGoalOutcome, GoalReplayOutcome, GoalReplayRequest, GoalWriteOutcome,
@@ -122,6 +124,16 @@ impl FactIngestPort for RejectingStorage {
         _authorized: &AuthorizedFactWrite,
         _embedding_spaces: &crate::WriteSpaces,
     ) -> Result<FactIngestOutcome, StorageError> {
+        Err(StorageError::Internal(
+            "RejectingStorage rejects writes".into(),
+        ))
+    }
+
+    async fn ingest_turns(
+        &self,
+        _turns: &AuthorizedTurns,
+        _embedding_spaces: &crate::WriteSpaces,
+    ) -> Result<Result<Vec<TurnOutcome>, TurnConflict>, StorageError> {
         Err(StorageError::Internal(
             "RejectingStorage rejects writes".into(),
         ))

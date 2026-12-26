@@ -370,7 +370,7 @@ async fn written(
 /// Wait until a session waits on a lock `holder` holds, and answer the
 /// statement it waits in. A barrier, not a timer: it returns once the wait
 /// is visible, and the deadline only fails a write that never reaches it.
-async fn waiting_on(admin: &sqlx::PgPool, holder: i32) -> TestResult<String> {
+pub(super) async fn waiting_on(admin: &sqlx::PgPool, holder: i32) -> TestResult<String> {
     Ok(
         tokio::time::timeout(std::time::Duration::from_secs(30), async {
             loop {

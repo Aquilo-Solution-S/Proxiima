@@ -91,7 +91,7 @@ fn pg_registry_with(owner: SidecarOwnerMode) -> PgSidecarRegistry {
         fork: crate::sidecars::ForkPolicy::Refuse,
         memory_key_column: Some("t"),
         natural_key_declaration: proxiima_core::NaturalKeyDeclaration::EMPTY,
-        memory_insert: Some(|_, _, _, _| Box::pin(async { Ok(()) })),
+        memory_insert: Some(|_, _, _| Box::pin(async { Ok(()) })),
         memory_load: Some(|_, _| Box::pin(async { Ok(None) })),
         memory_load_batch: Some(|_, _, _| Box::pin(async { Ok(Vec::new()) })),
         goal_insert: None,

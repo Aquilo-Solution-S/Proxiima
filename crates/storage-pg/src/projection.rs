@@ -435,7 +435,7 @@ fn vector_expr(language: LanguagePolicy, text: &SqlText) -> Result<SqlText, Stor
 /// was handed no language. A write that named no language at all
 /// never reaches this statement — see
 /// `PgSidecarWriter::insert_memory_sidecar`.
-const LANGUAGE_BIND: &str = "COALESCE($2::regconfig, proxiima_core.lexical_config())";
+const LANGUAGE_BIND: &str = "COALESCE(w.language::regconfig, proxiima_core.lexical_config())";
 
 /// The row's `lexical_language` value.
 fn language_value_expr(language: LanguagePolicy) -> Result<SqlText, StorageError> {
@@ -466,7 +466,7 @@ fn language_value_expr(language: LanguagePolicy) -> Result<SqlText, StorageError
 /// `StorageError::Internal` for an invalid identifier or a unit whose
 /// weight levels exceed `PostgreSQL`'s four classes (the freeze rejects
 /// that first; this is the backstop).
-pub fn projection_vector_sql(search: &SearchProjectionDecl) -> Result<SqlText, StorageError> {
+fn projection_vector_sql(search: &SearchProjectionDecl) -> Result<SqlText, StorageError> {
     let SearchProjectionDecl::Projected {
         fields, language, ..
     } = search
@@ -515,11 +515,11 @@ pub fn projection_vector_sql(search: &SearchProjectionDecl) -> Result<SqlText, S
     Ok(sql)
 }
 
-/// The maintenance statement: one row of `<spiice>.projection` from one row
-/// of the schema's sidecar, in the writing transaction.
+/// The maintenance statement: one row of `<spiice>.projection` from each
+/// named row of the schema's sidecar, in the writing transaction.
 ///
-/// `$1` is the memory id; `$2` is the caller's lexical language, or NULL
-/// for the deployment default. `owner_id` comes from the joined `memory`
+/// `$1` is the memory ids; `$2` is each one's lexical language, or NULL for
+/// the deployment default. `owner_id` comes from the joined `memory`
 /// row rather than from a bind, so the projection's owner is the memory's
 /// owner by construction and no caller can supply a different one.
 ///
@@ -577,7 +577,7 @@ pub fn projection_insert_sql(
 
     // The projection table, the sidecar table, its declared memory-key
     // column, the tag column and every configuration name are validated
-    // identifiers; the schema id is a bind ($3) and the memory id is a
+    // identifiers; the schema id is a bind ($3) and the memory ids are a
     // bind ($1).
     //
     // `c.{key}` is the SIDECAR's key column as the contract declares it and
@@ -613,13 +613,13 @@ SELECT c.",
         .push_text(&tag)
         .push(",\n       ")
         .push_text(&language_value)
-        .push("\n  FROM ")
+        .push("\n  FROM unnest($1::uuid[], $2::text[]) AS w(memory_id, language)\n  JOIN ")
         .push_ident(&sidecar)
-        .push(" c\n  JOIN proxiima_core.memory_including_forgotten m ON m.t = c.")
+        .push(" c ON c.")
         .push_ident(&key)
-        .push("\n WHERE c.")
+        .push(" = w.memory_id\n  JOIN proxiima_core.memory_including_forgotten m ON m.t = c.")
         .push_ident(&key)
-        .push(" = $1\n   AND m.schema_id = $3");
+        .push("\n WHERE m.schema_id = $3");
     Ok(sql)
 }
 
@@ -919,8 +919,10 @@ mod tests {
             .sidecar_memory_key_column(sidecar_table)
             .expect("a projected sidecar declares a memory key");
         assert!(
-            insert.contains(&format!("FROM {sidecar_table} c")),
-            "the sidecar is the FROM: {insert}"
+            insert.contains(&format!(
+                "JOIN {sidecar_table} c ON c.{sidecar_key} = w.memory_id"
+            )),
+            "the sidecar's named rows are the source: {insert}"
         );
         assert!(
             insert.contains(&format!(

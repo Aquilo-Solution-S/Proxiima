@@ -11,8 +11,8 @@ use crate::engine::WritePermit;
 use crate::error::ProtocolError;
 use crate::storage_ports::OwnerWritePermit;
 use crate::{
-    FactPayload, FactReceiptId, MemoryId, OwnerId, SchemaId, SchemaVersion, SidecarPayload,
-    SourceId,
+    FactPayload, FactReceiptId, MemoryId, OwnerId, PayloadProjection, SchemaId, SchemaVersion,
+    SidecarPayload, SourceId, UtteranceV1,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -232,17 +232,9 @@ impl AuthorizedFactCore {
         sidecar_payloads: Vec<SidecarPayload>,
         links: AuthorizedNodeLinks,
     ) -> Self {
-        // `Proxiima.Authentication.systemHoldGrants` at `sharedKeys`: the
-        // draft's replay keys are judged among its writer's keys.
-        let space = permit.key_space();
-        let draft = FactWriteCommand {
-            ingest_key: draft.ingest_key.map(|key| space.receipt(key)),
-            request: draft.request.map(|request| request.in_space(space)),
-            ..draft
-        };
         Self {
+            draft: draft.in_key_space(permit.key_space()),
             permit,
-            draft,
             fact_sidecar_table,
             fact_natural_key_columns,
             fact_natural_key_values: None,
@@ -622,6 +614,124 @@ impl AuthorizedFactWrite {
     }
 }
 
+/// Conversation turns one transaction stores together, under one permit: they
+/// share its owner, writer and read set.
+///
+/// Every turn is a new Fact that starts its own series. A turn has no field
+/// for a handle, a citation, a reference or a required head, and
+/// [`UtteranceV1`] declares no natural key and is never published, so no turn
+/// depends on another one and storage writes each step once for all of them.
+#[derive(Debug)]
+pub struct AuthorizedTurns {
+    permit: WritePermit,
+    turns: Vec<AuthorizedTurn>,
+}
+
+/// One turn to store.
+#[derive(Debug)]
+pub(crate) struct Turn {
+    pub(crate) source_id: String,
+    pub(crate) payload: UtteranceV1,
+    pub(crate) occurred_at: Option<time::OffsetDateTime>,
+    pub(crate) lexical_language: String,
+    pub(crate) request: Option<crate::verbs::idempotency::RequestKey>,
+}
+
+/// One turn of an [`AuthorizedTurns`]: its draft and the payload it stores.
+#[derive(Debug)]
+pub struct AuthorizedTurn {
+    draft: FactWriteCommand,
+    conversation_id: String,
+    payload: SidecarPayload,
+}
+
+const _: () = assert!(
+    !UtteranceV1::LISTENABLE,
+    "a published turn needs its publication plan"
+);
+const _: () = assert!(
+    UtteranceV1::KEY_FIELDS.is_empty(),
+    "a turn with a natural key can continue a series"
+);
+
+impl AuthorizedTurns {
+    /// Authorize `turns` under `permit`.
+    ///
+    /// # Errors
+    ///
+    /// The index and the refusal of the first turn `admit` refuses.
+    pub(crate) fn new(
+        permit: WritePermit,
+        turns: Vec<Turn>,
+        admit: impl Fn(&mut FactWriteCommand) -> Result<(), ProtocolError>,
+    ) -> Result<Self, (usize, ProtocolError)> {
+        let turns = turns
+            .into_iter()
+            .enumerate()
+            .map(|(index, turn)| {
+                let mut draft = FactWriteCommand {
+                    occurred_at: turn.occurred_at,
+                    request: turn.request,
+                    ..FactWriteCommand::from_payload(turn.source_id, &turn.payload)
+                }
+                .with_lexical_language(Some(turn.lexical_language));
+                admit(&mut draft).map_err(|refusal| (index, refusal))?;
+                Ok(AuthorizedTurn {
+                    draft: draft.in_key_space(permit.key_space()),
+                    conversation_id: turn.payload.conversation_id.clone(),
+                    payload: SidecarPayload::fact(turn.payload),
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Self { permit, turns })
+    }
+
+    #[must_use]
+    pub const fn owner_write_permit(&self) -> &OwnerWritePermit {
+        self.permit.owner_write_permit()
+    }
+
+    #[must_use]
+    pub fn turns(&self) -> &[AuthorizedTurn] {
+        &self.turns
+    }
+}
+
+impl AuthorizedTurn {
+    #[must_use]
+    pub const fn draft(&self) -> &FactWriteCommand {
+        &self.draft
+    }
+
+    #[must_use]
+    pub fn conversation_id(&self) -> &str {
+        &self.conversation_id
+    }
+
+    #[must_use]
+    pub const fn payload(&self) -> &SidecarPayload {
+        &self.payload
+    }
+}
+
+/// What became of one turn of an [`AuthorizedTurns`]
+/// (`Proxiima.Erased.Answered`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TurnOutcome {
+    /// It is stored, by this write or by the earlier one it repeats.
+    Stored(FactIngestOutcome),
+    /// Its person erased it or its conversation, so it was not stored.
+    Erased,
+}
+
+/// The turn whose idempotency key already names other content. Nothing of its
+/// set was stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnConflict {
+    pub turn: usize,
+    pub conflict: crate::verbs::idempotency::KeyConflict,
+}
+
 #[derive(Debug)]
 pub struct AuthorizedInlineCitedObject {
     schema_id: SchemaId,
@@ -667,6 +777,16 @@ impl AuthorizedInlineCitedObject {
 }
 
 impl FactWriteCommand {
+    /// The draft with its replay keys judged among its writer's keys.
+    /// `Proxiima.Authentication.systemHoldGrants` at `sharedKeys`.
+    fn in_key_space(self, space: crate::verbs::idempotency::KeySpace) -> Self {
+        Self {
+            ingest_key: self.ingest_key.map(|key| space.receipt(key)),
+            request: self.request.map(|request| request.in_space(space)),
+            ..self
+        }
+    }
+
     /// Build a receipt-backed Fact write command from a typed payload using
     /// the payload's schema id/version and schema-owned receipt key. The
     /// engine stamps the owner from authorization before computing the

@@ -990,9 +990,9 @@ mod diagnostic_state_tests {
     }
 }
 
-/// Enqueue `entity_id`'s durable embedding jobs, one per space, in the
-/// caller's transaction, so the job rows and the memory row land together or
-/// not at all.
+/// Enqueue the durable embedding jobs of `entity_ids`, one per entity and
+/// space, in the caller's transaction, so the job rows and the memory rows
+/// land together or not at all.
 ///
 /// Idempotent on the table's natural key `(owner_id, entity_id, model_id,
 /// dim)`, which is why a replayed write and a re-enqueued deferral are both
@@ -1005,7 +1005,7 @@ mod diagnostic_state_tests {
 pub(crate) async fn enqueue_embedding_jobs_in_tx<'s>(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     owner_id: uuid::Uuid,
-    entity_id: uuid::Uuid,
+    entity_ids: &[uuid::Uuid],
     spaces: impl IntoIterator<Item = &'s EmbeddingSpace>,
 ) -> Result<(), StorageError> {
     let (model_ids, dims): (Vec<&str>, Vec<i16>) = spaces
@@ -1022,12 +1022,13 @@ pub(crate) async fn enqueue_embedding_jobs_in_tx<'s>(
     }
     sqlx::query(
         "INSERT INTO proxiima_core.embedding_jobs (entity_id, model_id, dim, owner_id)
-         SELECT $1, space.model_id, space.dim, $4
-           FROM unnest($2::text[], $3::smallint[]) AS space(model_id, dim)
+         SELECT entity_id, space.model_id, space.dim, $4
+           FROM unnest($1::uuid[]) AS entity_id
+          CROSS JOIN unnest($2::text[], $3::smallint[]) AS space(model_id, dim)
          ON CONFLICT (owner_id, entity_id, model_id, dim)
          DO NOTHING",
     )
-    .bind(entity_id)
+    .bind(entity_ids)
     .bind(&model_ids)
     .bind(&dims)
     .bind(owner_id)

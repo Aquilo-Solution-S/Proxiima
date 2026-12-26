@@ -58,31 +58,79 @@ pub fn memory_insert_sql(
     columns: &[(&str, Option<&str>)],
     stamp_owner: bool,
 ) -> Result<SqlText, StorageError> {
+    if !stamp_owner {
+        return memory_insert_rows_sql(table, key_column, columns, 1);
+    }
     let table = PgIdent::table(table)?;
     let key_column = PgIdent::column(key_column)?;
-    let columns = columns
-        .iter()
-        .map(|(column, cast)| Ok((PgIdent::column(column)?, *cast)))
-        .collect::<Result<Vec<_>, StorageError>>()?;
+    let columns = checked_columns(columns)?;
     let mut sql = SqlText::new("INSERT INTO ");
-    sql.push_ident(&table).push(" (").push_ident(&key_column);
-    if stamp_owner {
-        sql.push(", owner_id");
-    }
+    sql.push_ident(&table)
+        .push(" (")
+        .push_ident(&key_column)
+        .push(", owner_id");
     for (column, _) in &columns {
         sql.push(", ").push_ident(column);
     }
-    if stamp_owner {
-        sql.push(") SELECT $1, m.owner_id");
-    } else {
-        sql.push(") VALUES ($1");
+    sql.push(") SELECT $1, m.owner_id");
+    push_values(&mut sql, &columns, 2)?;
+    sql.push(" FROM proxiima_core.memory_including_forgotten m WHERE m.t = $1");
+    Ok(sql)
+}
+
+/// The insert of `rows` memories' payloads, for a sidecar that stamps no
+/// owner: each row binds its memory and then its columns.
+fn memory_insert_rows_sql(
+    table: &str,
+    key_column: &str,
+    columns: &[(&str, Option<&str>)],
+    rows: usize,
+) -> Result<SqlText, StorageError> {
+    let table = PgIdent::table(table)?;
+    let key_column = PgIdent::column(key_column)?;
+    let columns = checked_columns(columns)?;
+    let mut sql = SqlText::new("INSERT INTO ");
+    sql.push_ident(&table).push(" (").push_ident(&key_column);
+    for (column, _) in &columns {
+        sql.push(", ").push_ident(column);
     }
+    sql.push(") VALUES ");
+    for row in 0..rows {
+        let first = row * (columns.len() + 1) + 1;
+        sql.push(if row == 0 { "(" } else { ", (" })
+            .push_param(placeholder(first)?);
+        push_values(&mut sql, &columns, first + 1)?;
+        sql.push(")");
+    }
+    Ok(sql)
+}
+
+type CheckedColumn<'a> = (PgIdent, Option<&'a str>);
+
+fn checked_columns<'a>(
+    columns: &[(&str, Option<&'a str>)],
+) -> Result<Vec<CheckedColumn<'a>>, StorageError> {
+    columns
+        .iter()
+        .map(|(column, cast)| Ok((PgIdent::column(column)?, *cast)))
+        .collect()
+}
+
+fn placeholder(index: usize) -> Result<NonZeroU16, StorageError> {
+    u16::try_from(index)
+        .ok()
+        .and_then(NonZeroU16::new)
+        .ok_or_else(|| StorageError::Internal("too many sidecar columns".into()))
+}
+
+/// `, $first, $first+1::type, …`: one placeholder per column.
+fn push_values(
+    sql: &mut SqlText,
+    columns: &[CheckedColumn<'_>],
+    first: usize,
+) -> Result<(), StorageError> {
     for (index, (_, cast)) in columns.iter().enumerate() {
-        let placeholder = u16::try_from(index + 2)
-            .ok()
-            .and_then(NonZeroU16::new)
-            .ok_or_else(|| StorageError::Internal("too many sidecar columns".into()))?;
-        sql.push(", ").push_param(placeholder);
+        sql.push(", ").push_param(placeholder(first + index)?);
         if let Some(pg_type) = cast {
             // The cast target is a (possibly schema-qualified) Postgres type
             // name supplied via `pg_sidecar_cast!`; validate it as an identifier
@@ -90,12 +138,7 @@ pub fn memory_insert_sql(
             sql.push("::").push_ident(&PgIdent::table(pg_type)?);
         }
     }
-    if stamp_owner {
-        sql.push(" FROM proxiima_core.memory_including_forgotten m WHERE m.t = $1");
-    } else {
-        sql.push(")");
-    }
-    Ok(sql)
+    Ok(())
 }
 
 /// The statement [`insert_memory_sidecar_row`] hands its `bind` step: `$1`
@@ -141,6 +184,46 @@ pub async fn insert_memory_sidecar_row<P: PgMemoryPayload + ?Sized>(
         return Err(StorageError::ConstraintViolation(format!(
             "owner-stamping sidecar {table} has no Memory row to take its owner from"
         )));
+    }
+    Ok(())
+}
+
+/// Insert the rows of several memories: [`insert_memory_sidecar_row`] for
+/// each of `rows`, in one statement unless `P` stamps the owner, which reads
+/// each row's memory. `pg_sidecar!` calls it.
+///
+/// # Errors
+///
+/// As [`insert_memory_sidecar_row`].
+pub async fn insert_memory_sidecar_rows<P: PgMemoryPayload>(
+    tx: &mut Transaction<'_, Postgres>,
+    rows: &[(MemoryId, &P)],
+    permit: SidecarInsertPermit,
+    table: &str,
+    columns: &[(&str, Option<&str>)],
+    bind: impl Fn(SidecarRowQuery, &P) -> Result<SidecarRowQuery, StorageError>,
+) -> Result<(), StorageError> {
+    if P::OWNER.stamps_owner_at_insert() {
+        for (memory_id, row) in rows {
+            insert_memory_sidecar_row::<P>(tx, *memory_id, permit, table, columns, |query| {
+                bind(query, row)
+            })
+            .await?;
+        }
+        return Ok(());
+    }
+    for rows in rows.chunks(usize::from(u16::MAX) / (columns.len() + 1)) {
+        let sql = memory_insert_rows_sql(table, P::MEMORY_KEY_COLUMN, columns, rows.len())?;
+        // The text follows the number of rows, so only the one-row statement
+        // is worth a place in the connection's statement cache.
+        let mut query = sqlx::query(sql).persistent(rows.len() == 1);
+        for (memory_id, row) in rows {
+            query = bind(query.bind(memory_id.into_inner()), row)?;
+        }
+        query
+            .execute(tx.as_mut())
+            .await
+            .map_err(crate::error::map_err)?;
     }
     Ok(())
 }

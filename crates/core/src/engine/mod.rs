@@ -49,6 +49,7 @@ pub use goal_write::{
     GoalCreatePayloadWriteRequest, GoalDecomposeRequest, GoalMarkAchievedRequest,
     GoalModifyRequest, GoalTransitionRequest,
 };
+pub(crate) use ingest::TurnsRefused;
 pub use memory_authoring::{
     DerivationIdentity, DerivedMemory, DerivedMemoryOutcome, MemoryTarget, RevisedVersion,
     SeriesHandle,
@@ -62,7 +63,6 @@ pub use read_verbs::{
     GetMemoryReadResponse, SearchReadRequest, SearchReadResponse,
 };
 pub use retired_fact::RetiredFactErase;
-pub(crate) use unit_of_work::UtteranceIngestOutcome;
 pub use unit_of_work::{
     FactWrite, GoalWorkOutcome, GoalWorkUnitOfWork, HostStateMaintenanceAuthority,
     HostStateUnitOfWork, UnitOfWork,
