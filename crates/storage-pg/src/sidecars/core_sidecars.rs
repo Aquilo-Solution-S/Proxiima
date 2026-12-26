@@ -390,6 +390,8 @@ impl PgMemorySidecar for proxiima_core::DecisionV1 {
     ) -> PgSidecarFuture<'t> {
         Box::pin(async move {
             hold_quoted_turns(tx, &self.basis.new).await?;
+            crate::verbs::decision_proof::hold_conversations(tx, memory_id, &self.basis.new)
+                .await?;
             let mut new: Vec<_> = self.basis.new.iter().collect();
             new.sort_by(|a, b| (&a.place, a.slot).cmp(&(&b.place, b.slot)));
             for (new, number) in new.into_iter().zip(1..) {
@@ -488,10 +490,10 @@ async fn insert_sentence(
          )
          INSERT INTO proxiima_core.decision_sentence_original
             (t, slot, owner_id, words, speaker, proof, said_at, tool, answers,
-             recorded_apart, place, turn, conversation_id, noted_in)
+             recorded_apart, place, turn, conversation_id, noted_in, noted_by, noted_via)
          SELECT f.t, f.slot, f.owner_id, f.words, f.speaker, f.proof, f.said_at, f.tool,
-                f.answers, f.recorded_apart, $11, $12, $13, f.t
-           FROM following f",
+                f.answers, f.recorded_apart, $11, $12, $13, f.t, m.\"by\", m.via
+           FROM following f JOIN proxiima_core.memory_including_forgotten m USING (t)",
     )
     .bind(memory_id.into_inner())
     .bind(new.slot)

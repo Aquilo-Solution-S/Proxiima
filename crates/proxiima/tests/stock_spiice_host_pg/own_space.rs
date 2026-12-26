@@ -114,16 +114,16 @@ impl Client {
         Ok(stored["handle"].clone())
     }
 
-    /// Whether the client is offered `core_decide`: the list and the
-    /// instructions agree.
+    /// Whether the client is offered `core_decide`: the list, the
+    /// instructions and the description of `core_remember` agree.
     async fn is_offered_deciding(&self) -> TestResult<bool> {
         let listed = self.rpc("tools/list", json!({})).await?;
-        let listed = listed["result"]["tools"]
-            .as_array()
-            .ok_or("tools")?
-            .iter()
-            .any(|tool| tool["name"] == DECIDE);
+        let tools = listed["result"]["tools"].as_array().ok_or("tools")?;
+        let listed = tools.iter().any(|tool| tool["name"] == DECIDE);
         assert_eq!(listed, self.instructions.contains(DECIDE));
+        if let Some(remember) = tools.iter().find(|tool| tool["name"] == "core_remember") {
+            assert_eq!(listed, remember["description"].to_string().contains(DECIDE));
+        }
         Ok(listed)
     }
 

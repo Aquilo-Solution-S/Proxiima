@@ -149,14 +149,17 @@ inductive Quoted where
   | recordedByQuotingSession
   /-- An answer from another turn than the person's directly after its question. Any other turn between them breaks the link, also an agent's turn with the same time as the answer, a forgotten one and one the caller recorded that another space they read holds now. -/
   | notTheNextTurn
+  /-- A turn said later than the decision, by more than `Proxiima.Memory.futureOccurrenceMinutes`. A turn without a supplied time counts as said when it was stored. -/
+  | saidAfterTheDecision
   deriving DecidableEq
 
 /-- The proof an agent's sentence gets. -/
 def quotedProof : Quoted → Proof
   | .standsInOwnTurn => .proven
-  | .inNoTurn | .mayGoOnElsewhere | .recordedByQuotingSession | .notTheNextTurn => .noted
+  | .inNoTurn | .mayGoOnElsewhere | .recordedByQuotingSession | .notTheNextTurn
+  | .saidAfterTheDecision => .noted
 
-/-- Only a stored unit is proven: what may go on in another turn, a turn the quoting session recorded itself and a "Yes." to another question all prove nothing. -/
+/-- Only a stored unit is proven: what may go on in another turn, a turn the quoting session recorded itself, a "Yes." to another question and what was said later all prove nothing. -/
 theorem only_a_stored_unit_is_proven (quoted : Quoted) :
     quotedProof quoted = .proven ↔ quoted = .standsInOwnTurn := by
   cases quoted <;> decide
@@ -164,6 +167,124 @@ theorem only_a_stored_unit_is_proven (quoted : Quoted) :
 /-- No agent can pass its own words off as typed by the person. -/
 theorem an_agent_cannot_mark_typed (quoted : Quoted) : quotedProof quoted ≠ .typed := by
   cases quoted <;> decide
+
+/-- The proof of a sentence that answers a question. It is looked up only when a stored turn proves the question, so a question whose turn arrives last proves both. -/
+def answerProof : (question : Proof) → Quoted → Proof
+  | .proven, .standsInOwnTurn => .proven
+  | .proven, .inNoTurn | .proven, .mayGoOnElsewhere | .proven, .recordedByQuotingSession
+  | .proven, .notTheNextTurn | .proven, .saidAfterTheDecision | .noted, .standsInOwnTurn
+  | .noted, .inNoTurn | .noted, .mayGoOnElsewhere | .noted, .recordedByQuotingSession
+  | .noted, .notTheNextTurn | .noted, .saidAfterTheDecision | .typed, .standsInOwnTurn
+  | .typed, .inNoTurn | .typed, .mayGoOnElsewhere | .typed, .recordedByQuotingSession
+  | .typed, .notTheNextTurn | .typed, .saidAfterTheDecision => .noted
+
+/-- After its proven question, an answer is proven like any sentence. -/
+theorem an_answer_is_quoted_like_any_sentence (quoted : Quoted) :
+    answerProof .proven quoted = quotedProof quoted := by
+  cases quoted <;> rfl
+
+/-- A "yes" proves nothing before its question is proven. -/
+theorem a_yes_waits_for_its_question (quoted : Quoted) : answerProof .noted quoted = .noted := by
+  cases quoted <;> rfl
+
+/-- The proof of a sentence once a turn of its conversation is stored. A noted sentence is looked up again as a decision recorded now would look it up, and nothing else changes. -/
+def arrive : Proof → Quoted → Proof
+  | .noted, .standsInOwnTurn | .proven, .standsInOwnTurn | .proven, .inNoTurn
+  | .proven, .mayGoOnElsewhere | .proven, .recordedByQuotingSession | .proven, .notTheNextTurn
+  | .proven, .saidAfterTheDecision => .proven
+  | .noted, .inNoTurn | .noted, .mayGoOnElsewhere | .noted, .recordedByQuotingSession
+  | .noted, .notTheNextTurn | .noted, .saidAfterTheDecision => .noted
+  | .typed, .standsInOwnTurn | .typed, .inNoTurn | .typed, .mayGoOnElsewhere
+  | .typed, .recordedByQuotingSession | .typed, .notTheNextTurn | .typed, .saidAfterTheDecision => .typed
+
+/-- A turn that is stored late proves what a decision recorded after it would prove, and nothing more. -/
+theorem a_late_turn_proves_what_a_late_decision_would (quoted : Quoted) :
+    arrive .noted quoted = quotedProof quoted := by
+  cases quoted <;> rfl
+
+/-- No turn takes a proof away. -/
+theorem a_proof_never_weakens (proof : Proof) (quoted : Quoted) :
+    arrive proof quoted = .noted → proof = .noted := by
+  cases proof <;> cases quoted <;> decide
+
+/-- What is stored of a noted sentence, apart from its words. -/
+inductive StoredWith where
+  | proof
+  /-- The turn that proves it. -/
+  | turn
+  | saidAt
+  | tool
+  | recordedApart
+  /-- Its place among the sentences stays, so nobody reads them in another order (`Moment`). -/
+  | place
+  /-- The conversation it was noted in. A deletion finds it by this. -/
+  | conversation
+  /-- The version it was noted in. A deletion with a bound asks it, and so does the limit of `Quoted.saidAfterTheDecision`. -/
+  | notedIn
+  /-- Who noted it, and in which session. A proof that arrives compares its turn with both. -/
+  | notedBy
+  deriving DecidableEq
+
+/-- What a proof that arrives writes. The words and all else stay as they were noted. -/
+def arrivalWrites : StoredWith → Bool
+  | .proof | .turn | .saidAt | .tool | .recordedApart => true
+  | .place | .conversation | .notedIn | .notedBy => false
+
+/-- What finds a sentence for a deletion, and what orders it, no arrival changes. -/
+theorem a_proof_leaves_the_sentence_where_it_was :
+    arrivalWrites .place = false ∧ arrivalWrites .conversation = false ∧
+      arrivalWrites .notedIn = false ∧ arrivalWrites .notedBy = false := ⟨rfl, rfl, rfl, rfl⟩
+
+/-- Where a turn is looked for that proves a noted sentence. -/
+inductive NotedWith where
+  /-- The agent named its conversation, or that of its question. -/
+  | conversation
+  /-- The conversation is named, and nobody knows any more who noted the sentence. Its version was erased before the original kept the writer. -/
+  | writerUnknown
+  | noConversation
+  deriving DecidableEq
+
+/-- Whether an arriving turn can prove the sentence. -/
+def awaitsATurn : NotedWith → Proof → Bool
+  | .conversation, .noted => true
+  | .conversation, .proven | .conversation, .typed
+  | .writerUnknown, .noted | .writerUnknown, .proven | .writerUnknown, .typed
+  | .noConversation, .noted | .noConversation, .proven | .noConversation, .typed => false
+
+/-- Words that name no conversation are never proven later, since nothing says which turn to ask. -/
+theorem an_unnamed_conversation_is_never_searched (proof : Proof) :
+    awaitsATurn .noConversation proof = false := by
+  cases proof <;> rfl
+
+/-- The locks of the two writes that meet in a conversation: the one that records a decision and the one that stores a turn. -/
+inductive ProofLock where
+  /-- All that any write takes for its own memory: the request key, the fences and the series. An erase of a conversation holds the person's fence exclusively, so it meets neither write behind this lock. -/
+  | admission
+  /-- The conversations it touched, in the order of their IDs. -/
+  | conversations
+  /-- A decision alone: the rows in its own space whose words it copies into its search text. -/
+  | listedRows
+  /-- The originals of the noted sentences, by version and slot. -/
+  | originals
+  /-- The rows of those sentences that follow their decisions, by slot, as a decision holds the ones it lists. -/
+  | followingRows
+  deriving DecidableEq
+
+/-- Each lock is taken after the ones before it. Of two writes that meet in a conversation, one waits for it and holds nothing behind it. -/
+def proofLockOrder : List ProofLock :=
+  [.admission, .conversations, .listedRows, .originals, .followingRows]
+
+/-- What both writes do in their one transaction, once their own turn or sentences are stored. -/
+inductive ProofStep where
+  | holdConversations
+  | lookForNotedSentences
+  | prove
+  | commit
+  deriving DecidableEq
+
+/-- Both writes look only once they hold the conversation, and hold it until they commit. `Causa.Decisions.one_of_two_writers_sees_the_other` says what for. -/
+def proofOrder : List ProofStep :=
+  [.holdConversations, .lookForNotedSentences, .prove, .commit]
 
 /-- What became of a stored turn between the moment a sentence was read in it and the commit of the decision. -/
 inductive TurnAtCommit where
@@ -224,7 +345,7 @@ def recordedApart : Sessions → Option Bool
 /-- Without two attested sessions the reader is told nothing. -/
 theorem an_unattested_session_is_not_called_apart : recordedApart .unattested = none := rfl
 
-/-- The moment a sentence has its place by. It is kept with the original from the write on and never changes. -/
+/-- The moment a sentence has its place by, from the proof it is written with. It is kept with the original from then on and never changes, also when a turn proves the sentence later. -/
 inductive Moment where
   /-- When its stored turn was said. -/
   | said

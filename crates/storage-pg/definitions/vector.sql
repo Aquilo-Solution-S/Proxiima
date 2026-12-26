@@ -29,6 +29,21 @@ DECLARE
     fetched bigint;
     exact_budget bigint;
     owned bigint;
+    signature_window bigint := GREATEST(target * 4, 800);
+    fours bit varying;
+    twos bit varying;
+    ones bit varying;
+    ranked_ids uuid[];
+    distances float8[];
+    ranked bigint;
+    scored bigint := 0;
+    reach bigint;
+    held_ids uuid[] := '{}'::uuid[];
+    held_versions integer[];
+    held_scores real[];
+    far bigint;
+    best_ids uuid[];
+    best_scores real[];
 BEGIN
     PERFORM proxiima_core.assert_search_scope($1);
     IF public.vector_dims($3) IS DISTINCT FROM 384 THEN
@@ -75,7 +90,7 @@ BEGIN
                 OR EXISTS (SELECT 1 FROM proxiima_core.memory_head mh
                             WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle))
                )
-             ORDER BY emb.vec::public.vector(384) OPERATOR(public.<=>) $3::public.vector(384)
+             ORDER BY emb.vec::public.halfvec(384) OPERATOR(public.<=>) $3::public.halfvec(384)
              LIMIT chunk_window
             )
             SELECT COALESCE(array_agg(DISTINCT s.entity_id), '{}'::uuid[]), count(*)
@@ -87,10 +102,67 @@ BEGIN
                    OR chunk_window >= 1000;
             chunk_window := LEAST(chunk_window * 2, 1000);
         END LOOP;
-        IF cardinality(candidate_ids) >= target THEN
-            RETURN QUERY
-        SELECT s.entity_id, s.score
-          FROM (SELECT emb.entity_id, emb.model_id, emb.dim, emb.embedding_version,
+    END IF;
+    IF cardinality(candidate_ids) < target THEN
+        IF $5::boolean THEN
+            candidate_ids := ARRAY(
+                SELECT m.t FROM proxiima_core.memory_head m
+                 WHERE true
+           AND m.owner_id = ANY($1)
+           AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
+           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind));
+            IF NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL THEN
+                candidate_ids := ARRAY(
+                    SELECT unnest(candidate_ids)
+                     UNION
+                    SELECT m.t FROM proxiima_core.goal_visible_memory_heads() v
+                      JOIN proxiima_core.live_memory m ON m.t = v.memory_t
+                     WHERE true
+           AND m.owner_id = ANY($1)
+           AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
+           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind));
+            END IF;
+        ELSE
+            candidate_ids := ARRAY(
+                SELECT m.t FROM proxiima_core.live_memory m
+                 WHERE true
+           AND m.owner_id = ANY($1)
+           AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
+           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind));
+        END IF;
+        IF cardinality(candidate_ids) > 4 * signature_window THEN
+            SELECT string_agg((level >> 2 & 1)::text, '' ORDER BY place)::bit varying,
+                   string_agg((level >> 1 & 1)::text, '' ORDER BY place)::bit varying,
+                   string_agg((level & 1)::text, '' ORDER BY place)::bit varying
+              INTO fours, twos, ones
+              FROM (SELECT place, LEAST(7, GREATEST(0, floor(4 + COALESCE(
+                               2 * component * sqrt(public.vector_dims($3))
+                                 / NULLIF(public.vector_norm($3), 0), 0))))::integer AS level
+                      FROM unnest($3::real[]) WITH ORDINALITY query(component, place)) levels;
+            SELECT array_agg(near.entity_id ORDER BY near.distance),
+                   array_agg(near.distance ORDER BY near.distance), count(*)
+              INTO ranked_ids, distances, ranked
+              FROM (SELECT emb.entity_id,
+                         4 * (emb.signature OPERATOR(public.<~>) fours)
+                           + 2 * (emb.signature OPERATOR(public.<~>) twos)
+                           + (emb.signature OPERATOR(public.<~>) ones) AS distance
+                    FROM unnest(candidate_ids) eligible(t)
+                    JOIN proxiima_core.embeddings emb ON emb.entity_id = eligible.t
+                   WHERE emb.owner_id = ANY($1)
+                     AND emb.model_id = $2
+                     AND emb.dim = 384
+                  OFFSET 0) near;
+            WHILE scored < ranked LOOP
+                reach := width_bucket(distances[LEAST(signature_window, ranked)], distances);
+                candidate_ids := ARRAY(SELECT DISTINCT id FROM unnest(ranked_ids[scored + 1:reach]) id
+                                        WHERE id <> ALL(held_ids));
+                scored := reach;
+                signature_window := 2 * reach;
+                SELECT held_ids || array_agg(w.entity_id),
+                       held_versions || array_agg(w.embedding_version),
+                       held_scores || array_agg(w.score)
+                  INTO held_ids, held_versions, held_scores
+                  FROM (SELECT emb.entity_id, emb.embedding_version,
                        LEAST(1.0, GREATEST(0.0, MAX(
                            NULLIF(1 - (emb.vec OPERATOR(public.<=>) $3), 'NaN'::float8)
                        )))::real AS score
@@ -99,14 +171,21 @@ BEGIN
                    AND emb.model_id = $2
                    AND emb.dim = 384
                    AND emb.entity_id = ANY(candidate_ids)
-                 GROUP BY emb.entity_id, emb.model_id, emb.dim, emb.embedding_version
-                 ORDER BY score DESC, emb.entity_id DESC) s
+                 GROUP BY emb.entity_id, emb.embedding_version) w;
+                SELECT array_agg(best.entity_id ORDER BY best.score DESC, best.entity_id DESC),
+                       array_agg(best.score ORDER BY best.score DESC, best.entity_id DESC)
+                  INTO best_ids, best_scores
+                  FROM (
+        SELECT s.entity_id, s.score
+          FROM (SELECT * FROM unnest(held_ids, held_versions, held_scores)
+                         held(entity_id, embedding_version, score)
+                 ORDER BY score DESC, entity_id DESC) s
          CROSS JOIN LATERAL (
                SELECT 1 FROM proxiima_core.embedding_heads head
                  JOIN proxiima_core.live_memory m ON m.t = head.entity_id
                 WHERE head.entity_id = s.entity_id
-                  AND head.model_id = s.model_id
-                  AND head.dim = s.dim
+                  AND head.model_id = $2
+                  AND head.dim = 384
                   AND head.embedding_version = s.embedding_version
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
@@ -118,13 +197,19 @@ BEGIN
                             WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle))
                 LIMIT 1) eligible
          ORDER BY s.score DESC, s.entity_id DESC
-         LIMIT target;
+         LIMIT target) best;
+                SELECT count(*) INTO far FROM unnest(best_ids) id
+                 WHERE id <> ALL(ranked_ids[
+                           1:width_bucket(distances[scored / 2 + 1] - 0.5, distances)]);
+                EXIT WHEN cardinality(best_ids) = target AND far * 100 <= target * 4;
+            END LOOP;
+            RETURN QUERY SELECT * FROM unnest(best_ids, best_scores);
             RETURN;
         END IF;
     END IF;
     RETURN QUERY
         SELECT s.entity_id, s.score
-          FROM (SELECT emb.entity_id, emb.model_id, emb.dim, emb.embedding_version,
+          FROM (SELECT emb.entity_id, emb.embedding_version,
                        LEAST(1.0, GREATEST(0.0, MAX(
                            NULLIF(1 - (emb.vec OPERATOR(public.<=>) $3), 'NaN'::float8)
                        )))::real AS score
@@ -132,14 +217,15 @@ BEGIN
                  WHERE emb.owner_id = ANY($1)
                    AND emb.model_id = $2
                    AND emb.dim = 384
-                 GROUP BY emb.entity_id, emb.model_id, emb.dim, emb.embedding_version
-                 ORDER BY score DESC, emb.entity_id DESC) s
+                   AND emb.entity_id = ANY(candidate_ids)
+                 GROUP BY emb.entity_id, emb.embedding_version
+                 ORDER BY score DESC, entity_id DESC) s
          CROSS JOIN LATERAL (
                SELECT 1 FROM proxiima_core.embedding_heads head
                  JOIN proxiima_core.live_memory m ON m.t = head.entity_id
                 WHERE head.entity_id = s.entity_id
-                  AND head.model_id = s.model_id
-                  AND head.dim = s.dim
+                  AND head.model_id = $2
+                  AND head.dim = 384
                   AND head.embedding_version = s.embedding_version
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
@@ -186,6 +272,21 @@ DECLARE
     fetched bigint;
     exact_budget bigint;
     owned bigint;
+    signature_window bigint := GREATEST(target * 4, 800);
+    fours bit varying;
+    twos bit varying;
+    ones bit varying;
+    ranked_ids uuid[];
+    distances float8[];
+    ranked bigint;
+    scored bigint := 0;
+    reach bigint;
+    held_ids uuid[] := '{}'::uuid[];
+    held_versions integer[];
+    held_scores real[];
+    far bigint;
+    best_ids uuid[];
+    best_scores real[];
 BEGIN
     PERFORM proxiima_core.assert_search_scope($1);
     IF public.vector_dims($3) IS DISTINCT FROM 768 THEN
@@ -232,7 +333,7 @@ BEGIN
                 OR EXISTS (SELECT 1 FROM proxiima_core.memory_head mh
                             WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle))
                )
-             ORDER BY emb.vec::public.vector(768) OPERATOR(public.<=>) $3::public.vector(768)
+             ORDER BY emb.vec::public.halfvec(768) OPERATOR(public.<=>) $3::public.halfvec(768)
              LIMIT chunk_window
             )
             SELECT COALESCE(array_agg(DISTINCT s.entity_id), '{}'::uuid[]), count(*)
@@ -244,10 +345,67 @@ BEGIN
                    OR chunk_window >= 1000;
             chunk_window := LEAST(chunk_window * 2, 1000);
         END LOOP;
-        IF cardinality(candidate_ids) >= target THEN
-            RETURN QUERY
-        SELECT s.entity_id, s.score
-          FROM (SELECT emb.entity_id, emb.model_id, emb.dim, emb.embedding_version,
+    END IF;
+    IF cardinality(candidate_ids) < target THEN
+        IF $5::boolean THEN
+            candidate_ids := ARRAY(
+                SELECT m.t FROM proxiima_core.memory_head m
+                 WHERE true
+           AND m.owner_id = ANY($1)
+           AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
+           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind));
+            IF NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL THEN
+                candidate_ids := ARRAY(
+                    SELECT unnest(candidate_ids)
+                     UNION
+                    SELECT m.t FROM proxiima_core.goal_visible_memory_heads() v
+                      JOIN proxiima_core.live_memory m ON m.t = v.memory_t
+                     WHERE true
+           AND m.owner_id = ANY($1)
+           AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
+           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind));
+            END IF;
+        ELSE
+            candidate_ids := ARRAY(
+                SELECT m.t FROM proxiima_core.live_memory m
+                 WHERE true
+           AND m.owner_id = ANY($1)
+           AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
+           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind));
+        END IF;
+        IF cardinality(candidate_ids) > 4 * signature_window THEN
+            SELECT string_agg((level >> 2 & 1)::text, '' ORDER BY place)::bit varying,
+                   string_agg((level >> 1 & 1)::text, '' ORDER BY place)::bit varying,
+                   string_agg((level & 1)::text, '' ORDER BY place)::bit varying
+              INTO fours, twos, ones
+              FROM (SELECT place, LEAST(7, GREATEST(0, floor(4 + COALESCE(
+                               2 * component * sqrt(public.vector_dims($3))
+                                 / NULLIF(public.vector_norm($3), 0), 0))))::integer AS level
+                      FROM unnest($3::real[]) WITH ORDINALITY query(component, place)) levels;
+            SELECT array_agg(near.entity_id ORDER BY near.distance),
+                   array_agg(near.distance ORDER BY near.distance), count(*)
+              INTO ranked_ids, distances, ranked
+              FROM (SELECT emb.entity_id,
+                         4 * (emb.signature OPERATOR(public.<~>) fours)
+                           + 2 * (emb.signature OPERATOR(public.<~>) twos)
+                           + (emb.signature OPERATOR(public.<~>) ones) AS distance
+                    FROM unnest(candidate_ids) eligible(t)
+                    JOIN proxiima_core.embeddings emb ON emb.entity_id = eligible.t
+                   WHERE emb.owner_id = ANY($1)
+                     AND emb.model_id = $2
+                     AND emb.dim = 768
+                  OFFSET 0) near;
+            WHILE scored < ranked LOOP
+                reach := width_bucket(distances[LEAST(signature_window, ranked)], distances);
+                candidate_ids := ARRAY(SELECT DISTINCT id FROM unnest(ranked_ids[scored + 1:reach]) id
+                                        WHERE id <> ALL(held_ids));
+                scored := reach;
+                signature_window := 2 * reach;
+                SELECT held_ids || array_agg(w.entity_id),
+                       held_versions || array_agg(w.embedding_version),
+                       held_scores || array_agg(w.score)
+                  INTO held_ids, held_versions, held_scores
+                  FROM (SELECT emb.entity_id, emb.embedding_version,
                        LEAST(1.0, GREATEST(0.0, MAX(
                            NULLIF(1 - (emb.vec OPERATOR(public.<=>) $3), 'NaN'::float8)
                        )))::real AS score
@@ -256,14 +414,21 @@ BEGIN
                    AND emb.model_id = $2
                    AND emb.dim = 768
                    AND emb.entity_id = ANY(candidate_ids)
-                 GROUP BY emb.entity_id, emb.model_id, emb.dim, emb.embedding_version
-                 ORDER BY score DESC, emb.entity_id DESC) s
+                 GROUP BY emb.entity_id, emb.embedding_version) w;
+                SELECT array_agg(best.entity_id ORDER BY best.score DESC, best.entity_id DESC),
+                       array_agg(best.score ORDER BY best.score DESC, best.entity_id DESC)
+                  INTO best_ids, best_scores
+                  FROM (
+        SELECT s.entity_id, s.score
+          FROM (SELECT * FROM unnest(held_ids, held_versions, held_scores)
+                         held(entity_id, embedding_version, score)
+                 ORDER BY score DESC, entity_id DESC) s
          CROSS JOIN LATERAL (
                SELECT 1 FROM proxiima_core.embedding_heads head
                  JOIN proxiima_core.live_memory m ON m.t = head.entity_id
                 WHERE head.entity_id = s.entity_id
-                  AND head.model_id = s.model_id
-                  AND head.dim = s.dim
+                  AND head.model_id = $2
+                  AND head.dim = 768
                   AND head.embedding_version = s.embedding_version
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
@@ -275,13 +440,19 @@ BEGIN
                             WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle))
                 LIMIT 1) eligible
          ORDER BY s.score DESC, s.entity_id DESC
-         LIMIT target;
+         LIMIT target) best;
+                SELECT count(*) INTO far FROM unnest(best_ids) id
+                 WHERE id <> ALL(ranked_ids[
+                           1:width_bucket(distances[scored / 2 + 1] - 0.5, distances)]);
+                EXIT WHEN cardinality(best_ids) = target AND far * 100 <= target * 4;
+            END LOOP;
+            RETURN QUERY SELECT * FROM unnest(best_ids, best_scores);
             RETURN;
         END IF;
     END IF;
     RETURN QUERY
         SELECT s.entity_id, s.score
-          FROM (SELECT emb.entity_id, emb.model_id, emb.dim, emb.embedding_version,
+          FROM (SELECT emb.entity_id, emb.embedding_version,
                        LEAST(1.0, GREATEST(0.0, MAX(
                            NULLIF(1 - (emb.vec OPERATOR(public.<=>) $3), 'NaN'::float8)
                        )))::real AS score
@@ -289,14 +460,15 @@ BEGIN
                  WHERE emb.owner_id = ANY($1)
                    AND emb.model_id = $2
                    AND emb.dim = 768
-                 GROUP BY emb.entity_id, emb.model_id, emb.dim, emb.embedding_version
-                 ORDER BY score DESC, emb.entity_id DESC) s
+                   AND emb.entity_id = ANY(candidate_ids)
+                 GROUP BY emb.entity_id, emb.embedding_version
+                 ORDER BY score DESC, entity_id DESC) s
          CROSS JOIN LATERAL (
                SELECT 1 FROM proxiima_core.embedding_heads head
                  JOIN proxiima_core.live_memory m ON m.t = head.entity_id
                 WHERE head.entity_id = s.entity_id
-                  AND head.model_id = s.model_id
-                  AND head.dim = s.dim
+                  AND head.model_id = $2
+                  AND head.dim = 768
                   AND head.embedding_version = s.embedding_version
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
@@ -343,6 +515,21 @@ DECLARE
     fetched bigint;
     exact_budget bigint;
     owned bigint;
+    signature_window bigint := GREATEST(target * 4, 800);
+    fours bit varying;
+    twos bit varying;
+    ones bit varying;
+    ranked_ids uuid[];
+    distances float8[];
+    ranked bigint;
+    scored bigint := 0;
+    reach bigint;
+    held_ids uuid[] := '{}'::uuid[];
+    held_versions integer[];
+    held_scores real[];
+    far bigint;
+    best_ids uuid[];
+    best_scores real[];
 BEGIN
     PERFORM proxiima_core.assert_search_scope($1);
     IF public.vector_dims($3) IS DISTINCT FROM 1024 THEN
@@ -389,7 +576,7 @@ BEGIN
                 OR EXISTS (SELECT 1 FROM proxiima_core.memory_head mh
                             WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle))
                )
-             ORDER BY emb.vec::public.vector(1024) OPERATOR(public.<=>) $3::public.vector(1024)
+             ORDER BY emb.vec::public.halfvec(1024) OPERATOR(public.<=>) $3::public.halfvec(1024)
              LIMIT chunk_window
             )
             SELECT COALESCE(array_agg(DISTINCT s.entity_id), '{}'::uuid[]), count(*)
@@ -401,10 +588,67 @@ BEGIN
                    OR chunk_window >= 1000;
             chunk_window := LEAST(chunk_window * 2, 1000);
         END LOOP;
-        IF cardinality(candidate_ids) >= target THEN
-            RETURN QUERY
-        SELECT s.entity_id, s.score
-          FROM (SELECT emb.entity_id, emb.model_id, emb.dim, emb.embedding_version,
+    END IF;
+    IF cardinality(candidate_ids) < target THEN
+        IF $5::boolean THEN
+            candidate_ids := ARRAY(
+                SELECT m.t FROM proxiima_core.memory_head m
+                 WHERE true
+           AND m.owner_id = ANY($1)
+           AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
+           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind));
+            IF NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL THEN
+                candidate_ids := ARRAY(
+                    SELECT unnest(candidate_ids)
+                     UNION
+                    SELECT m.t FROM proxiima_core.goal_visible_memory_heads() v
+                      JOIN proxiima_core.live_memory m ON m.t = v.memory_t
+                     WHERE true
+           AND m.owner_id = ANY($1)
+           AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
+           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind));
+            END IF;
+        ELSE
+            candidate_ids := ARRAY(
+                SELECT m.t FROM proxiima_core.live_memory m
+                 WHERE true
+           AND m.owner_id = ANY($1)
+           AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
+           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind));
+        END IF;
+        IF cardinality(candidate_ids) > 4 * signature_window THEN
+            SELECT string_agg((level >> 2 & 1)::text, '' ORDER BY place)::bit varying,
+                   string_agg((level >> 1 & 1)::text, '' ORDER BY place)::bit varying,
+                   string_agg((level & 1)::text, '' ORDER BY place)::bit varying
+              INTO fours, twos, ones
+              FROM (SELECT place, LEAST(7, GREATEST(0, floor(4 + COALESCE(
+                               2 * component * sqrt(public.vector_dims($3))
+                                 / NULLIF(public.vector_norm($3), 0), 0))))::integer AS level
+                      FROM unnest($3::real[]) WITH ORDINALITY query(component, place)) levels;
+            SELECT array_agg(near.entity_id ORDER BY near.distance),
+                   array_agg(near.distance ORDER BY near.distance), count(*)
+              INTO ranked_ids, distances, ranked
+              FROM (SELECT emb.entity_id,
+                         4 * (emb.signature OPERATOR(public.<~>) fours)
+                           + 2 * (emb.signature OPERATOR(public.<~>) twos)
+                           + (emb.signature OPERATOR(public.<~>) ones) AS distance
+                    FROM unnest(candidate_ids) eligible(t)
+                    JOIN proxiima_core.embeddings emb ON emb.entity_id = eligible.t
+                   WHERE emb.owner_id = ANY($1)
+                     AND emb.model_id = $2
+                     AND emb.dim = 1024
+                  OFFSET 0) near;
+            WHILE scored < ranked LOOP
+                reach := width_bucket(distances[LEAST(signature_window, ranked)], distances);
+                candidate_ids := ARRAY(SELECT DISTINCT id FROM unnest(ranked_ids[scored + 1:reach]) id
+                                        WHERE id <> ALL(held_ids));
+                scored := reach;
+                signature_window := 2 * reach;
+                SELECT held_ids || array_agg(w.entity_id),
+                       held_versions || array_agg(w.embedding_version),
+                       held_scores || array_agg(w.score)
+                  INTO held_ids, held_versions, held_scores
+                  FROM (SELECT emb.entity_id, emb.embedding_version,
                        LEAST(1.0, GREATEST(0.0, MAX(
                            NULLIF(1 - (emb.vec OPERATOR(public.<=>) $3), 'NaN'::float8)
                        )))::real AS score
@@ -413,14 +657,21 @@ BEGIN
                    AND emb.model_id = $2
                    AND emb.dim = 1024
                    AND emb.entity_id = ANY(candidate_ids)
-                 GROUP BY emb.entity_id, emb.model_id, emb.dim, emb.embedding_version
-                 ORDER BY score DESC, emb.entity_id DESC) s
+                 GROUP BY emb.entity_id, emb.embedding_version) w;
+                SELECT array_agg(best.entity_id ORDER BY best.score DESC, best.entity_id DESC),
+                       array_agg(best.score ORDER BY best.score DESC, best.entity_id DESC)
+                  INTO best_ids, best_scores
+                  FROM (
+        SELECT s.entity_id, s.score
+          FROM (SELECT * FROM unnest(held_ids, held_versions, held_scores)
+                         held(entity_id, embedding_version, score)
+                 ORDER BY score DESC, entity_id DESC) s
          CROSS JOIN LATERAL (
                SELECT 1 FROM proxiima_core.embedding_heads head
                  JOIN proxiima_core.live_memory m ON m.t = head.entity_id
                 WHERE head.entity_id = s.entity_id
-                  AND head.model_id = s.model_id
-                  AND head.dim = s.dim
+                  AND head.model_id = $2
+                  AND head.dim = 1024
                   AND head.embedding_version = s.embedding_version
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
@@ -432,13 +683,19 @@ BEGIN
                             WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle))
                 LIMIT 1) eligible
          ORDER BY s.score DESC, s.entity_id DESC
-         LIMIT target;
+         LIMIT target) best;
+                SELECT count(*) INTO far FROM unnest(best_ids) id
+                 WHERE id <> ALL(ranked_ids[
+                           1:width_bucket(distances[scored / 2 + 1] - 0.5, distances)]);
+                EXIT WHEN cardinality(best_ids) = target AND far * 100 <= target * 4;
+            END LOOP;
+            RETURN QUERY SELECT * FROM unnest(best_ids, best_scores);
             RETURN;
         END IF;
     END IF;
     RETURN QUERY
         SELECT s.entity_id, s.score
-          FROM (SELECT emb.entity_id, emb.model_id, emb.dim, emb.embedding_version,
+          FROM (SELECT emb.entity_id, emb.embedding_version,
                        LEAST(1.0, GREATEST(0.0, MAX(
                            NULLIF(1 - (emb.vec OPERATOR(public.<=>) $3), 'NaN'::float8)
                        )))::real AS score
@@ -446,14 +703,15 @@ BEGIN
                  WHERE emb.owner_id = ANY($1)
                    AND emb.model_id = $2
                    AND emb.dim = 1024
-                 GROUP BY emb.entity_id, emb.model_id, emb.dim, emb.embedding_version
-                 ORDER BY score DESC, emb.entity_id DESC) s
+                   AND emb.entity_id = ANY(candidate_ids)
+                 GROUP BY emb.entity_id, emb.embedding_version
+                 ORDER BY score DESC, entity_id DESC) s
          CROSS JOIN LATERAL (
                SELECT 1 FROM proxiima_core.embedding_heads head
                  JOIN proxiima_core.live_memory m ON m.t = head.entity_id
                 WHERE head.entity_id = s.entity_id
-                  AND head.model_id = s.model_id
-                  AND head.dim = s.dim
+                  AND head.model_id = $2
+                  AND head.dim = 1024
                   AND head.embedding_version = s.embedding_version
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
@@ -500,6 +758,21 @@ DECLARE
     fetched bigint;
     exact_budget bigint;
     owned bigint;
+    signature_window bigint := GREATEST(target * 4, 800);
+    fours bit varying;
+    twos bit varying;
+    ones bit varying;
+    ranked_ids uuid[];
+    distances float8[];
+    ranked bigint;
+    scored bigint := 0;
+    reach bigint;
+    held_ids uuid[] := '{}'::uuid[];
+    held_versions integer[];
+    held_scores real[];
+    far bigint;
+    best_ids uuid[];
+    best_scores real[];
 BEGIN
     PERFORM proxiima_core.assert_search_scope($1);
     IF public.vector_dims($3) IS DISTINCT FROM 1536 THEN
@@ -546,7 +819,7 @@ BEGIN
                 OR EXISTS (SELECT 1 FROM proxiima_core.memory_head mh
                             WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle))
                )
-             ORDER BY emb.vec::public.vector(1536) OPERATOR(public.<=>) $3::public.vector(1536)
+             ORDER BY emb.vec::public.halfvec(1536) OPERATOR(public.<=>) $3::public.halfvec(1536)
              LIMIT chunk_window
             )
             SELECT COALESCE(array_agg(DISTINCT s.entity_id), '{}'::uuid[]), count(*)
@@ -558,10 +831,67 @@ BEGIN
                    OR chunk_window >= 1000;
             chunk_window := LEAST(chunk_window * 2, 1000);
         END LOOP;
-        IF cardinality(candidate_ids) >= target THEN
-            RETURN QUERY
-        SELECT s.entity_id, s.score
-          FROM (SELECT emb.entity_id, emb.model_id, emb.dim, emb.embedding_version,
+    END IF;
+    IF cardinality(candidate_ids) < target THEN
+        IF $5::boolean THEN
+            candidate_ids := ARRAY(
+                SELECT m.t FROM proxiima_core.memory_head m
+                 WHERE true
+           AND m.owner_id = ANY($1)
+           AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
+           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind));
+            IF NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL THEN
+                candidate_ids := ARRAY(
+                    SELECT unnest(candidate_ids)
+                     UNION
+                    SELECT m.t FROM proxiima_core.goal_visible_memory_heads() v
+                      JOIN proxiima_core.live_memory m ON m.t = v.memory_t
+                     WHERE true
+           AND m.owner_id = ANY($1)
+           AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
+           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind));
+            END IF;
+        ELSE
+            candidate_ids := ARRAY(
+                SELECT m.t FROM proxiima_core.live_memory m
+                 WHERE true
+           AND m.owner_id = ANY($1)
+           AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
+           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind));
+        END IF;
+        IF cardinality(candidate_ids) > 4 * signature_window THEN
+            SELECT string_agg((level >> 2 & 1)::text, '' ORDER BY place)::bit varying,
+                   string_agg((level >> 1 & 1)::text, '' ORDER BY place)::bit varying,
+                   string_agg((level & 1)::text, '' ORDER BY place)::bit varying
+              INTO fours, twos, ones
+              FROM (SELECT place, LEAST(7, GREATEST(0, floor(4 + COALESCE(
+                               2 * component * sqrt(public.vector_dims($3))
+                                 / NULLIF(public.vector_norm($3), 0), 0))))::integer AS level
+                      FROM unnest($3::real[]) WITH ORDINALITY query(component, place)) levels;
+            SELECT array_agg(near.entity_id ORDER BY near.distance),
+                   array_agg(near.distance ORDER BY near.distance), count(*)
+              INTO ranked_ids, distances, ranked
+              FROM (SELECT emb.entity_id,
+                         4 * (emb.signature OPERATOR(public.<~>) fours)
+                           + 2 * (emb.signature OPERATOR(public.<~>) twos)
+                           + (emb.signature OPERATOR(public.<~>) ones) AS distance
+                    FROM unnest(candidate_ids) eligible(t)
+                    JOIN proxiima_core.embeddings emb ON emb.entity_id = eligible.t
+                   WHERE emb.owner_id = ANY($1)
+                     AND emb.model_id = $2
+                     AND emb.dim = 1536
+                  OFFSET 0) near;
+            WHILE scored < ranked LOOP
+                reach := width_bucket(distances[LEAST(signature_window, ranked)], distances);
+                candidate_ids := ARRAY(SELECT DISTINCT id FROM unnest(ranked_ids[scored + 1:reach]) id
+                                        WHERE id <> ALL(held_ids));
+                scored := reach;
+                signature_window := 2 * reach;
+                SELECT held_ids || array_agg(w.entity_id),
+                       held_versions || array_agg(w.embedding_version),
+                       held_scores || array_agg(w.score)
+                  INTO held_ids, held_versions, held_scores
+                  FROM (SELECT emb.entity_id, emb.embedding_version,
                        LEAST(1.0, GREATEST(0.0, MAX(
                            NULLIF(1 - (emb.vec OPERATOR(public.<=>) $3), 'NaN'::float8)
                        )))::real AS score
@@ -570,14 +900,21 @@ BEGIN
                    AND emb.model_id = $2
                    AND emb.dim = 1536
                    AND emb.entity_id = ANY(candidate_ids)
-                 GROUP BY emb.entity_id, emb.model_id, emb.dim, emb.embedding_version
-                 ORDER BY score DESC, emb.entity_id DESC) s
+                 GROUP BY emb.entity_id, emb.embedding_version) w;
+                SELECT array_agg(best.entity_id ORDER BY best.score DESC, best.entity_id DESC),
+                       array_agg(best.score ORDER BY best.score DESC, best.entity_id DESC)
+                  INTO best_ids, best_scores
+                  FROM (
+        SELECT s.entity_id, s.score
+          FROM (SELECT * FROM unnest(held_ids, held_versions, held_scores)
+                         held(entity_id, embedding_version, score)
+                 ORDER BY score DESC, entity_id DESC) s
          CROSS JOIN LATERAL (
                SELECT 1 FROM proxiima_core.embedding_heads head
                  JOIN proxiima_core.live_memory m ON m.t = head.entity_id
                 WHERE head.entity_id = s.entity_id
-                  AND head.model_id = s.model_id
-                  AND head.dim = s.dim
+                  AND head.model_id = $2
+                  AND head.dim = 1536
                   AND head.embedding_version = s.embedding_version
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
@@ -589,13 +926,19 @@ BEGIN
                             WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle))
                 LIMIT 1) eligible
          ORDER BY s.score DESC, s.entity_id DESC
-         LIMIT target;
+         LIMIT target) best;
+                SELECT count(*) INTO far FROM unnest(best_ids) id
+                 WHERE id <> ALL(ranked_ids[
+                           1:width_bucket(distances[scored / 2 + 1] - 0.5, distances)]);
+                EXIT WHEN cardinality(best_ids) = target AND far * 100 <= target * 4;
+            END LOOP;
+            RETURN QUERY SELECT * FROM unnest(best_ids, best_scores);
             RETURN;
         END IF;
     END IF;
     RETURN QUERY
         SELECT s.entity_id, s.score
-          FROM (SELECT emb.entity_id, emb.model_id, emb.dim, emb.embedding_version,
+          FROM (SELECT emb.entity_id, emb.embedding_version,
                        LEAST(1.0, GREATEST(0.0, MAX(
                            NULLIF(1 - (emb.vec OPERATOR(public.<=>) $3), 'NaN'::float8)
                        )))::real AS score
@@ -603,14 +946,15 @@ BEGIN
                  WHERE emb.owner_id = ANY($1)
                    AND emb.model_id = $2
                    AND emb.dim = 1536
-                 GROUP BY emb.entity_id, emb.model_id, emb.dim, emb.embedding_version
-                 ORDER BY score DESC, emb.entity_id DESC) s
+                   AND emb.entity_id = ANY(candidate_ids)
+                 GROUP BY emb.entity_id, emb.embedding_version
+                 ORDER BY score DESC, entity_id DESC) s
          CROSS JOIN LATERAL (
                SELECT 1 FROM proxiima_core.embedding_heads head
                  JOIN proxiima_core.live_memory m ON m.t = head.entity_id
                 WHERE head.entity_id = s.entity_id
-                  AND head.model_id = s.model_id
-                  AND head.dim = s.dim
+                  AND head.model_id = $2
+                  AND head.dim = 1536
                   AND head.embedding_version = s.embedding_version
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
@@ -657,6 +1001,21 @@ DECLARE
     fetched bigint;
     exact_budget bigint;
     owned bigint;
+    signature_window bigint := GREATEST(target * 4, 800);
+    fours bit varying;
+    twos bit varying;
+    ones bit varying;
+    ranked_ids uuid[];
+    distances float8[];
+    ranked bigint;
+    scored bigint := 0;
+    reach bigint;
+    held_ids uuid[] := '{}'::uuid[];
+    held_versions integer[];
+    held_scores real[];
+    far bigint;
+    best_ids uuid[];
+    best_scores real[];
 BEGIN
     PERFORM proxiima_core.assert_search_scope($1);
     IF public.vector_dims($3) IS DISTINCT FROM 2048 THEN
@@ -715,10 +1074,67 @@ BEGIN
                    OR chunk_window >= 1000;
             chunk_window := LEAST(chunk_window * 2, 1000);
         END LOOP;
-        IF cardinality(candidate_ids) >= target THEN
-            RETURN QUERY
-        SELECT s.entity_id, s.score
-          FROM (SELECT emb.entity_id, emb.model_id, emb.dim, emb.embedding_version,
+    END IF;
+    IF cardinality(candidate_ids) < target THEN
+        IF $5::boolean THEN
+            candidate_ids := ARRAY(
+                SELECT m.t FROM proxiima_core.memory_head m
+                 WHERE true
+           AND m.owner_id = ANY($1)
+           AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
+           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind));
+            IF NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL THEN
+                candidate_ids := ARRAY(
+                    SELECT unnest(candidate_ids)
+                     UNION
+                    SELECT m.t FROM proxiima_core.goal_visible_memory_heads() v
+                      JOIN proxiima_core.live_memory m ON m.t = v.memory_t
+                     WHERE true
+           AND m.owner_id = ANY($1)
+           AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
+           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind));
+            END IF;
+        ELSE
+            candidate_ids := ARRAY(
+                SELECT m.t FROM proxiima_core.live_memory m
+                 WHERE true
+           AND m.owner_id = ANY($1)
+           AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
+           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind));
+        END IF;
+        IF cardinality(candidate_ids) > 4 * signature_window THEN
+            SELECT string_agg((level >> 2 & 1)::text, '' ORDER BY place)::bit varying,
+                   string_agg((level >> 1 & 1)::text, '' ORDER BY place)::bit varying,
+                   string_agg((level & 1)::text, '' ORDER BY place)::bit varying
+              INTO fours, twos, ones
+              FROM (SELECT place, LEAST(7, GREATEST(0, floor(4 + COALESCE(
+                               2 * component * sqrt(public.vector_dims($3))
+                                 / NULLIF(public.vector_norm($3), 0), 0))))::integer AS level
+                      FROM unnest($3::real[]) WITH ORDINALITY query(component, place)) levels;
+            SELECT array_agg(near.entity_id ORDER BY near.distance),
+                   array_agg(near.distance ORDER BY near.distance), count(*)
+              INTO ranked_ids, distances, ranked
+              FROM (SELECT emb.entity_id,
+                         4 * (emb.signature OPERATOR(public.<~>) fours)
+                           + 2 * (emb.signature OPERATOR(public.<~>) twos)
+                           + (emb.signature OPERATOR(public.<~>) ones) AS distance
+                    FROM unnest(candidate_ids) eligible(t)
+                    JOIN proxiima_core.embeddings emb ON emb.entity_id = eligible.t
+                   WHERE emb.owner_id = ANY($1)
+                     AND emb.model_id = $2
+                     AND emb.dim = 2048
+                  OFFSET 0) near;
+            WHILE scored < ranked LOOP
+                reach := width_bucket(distances[LEAST(signature_window, ranked)], distances);
+                candidate_ids := ARRAY(SELECT DISTINCT id FROM unnest(ranked_ids[scored + 1:reach]) id
+                                        WHERE id <> ALL(held_ids));
+                scored := reach;
+                signature_window := 2 * reach;
+                SELECT held_ids || array_agg(w.entity_id),
+                       held_versions || array_agg(w.embedding_version),
+                       held_scores || array_agg(w.score)
+                  INTO held_ids, held_versions, held_scores
+                  FROM (SELECT emb.entity_id, emb.embedding_version,
                        LEAST(1.0, GREATEST(0.0, MAX(
                            NULLIF(1 - (emb.vec OPERATOR(public.<=>) $3), 'NaN'::float8)
                        )))::real AS score
@@ -727,14 +1143,21 @@ BEGIN
                    AND emb.model_id = $2
                    AND emb.dim = 2048
                    AND emb.entity_id = ANY(candidate_ids)
-                 GROUP BY emb.entity_id, emb.model_id, emb.dim, emb.embedding_version
-                 ORDER BY score DESC, emb.entity_id DESC) s
+                 GROUP BY emb.entity_id, emb.embedding_version) w;
+                SELECT array_agg(best.entity_id ORDER BY best.score DESC, best.entity_id DESC),
+                       array_agg(best.score ORDER BY best.score DESC, best.entity_id DESC)
+                  INTO best_ids, best_scores
+                  FROM (
+        SELECT s.entity_id, s.score
+          FROM (SELECT * FROM unnest(held_ids, held_versions, held_scores)
+                         held(entity_id, embedding_version, score)
+                 ORDER BY score DESC, entity_id DESC) s
          CROSS JOIN LATERAL (
                SELECT 1 FROM proxiima_core.embedding_heads head
                  JOIN proxiima_core.live_memory m ON m.t = head.entity_id
                 WHERE head.entity_id = s.entity_id
-                  AND head.model_id = s.model_id
-                  AND head.dim = s.dim
+                  AND head.model_id = $2
+                  AND head.dim = 2048
                   AND head.embedding_version = s.embedding_version
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
@@ -746,13 +1169,19 @@ BEGIN
                             WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle))
                 LIMIT 1) eligible
          ORDER BY s.score DESC, s.entity_id DESC
-         LIMIT target;
+         LIMIT target) best;
+                SELECT count(*) INTO far FROM unnest(best_ids) id
+                 WHERE id <> ALL(ranked_ids[
+                           1:width_bucket(distances[scored / 2 + 1] - 0.5, distances)]);
+                EXIT WHEN cardinality(best_ids) = target AND far * 100 <= target * 4;
+            END LOOP;
+            RETURN QUERY SELECT * FROM unnest(best_ids, best_scores);
             RETURN;
         END IF;
     END IF;
     RETURN QUERY
         SELECT s.entity_id, s.score
-          FROM (SELECT emb.entity_id, emb.model_id, emb.dim, emb.embedding_version,
+          FROM (SELECT emb.entity_id, emb.embedding_version,
                        LEAST(1.0, GREATEST(0.0, MAX(
                            NULLIF(1 - (emb.vec OPERATOR(public.<=>) $3), 'NaN'::float8)
                        )))::real AS score
@@ -760,14 +1189,15 @@ BEGIN
                  WHERE emb.owner_id = ANY($1)
                    AND emb.model_id = $2
                    AND emb.dim = 2048
-                 GROUP BY emb.entity_id, emb.model_id, emb.dim, emb.embedding_version
-                 ORDER BY score DESC, emb.entity_id DESC) s
+                   AND emb.entity_id = ANY(candidate_ids)
+                 GROUP BY emb.entity_id, emb.embedding_version
+                 ORDER BY score DESC, entity_id DESC) s
          CROSS JOIN LATERAL (
                SELECT 1 FROM proxiima_core.embedding_heads head
                  JOIN proxiima_core.live_memory m ON m.t = head.entity_id
                 WHERE head.entity_id = s.entity_id
-                  AND head.model_id = s.model_id
-                  AND head.dim = s.dim
+                  AND head.model_id = $2
+                  AND head.dim = 2048
                   AND head.embedding_version = s.embedding_version
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
@@ -814,6 +1244,21 @@ DECLARE
     fetched bigint;
     exact_budget bigint;
     owned bigint;
+    signature_window bigint := GREATEST(target * 4, 800);
+    fours bit varying;
+    twos bit varying;
+    ones bit varying;
+    ranked_ids uuid[];
+    distances float8[];
+    ranked bigint;
+    scored bigint := 0;
+    reach bigint;
+    held_ids uuid[] := '{}'::uuid[];
+    held_versions integer[];
+    held_scores real[];
+    far bigint;
+    best_ids uuid[];
+    best_scores real[];
 BEGIN
     PERFORM proxiima_core.assert_search_scope($1);
     IF public.vector_dims($3) IS DISTINCT FROM 3072 THEN
@@ -872,10 +1317,67 @@ BEGIN
                    OR chunk_window >= 1000;
             chunk_window := LEAST(chunk_window * 2, 1000);
         END LOOP;
-        IF cardinality(candidate_ids) >= target THEN
-            RETURN QUERY
-        SELECT s.entity_id, s.score
-          FROM (SELECT emb.entity_id, emb.model_id, emb.dim, emb.embedding_version,
+    END IF;
+    IF cardinality(candidate_ids) < target THEN
+        IF $5::boolean THEN
+            candidate_ids := ARRAY(
+                SELECT m.t FROM proxiima_core.memory_head m
+                 WHERE true
+           AND m.owner_id = ANY($1)
+           AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
+           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind));
+            IF NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL THEN
+                candidate_ids := ARRAY(
+                    SELECT unnest(candidate_ids)
+                     UNION
+                    SELECT m.t FROM proxiima_core.goal_visible_memory_heads() v
+                      JOIN proxiima_core.live_memory m ON m.t = v.memory_t
+                     WHERE true
+           AND m.owner_id = ANY($1)
+           AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
+           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind));
+            END IF;
+        ELSE
+            candidate_ids := ARRAY(
+                SELECT m.t FROM proxiima_core.live_memory m
+                 WHERE true
+           AND m.owner_id = ANY($1)
+           AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
+           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind));
+        END IF;
+        IF cardinality(candidate_ids) > 4 * signature_window THEN
+            SELECT string_agg((level >> 2 & 1)::text, '' ORDER BY place)::bit varying,
+                   string_agg((level >> 1 & 1)::text, '' ORDER BY place)::bit varying,
+                   string_agg((level & 1)::text, '' ORDER BY place)::bit varying
+              INTO fours, twos, ones
+              FROM (SELECT place, LEAST(7, GREATEST(0, floor(4 + COALESCE(
+                               2 * component * sqrt(public.vector_dims($3))
+                                 / NULLIF(public.vector_norm($3), 0), 0))))::integer AS level
+                      FROM unnest($3::real[]) WITH ORDINALITY query(component, place)) levels;
+            SELECT array_agg(near.entity_id ORDER BY near.distance),
+                   array_agg(near.distance ORDER BY near.distance), count(*)
+              INTO ranked_ids, distances, ranked
+              FROM (SELECT emb.entity_id,
+                         4 * (emb.signature OPERATOR(public.<~>) fours)
+                           + 2 * (emb.signature OPERATOR(public.<~>) twos)
+                           + (emb.signature OPERATOR(public.<~>) ones) AS distance
+                    FROM unnest(candidate_ids) eligible(t)
+                    JOIN proxiima_core.embeddings emb ON emb.entity_id = eligible.t
+                   WHERE emb.owner_id = ANY($1)
+                     AND emb.model_id = $2
+                     AND emb.dim = 3072
+                  OFFSET 0) near;
+            WHILE scored < ranked LOOP
+                reach := width_bucket(distances[LEAST(signature_window, ranked)], distances);
+                candidate_ids := ARRAY(SELECT DISTINCT id FROM unnest(ranked_ids[scored + 1:reach]) id
+                                        WHERE id <> ALL(held_ids));
+                scored := reach;
+                signature_window := 2 * reach;
+                SELECT held_ids || array_agg(w.entity_id),
+                       held_versions || array_agg(w.embedding_version),
+                       held_scores || array_agg(w.score)
+                  INTO held_ids, held_versions, held_scores
+                  FROM (SELECT emb.entity_id, emb.embedding_version,
                        LEAST(1.0, GREATEST(0.0, MAX(
                            NULLIF(1 - (emb.vec OPERATOR(public.<=>) $3), 'NaN'::float8)
                        )))::real AS score
@@ -884,14 +1386,21 @@ BEGIN
                    AND emb.model_id = $2
                    AND emb.dim = 3072
                    AND emb.entity_id = ANY(candidate_ids)
-                 GROUP BY emb.entity_id, emb.model_id, emb.dim, emb.embedding_version
-                 ORDER BY score DESC, emb.entity_id DESC) s
+                 GROUP BY emb.entity_id, emb.embedding_version) w;
+                SELECT array_agg(best.entity_id ORDER BY best.score DESC, best.entity_id DESC),
+                       array_agg(best.score ORDER BY best.score DESC, best.entity_id DESC)
+                  INTO best_ids, best_scores
+                  FROM (
+        SELECT s.entity_id, s.score
+          FROM (SELECT * FROM unnest(held_ids, held_versions, held_scores)
+                         held(entity_id, embedding_version, score)
+                 ORDER BY score DESC, entity_id DESC) s
          CROSS JOIN LATERAL (
                SELECT 1 FROM proxiima_core.embedding_heads head
                  JOIN proxiima_core.live_memory m ON m.t = head.entity_id
                 WHERE head.entity_id = s.entity_id
-                  AND head.model_id = s.model_id
-                  AND head.dim = s.dim
+                  AND head.model_id = $2
+                  AND head.dim = 3072
                   AND head.embedding_version = s.embedding_version
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
@@ -903,13 +1412,19 @@ BEGIN
                             WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle))
                 LIMIT 1) eligible
          ORDER BY s.score DESC, s.entity_id DESC
-         LIMIT target;
+         LIMIT target) best;
+                SELECT count(*) INTO far FROM unnest(best_ids) id
+                 WHERE id <> ALL(ranked_ids[
+                           1:width_bucket(distances[scored / 2 + 1] - 0.5, distances)]);
+                EXIT WHEN cardinality(best_ids) = target AND far * 100 <= target * 4;
+            END LOOP;
+            RETURN QUERY SELECT * FROM unnest(best_ids, best_scores);
             RETURN;
         END IF;
     END IF;
     RETURN QUERY
         SELECT s.entity_id, s.score
-          FROM (SELECT emb.entity_id, emb.model_id, emb.dim, emb.embedding_version,
+          FROM (SELECT emb.entity_id, emb.embedding_version,
                        LEAST(1.0, GREATEST(0.0, MAX(
                            NULLIF(1 - (emb.vec OPERATOR(public.<=>) $3), 'NaN'::float8)
                        )))::real AS score
@@ -917,14 +1432,15 @@ BEGIN
                  WHERE emb.owner_id = ANY($1)
                    AND emb.model_id = $2
                    AND emb.dim = 3072
-                 GROUP BY emb.entity_id, emb.model_id, emb.dim, emb.embedding_version
-                 ORDER BY score DESC, emb.entity_id DESC) s
+                   AND emb.entity_id = ANY(candidate_ids)
+                 GROUP BY emb.entity_id, emb.embedding_version
+                 ORDER BY score DESC, entity_id DESC) s
          CROSS JOIN LATERAL (
                SELECT 1 FROM proxiima_core.embedding_heads head
                  JOIN proxiima_core.live_memory m ON m.t = head.entity_id
                 WHERE head.entity_id = s.entity_id
-                  AND head.model_id = s.model_id
-                  AND head.dim = s.dim
+                  AND head.model_id = $2
+                  AND head.dim = 3072
                   AND head.embedding_version = s.embedding_version
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))

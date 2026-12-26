@@ -8,7 +8,7 @@ use proxiima_core::verbs::own_erase::{
     SeriesEraseSelection, SeriesSelection,
 };
 use proxiima_core::verbs::query::SidecarAtom;
-use proxiima_core::{AuthzContext, Engine, OwnerRoles, SchemaId, SourceId, UtteranceV1};
+use proxiima_core::{AuthzContext, Engine, OwnerRoles, SchemaId, SourceId};
 
 use super::*;
 
@@ -289,6 +289,16 @@ async fn beside(
     sqlx::query("SELECT pg_advisory_xact_lock(4711)")
         .execute(&mut *gate)
         .await?;
+    behind(pool, gate, first, second).await
+}
+
+/// [`beside`], where the first stops at what `gate` holds.
+async fn behind(
+    pool: &sqlx::PgPool,
+    gate: sqlx::Transaction<'_, sqlx::Postgres>,
+    first: impl Future<Output = TestResult>,
+    second: impl Future<Output = TestResult>,
+) -> TestResult {
     let done = std::sync::atomic::AtomicBool::new(false);
     let reached = async |count| -> TestResult {
         for _ in 0..500 {
@@ -309,8 +319,9 @@ async fn beside(
             ended
         },
         async {
-            reached(1).await?;
+            let stands = reached(1).await;
             started.notify_one();
+            stands?;
             reached(2).await?;
             gate.commit().await?;
             TestResult::Ok(())
@@ -563,6 +574,165 @@ async fn share_an_arrival_matches_ledger_vectors() -> TestResult {
         assert_eq!(text_of(pool, newest).await?, Some(text), "{row}");
         let kept = place.filter(|_| row["in"][1] == "held" || filled);
         assert_eq!(place_of(pool, shared.slot).await?, kept, "{row}");
+    }
+    drop_db(&name).await?;
+    Ok(())
+}
+
+/// What holds two sentences of one space until it commits.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Holds {
+    /// A correction that lists both.
+    Correction,
+    TakeBack,
+    /// A turn that proves both.
+    Turn,
+    /// An erase by source of the decision that introduced both.
+    Erase,
+}
+
+impl Holds {
+    async fn run(
+        self,
+        pg: &PgStorage,
+        [sayer, holder]: [OwnerId; 2],
+        decision: MemoryId,
+        slots: &[Uuid],
+    ) -> TestResult {
+        match self {
+            Self::Correction => {
+                correct(pg, holder, decision, slots, Vec::new()).await?;
+            }
+            Self::TakeBack => {
+                let cleared = pg.take_back_sentences(&sayer_permit(sayer), slots).await?;
+                assert_eq!(cleared.len(), 2);
+            }
+            Self::Turn => store_turn(pg, sayer, format!("{WORDS} {OTHER}")).await?,
+            Self::Erase => {
+                let source = SourceId::new("core/decide");
+                let user_id = sayer.as_user();
+                let auth =
+                    EraseAuthorization::new_for_tests(OwnerEraseTarget::PersonalSourceScope {
+                        user_id,
+                        source_id: source.clone(),
+                        drop_event_id: "dropped".into(),
+                    });
+                let erased = pg
+                    .erase_personal_source_scope(&auth, user_id, &source, &surfaces())
+                    .await?;
+                assert!(
+                    matches!(erased, OwnerEraseOutcome::Completed { .. }),
+                    "{erased:?}"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Ends when two backends of this database wait for each other.
+async fn crossed(pool: &sqlx::PgPool) -> TestResult {
+    loop {
+        let crossed: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM pg_stat_activity a, unnest(pg_blocking_pids(a.pid)) AS b(pid)
+                  WHERE a.datname = current_database() AND a.pid = ANY(pg_blocking_pids(b.pid)))",
+        )
+        .fetch_one(pool)
+        .await?;
+        if crossed {
+            return Err("they wait for each other".into());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+/// A take back, a correction and a turn that proves them hold two sentences in
+/// one order, whatever the order they were said or stored in, and so do an erase
+/// by source and that turn. The one that is last in that order is held by a third
+/// while two of them run: the first waits for it and the second for the first,
+/// so when it is free, both end. The server looks for a deadlock only after a
+/// minute here, so the test sees one before a retry repairs it.
+///
+/// An erase by source beside a correction is no pair here: it deletes the rows in
+/// no order, so the two can wait for each other, and the one the server stops
+/// runs again.
+#[tokio::test]
+async fn share_a_take_back_a_correction_and_a_turn_hold_two_sentences_in_one_order() -> TestResult {
+    const ROW: &str = "SELECT 1 FROM proxiima_core.decision_sentence WHERE slot =
+        (SELECT max(slot::text)::uuid FROM proxiima_core.decision_sentence WHERE slot = ANY($1))
+        FOR UPDATE";
+    const ORIGINAL: &str = "SELECT 1 FROM proxiima_core.decision_sentence_original
+        WHERE slot = ANY($1) ORDER BY t DESC, slot DESC LIMIT 1 FOR UPDATE";
+    let name = format!("proxiima_test_{}", Uuid::now_v7().simple());
+    create_core_db(&name).await?;
+    let admin = sqlx::PgPool::connect(&db_url(&name)).await?;
+    sqlx::query(
+        "DO $$ BEGIN
+             EXECUTE format('ALTER DATABASE %I SET deadlock_timeout = %L', current_database(), '60s');
+         END $$",
+    )
+    .execute(&admin)
+    .await?;
+    admin.close().await;
+    let pg = PgStorage::connect_for_tests(db_url(&name)).await?;
+    let pool = pg.pool_for_tests();
+    for (acts, last) in [
+        ([Holds::TakeBack, Holds::Correction], ROW),
+        ([Holds::Correction, Holds::TakeBack], ROW),
+        ([Holds::Turn, Holds::Correction], ROW),
+        ([Holds::Correction, Holds::Turn], ROW),
+        ([Holds::Erase, Holds::Turn], ORIGINAL),
+        ([Holds::Turn, Holds::Erase], ORIGINAL),
+    ] {
+        for (later_first, two_versions) in
+            [(true, false), (true, true), (false, false), (false, true)]
+        {
+            let case = format!("{acts:?}, later first {later_first}, two versions {two_versions}");
+            let sayer = owner(pool, "personal").await?;
+            let mut said = vec![sentence(WORDS, 1, None), sentence(OTHER, 2, None)];
+            said.sort_by_key(|said| said.slot);
+            if later_first {
+                said.reverse();
+            }
+            for (at, said) in said.iter_mut().enumerate() {
+                said.place = SentencePlace::new(OffsetDateTime::UNIX_EPOCH, None, at);
+            }
+            let slots: Vec<Uuid> = said.iter().map(|said| said.slot).collect();
+            let next = said.split_off(if two_versions { 1 } else { 2 });
+            let mut decision = decide_on(&pg, sayer, said, None).await?;
+            if two_versions {
+                decision = decide_on(&pg, sayer, next, Some(decision)).await?;
+            }
+            let mut holder = sayer;
+            if acts.contains(&Holds::TakeBack) {
+                holder = owner(pool, "group").await?;
+                move_to(&pg, decision, sayer, holder).await?;
+                give(pool, &slots).await?;
+            }
+            let mut gate = pool.begin().await?;
+            let held = sqlx::query(last).bind(&slots).execute(&mut *gate).await?;
+            assert_eq!(held.rows_affected(), 1, "{case}");
+
+            let [first, second] = acts.map(|act| act.run(&pg, [sayer, holder], decision, &slots));
+            let both = Box::pin(behind(pool, gate, first, second));
+            let done = tokio::select! {
+                done = both => done,
+                crossed = crossed(pool) => crossed,
+            };
+            done.map_err(|error| format!("{case}: {error}"))?;
+
+            let proven: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM proxiima_core.decision_sentence_original o
+                   JOIN proxiima_core.decision_sentence s USING (t, slot)
+                  WHERE slot = ANY($1) AND o.proof = 'proven' AND s.proof = 'proven'",
+            )
+            .bind(&slots)
+            .fetch_one(pool)
+            .await?;
+            let kept = acts.contains(&Holds::Turn) && !acts.contains(&Holds::Erase);
+            assert_eq!(proven, if kept { 2 } else { 0 }, "{case}");
+        }
     }
     drop_db(&name).await?;
     Ok(())

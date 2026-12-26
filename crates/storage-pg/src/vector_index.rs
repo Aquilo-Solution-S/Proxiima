@@ -70,7 +70,7 @@ pub(crate) async fn local_nearest(
     let rows: Vec<(uuid::Uuid, f32)> = sqlx::query_as(sql)
         .bind(owner_ids)
         .bind(query.space().model_id())
-        .bind(vector(query.values()))
+        .bind(vector(query.values())?)
         .bind(i64::from(window))
         .bind(matches!(
             supersession,
@@ -81,8 +81,9 @@ pub(crate) async fn local_nearest(
         .fetch_all(context.as_mut())
         .await
         .map_err(map_err)?;
-    // A short nonempty page claims no exhaustion, though only the exact scan
-    // of the owners' chunks returns one: `Proxiima.Search.chunkCandidateBound`.
+    // A short nonempty page claims no exhaustion, though one is returned only
+    // after every eligible memory was scored exactly:
+    // `Proxiima.Search.chunkCandidateBound`.
     let bound = if rows.is_empty() {
         CandidateBound::Complete
     } else if rows.len() >= usize::try_from(window.min(SEMANTIC_SCAN_CAP)).unwrap_or(usize::MAX) {
@@ -160,19 +161,47 @@ pub fn vector_candidate_artifacts() -> Result<Vec<Artifact>, StorageError> {
         .collect()
 }
 
-/// `R` in the rule of `nearest_sql`, measured rather than derived: on two
-/// 1024-d corpora of about 100,000 chunks, one single-chunk and one
-/// multi-chunk, the exact scan won up to `n² = 101·target·N` and the walk won
-/// from `120·target·N`.
+/// `R` in the rule of `nearest_sql`. It was measured when a scan scored every
+/// chunk: up to `n² = 101·target·N` that took less time than the walk. A scan
+/// that ranks by signature takes a third of that, and the walk is faster from
+/// about `10·target·N` on (195,000 chunks at 1024 dimensions, 200 asked for).
+/// The bound stays, for the answer: the walk found 94 % of the exact 200, the
+/// scan 99 %.
 const EXACT_SCAN_RATIO: u32 = 108;
 
-/// The most owner chunks the exact scan scores before the walk takes over,
-/// whatever the lane's size: it bounds the count that decides, and past it
-/// the walk won.
+/// The most owner chunks scanned before the walk takes over, whatever the
+/// lane's size. It bounds the count that decides and the time a scan takes:
+/// about 30 ms here when it ranks, and twice that for twice the chunks.
 const EXACT_SCAN_BUDGET_CAP: u32 = 32_000;
 
-/// `exact_budget`, the most owner chunks `nearest_sql` scores exactly, and
-/// `owned`, the owners' chunks counted up to one past it.
+/// How many chunks the first signature window holds for each memory asked for.
+const SIGNATURE_OVERSAMPLING: u32 = 4;
+
+/// The fewest chunks a signature window holds, however few memories are asked
+/// for.
+const SIGNATURE_WINDOW_FLOOR: u32 = 800;
+
+/// The most memories scored without ranking them, in first signature windows:
+/// scoring 3,000 of one chunk took 9 ms, ranking them first 11.
+const EXACT_WINDOWS: u32 = 4;
+
+/// The largest share of an answer, in percent, that may lie as far from the
+/// query by signature as the middle of its window, or farther. A larger share
+/// says nearer memories were cut off, and the window doubles.
+///
+/// Measured rather than derived, with the two constants above, on 30,000 texts
+/// and 150 queries under each of three models: the answers held at least 99.7 %
+/// of the exact 200 nearest on average and 97 % in the worst case, after scoring
+/// 1,400 (`amazon.titan-embed-text-v2`), 2,300 (`bge-small`) and 10,600 texts
+/// (`e5-large-v2`, most of whose components hold one sign for nearly every
+/// text).
+///
+/// The answer is approximate, as the walk's is: a space whose nearest vectors
+/// differ from the query in more signs than its farther ones would lose them.
+const SIGNATURE_FAR_PERCENT: u32 = 4;
+
+/// `exact_budget`, the most owner chunks `nearest_sql` ranks without the
+/// index, and `owned`, the owners' chunks counted up to one past it.
 fn exact_budget_sql(lane: Lane, width: &SqlText) -> SqlText {
     let mut sql = SqlText::new("    SELECT LEAST(floor(sqrt(");
     sql.push_u64(u64::from(EXACT_SCAN_RATIO))
@@ -201,24 +230,27 @@ fn exact_budget_sql(lane: Lane, width: &SqlText) -> SqlText {
     sql
 }
 
-/// The owners' memories nearest the query, exact or by index.
+/// The owners' memories nearest the query, by index or by a scan.
 ///
 /// A walk for `target` memories through a lane of `N` chunks, `n` of them the
-/// owners', visits about `target·N/n` tuples; the exact scan scores all `n`.
-/// So the owners' chunks are scored exactly when `n² ≤ R·target·N` and
+/// owners', visits about `target·N/n` tuples; a scan reads all `n`. So the
+/// owners' chunks are scanned when `n² ≤ R·target·N` and
 /// `n ≤ EXACT_SCAN_BUDGET_CAP`, with `N` the row estimate of the lane's own
 /// index, so another width's rows do not count; and when the walk's chunk
-/// window cannot fill `target` memories. Every statement is planned for the
-/// call's owners, because a plan cached for one owner set serves no other.
+/// window cannot fill `target` memories.
+///
+/// A scan gathers the memories the call asks for ([`gather_sql`]). As many as
+/// `EXACT_WINDOWS` signature windows hold are all scored, like the memories a
+/// walk found; more are ranked first ([`ranked_scan_sql`]). Every statement is
+/// planned for the call's owners, because a plan cached for one owner set
+/// serves no other.
 pub(crate) fn nearest_sql(lane: Lane) -> SqlText {
     let mut cap = SqlText::new("");
     cap.push_u64(u64::from(SEMANTIC_SCAN_CAP));
     let mut width = SqlText::new("");
     width.push_u64(u64::try_from(lane.width).unwrap_or_default());
     let budget = exact_budget_sql(lane, &width);
-    let scan = candidate_scan_sql(lane, "chunk_window");
-    let exact = best_chunk_scores_sql(lane, false, "target");
-    let rerank = best_chunk_scores_sql(lane, true, "target");
+    let answer = readable_sql(lane, &chunk_scores_sql(lane, "candidate_ids"), "target");
     let mut sql = SqlText::new(
         "
 DECLARE
@@ -233,6 +265,27 @@ DECLARE
     fetched bigint;
     exact_budget bigint;
     owned bigint;
+    signature_window bigint := GREATEST(target * ",
+        )
+        .push_u64(u64::from(SIGNATURE_OVERSAMPLING))
+        .push(", ")
+        .push_u64(u64::from(SIGNATURE_WINDOW_FLOOR))
+        .push(
+            ");
+    fours bit varying;
+    twos bit varying;
+    ones bit varying;
+    ranked_ids uuid[];
+    distances float8[];
+    ranked bigint;
+    scored bigint := 0;
+    reach bigint;
+    held_ids uuid[] := '{}'::uuid[];
+    held_versions integer[];
+    held_scores real[];
+    far bigint;
+    best_ids uuid[];
+    best_scores real[];
 BEGIN
     PERFORM proxiima_core.assert_search_scope($1);
     IF public.vector_dims($3) IS DISTINCT FROM ",
@@ -249,14 +302,52 @@ BEGIN
 ",
         )
         .push_text(&budget)
+        .push_text(&graph_walk_sql(lane, &cap))
         .push(
             "
+    IF cardinality(candidate_ids) < target THEN
+",
+        )
+        .push_text(&gather_sql())
+        .push(
+            "
+        IF cardinality(candidate_ids) > ",
+        )
+        .push_u64(u64::from(EXACT_WINDOWS))
+        .push(
+            " * signature_window THEN
+",
+        )
+        .push_text(&ranked_scan_sql(lane))
+        .push(
+            "
+            RETURN;
+        END IF;
+    END IF;
+    RETURN QUERY
+",
+        )
+        .push_text(&answer)
+        .push(
+            ";
+END;
+",
+        );
+    sql
+}
+
+/// Walk the lane's graph when the owners' chunks pass the exact budget: ask for
+/// twice the chunks until `target` memories are found, the graph has no more, or
+/// the window reaches `cap`.
+fn graph_walk_sql(lane: Lane, cap: &SqlText) -> SqlText {
+    let mut sql = SqlText::new(
+        "
     IF owned > exact_budget THEN
         LOOP
             WITH scanned AS MATERIALIZED (
 ",
-        )
-        .push_text(&scan)
+    );
+    sql.push_text(&candidate_scan_sql(lane, "chunk_window"))
         .push(
             "
             )
@@ -268,70 +359,45 @@ BEGIN
                    OR cardinality(candidate_ids) >= target
                    OR chunk_window >= ",
         )
-        .push_text(&cap)
+        .push_text(cap)
         .push(
             ";
             chunk_window := LEAST(chunk_window * 2, ",
         )
-        .push_text(&cap)
+        .push_text(cap)
         .push(
             ");
         END LOOP;
-        IF cardinality(candidate_ids) >= target THEN
-            RETURN QUERY
-",
-        )
-        .push_text(&rerank)
-        .push(
-            "
-            RETURN;
-        END IF;
-    END IF;
-    RETURN QUERY
-",
-        )
-        .push_text(&exact)
-        .push(
-            "
-END;
-",
+    END IF;",
         );
     sql
 }
 
-/// The graph walk and exact scan both restrict by owner, schema and kind before the
+/// The owner, schema and kind a call asks for, over any relation `m` that
+/// carries them. The graph walk and the scan restrict by them before the
 /// limit (`Proxiima.Search.vectorSchemaEligible`). NULL skips the corresponding
-/// schema or kind restriction. With `heads_only`, a Goal can expose an older
-/// version as the caller's visible head. A series shares one owner
-/// (`Proxiima.Identity.seriesContract`), so the head lookup can use the owner's
-/// index.
-const ELIGIBLE_MEMORY_FILTER: &str = "
+/// schema or kind restriction.
+const MEMORY_SCOPE: &str = "
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
-           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
+           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)";
+
+/// With `heads_only`, a Goal can expose an older version as the caller's
+/// visible head. A series shares one owner (`Proxiima.Identity.seriesContract`),
+/// so the head lookup can use the owner's index.
+const VISIBLE_HEAD: &str = "
            AND (NOT $5::boolean
                 OR (NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
                 OR EXISTS (SELECT 1 FROM proxiima_core.memory_head mh
                             WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle))";
 
-/// Each memory's best chunk at its head embedding version, scored exactly,
-/// best first.
-///
-/// Every memory is scored and sorted before any is checked; the checks then
-/// run one memory at a time in that order until `target` memories pass. The
-/// lateral `LIMIT 1` is what keeps them there: a subquery with a `LIMIT` is
-/// never flattened into a join the planner could run over every memory first.
-fn best_chunk_scores_sql(lane: Lane, candidates_only: bool, target: &'static str) -> SqlText {
-    let candidate_filter = if candidates_only {
-        "
-                   AND emb.entity_id = ANY(candidate_ids)"
-    } else {
-        ""
-    };
+/// The best chunk of each memory in `ids`, scored exactly, once per embedding
+/// version it holds. Nothing says yet that the caller may read the memory:
+/// [`readable_sql`] does.
+fn chunk_scores_sql(lane: Lane, ids: &'static str) -> SqlText {
     let mut sql = SqlText::new(
-        "        SELECT s.entity_id, s.score
-          FROM (SELECT emb.entity_id, emb.model_id, emb.dim, emb.embedding_version,
+        "SELECT emb.entity_id, emb.embedding_version,
                        LEAST(1.0, GREATEST(0.0, MAX(
                            NULLIF(1 - (emb.vec OPERATOR(public.<=>) $3), 'NaN'::float8)
                        )))::real AS score
@@ -341,28 +407,206 @@ fn best_chunk_scores_sql(lane: Lane, candidates_only: bool, target: &'static str
                    AND ",
     );
     sql.push(lane.predicate)
-        .push(candidate_filter)
         .push(
             "
-                 GROUP BY emb.entity_id, emb.model_id, emb.dim, emb.embedding_version
-                 ORDER BY score DESC, emb.entity_id DESC) s
+                   AND emb.entity_id = ANY(",
+        )
+        .push(ids)
+        .push(
+            ")
+                 GROUP BY emb.entity_id, emb.embedding_version",
+        );
+    sql
+}
+
+/// The best `target` of `scores` that are at their head embedding version and
+/// that the call asks for and may read, best first.
+///
+/// Every score is sorted before any memory is checked; the checks then run one
+/// memory at a time in that order until `target` memories pass. The lateral
+/// `LIMIT 1` is what keeps them there: a subquery with a `LIMIT` is never
+/// flattened into a join the planner could run over every memory first.
+fn readable_sql(lane: Lane, scores: &SqlText, target: &'static str) -> SqlText {
+    let mut sql = SqlText::new(
+        "        SELECT s.entity_id, s.score
+          FROM (",
+    );
+    sql.push_text(scores)
+        .push(
+            "
+                 ORDER BY score DESC, entity_id DESC) s
          CROSS JOIN LATERAL (
                SELECT 1 FROM proxiima_core.embedding_heads head
                  JOIN proxiima_core.live_memory m ON m.t = head.entity_id
                 WHERE head.entity_id = s.entity_id
-                  AND head.model_id = s.model_id
-                  AND head.dim = s.dim
+                  AND head.model_id = $2
+                  AND head.dim = ",
+        )
+        .push_u64(u64::try_from(lane.width).unwrap_or_default())
+        .push(
+            "
                   AND head.embedding_version = s.embedding_version",
         )
-        .push(ELIGIBLE_MEMORY_FILTER)
+        .push(MEMORY_SCOPE)
+        .push(VISIBLE_HEAD)
         .push(
             "
                 LIMIT 1) eligible
          ORDER BY s.score DESC, s.entity_id DESC
          LIMIT ",
         )
-        .push(target)
-        .push(";");
+        .push(target);
+    sql
+}
+
+/// Gather the memories the call asks for into `candidate_ids`, an array because
+/// the planner knows its length. Heads narrow what is ranked, so a schema or
+/// kind the call leaves out never fills a window. They only narrow it: what is
+/// answered meets every check in [`readable_sql`]. Each branch is its own
+/// statement, because planning a read of `memory` that never runs costs more
+/// than reading a small owner's heads.
+fn gather_sql() -> SqlText {
+    let mut sql = SqlText::new(
+        "        IF $5::boolean THEN
+            candidate_ids := ARRAY(
+                SELECT m.t FROM proxiima_core.memory_head m
+                 WHERE true",
+    );
+    sql.push(MEMORY_SCOPE)
+        .push(
+            ");
+            IF NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL THEN
+                candidate_ids := ARRAY(
+                    SELECT unnest(candidate_ids)
+                     UNION
+                    SELECT m.t FROM proxiima_core.goal_visible_memory_heads() v
+                      JOIN proxiima_core.live_memory m ON m.t = v.memory_t
+                     WHERE true",
+        )
+        .push(MEMORY_SCOPE)
+        .push(
+            ");
+            END IF;
+        ELSE
+            candidate_ids := ARRAY(
+                SELECT m.t FROM proxiima_core.live_memory m
+                 WHERE true",
+        )
+        .push(MEMORY_SCOPE)
+        .push(
+            ");
+        END IF;",
+        );
+    sql
+}
+
+/// The chunks of the memories in `ids`, nearest signature first.
+///
+/// A chunk's distance is the inner product of its signs with the query, whose
+/// components are rounded to eight levels, two to a standard deviation. Written
+/// in binary the levels are three bit strings, `fours`, `twos` and `ones`, and
+/// the inner product falls as the sum of the three Hamming distances, weighted
+/// 4, 2 and 1, rises. A sign the query barely holds then counts less than one it
+/// holds strongly, which halves the texts scored for the same answer against one
+/// Hamming distance.
+///
+/// `OFFSET 0` keeps the distance in the subquery, computed once per chunk.
+fn signature_ranking_sql(lane: Lane, ids: &'static str) -> SqlText {
+    let mut sql = SqlText::new(
+        "(SELECT emb.entity_id,
+                         4 * (emb.signature OPERATOR(public.<~>) fours)
+                           + 2 * (emb.signature OPERATOR(public.<~>) twos)
+                           + (emb.signature OPERATOR(public.<~>) ones) AS distance
+                    FROM unnest(",
+    );
+    sql.push(ids)
+        .push(
+            ") eligible(t)
+                    JOIN proxiima_core.embeddings emb ON emb.entity_id = eligible.t
+                   WHERE emb.owner_id = ANY($1)
+                     AND emb.model_id = $2
+                     AND ",
+        )
+        .push(lane.predicate)
+        .push(
+            "
+                  OFFSET 0)",
+        );
+    sql
+}
+
+/// Rank the memories in `candidate_ids` by signature, chunk by chunk, score them
+/// exactly in that order, a window at a time, each time twice what was scored,
+/// and return the best `target`.
+///
+/// A window answers when it holds `target` memories the caller may read and at
+/// most `SIGNATURE_FAR_PERCENT` of the best of them have no chunk nearer than
+/// the middle of all that was scored. Only what is answered counts there: a
+/// forgotten head near the query would speak for memories the window has not
+/// reached. A chunk of an older embedding version speaks for its memory, since
+/// every version embeds the memory's one text. The middle is taken by distance,
+/// not by place, and a window takes every chunk as near as its last one: ties
+/// have no order.
+/// `width_bucket` finds both edges in the sorted distances, which are whole
+/// numbers. The last window holds every chunk, so its answer is the exact one.
+fn ranked_scan_sql(lane: Lane) -> SqlText {
+    let held = SqlText::new(
+        "SELECT * FROM unnest(held_ids, held_versions, held_scores)
+                         held(entity_id, embedding_version, score)",
+    );
+    let answer = readable_sql(lane, &held, "target");
+    let mut sql = SqlText::new(
+        "            SELECT string_agg((level >> 2 & 1)::text, '' ORDER BY place)::bit varying,
+                   string_agg((level >> 1 & 1)::text, '' ORDER BY place)::bit varying,
+                   string_agg((level & 1)::text, '' ORDER BY place)::bit varying
+              INTO fours, twos, ones
+              FROM (SELECT place, LEAST(7, GREATEST(0, floor(4 + COALESCE(
+                               2 * component * sqrt(public.vector_dims($3))
+                                 / NULLIF(public.vector_norm($3), 0), 0))))::integer AS level
+                      FROM unnest($3::real[]) WITH ORDINALITY query(component, place)) levels;
+            SELECT array_agg(near.entity_id ORDER BY near.distance),
+                   array_agg(near.distance ORDER BY near.distance), count(*)
+              INTO ranked_ids, distances, ranked
+              FROM ",
+    );
+    sql.push_text(&signature_ranking_sql(lane, "candidate_ids"))
+        .push(
+            " near;
+            WHILE scored < ranked LOOP
+                reach := width_bucket(distances[LEAST(signature_window, ranked)], distances);
+                candidate_ids := ARRAY(SELECT DISTINCT id FROM unnest(ranked_ids[scored + 1:reach]) id
+                                        WHERE id <> ALL(held_ids));
+                scored := reach;
+                signature_window := 2 * reach;
+                SELECT held_ids || array_agg(w.entity_id),
+                       held_versions || array_agg(w.embedding_version),
+                       held_scores || array_agg(w.score)
+                  INTO held_ids, held_versions, held_scores
+                  FROM (",
+        )
+        .push_text(&chunk_scores_sql(lane, "candidate_ids"))
+        .push(
+            ") w;
+                SELECT array_agg(best.entity_id ORDER BY best.score DESC, best.entity_id DESC),
+                       array_agg(best.score ORDER BY best.score DESC, best.entity_id DESC)
+                  INTO best_ids, best_scores
+                  FROM (
+",
+        )
+        .push_text(&answer)
+        .push(
+            ") best;
+                SELECT count(*) INTO far FROM unnest(best_ids) id
+                 WHERE id <> ALL(ranked_ids[
+                           1:width_bucket(distances[scored / 2 + 1] - 0.5, distances)]);
+                EXIT WHEN cardinality(best_ids) = target AND far * 100 <= target * ",
+        )
+        .push_u64(u64::from(SIGNATURE_FAR_PERCENT))
+        .push(
+            ";
+            END LOOP;
+            RETURN QUERY SELECT * FROM unnest(best_ids, best_scores);",
+        );
     sql
 }
 
@@ -391,7 +635,8 @@ fn candidate_scan_sql(lane: Lane, limit: &'static str) -> SqlText {
                    SELECT 1 FROM proxiima_core.live_memory m
                     WHERE m.t = emb.entity_id",
         )
-        .push(ELIGIBLE_MEMORY_FILTER)
+        .push(MEMORY_SCOPE)
+        .push(VISIBLE_HEAD)
         .push(
             "
                )
@@ -421,13 +666,14 @@ pub fn candidate_scan_sql_for_tests(dim: EmbeddingDim) -> SqlText {
 #[doc(hidden)]
 pub const EXACT_SCAN_RATIO_FOR_TESTS: u32 = EXACT_SCAN_RATIO;
 
-/// Bind the exact scan's target at four, the schema list at six and the kind at
-/// seven.
+/// The exact scores a call answers with. Bind the target at four, the schema
+/// list at six, the kind at seven and the memories to score at eight.
 #[cfg(any(test, feature = "testkit"))]
 #[doc(hidden)]
 #[must_use]
-pub fn best_chunk_scores_sql_for_tests(dim: EmbeddingDim) -> SqlText {
-    best_chunk_scores_sql(Lane::of(dim), false, "$4")
+pub fn exact_scores_sql_for_tests(dim: EmbeddingDim) -> SqlText {
+    let lane = Lane::of(dim);
+    readable_sql(lane, &chunk_scores_sql(lane, "$8::uuid[]"), "$4")
 }
 
 mod debt;

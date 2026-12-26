@@ -1,4 +1,36 @@
-use super::{EntityKind, MemorySearchRequest, OwnerId, SearchMode, SupersessionStatus};
+use super::{
+    EntityKind, MemorySearchRequest, OwnerId, SearchCursor, SearchMode, SupersessionStatus,
+};
+
+/// A page's window covers the rows before it, the page and one more, and
+/// changes only when it doubles; the client's `seen` cannot overflow it.
+#[test]
+fn the_relevance_window_grows_by_doubling_up_to_the_cap() {
+    let window = |seen| {
+        super::overfetch(
+            10,
+            1_000,
+            Some(SearchCursor::Relevance {
+                time_basis: proxiima_core::verbs::query::SearchTimeBasis::Created,
+                score_bits: 0,
+                memory_id: proxiima_core::MemoryId::new(uuid::Uuid::nil()),
+                seen,
+            }),
+        )
+    };
+    assert_eq!(super::overfetch(10, 1_000, None), 200);
+    for (seen, want) in [
+        (10, 200),
+        (189, 200),
+        (190, 400),
+        (389, 400),
+        (390, 800),
+        (790, 1_000),
+        (u32::MAX, 1_000),
+    ] {
+        assert_eq!(window(seen), want, "after {seen} rows");
+    }
+}
 
 /// The plan pins test the migrated candidate functions, so the scan must
 /// call them: with either one dropped, the search that reaches it fails.
@@ -767,7 +799,10 @@ async fn hybrid_admission_drops_superseded_remote_generation_and_preserves_lexic
         },
         super::semantic_candidate_admission_sql_mode(&spiices, &req, true).unwrap(),
         200,
-        Some(round),
+        Some(super::CandidateRound {
+            page: round,
+            left_out: f32::NEG_INFINITY,
+        }),
     );
     let semantic = leg.scan(&mut tx, &req, &lexical).await.unwrap();
     tx.commit().await.unwrap();

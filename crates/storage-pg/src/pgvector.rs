@@ -1,11 +1,6 @@
+use crate::tuning::{HnswIterativeScan, PgTuning};
 use pgvector::{HalfVector, Vector};
 use proxiima_core::{EmbeddingDim, EmbeddingSpace, SqlText, StorageError};
-use sqlx::encode::IsNull;
-use sqlx::error::BoxDynError;
-use sqlx::postgres::{PgArgumentBuffer, PgTypeInfo};
-use sqlx::{Encode, Postgres, Type};
-
-use crate::tuning::{HnswIterativeScan, PgTuning};
 
 const REQUIRED_PGVECTOR: [u32; 3] = proxiima_core::ledger!(Proxiima.Embeddings.pgvectorMinimum);
 pub(crate) const REQUIRED_PGVECTOR_MAJOR: u32 = REQUIRED_PGVECTOR[0];
@@ -40,8 +35,10 @@ pub(crate) fn set_hnsw_search_sql(tuning: &PgTuning) -> SqlText {
 /// One width lane's fixed SQL, for a statement that aliases
 /// `proxiima_core.embeddings` as `emb`.
 ///
-/// The pgvector migration indexes each supported width with a partial expression
-/// index, `(vec::vector(N)) WHERE dim = N` (`halfvec` above 2000 dims). The
+/// The pgvector migrations index each supported width with a partial expression
+/// index, `(vec::halfvec(N)) WHERE dim = N`: at half precision three 1024-wide
+/// vectors share an index page instead of one, and the candidates' scores still
+/// come from the full-precision column. The
 /// planner serves a query from that index only when the statement text names
 /// the same expression and a predicate that implies `dim = N`, including
 /// under a generic plan, so the width is spelled as a literal here and never
@@ -52,24 +49,16 @@ pub(crate) struct Lane {
     pub(crate) width: i16,
     /// `emb.dim = N`: the lane index's predicate.
     pub(crate) predicate: &'static str,
-    /// `emb.vec::vector(N)`: the lane index's expression.
+    /// `emb.vec::halfvec(N)`: the lane index's expression.
     pub(crate) vec: &'static str,
-    /// `::vector(N)`: the cast a query-vector bind takes to meet `vec`.
-    /// [`Lane::query_vector`] binds in the type it names, so it only checks
-    /// the typmod.
+    /// `::halfvec(N)`: the cast a query-vector bind takes to meet `vec`.
+    /// [`half_vector`] binds in the type it names, so it only checks the
+    /// typmod.
     pub(crate) cast: &'static str,
-    /// Whether `cast` names `halfvec`.
-    half: bool,
 }
 
 macro_rules! lane {
-    ($width:ident, vector) => {
-        lane!($width, "vector", false)
-    };
-    ($width:ident, halfvec) => {
-        lane!($width, "halfvec", true)
-    };
-    ($width:ident, $kind:literal, $half:literal) => {
+    ($width:ident) => {
         Lane {
             width: proxiima_core::ledger!(Proxiima.Embeddings.$width),
             predicate: concat!(
@@ -77,48 +66,29 @@ macro_rules! lane {
                 proxiima_core::ledger!(Proxiima.Embeddings.$width)
             ),
             vec: concat!(
-                "emb.vec::",
-                $kind,
-                "(",
+                "emb.vec::halfvec(",
                 proxiima_core::ledger!(Proxiima.Embeddings.$width),
                 ")"
             ),
             cast: concat!(
-                "::",
-                $kind,
-                "(",
+                "::halfvec(",
                 proxiima_core::ledger!(Proxiima.Embeddings.$width),
                 ")"
             ),
-            half: $half,
         }
     };
 }
 
 impl Lane {
     #[must_use]
-    // `Proxiima.Embeddings.indexEncoding`.
     pub(crate) const fn of(dim: EmbeddingDim) -> Self {
         match dim {
-            EmbeddingDim::D384 => lane!(width384, vector),
-            EmbeddingDim::D768 => lane!(width768, vector),
-            EmbeddingDim::D1024 => lane!(width1024, vector),
-            EmbeddingDim::D1536 => lane!(width1536, vector),
-            EmbeddingDim::D2048 => lane!(width2048, halfvec),
-            EmbeddingDim::D3072 => lane!(width3072, halfvec),
-        }
-    }
-
-    /// `values` as the query-vector bind `cast` applies to. A `halfvec`
-    /// lane rounds to half precision here rather than in the cast; that is
-    /// the rounding the cast applied to a text bind, and the candidates'
-    /// scores still come from the full-precision [`vector`].
-    #[must_use]
-    pub(crate) fn query_vector(self, values: &[f32]) -> QueryVector {
-        if self.half {
-            QueryVector::Half(HalfVector::from_f32_slice(values))
-        } else {
-            QueryVector::Full(vector(values))
+            EmbeddingDim::D384 => lane!(width384),
+            EmbeddingDim::D768 => lane!(width768),
+            EmbeddingDim::D1024 => lane!(width1024),
+            EmbeddingDim::D1536 => lane!(width1536),
+            EmbeddingDim::D2048 => lane!(width2048),
+            EmbeddingDim::D3072 => lane!(width3072),
         }
     }
 
@@ -160,83 +130,68 @@ pub(crate) fn stored_space(model_id: String, dim: i16) -> Result<EmbeddingSpace,
 /// (`$n::vector(N)`) is not a constant under a generic plan, which Postgres
 /// picks for a prepared statement after five executions, so `vector_in`
 /// re-parses the whole literal for every row the statement scores.
+///
+/// # Errors
+///
+/// [`StorageError::ConstraintViolation`] for a component beyond ±65,504: a
+/// [`Lane`]'s index holds half precision, and pgvector refuses the vector
+/// when it is stored or searched by.
+pub(crate) fn vector(values: &[f32]) -> Result<Vector, StorageError> {
+    if half_vector(values)
+        .as_slice()
+        .iter()
+        .any(|component| component.is_infinite())
+    {
+        return Err(StorageError::ConstraintViolation(
+            "an embedding component is outside half precision's range of ±65504".into(),
+        ));
+    }
+    Ok(Vector::from(values.to_vec()))
+}
+
+/// `values` as the query-vector bind a [`Lane`]'s `cast` applies to, rounded to
+/// half precision. Binary-encoded, like [`vector`].
 #[must_use]
-pub(crate) fn vector(values: &[f32]) -> Vector {
-    Vector::from(values.to_vec())
-}
-
-/// A query vector in its [`Lane`]'s type: `vector`, or `halfvec` for the
-/// lanes indexed through it. Binary-encoded, like [`vector`].
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) enum QueryVector {
-    Full(Vector),
-    Half(HalfVector),
-}
-
-impl Type<Postgres> for QueryVector {
-    fn type_info() -> PgTypeInfo {
-        Vector::type_info()
-    }
-}
-
-impl Encode<'_, Postgres> for QueryVector {
-    fn encode_by_ref(&self, buf: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
-        match self {
-            Self::Full(values) => values.encode_by_ref(buf),
-            Self::Half(values) => values.encode_by_ref(buf),
-        }
-    }
-
-    /// The parameter's type is the variant's, not [`Type::type_info`]'s.
-    fn produces(&self) -> Option<PgTypeInfo> {
-        Some(match self {
-            Self::Full(_) => Vector::type_info(),
-            Self::Half(_) => HalfVector::type_info(),
-        })
-    }
+pub(crate) fn half_vector(values: &[f32]) -> HalfVector {
+    HalfVector::from_f32_slice(values)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// The largest value half precision rounds down to 65,504 binds, the next
+    /// is refused before Postgres sees it.
+    #[test]
+    fn a_vector_beyond_half_precision_is_refused() {
+        for beyond in [65_520.0, -65_520.0, f32::MAX] {
+            assert!(matches!(
+                vector(&[0.5, beyond]),
+                Err(StorageError::ConstraintViolation(_))
+            ));
+        }
+        let largest = f32::from_bits(65_520.0_f32.to_bits() - 1);
+        assert_eq!(
+            vector(&[largest, -largest]).expect("in range").as_slice(),
+            [largest, -largest]
+        );
+    }
+
     /// The fragments are the lane's expression and predicate; that the
     /// planner serves each from its index is pinned by `hot_path_plans`.
     #[test]
-    fn every_lane_spells_its_expression_and_binds_its_cast() {
+    fn every_lane_spells_its_width() {
         let widths: [usize; EmbeddingDim::ALL.len()] =
             proxiima_core::ledger!(Proxiima.Embeddings.indexedWidths);
         assert_eq!(EmbeddingDim::ALL.map(EmbeddingDim::width), widths);
 
-        let vectors: serde_json::Value =
-            serde_json::from_str(include_str!("../../core/tests/ledger_vectors.json"))
-                .expect("parse ledger vectors");
-        let rows = vectors["Proxiima.Embeddings.indexEncoding"]
-            .as_array()
-            .expect("index encoding vectors");
-        for row in rows {
-            let dim = match row["in"][0].as_str().expect("width case") {
-                "d384" => EmbeddingDim::D384,
-                "d768" => EmbeddingDim::D768,
-                "d1024" => EmbeddingDim::D1024,
-                "d1536" => EmbeddingDim::D1536,
-                "d2048" => EmbeddingDim::D2048,
-                "d3072" => EmbeddingDim::D3072,
-                other => panic!("unknown width {other}"),
-            };
+        for dim in EmbeddingDim::ALL {
             let lane = Lane::of(dim);
             assert_eq!(usize::try_from(lane.width).ok(), Some(dim.width()));
             assert_eq!(Lane::from_stored(lane.width).ok(), Some(lane));
-            let kind = row["out"].as_str().expect("index encoding");
             assert_eq!(lane.predicate, format!("emb.dim = {}", dim.width()));
-            assert_eq!(lane.vec, format!("emb.vec::{kind}({})", dim.width()));
-            assert_eq!(lane.cast, format!("::{kind}({})", dim.width()));
-            let bind = lane.query_vector(&vec![0.5; dim.width()]).produces();
-            assert_eq!(
-                bind.as_ref().map(sqlx::TypeInfo::name),
-                Some(kind),
-                "the query vector binds in the type the lane casts to"
-            );
+            assert_eq!(lane.vec, format!("emb.vec::halfvec({})", dim.width()));
+            assert_eq!(lane.cast, format!("::halfvec({})", dim.width()));
         }
         assert!(Lane::from_stored(512).is_err());
     }

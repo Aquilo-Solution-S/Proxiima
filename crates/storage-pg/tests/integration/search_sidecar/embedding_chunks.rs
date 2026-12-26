@@ -3,7 +3,7 @@ use proxiima_core::test_fixtures::owner_scope_for_tests;
 use proxiima_core::verbs::query::SearchCursor;
 use proxiima_core::{EmbeddingDim, EmbeddingSpace, SpaceVector};
 use proxiima_storage_pg::begin_owner_transaction;
-use proxiima_storage_pg::test_fixtures::fresh_pg;
+use proxiima_storage_pg::test_fixtures::{create_user, fresh_pg};
 use proxiima_storage_pg::vector_index::EXACT_SCAN_RATIO_FOR_TESTS;
 use proxiima_storage_pg::verbs::query::set_hnsw_search_sql_for_tests;
 
@@ -263,7 +263,7 @@ async fn candidate_paths_return_the_exact_ranking() -> TestResult {
     // twice the ratio's worth.
     let singles = u16::try_from(2 * EXACT_SCAN_RATIO_FOR_TESTS + 40)?;
     for step in 0..singles {
-        let degrees = 2.05 + 0.2 * f32::from(step);
+        let degrees = 3.05 + 0.2 * f32::from(step);
         let t = seed_note(&pg, owner, &format!("Single {step}"), "One chunk").await?;
         seed_chunks(&pg, owner, t, &[angle_vector(dim, degrees)]).await?;
         expected.push(Expected {
@@ -282,21 +282,21 @@ async fn candidate_paths_return_the_exact_ranking() -> TestResult {
         });
     }
     let chunked = seed_note(&pg, owner, "Chunked", "Three chunks").await?;
-    let chunks = [80.0, 0.8, 50.0].map(|degrees| angle_vector(dim, degrees));
+    let chunks = [80.0, 2.5, 50.0].map(|degrees| angle_vector(dim, degrees));
     seed_chunks(&pg, owner, chunked, &chunks).await?;
     expected.push(Expected {
         t: chunked,
-        degrees: 0.8,
+        degrees: 2.5,
         head: true,
     });
     let old = TestNote::new("Revised", "First wording")
         .create(&pg, owner)
         .await?;
     let old_t = old.memory_id.into_inner();
-    seed_chunks(&pg, owner, old_t, &[angle_vector(dim, 0.6)]).await?;
+    seed_chunks(&pg, owner, old_t, &[angle_vector(dim, 1.5)]).await?;
     expected.push(Expected {
         t: old_t,
-        degrees: 0.6,
+        degrees: 1.5,
         head: false,
     });
     let new = TestNote::new("Revised", "Second wording")
@@ -347,7 +347,9 @@ async fn candidate_paths_return_the_exact_ranking() -> TestResult {
     let scope = owner_scope_for_tests(&[owner]);
     // Nearest first: their chunk, a stale embedding version, a superseded
     // version, then the multi-chunk memory's best chunk; a walk for one
-    // memory must pass over the first three. An `ef_search` of 1 without
+    // memory must pass over the first three. The nearest are more than half a
+    // degree apart, because on two axes the index's half precision rounds a
+    // smaller difference near the query away. An `ef_search` of 1 without
     // iterative scan lets the index return one chunk at most, so two memories
     // come only from the exact scan.
     for (target, starved) in [
@@ -407,5 +409,300 @@ async fn candidate_paths_return_the_exact_ranking() -> TestResult {
             }
         }
     }
+    Ok(())
+}
+
+/// A query along the first axis. Its other components are too small to move a
+/// score, and negative, so a signature bit set there counts against a chunk.
+fn fan_query() -> SpaceVector {
+    let mut values = vec![-1e-6; EmbeddingDim::D384.width()];
+    values[0] = 1.0;
+    SpaceVector::new(
+        EmbeddingSpace::new("test-embed", EmbeddingDim::D384),
+        values,
+    )
+    .expect("matching query width")
+}
+
+/// `count` Facts of `schema`, their one chunk `first + step·i` degrees from
+/// [`fan_query`], returned nearest first. `marks` of its components are positive
+/// and too small to move its score: each puts its signature one step farther.
+async fn seed_fan(
+    pg: &PgStorage,
+    owner: OwnerId,
+    schema: &str,
+    count: i32,
+    (first, step): (f64, f64),
+    marks: i32,
+) -> Result<Vec<Uuid>, sqlx::Error> {
+    let mut tx = pg.pool_for_tests().begin().await?;
+    // Raw INSERTs on purpose: bulk volume; the write path admits one Fact per call.
+    let fan: Vec<Uuid> = sqlx::query_scalar(
+        "INSERT INTO proxiima_core.memory_head (handle, kind, schema_id, owner_id, t)
+         SELECT uuidv7(), 'fact', $1, $2, uuidv7() FROM generate_series(1, $3)
+         RETURNING t",
+    )
+    .bind(schema)
+    .bind(owner.into_inner())
+    .bind(count)
+    .fetch_all(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO proxiima_core.memory (handle, t, kind, owner_id, schema_id, occurred_at, \"by\")
+         SELECT h.handle, h.t, 'fact', h.owner_id, h.schema_id, now(), h.owner_id
+           FROM proxiima_core.memory_head h WHERE h.t = ANY($1)",
+    )
+    .bind(&fan)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO proxiima_core.projection (memory_id, schema_id, owner_id, search_tsv)
+         SELECT t, $2, $3, '' FROM unnest($1) t",
+    )
+    .bind(&fan)
+    .bind(schema)
+    .bind(owner.into_inner())
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "WITH heads AS (
+             INSERT INTO proxiima_core.embedding_heads
+                 (entity_id, model_id, embedding_version, owner_id, dim)
+             SELECT t, 'test-embed', 1, $2, 384 FROM unnest($1) t
+         )
+         INSERT INTO proxiima_core.embeddings
+             (entity_id, model_id, embedding_version, owner_id, dim, vec)
+         SELECT t, 'test-embed', 1, $2, 384,
+                (ARRAY[cosd(angle), sind(angle)] || array_fill(1e-6::float8, ARRAY[$5])
+                     || array_fill(0::float8, ARRAY[382 - $5]))::public.vector
+           FROM unnest($1) WITH ORDINALITY fan(t, place),
+                LATERAL (SELECT $3 + $4 * place AS angle) at",
+    )
+    .bind(&fan)
+    .bind(owner.into_inner())
+    .bind(first)
+    .bind(step)
+    .bind(marks)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(fan)
+}
+
+/// What the candidate function answers [`fan_query`] with.
+async fn fan_candidates(
+    connection: &mut sqlx::PgConnection,
+    owners: &[Uuid],
+    target: i32,
+    heads_only: bool,
+    schemas: Option<&[&str]>,
+) -> Result<Vec<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT memory_id
+           FROM proxiima_core.vector_candidates_d384($1, 'test-embed', $2, $3, $4, $5)",
+    )
+    .bind(owners)
+    .bind(pgvector::Vector::from(fan_query().values().to_vec()))
+    .bind(i64::from(target))
+    .bind(heads_only)
+    .bind(schemas)
+    .fetch_all(connection)
+    .await
+}
+
+/// A search for two schemas ranks theirs alone. The thousands of Facts of a third
+/// would fill its first window and end it there, with the far notes the window
+/// also holds for an answer.
+#[tokio::test]
+async fn a_schema_left_out_takes_no_part_in_the_ranking() -> TestResult {
+    let (pg, _guard) = fresh_pg("vector_signature_schema").await;
+    let user = UserId::new(Uuid::now_v7());
+    let owner = OwnerId::from(user);
+    create_user(pg.pool_for_tests(), user).await?;
+    seed_fan(&pg, owner, "core/test-fact-v1", 500, (5.0, 0.01), 0).await?;
+    seed_fan(&pg, owner, "core/test-fact-v1", 3_000, (10.0, 0.01), 1).await?;
+    seed_fan(&pg, owner, "core/agent-note-v1", 40, (50.0, 0.5), 0).await?;
+    let near = seed_fan(&pg, owner, "core/utterance-v1", 40, (1.0, 0.01), 8).await?;
+    sqlx::query("ANALYZE proxiima_core.embeddings, proxiima_core.memory_head")
+        .execute(pg.pool_for_tests())
+        .await?;
+    let runtime = pg.clone_pool_for_backend();
+    let schemas = Some(vec!["core/agent-note-v1", "core/utterance-v1"]);
+    for heads_only in [true, false] {
+        let mut tx = begin_owner_transaction(&runtime, &owner_scope_for_tests(&[owner])).await?;
+        let owners = [owner.into_inner()];
+        let got = fan_candidates(tx.as_mut(), &owners, 40, heads_only, schemas.as_deref()).await?;
+        assert_eq!(got, near, "heads_only {heads_only}");
+        tx.rollback().await?;
+    }
+    Ok(())
+}
+
+/// Thousands of Facts, more than a window holds, differ from the query in fewer
+/// signature bits than nearer Facts do, and do not hide them. For 30 memories
+/// the owner is past the scan budget, and an index walk that yields one of them
+/// comes first.
+///
+/// The nearest Fact is forgotten, the next has a second chunk far from the
+/// query, and another owner's Facts come only when that owner is asked for.
+#[tokio::test]
+async fn a_crowd_with_nearer_signatures_hides_nothing_nearer() -> TestResult {
+    let (pg, _guard) = fresh_pg("vector_signature_window").await;
+    let user = UserId::new(Uuid::now_v7());
+    let owner = OwnerId::from(user);
+    create_user(pg.pool_for_tests(), user).await?;
+    seed_fan(&pg, owner, "core/test-fact-v1", 3_200, (5.0, 0.01), 1).await?;
+    let near = seed_fan(&pg, owner, "core/utterance-v1", 201, (1.0, 0.01), 8).await?;
+    let notes = seed_fan(&pg, owner, "core/agent-note-v1", 60, (50.0, 0.5), 0).await?;
+    let (forgotten, near) = near.split_first().expect("201 Facts");
+    sqlx::query("UPDATE proxiima_core.memory SET forgotten_at = now() WHERE t = $1")
+        .bind(forgotten)
+        .execute(pg.pool_for_tests())
+        .await?;
+    sqlx::query(
+        "INSERT INTO proxiima_core.embeddings
+             (entity_id, model_id, embedding_version, owner_id, dim, chunk_ordinal, vec)
+         VALUES ($1, 'test-embed', 1, $2, 384, 1, $3)",
+    )
+    .bind(near[0])
+    .bind(owner.into_inner())
+    .bind(angle_vector(EmbeddingDim::D384, 80.0))
+    .execute(pg.pool_for_tests())
+    .await?;
+    let other = UserId::new(Uuid::now_v7());
+    create_user(pg.pool_for_tests(), other).await?;
+    let other = OwnerId::from(other);
+    let theirs = seed_fan(&pg, other, "core/utterance-v1", 10, (0.5, 0.01), 8).await?;
+    let both: Vec<Uuid> = theirs.iter().chain(near).copied().collect();
+    sqlx::query("ANALYZE proxiima_core.embeddings, proxiima_core.memory_head")
+        .execute(pg.pool_for_tests())
+        .await?;
+    let runtime = pg.clone_pool_for_backend();
+    let scope = owner_scope_for_tests(&[owner, other]);
+    let mine = &[owner.into_inner()][..];
+    let ours = &[owner.into_inner(), other.into_inner()][..];
+    for heads_only in [true, false] {
+        for (owners, schemas, target, want) in [
+            (mine, None, 30, &near[..30]),
+            (mine, None, 200, near),
+            (ours, None, 200, &both[..200]),
+            (mine, Some(vec!["core/agent-note-v1"]), 200, &notes[..]),
+        ] {
+            let mut tx = begin_owner_transaction(&runtime, &scope).await?;
+            sqlx::raw_sql(
+                "SET LOCAL enable_sort = off;
+                 SET LOCAL hnsw.ef_search = 1; SET LOCAL hnsw.iterative_scan = off",
+            )
+            .execute(tx.as_mut())
+            .await?;
+            let walked = "SELECT pg_catalog.pg_stat_get_xact_numscans(
+                                'proxiima_core.embeddings_hnsw_d384'::regclass)";
+            let before: i64 = sqlx::query_scalar(walked).fetch_one(tx.as_mut()).await?;
+            let got =
+                fan_candidates(tx.as_mut(), owners, target, heads_only, schemas.as_deref()).await?;
+            let after: i64 = sqlx::query_scalar(walked).fetch_one(tx.as_mut()).await?;
+            tx.rollback().await?;
+            assert_eq!(after > before, target == 30, "target {target} walks first");
+            assert_eq!(
+                got, want,
+                "{owners:?}, {schemas:?}, target {target}, heads_only {heads_only}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The first window's nearest rows are older embedding versions and forgotten
+/// heads, as many as the search asks for and all in its near half. None of them
+/// is answered, so they do not end the scan before it reaches the nearer Facts
+/// behind the window.
+#[tokio::test]
+async fn rows_the_answer_drops_do_not_end_the_scan() -> TestResult {
+    let (pg, _guard) = fresh_pg("vector_signature_dropped").await;
+    let user = UserId::new(Uuid::now_v7());
+    let owner = OwnerId::from(user);
+    create_user(pg.pool_for_tests(), user).await?;
+    let schema = "core/utterance-v1";
+    let nearest = seed_fan(&pg, owner, schema, 40, (1.0, 0.01), 0).await?;
+    let forgotten = seed_fan(&pg, owner, schema, 120, (2.0, 0.01), 0).await?;
+    seed_fan(&pg, owner, schema, 250, (50.0, 0.01), 1).await?;
+    seed_fan(&pg, owner, schema, 350, (55.0, 0.01), 2).await?;
+    let near = seed_fan(&pg, owner, schema, 200, (5.0, 0.01), 3).await?;
+    seed_fan(&pg, owner, schema, 2_500, (70.0, 0.001), 4).await?;
+    sqlx::query(
+        "WITH embedded_again AS (
+             UPDATE proxiima_core.embedding_heads SET embedding_version = 2
+              WHERE entity_id = ANY($1)
+         )
+         INSERT INTO proxiima_core.embeddings
+             (entity_id, model_id, embedding_version, owner_id, dim, vec)
+         SELECT entity_id, model_id, 2, owner_id, dim, vec
+           FROM proxiima_core.embeddings WHERE entity_id = ANY($1)",
+    )
+    .bind(&nearest)
+    .execute(pg.pool_for_tests())
+    .await?;
+    sqlx::query("UPDATE proxiima_core.memory SET forgotten_at = now() WHERE t = ANY($1)")
+        .bind(&forgotten)
+        .execute(pg.pool_for_tests())
+        .await?;
+    sqlx::query("ANALYZE proxiima_core.embeddings, proxiima_core.memory_head")
+        .execute(pg.pool_for_tests())
+        .await?;
+    let want: Vec<Uuid> = nearest.iter().chain(&near[..160]).copied().collect();
+    let runtime = pg.clone_pool_for_backend();
+    for heads_only in [true, false] {
+        let mut tx = begin_owner_transaction(&runtime, &owner_scope_for_tests(&[owner])).await?;
+        let owners = [owner.into_inner()];
+        let got = fan_candidates(tx.as_mut(), &owners, 200, heads_only, None).await?;
+        assert_eq!(got, want, "heads_only {heads_only}");
+        tx.rollback().await?;
+    }
+    Ok(())
+}
+
+/// A search that pages past its first window goes on although the wider window
+/// finds nearer Facts, which rank before the cursor. The first window's best all
+/// lie in its near half, so it says nothing of the twenty nearer Facts whose
+/// signatures are farthest.
+#[tokio::test]
+async fn a_relevance_search_pages_past_rows_a_wider_window_finds_before_its_cursor() -> TestResult {
+    let (pg, _guard) = fresh_pg("vector_window_paging").await;
+    let user = UserId::new(Uuid::now_v7());
+    let owner = OwnerId::from(user);
+    create_user(pg.pool_for_tests(), user).await?;
+    let schema = "core/agent-note-v1";
+    let mut first = seed_fan(&pg, owner, schema, 500, (5.0, 0.01), 0).await?;
+    first.extend(seed_fan(&pg, owner, schema, 3_000, (10.0, 0.01), 1).await?);
+    let late = seed_fan(&pg, owner, schema, 20, (1.0, 0.01), 8).await?;
+    sqlx::query("ANALYZE proxiima_core.embeddings, proxiima_core.memory_head")
+        .execute(pg.pool_for_tests())
+        .await?;
+    let mut req = search_req(owner, "absent-query-phrase");
+    req.mode = SearchMode::Semantic;
+    req.limit = 10;
+    req.semantic = Some(fan_query());
+    let mut shown: Vec<Uuid> = Vec::new();
+    loop {
+        let page = pg
+            .search_memories(
+                Some(&owner_scope_for_tests(&[owner])),
+                &req,
+                &[note_projection()],
+            )
+            .await?;
+        shown.extend(page.results.iter().map(|hit| hit.memory_id.into_inner()));
+        let Some(last) = page.results.last().filter(|_| page.has_more) else {
+            break;
+        };
+        req.after = Some(SearchCursor::Relevance {
+            time_basis: req.time_basis,
+            score_bits: last.score.to_bits(),
+            memory_id: last.memory_id,
+            seen: u32::try_from(shown.len())?,
+        });
+    }
+    assert_eq!(shown, first[..shown.len()], "no page shows {late:?}");
+    assert_eq!(shown.len(), 980, "every row the widest window holds");
     Ok(())
 }

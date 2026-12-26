@@ -210,6 +210,22 @@ pub async fn stage_previous_head(
     .execute(&mut *transaction)
     .await?;
     for statement in [
+        // 0103, which a store with a host vector index never ran.
+        "DO $$ BEGIN
+             IF to_regclass('proxiima_core.embeddings_hnsw_d384') IS NOT NULL THEN
+                 ALTER TABLE proxiima_core.embeddings DROP COLUMN signature;
+                 DROP INDEX proxiima_core.embeddings_hnsw_d384, proxiima_core.embeddings_hnsw_d768,
+                            proxiima_core.embeddings_hnsw_d1024, proxiima_core.embeddings_hnsw_d1536;
+                 CREATE INDEX embeddings_hnsw_d384 ON proxiima_core.embeddings USING hnsw
+                     ((vec::public.vector(384)) public.vector_cosine_ops) WHERE dim = 384;
+                 CREATE INDEX embeddings_hnsw_d768 ON proxiima_core.embeddings USING hnsw
+                     ((vec::public.vector(768)) public.vector_cosine_ops) WHERE dim = 768;
+                 CREATE INDEX embeddings_hnsw_d1024 ON proxiima_core.embeddings USING hnsw
+                     ((vec::public.vector(1024)) public.vector_cosine_ops) WHERE dim = 1024;
+                 CREATE INDEX embeddings_hnsw_d1536 ON proxiima_core.embeddings USING hnsw
+                     ((vec::public.vector(1536)) public.vector_cosine_ops) WHERE dim = 1536;
+             END IF;
+         END $$",
         "DROP INDEX proxiima_core.projection_owner_id_schema_id_memory_id_idx",
         "DROP INDEX proxiima_core.memory_via_idx",
         "DROP INDEX proxiima_core.memory_forgotten_owner_t_idx",
@@ -354,7 +370,7 @@ pub async fn undo_upload_sidecar(connection: &mut sqlx::PgConnection) -> Result<
     Ok(())
 }
 
-/// Take 0101 back out of a store without decisions.
+/// Take 0101 and 0102 back out of a store without decisions.
 async fn undo_decisions(connection: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
     for statement in [
         "DROP TRIGGER IF EXISTS memory_declares_proxiima_core_decision_v1 ON proxiima_core.memory",

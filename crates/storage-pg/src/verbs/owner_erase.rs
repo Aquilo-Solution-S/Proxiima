@@ -759,15 +759,22 @@ async fn delete_goal_links(tx: &mut Tx<'_>, surfaces: &OwnerSurfaces) -> Result<
 
 /// Delete the originals of the owner's sentences, also where a group holds
 /// the decision, and those of the decisions the erase takes, which the delete
-/// of their sentences would otherwise cascade away uncounted.
+/// of their sentences would otherwise cascade away uncounted. They are held in
+/// the order of a turn that proves them (`Proxiima.Decisions.ProofLock`), so an
+/// erase and a turn wait for each other and never cross.
 async fn delete_sentence_originals(
     tx: &mut Tx<'_>,
     owner: OwnerId,
     scope: SelectionScope<'_>,
 ) -> Result<u64, StorageError> {
     Ok(sqlx::query(
-        "DELETE FROM proxiima_core.decision_sentence_original
-          WHERE ($2 AND owner_id = $1) OR t IN (SELECT memory_id FROM selected_memories)",
+        "WITH held AS (
+             SELECT t, slot FROM proxiima_core.decision_sentence_original
+              WHERE ($2 AND owner_id = $1) OR t IN (SELECT memory_id FROM selected_memories)
+              ORDER BY t, slot FOR UPDATE
+         )
+         DELETE FROM proxiima_core.decision_sentence_original o
+          USING held WHERE o.t = held.t AND o.slot = held.slot",
     )
     .bind(owner.into_inner())
     .bind(scope.reaches(OwnerLevel::SentenceOriginal))

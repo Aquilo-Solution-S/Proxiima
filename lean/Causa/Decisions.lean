@@ -146,6 +146,87 @@ theorem a_quote_stands_in_its_turn (seen turn : List Char) (i n : Nat) :
   simp only [units_flatten, List.flatten_append] at h2
   exact h2
 
+/-- Whether a sentence is proven after `later` arrived one by one on top of `stored`. `proves` is the lookup over the turns stored so far. -/
+def provenAfter {Turn : Type} (proves : List Turn → Bool) (stored : List Turn) : List Turn → Bool
+  | [] => proves stored
+  | turn :: later => proves stored || provenAfter proves (stored ++ [turn]) later
+
+/-- Whatever the order of arrival, a sentence is proven when a decision recorded after the last turn would have it proven. -/
+theorem arrival_misses_nothing {Turn : Type} (proves : List Turn → Bool)
+    (stored later : List Turn) (atTheEnd : proves (stored ++ later) = true) :
+    provenAfter proves stored later = true := by
+  induction later generalizing stored with
+  | nil => simpa [provenAfter] using atTheEnd
+  | cons turn rest ih =>
+    have := ih (stored ++ [turn]) (by simpa using atTheEnd)
+    simp [provenAfter, this]
+
+/-- A noted sentence and the two calls it has to do with. -/
+structure NotedSentence (Call : Type) where
+  /-- The call that noted it. The original keeps its writer and session (`StoredWith.notedBy`). -/
+  notedBy : Call
+  /-- The call that wrote the version which holds the sentence now. -/
+  heldBy : Call
+
+/-- A private correction joins the group's decision. The version of the sharing call takes the sentence over (`JoinStep.rekeySentences`), and the version that noted it is erased. -/
+def join {Call : Type} (sharing : Call) (sentence : NotedSentence Call) : NotedSentence Call :=
+  { sentence with heldBy := sharing }
+
+/-- The proof of a noted sentence once a turn is stored that stands to each call as `seen` says. -/
+def lateProof {Call : Type} (seen : Call → Quoted) (sentence : NotedSentence Call) : Proof :=
+  arrive .noted (seen sentence.notedBy)
+
+/-- A share before the turn is stored changes no proof. A turn the quoting session recorded itself proves nothing, also when another session of the person shared. -/
+theorem sharing_first_changes_no_proof {Call : Type} (seen : Call → Quoted) (sharing : Call)
+    (sentence : NotedSentence Call) :
+    lateProof seen (join sharing sentence) = lateProof seen sentence := rfl
+
+/-- When a writer did each step, in the order of `Proxiima.Decisions.proofOrder`. -/
+structure Writer where
+  stepAt : ProofStep → Nat
+  inOrder : proofOrder.Pairwise fun before after => stepAt before < stepAt after
+
+/-- Of a decision and a turn written at the same time, the one that gets the lock second looks after the first committed, so no sentence is missed by both. -/
+theorem one_of_two_writers_sees_the_other (decision turn : Writer)
+    (alone : decision.stepAt .commit < turn.stepAt .holdConversations ∨
+      turn.stepAt .commit < decision.stepAt .holdConversations) :
+    decision.stepAt .commit < turn.stepAt .lookForNotedSentences ∨
+      turn.stepAt .commit < decision.stepAt .lookForNotedSentences := by
+  have := decision.inOrder
+  have := turn.inOrder
+  simp [proofOrder] at *
+  omega
+
+/-- What a write finds it proves before it commits, so nobody reads its turn beside a sentence it left `noted`. -/
+theorem a_write_proves_what_it_finds_before_it_commits (writer : Writer) :
+    writer.stepAt .lookForNotedSentences < writer.stepAt .prove ∧
+      writer.stepAt .prove < writer.stepAt .commit := by
+  have := writer.inOrder
+  simp [proofOrder] at *
+  omega
+
+/-- A decision waits for its conversations while it holds no row a proof writes. A turn that proves a sentence the decision keeps holds the conversation and then waits for that row, and the two never wait for each other. -/
+theorem a_decision_holds_its_conversations_first :
+    proofLockOrder.idxOf .conversations < proofLockOrder.idxOf .listedRows := by decide
+
+/-- What may happen to a noted sentence at the same time. The fence of its person puts one after the other. -/
+inductive Meeting where
+  /-- The person deletes the conversation. -/
+  | deletion
+  /-- A turn of the conversation is stored. -/
+  | arrival
+
+/-- What an act leaves of the original. A proof gives it no words. -/
+def afterMeeting : Meeting → Original → Original
+  | .deletion, .held | .deletion, .deleted | .arrival, .deleted => .deleted
+  | .arrival, .held => .held
+
+/-- A deletion and an arriving turn leave no word of the sentence, whichever comes first. -/
+theorem no_word_comes_back_in_either_order (before : Original) :
+    afterMeeting .arrival (afterMeeting .deletion before) = .deleted ∧
+      afterMeeting .deletion (afterMeeting .arrival before) = .deleted := by
+  cases before <;> exact ⟨rfl, rfl⟩
+
 /-- A sentence a reader gets, by its slot, or one the reader only gets counted. -/
 abbrev Item (Slot : Type) := Option Slot
 
