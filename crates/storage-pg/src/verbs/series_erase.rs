@@ -520,15 +520,36 @@ async fn resolve_footprint(
             return page_footprint(tx, pairs, owner_id, request, seeds).await;
         }
     };
-    let seeds: Vec<Uuid> = match selection {
-        SeriesSelection::Ids(ids) => {
-            let seeds: Vec<Uuid> = ids.iter().map(|id| id.into_inner()).collect();
-            let footprint = close_footprint(tx, pairs, &seeds).await?;
-            let refusal = over_cap(&footprint, request)
-                .map(over)
-                .or_else(|| scope_refusal(&footprint, owner_id, request.own_schemas));
-            return Ok(refusal.map_or(Ok((footprint, false)), Err));
-        }
+    if let SeriesSelection::Ids(ids) = selection {
+        let seeds: Vec<Uuid> = ids.iter().map(|id| id.into_inner()).collect();
+        let footprint = close_footprint(tx, pairs, &seeds).await?;
+        let refusal = over_cap(&footprint, request)
+            .map(over)
+            .or_else(|| scope_refusal(&footprint, owner_id, request.own_schemas));
+        return Ok(refusal.map_or(Ok((footprint, false)), Err));
+    }
+    let seeds = paged_selection_seeds(
+        tx,
+        sidecars,
+        owner_id,
+        selection,
+        request.sidecar_table,
+        limit,
+    )
+    .await?;
+    page_footprint(tx, pairs, owner_id, request, seeds).await
+}
+
+async fn paged_selection_seeds(
+    tx: &mut Transaction<'_, Postgres>,
+    sidecars: &PgSidecarRegistryFrozen,
+    owner_id: Uuid,
+    selection: &SeriesSelection,
+    sidecar_table: Option<&str>,
+    limit: i64,
+) -> Result<Vec<Uuid>, StorageError> {
+    match selection {
+        SeriesSelection::Ids(_) => unreachable!("explicit ids are handled before paging"),
         SeriesSelection::AdmittedBefore { schema, cutoff } => {
             sqlx::query_scalar(ADMITTED_BEFORE_SQL)
                 .bind(owner_id)
@@ -537,7 +558,7 @@ async fn resolve_footprint(
                 .bind(limit)
                 .fetch_all(tx.as_mut())
                 .await
-                .map_err(map_err)?
+                .map_err(map_err)
         }
         SeriesSelection::OccurredBefore { schema, cutoff } => {
             sqlx::query_scalar(OCCURRED_BEFORE_SQL)
@@ -548,7 +569,7 @@ async fn resolve_footprint(
                 .bind(limit)
                 .fetch_all(tx.as_mut())
                 .await
-                .map_err(map_err)?
+                .map_err(map_err)
         }
         SeriesSelection::SidecarEquals { schema, predicates } => {
             selection::sidecar_equals_seeds(
@@ -556,19 +577,33 @@ async fn resolve_footprint(
                 sidecars,
                 owner_id,
                 schema,
-                request.sidecar_table,
+                sidecar_table,
                 predicates,
                 None,
                 limit,
             )
-            .await?
+            .await
         }
         SeriesSelection::ConversationTurnsBefore {
             cutoff,
             kept_conversations,
         } => {
             conversation_turns_before_seeds(tx, owner_id, *cutoff, kept_conversations, None, limit)
-                .await?
+                .await
+        }
+        SeriesSelection::ConversationTurnsUntil {
+            conversation_id,
+            erasure,
+        } => {
+            super::erased_conversations::conversation_turns_until_seeds(
+                tx,
+                owner_id,
+                conversation_id.trim(),
+                erasure.until.into_inner(),
+                None,
+                limit,
+            )
+            .await
         }
         SeriesSelection::DeclaredBefore {
             schema,
@@ -580,15 +615,14 @@ async fn resolve_footprint(
                 sidecars,
                 owner_id,
                 schema,
-                request.sidecar_table,
+                sidecar_table,
                 column,
                 *cutoff,
                 limit,
             )
-            .await?
+            .await
         }
-    };
-    page_footprint(tx, pairs, owner_id, request, seeds).await
+    }
 }
 
 /// `Proxiima.ErasureExport.pageUnits`. Rank by the longest chain of referrers,
@@ -923,6 +957,14 @@ pub(crate) async fn erase_series(
         return Ok(SeriesEraseWork::refused(refusal));
     }
     if ts.is_empty() {
+        if let SeriesEraseSelection::ConversationTurns(
+            selection,
+            proxiima_core::EraseCause::PersonDeleted { .. },
+        ) = request.selection
+        {
+            super::erased_conversations::record_person_deleted_erase(tx, owner, &[], selection)
+                .await?;
+        }
         return Ok(SeriesEraseWork::Applied {
             outcome: SeriesEraseOutcome::Erased(SeriesEraseReport {
                 more_remaining,
@@ -940,32 +982,10 @@ pub(crate) async fn erase_series(
             "erase footprint changed before its lock".into(),
         ));
     }
-    if lock_vector_keys {
-        // Acquire canonical embedding key locks (level 5) strictly for the
-        // locked `ts` footprint (regardless of recorded `debt.owner_id`) before
-        // deletes write `vector_index_debt` (level 6), and check for active
-        // publish intents before delete triggers overwrite `generation` to `0`.
-        let keys: Vec<(Uuid, String, i16)> = sqlx::query_as(
-            "SELECT entity_id, model_id, dim
-               FROM proxiima_core.embedding_heads
-              WHERE entity_id = ANY($1::uuid[])
-             UNION
-             SELECT entity_id, model_id, dim
-               FROM proxiima_core.vector_index_debt
-              WHERE entity_id = ANY($1::uuid[])",
-        )
-        .bind(&ts)
-        .fetch_all(tx.as_mut())
-        .await
-        .map_err(map_err)?;
-        super::fact_embeddings::lock_embedding_keys_batch(tx.as_mut(), &keys).await?;
-        if request.mode == proxiima_core::verbs::own_erase::EraseMode::Erase {
-            let in_flight_intents =
-                crate::vector_index::find_in_flight_intents_for_entities(tx.as_mut(), &ts).await?;
-            if !in_flight_intents.is_empty() {
-                return Ok(SeriesEraseWork::InFlightIntents(in_flight_intents));
-            }
-        }
+    if lock_vector_keys
+        && let Some(intents) = lock_vector_keys_and_check_intents(tx, &ts, request.mode).await?
+    {
+        return Ok(SeriesEraseWork::InFlightIntents(intents));
     }
 
     let dangling_pins: i64 = sqlx::query_scalar(DANGLING_PINS_SQL)
@@ -974,6 +994,15 @@ pub(crate) async fn erase_series(
         .await
         .map_err(map_err)?;
     let cited = cited_blobs_locked_for_erase(tx, owner, &ts).await?;
+    // Remember erased keys and conversation bound before `erase_memory_series`
+    // deletes `ingest_keys`, only for `PersonDeleted` (`Proxiima.Erased.keptOfAnErase`).
+    if let SeriesEraseSelection::ConversationTurns(
+        selection,
+        proxiima_core::EraseCause::PersonDeleted { .. },
+    ) = request.selection
+    {
+        super::erased_conversations::record_person_deleted_erase(tx, owner, &ts, selection).await?;
+    }
     delete_referencing_rows(tx, &pairs, &ts).await?;
     let (erased, cold_purge) = erase_memory_series(tx, sidecars, context, owner, &ts).await?;
     if usize::try_from(erased).ok() != Some(ts.len()) {
@@ -982,17 +1011,43 @@ pub(crate) async fn erase_series(
             ts.len()
         )));
     }
+    let report = build_series_erase_report(
+        tx,
+        &ts,
+        &footprint,
+        &cited,
+        dangling_pins,
+        &cold_purge,
+        more_remaining,
+    )
+    .await?;
+    Ok(SeriesEraseWork::Applied {
+        outcome: SeriesEraseOutcome::Erased(report),
+        cold_purge,
+        erased_entities: ts,
+    })
+}
+
+async fn build_series_erase_report(
+    tx: &mut Transaction<'_, Postgres>,
+    ts: &[Uuid],
+    footprint: &Footprint,
+    cited: &[Uuid],
+    dangling_pins: i64,
+    cold_purge: &ColdPurgePlan,
+    more_remaining: bool,
+) -> Result<SeriesEraseReport, StorageError> {
     let blobs_removed: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM unnest($1::uuid[]) AS b(blob_id)
           WHERE NOT EXISTS (
                 SELECT 1 FROM proxiima_core.blob k WHERE k.blob_id = b.blob_id)",
     )
-    .bind(&cited)
+    .bind(cited)
     .fetch_one(tx.as_mut())
     .await
     .map_err(map_err)?;
 
-    let report = SeriesEraseReport {
+    Ok(SeriesEraseReport {
         versions: ts.iter().copied().map(MemoryId::new).collect(),
         series: footprint
             .handles()
@@ -1004,16 +1059,43 @@ pub(crate) async fn erase_series(
         cold_objects_pending: count(cold_purge.entries().len()),
         dangling_pins: int_to_u64(dangling_pins, "dangling pins")?,
         more_remaining,
-    };
-    Ok(SeriesEraseWork::Applied {
-        outcome: SeriesEraseOutcome::Erased(report),
-        cold_purge,
-        erased_entities: ts,
     })
 }
 
 fn count(n: usize) -> u64 {
     u64::try_from(n).unwrap_or(u64::MAX)
+}
+
+/// Acquire canonical embedding key locks (level 5) strictly for the locked
+/// `ts` footprint before deletes write `vector_index_debt` (level 6), and
+/// report any active publish intents before delete triggers reset `generation`.
+async fn lock_vector_keys_and_check_intents(
+    tx: &mut Transaction<'_, Postgres>,
+    ts: &[Uuid],
+    mode: proxiima_core::verbs::own_erase::EraseMode,
+) -> Result<Option<Vec<crate::vector_index::InFlightIntent>>, StorageError> {
+    let keys: Vec<(Uuid, String, i16)> = sqlx::query_as(
+        "SELECT entity_id, model_id, dim
+           FROM proxiima_core.embedding_heads
+          WHERE entity_id = ANY($1::uuid[])
+         UNION
+         SELECT entity_id, model_id, dim
+           FROM proxiima_core.vector_index_debt
+          WHERE entity_id = ANY($1::uuid[])",
+    )
+    .bind(ts)
+    .fetch_all(tx.as_mut())
+    .await
+    .map_err(map_err)?;
+    super::fact_embeddings::lock_embedding_keys_batch(tx.as_mut(), &keys).await?;
+    if mode == proxiima_core::verbs::own_erase::EraseMode::Erase {
+        let in_flight_intents =
+            crate::vector_index::find_in_flight_intents_for_entities(tx.as_mut(), ts).await?;
+        if !in_flight_intents.is_empty() {
+            return Ok(Some(in_flight_intents));
+        }
+    }
+    Ok(None)
 }
 
 #[cfg(test)]

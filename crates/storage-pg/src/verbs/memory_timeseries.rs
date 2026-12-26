@@ -248,23 +248,45 @@ pub(crate) async fn ingest_fact_timeseries(
     content_id: Option<Uuid>,
 ) -> Result<FactIngestOutcome, StorageError> {
     let blob_id = admission.draft.blob_id;
-    let prepared = prepare_memory_admission(tx, admission, None, FencesHeld::default()).await?;
+    let prepared = prepare_fact_memory_admission(
+        tx,
+        admission,
+        None,
+        FencesHeld::default(),
+        None,
+        &[],
+        &PROCESS_GLOBAL_UUID_GENERATOR,
+    )
+    .await?;
     let locked = lock_prepared_memory_admission(tx, prepared).await?;
     let locked = claim_prepared_memory_admission(tx, locked).await?;
     materialize_locked_memory_admission(tx, locked, blob_id, content_id).await
 }
 
-/// Prepare ordinary Memory admission without touching content, blob, head, or
+/// Process-global UUID generator used by paths that do not inject a test
+/// clock-skew generator.
+pub(crate) static PROCESS_GLOBAL_UUID_GENERATOR: proxiima_core::MemoryUuidGenerator =
+    proxiima_core::MemoryUuidGenerator::process_global();
+
+/// Prepare ordinary Fact admission without touching content, blob, head, or
 /// Memory rows. Replay lookup runs first; a new admission arbitrates owner
 /// identity, reserves its real identity, and snapshots its lifecycle footprint
-/// before locking that footprint. `required_head` is the version the writer
-/// requires to be the head of its series. `held` names the fences an earlier
-/// admission already committed into this transaction.
-pub(crate) async fn prepare_memory_admission(
+/// before locking that footprint. Carries the typed conversation id (when the
+/// Fact is `UtteranceV1`), any conversation ids named by new sentences of
+/// `DecisionV1`, and the storage handle's memory UUID generator so
+/// erased-conversation checks and clock-skew floor enforcement run under the
+/// owner fence (`Proxiima.Erased.answers`,
+/// `Proxiima.Erased.idOfALaterMessage`). `required_head` is the version the
+/// writer requires to be the head of its series; `held` names the fences an
+/// earlier admission already committed into this transaction.
+pub(crate) async fn prepare_fact_memory_admission(
     tx: &mut Transaction<'_, Postgres>,
     admission: MemoryAdmissionDraft<'_>,
     required_head: Option<MemoryId>,
     held: FencesHeld,
+    utterance_conversation_id: Option<&str>,
+    decision_conversation_ids: &[&str],
+    uuid_generator: &proxiima_core::MemoryUuidGenerator,
 ) -> Result<PreparedMemoryAdmission, StorageError> {
     prepare_memory_admission_at(
         tx,
@@ -276,6 +298,9 @@ pub(crate) async fn prepare_memory_admission(
             guided_by: &[],
             forked_from: None,
             held,
+            utterance_conversation_id,
+            decision_conversation_ids,
+            uuid_generator,
         },
     )
     .await
@@ -300,6 +325,9 @@ pub(crate) async fn prepare_derived_memory_admission(
             guided_by,
             forked_from: None,
             held: FencesHeld::default(),
+            utterance_conversation_id: None,
+            decision_conversation_ids: &[],
+            uuid_generator: &PROCESS_GLOBAL_UUID_GENERATOR,
         },
     )
     .await
@@ -341,6 +369,9 @@ pub(crate) async fn ingest_unpinned_fact_at(
             guided_by: &[],
             forked_from: None,
             held: FencesHeld::default(),
+            utterance_conversation_id: None,
+            decision_conversation_ids: &[],
+            uuid_generator: &PROCESS_GLOBAL_UUID_GENERATOR,
         },
     )
     .await?;
@@ -401,6 +432,15 @@ pub(crate) struct PreparationOptions<'a> {
     /// The fences an earlier admission already committed into this
     /// transaction; preparation takes only the others.
     pub(crate) held: FencesHeld,
+    /// Conversation id when the Fact payload is `UtteranceV1`, read off the
+    /// typed payload so erased-conversation checks run without JSON parsing.
+    pub(crate) utterance_conversation_id: Option<&'a str>,
+    /// Conversation ids named by new sentences of `DecisionV1`, for the
+    /// erased-conversation id floor.
+    pub(crate) decision_conversation_ids: &'a [&'a str],
+    /// Memory UUID generator (process-global in production, clock-shifted in
+    /// tests simulating clock skew).
+    pub(crate) uuid_generator: &'a proxiima_core::MemoryUuidGenerator,
 }
 
 enum AdmissionReplay {
@@ -465,44 +505,63 @@ pub(crate) async fn prepare_memory_admission_at(
     let owner_id = owner.into_inner();
 
     let kind = validated_admission_kind(draft)?;
-    let mut persisted_origins = pin_memory_ids(admission.origins)?;
-    let (mut refs, goal_refs) = pin_reference_ids(admission.references);
-    // `Causa.principle_1_fact_has_no_origins`. Classify Fact evidence and prior requests as references.
-    if kind == PgMemoryKind::Fact {
-        for id in persisted_origins.drain(..) {
-            if !refs.contains(&id) {
-                refs.push(id);
-            }
-        }
-    }
-
-    let reobservation_key =
-        match decide_admission_replay(tx, admission, owner, owner_id, draft, &refs, &goal_refs)
-            .await?
-        {
-            AdmissionReplay::Replay(replay) => return Ok(PreparedMemoryAdmission::Replay(replay)),
-            AdmissionReplay::Admit => None,
-            AdmissionReplay::Reobserve { next_key } => Some(next_key),
-        };
+    let pins = classify_admission_pins(kind, admission, options.guided_by)?;
+    let reobservation_key = match decide_admission_replay(
+        tx,
+        admission,
+        owner,
+        owner_id,
+        draft,
+        &pins.refs,
+        &pins.goal_refs,
+    )
+    .await?
+    {
+        AdmissionReplay::Replay(replay) => return Ok(PreparedMemoryAdmission::Replay(replay)),
+        AdmissionReplay::Admit => None,
+        AdmissionReplay::Reobserve { next_key } => Some(next_key),
+    };
 
     take_admission_fences(tx, admission, options.held).await?;
 
-    let (handle, handle_origin) = admission_handle(tx, admission, options.identity).await?;
+    // Read erased keys and the erased-conversation row ONLY after taking the
+    // owner's shared fence, so a write that waited behind the yes or erase
+    // observes the committed row (`Proxiima.Erased.answers`,
+    // `Proxiima.Erased.idOfALaterMessage`).
+    let erased_until_t = super::erased_conversations::check_utterance_admission(
+        tx,
+        owner_id,
+        draft,
+        options.utterance_conversation_id,
+    )
+    .await?;
+    let decision_erased_until_t =
+        super::erased_conversations::erased_conversation_floor_for_decision(
+            tx,
+            owner_id,
+            options.decision_conversation_ids,
+        )
+        .await?;
+
+    let (handle, handle_origin) =
+        admission_handle(tx, admission, options.identity, options.uuid_generator).await?;
     let expected_head_t = expected_series_head(tx, handle, handle_origin).await?;
     // `Causa.ForkAnchorAligned`.
     // The anchor is provenance, not a new edge kind, and is copied only from
     // the series head already held by this admission's owner fence.
     let inherited_fork_anchor =
         inherited_fork_source(tx, options.forked_from, expected_head_t).await?;
-    let t: Uuid = if let Some((_, t)) = options.identity {
-        t
-    } else if let Some(head_t) = expected_head_t {
-        proxiima_core::new_memory_uuid_after(admission.store_number, head_t).ok_or_else(|| {
-            StorageError::ConstraintViolation("memory UUID timestamp range exhausted".into())
-        })?
-    } else {
-        proxiima_core::new_memory_uuid(admission.store_number)
-    };
+    let floor = expected_head_t
+        .into_iter()
+        .chain(erased_until_t)
+        .chain(decision_erased_until_t)
+        .max();
+    let t = mint_admission_t(
+        admission.store_number,
+        options.identity,
+        floor,
+        options.uuid_generator,
+    )?;
     #[cfg(test)]
     crate::pause_point::reach(crate::pause_point::AFTER_SERIES_MINT, handle).await;
     // `Proxiima.Memory.occurrenceSource`.
@@ -512,23 +571,13 @@ pub(crate) async fn prepare_memory_admission_at(
             .unwrap_or_else(|| MemoryId::new(t).created_at())
     });
 
-    let guided_by: Vec<Uuid> = options.guided_by.iter().map(|id| id.into_inner()).collect();
-    let targets: Vec<Uuid> = std::iter::once(t)
-        .chain(expected_head_t)
-        .chain(persisted_origins.iter().copied())
-        .chain(refs.iter().copied())
-        .chain(goal_refs.iter().copied())
-        .chain(options.extra_targets.iter().copied())
-        .chain(inherited_fork_anchor)
-        .chain(guided_by.iter().copied())
-        .chain(
-            admission
-                .reads
-                .reads()
-                .local()
-                .map(|(id, _)| id.into_inner()),
-        )
-        .collect();
+    let targets = pins.targets(
+        t,
+        expected_head_t,
+        inherited_fork_anchor,
+        options.extra_targets,
+        admission.reads,
+    );
     let sketch = super::sketch::sketch_line(
         kind.into(),
         draft.rendered_text.as_deref(),
@@ -545,10 +594,10 @@ pub(crate) async fn prepare_memory_admission_at(
             writer: admission.writer,
             draft,
             kind,
-            origins: persisted_origins,
-            refs,
-            goal_refs,
-            guided_by,
+            origins: pins.origins,
+            refs: pins.refs,
+            goal_refs: pins.goal_refs,
+            guided_by: pins.guided_by,
             reads: admission.reads.clone(),
             sidecar_tables: admission.sidecar_tables.to_vec(),
             sketch,
@@ -562,6 +611,77 @@ pub(crate) async fn prepare_memory_admission_at(
             forked_from: inherited_fork_anchor,
         },
     )))
+}
+
+struct AdmissionPins {
+    origins: Vec<Uuid>,
+    refs: Vec<Uuid>,
+    goal_refs: Vec<Uuid>,
+    guided_by: Vec<Uuid>,
+}
+
+impl AdmissionPins {
+    fn targets(
+        &self,
+        t: Uuid,
+        expected_head_t: Option<Uuid>,
+        forked_from: Option<Uuid>,
+        extra_targets: &[Uuid],
+        reads: &BoundReadSet,
+    ) -> Vec<Uuid> {
+        std::iter::once(t)
+            .chain(expected_head_t)
+            .chain(self.origins.iter().copied())
+            .chain(self.refs.iter().copied())
+            .chain(self.goal_refs.iter().copied())
+            .chain(extra_targets.iter().copied())
+            .chain(forked_from)
+            .chain(self.guided_by.iter().copied())
+            .chain(reads.reads().local().map(|(id, _)| id.into_inner()))
+            .collect()
+    }
+}
+
+fn classify_admission_pins(
+    kind: PgMemoryKind,
+    admission: MemoryAdmissionDraft<'_>,
+    guided_by: &[proxiima_core::GoalId],
+) -> Result<AdmissionPins, StorageError> {
+    let mut origins = pin_memory_ids(admission.origins)?;
+    let (mut refs, goal_refs) = pin_reference_ids(admission.references);
+    // `Causa.principle_1_fact_has_no_origins`. Classify Fact evidence and prior requests as references.
+    if kind == PgMemoryKind::Fact {
+        for id in origins.drain(..) {
+            if !refs.contains(&id) {
+                refs.push(id);
+            }
+        }
+    }
+    Ok(AdmissionPins {
+        origins,
+        refs,
+        goal_refs,
+        guided_by: guided_by.iter().map(|id| id.into_inner()).collect(),
+    })
+}
+
+fn mint_admission_t(
+    store_number: u16,
+    identity: Option<(Uuid, Uuid)>,
+    floor: Option<Uuid>,
+    uuid_generator: &proxiima_core::MemoryUuidGenerator,
+) -> Result<Uuid, StorageError> {
+    if let Some((_, t)) = identity {
+        Ok(t)
+    } else if let Some(floor) = floor {
+        uuid_generator
+            .new_uuid_after(store_number, floor)
+            .ok_or_else(|| {
+                StorageError::ConstraintViolation("memory UUID timestamp range exhausted".into())
+            })
+    } else {
+        Ok(uuid_generator.new_uuid(store_number))
+    }
 }
 
 /// Take the owner, source and scope fences of a new admission, and its
@@ -649,6 +769,7 @@ async fn admission_handle(
     tx: &mut Transaction<'_, Postgres>,
     admission: MemoryAdmissionDraft<'_>,
     reserved: Option<(Uuid, Uuid)>,
+    uuid_generator: &proxiima_core::MemoryUuidGenerator,
 ) -> Result<(Uuid, HandleOrigin), StorageError> {
     // `Proxiima.Admission.factSeries`.
     if let Some((handle, _)) = reserved {
@@ -665,7 +786,7 @@ async fn admission_handle(
         return Ok((handle, HandleOrigin::Named));
     }
     Ok((
-        proxiima_core::new_memory_uuid(admission.store_number),
+        uuid_generator.new_uuid(admission.store_number),
         HandleOrigin::Minted,
     ))
 }

@@ -158,6 +158,12 @@ pub(crate) async fn connect_storage<A: SpiiceBundle>(
     )
     .await?;
     let pg = connect_serving_storage(config, &registry, parts).await?;
+    #[cfg(any(test, feature = "testkit"))]
+    let pg = if let Some(offset) = parts.clock_offset_for_tests {
+        pg.with_clock_offset_for_tests(offset)
+    } else {
+        pg
+    };
     let pg = if let Some(participant) = parts.host_state_participant.clone() {
         pg.with_host_state_participant(participant)
     } else {

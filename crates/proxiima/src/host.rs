@@ -211,9 +211,10 @@ pub use proxiima_core::verbs::goal_write::{
 /// [`UnitOfWork::erase_own_series`] for a spiice's series or
 /// [`UnitOfWork::erase_conversation_turns`] for conversation turns.
 pub use proxiima_core::verbs::own_erase::{
-    EraseCause, EraseMode, GIVEN_WORDS_PAGE, GivenWords, GivenWordsPage, GivenWordsTaken,
-    MAX_ERASE_SERIES_PER_CALL, MAX_ERASE_VERSIONS_PER_CALL, SeriesEraseError, SeriesEraseReceipt,
-    SeriesEraseRefusal, SeriesEraseRefusalKind, SeriesSelection, SharedDecision,
+    ConversationErasure, EraseCause, EraseMode, GIVEN_WORDS_PAGE, GivenWords, GivenWordsPage,
+    GivenWordsTaken, MAX_ERASE_SERIES_PER_CALL, MAX_ERASE_VERSIONS_PER_CALL, SeriesEraseError,
+    SeriesEraseReceipt, SeriesEraseRefusal, SeriesEraseRefusalKind, SeriesSelection,
+    SharedDecision,
 };
 pub use proxiima_core::{
     DerivationIdentity, DerivedMemory, DerivedMemoryOutcome, MemoryTarget, RevisedVersion,

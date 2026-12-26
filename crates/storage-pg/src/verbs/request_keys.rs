@@ -77,10 +77,19 @@ pub(crate) async fn judge_request(
     .fetch_optional(tx.as_mut())
     .await
     .map_err(map_err);
-    let (series_handle, forgotten) = lifecycle
-        .finish(tx.as_mut(), row)
-        .await?
-        .ok_or_else(|| internal(format!("request key claims t {t} with no memory row")))?;
+    let Some((series_handle, forgotten)) = lifecycle.finish(tx.as_mut(), row).await? else {
+        // A concurrent person-deletion may have erased the turn and moved its
+        // key digest into `erased_utterance_key` between the two reads.
+        if super::erased_conversations::is_erased_utterance_request(tx, owner_id, request).await? {
+            return Err(StorageError::Refused {
+                rule: proxiima_core::StorageRule::UtteranceErased,
+                detail: "utterance key was erased by its person".into(),
+            });
+        }
+        return Err(internal(format!(
+            "request key claims t {t} with no memory row"
+        )));
+    };
 
     let fingerprint_matches: bool = sqlx::query_scalar(
         "SELECT EXISTS (

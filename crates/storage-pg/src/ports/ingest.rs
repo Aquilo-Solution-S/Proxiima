@@ -71,6 +71,7 @@ impl FactIngestPort for PgStorage {
                         sidecar_tables: &tables,
                         scopes: &scopes,
                         publication: authorized.publication(),
+                        uuid_generator: self.uuid_generator(),
                     },
                     move |tx, outcome| {
                         Box::pin(async move {

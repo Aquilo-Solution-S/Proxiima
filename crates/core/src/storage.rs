@@ -239,6 +239,12 @@ pub enum StorageRule {
     /// (`Proxiima.Goals.headRefusalAnswer`). Nothing was written. Raised by
     /// the storage backend, not by SQL.
     GoalHeadRefused,
+    /// An utterance write matched an erased turn's key or an erased
+    /// conversation's pre-yes cutoff (`Proxiima.Erased.answers`,
+    /// `Proxiima.Erased.what_was_said_before_the_yes_stays_away`). Nothing was
+    /// written; the utterance tools answer `{"erased": true}` without a
+    /// handle. Raised by the storage backend, not by SQL.
+    UtteranceErased,
     /// A rule name this release does not know, kept as raised.
     Unknown(String),
 }
@@ -340,6 +346,7 @@ impl StorageRule {
             Self::SchemaIdBlank => "schema_id_blank",
             Self::ReuseProposalStale => "reuse_proposal_stale",
             Self::GoalHeadRefused => "goal_head_refused",
+            Self::UtteranceErased => "utterance_erased",
             Self::Unknown(name) => name,
         }
     }
@@ -386,7 +393,8 @@ impl StorageRule {
             | Self::ReadPinMissing
             | Self::TerminalGoalLater
             | Self::ReuseProposalStale
-            | Self::GoalHeadRefused => RuleClass::Conflict,
+            | Self::GoalHeadRefused
+            | Self::UtteranceErased => RuleClass::Conflict,
             Self::MigrationLaneRequired
             | Self::AuthoritySubjectNotPerson
             | Self::SearchScopeNotAuthorized

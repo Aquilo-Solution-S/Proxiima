@@ -219,6 +219,7 @@ mod pg_tests {
                 sidecar_tables: &[AGENT_NOTE.to_owned()],
                 scopes: &[],
                 publication: None,
+                uuid_generator: pg.uuid_generator(),
             },
             move |tx, outcome| {
                 Box::pin(async move {

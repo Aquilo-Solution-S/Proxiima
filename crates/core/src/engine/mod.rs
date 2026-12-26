@@ -5,6 +5,7 @@ mod access_admin;
 mod builder;
 mod decision_share;
 mod embeddings;
+mod erased_conversations;
 pub(crate) mod errors;
 mod given_words;
 mod goal_collaboration;
@@ -61,6 +62,7 @@ pub use read_verbs::{
     GetMemoryReadResponse, SearchReadRequest, SearchReadResponse,
 };
 pub use retired_fact::RetiredFactErase;
+pub(crate) use unit_of_work::UtteranceIngestOutcome;
 pub use unit_of_work::{
     FactWrite, GoalWorkOutcome, GoalWorkUnitOfWork, HostStateMaintenanceAuthority,
     HostStateUnitOfWork, UnitOfWork,

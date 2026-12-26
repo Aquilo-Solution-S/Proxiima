@@ -153,6 +153,23 @@ pub trait OwnerInversePort: Send + Sync {
             "storage backend does not implement the read of given sentences".into(),
         ))
     }
+
+    /// Mint a memory id strictly above every id the store holds, read the
+    /// database's `clock_timestamp()` in the same transaction, and record
+    /// `(owner, conversation_id, until_t, said_until)` under `owner`'s
+    /// exclusive fence (`Proxiima.Erased.idOfTheYes`,
+    /// `Proxiima.Erased.beforeTheYesIsJudgedBy`).
+    ///
+    /// Defaults to failing, so a backend without it says so.
+    async fn begin_conversation_erase(
+        &self,
+        _owner: crate::OwnerId,
+        _conversation_id: &str,
+    ) -> Result<crate::ConversationErasure, StorageError> {
+        Err(StorageError::Internal(
+            "storage backend does not implement conversation erase bounds".into(),
+        ))
+    }
 }
 
 /// THE provider seam for "who may erase an owner".

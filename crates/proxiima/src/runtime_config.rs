@@ -124,6 +124,10 @@ pub struct RuntimeBuilder {
     /// The `PROXIIMA_OIDC_*` values the environment layer saw, kept so the
     /// authenticator is built at resolve only when no layer set one.
     oidc_env: Option<std::collections::BTreeMap<&'static str, String>>,
+    /// Test-only isolated memory UUID generator clock offset
+    /// ([`Self::clock_offset_for_tests`]).
+    #[cfg(any(test, feature = "testkit"))]
+    clock_offset_for_tests: Option<time::Duration>,
 }
 
 impl std::fmt::Debug for RuntimeBuilder {
@@ -174,9 +178,11 @@ impl std::fmt::Debug for RuntimeBuilder {
             max_request_body_bytes,
             mcp_transport,
             oidc_env,
+            #[cfg(any(test, feature = "testkit"))]
+            clock_offset_for_tests,
         } = self;
-        f.debug_struct("RuntimeBuilder")
-            .field("has_database_url", &database_url.is_some())
+        let mut s = f.debug_struct("RuntimeBuilder");
+        s.field("has_database_url", &database_url.is_some())
             .field("store_number", &store_number)
             .field(
                 "has_platform_database_url",
@@ -233,8 +239,10 @@ impl std::fmt::Debug for RuntimeBuilder {
             .field("health_endpoints", &health_endpoints)
             .field("max_request_body_bytes", &max_request_body_bytes)
             .field("mcp_transport", &mcp_transport)
-            .field("has_oidc_env", &oidc_env.is_some())
-            .finish_non_exhaustive()
+            .field("has_oidc_env", &oidc_env.is_some());
+        #[cfg(any(test, feature = "testkit"))]
+        s.field("clock_offset_for_tests", &clock_offset_for_tests);
+        s.finish_non_exhaustive()
     }
 }
 
@@ -301,6 +309,8 @@ impl RuntimeBuilder {
             max_request_body_bytes: self.max_request_body_bytes.or(base.max_request_body_bytes),
             mcp_transport: self.mcp_transport.or(base.mcp_transport),
             oidc_env: self.oidc_env.or(base.oidc_env),
+            #[cfg(any(test, feature = "testkit"))]
+            clock_offset_for_tests: self.clock_offset_for_tests.or(base.clock_offset_for_tests),
         }
     }
 
@@ -308,6 +318,18 @@ impl RuntimeBuilder {
     #[must_use]
     pub fn database_url(mut self, database_url: impl Into<String>) -> Self {
         self.database_url = Some(database_url.into());
+        self
+    }
+
+    /// Test-only isolated memory UUID generator with its clock shifted by
+    /// `offset`. Passing `time::Duration::ZERO` isolates the store from the
+    /// process-wide generator without shifting time, so clock-skew tests on
+    /// the same database cannot advance ids for later tests in the process.
+    #[cfg(any(test, feature = "testkit"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn clock_offset_for_tests(mut self, offset: time::Duration) -> Self {
+        self.clock_offset_for_tests = Some(offset);
         self
     }
 
@@ -1223,6 +1245,8 @@ impl RuntimeBuilder {
                 .transpose()?,
             host_state_participant: self.host_state_participant.take(),
             pg_session_admission: self.pg_session_admission.take(),
+            #[cfg(any(test, feature = "testkit"))]
+            clock_offset_for_tests: self.clock_offset_for_tests.take(),
         };
         Ok((config, parts))
     }
@@ -1425,12 +1449,17 @@ pub struct StorageParts {
     /// The admission of each serving connection
     /// ([`RuntimeBuilder::pg_session_admission`]).
     pub pg_session_admission: Option<Arc<dyn PgSessionAdmission>>,
+    /// Test-only isolated memory UUID clock offset
+    /// ([`RuntimeBuilder::clock_offset_for_tests`]).
+    #[cfg(any(test, feature = "testkit"))]
+    #[doc(hidden)]
+    pub clock_offset_for_tests: Option<time::Duration>,
 }
 
 impl std::fmt::Debug for StorageParts {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("StorageParts")
-            .field("has_vector_index", &self.vector_index.is_some())
+        let mut s = f.debug_struct("StorageParts");
+        s.field("has_vector_index", &self.vector_index.is_some())
             .field(
                 "has_host_state_participant",
                 &self.host_state_participant.is_some(),
@@ -1438,8 +1467,10 @@ impl std::fmt::Debug for StorageParts {
             .field(
                 "has_pg_session_admission",
                 &self.pg_session_admission.is_some(),
-            )
-            .finish()
+            );
+        #[cfg(any(test, feature = "testkit"))]
+        s.field("clock_offset_for_tests", &self.clock_offset_for_tests);
+        s.finish()
     }
 }
 

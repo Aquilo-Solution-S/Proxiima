@@ -56,6 +56,104 @@ impl Generator {
     }
 }
 
+/// Process-wide or test-isolated monotonic `UUIDv8` generator.
+///
+/// Production storage uses [`Self::process_global`], which shares one
+/// monotonic state and reads the system clock. Under `testkit`, tests can build
+/// an isolated generator with a shifted clock (`with_clock_offset_for_tests`)
+/// to simulate a second process whose clock runs behind or ahead without
+/// affecting any other test.
+#[derive(Debug)]
+pub struct MemoryUuidGenerator {
+    #[cfg(any(test, feature = "testkit"))]
+    isolated: Option<(Mutex<Generator>, i64)>,
+}
+
+impl Default for MemoryUuidGenerator {
+    fn default() -> Self {
+        Self::process_global()
+    }
+}
+
+impl MemoryUuidGenerator {
+    /// Use the process-wide monotonic generator and the system clock.
+    #[must_use]
+    pub const fn process_global() -> Self {
+        Self {
+            #[cfg(any(test, feature = "testkit"))]
+            isolated: None,
+        }
+    }
+
+    /// Test-only generator with its own monotonic state and a clock shifted
+    /// by `offset` relative to the system clock, simulating another process.
+    #[cfg(any(test, feature = "testkit"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_clock_offset_for_tests(offset: time::Duration) -> Self {
+        let offset_ms = i64::try_from(offset.whole_milliseconds())
+            .expect("clock offset fits in signed milliseconds");
+        Self {
+            isolated: Some((Mutex::new(Generator { previous: None }), offset_ms)),
+        }
+    }
+
+    /// Mint a time-ordered `UUIDv8` carrying `store_number`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the clock precedes the Unix epoch or exceeds 48 bits.
+    #[must_use]
+    pub fn new_uuid(&self, store_number: u16) -> Uuid {
+        mint_with(self, store_number, None).expect("memory UUID timestamp exceeds 48 bits")
+    }
+
+    /// Mint a memory UUID strictly after `floor`.
+    ///
+    /// Returns `None` if advancing `floor` or the clock exceeds 48 bits.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the clock precedes the Unix epoch.
+    #[must_use]
+    pub fn new_uuid_after(&self, store_number: u16, floor: Uuid) -> Option<Uuid> {
+        mint_with(self, store_number, Some(floor))
+    }
+}
+
+#[cfg(any(test, feature = "testkit"))]
+fn mint_with(
+    generator: &MemoryUuidGenerator,
+    store_number: u16,
+    floor: Option<Uuid>,
+) -> Option<Uuid> {
+    if let Some((isolated, offset_ms)) = &generator.isolated {
+        let mut isolated = isolated
+            .lock()
+            .expect("isolated memory UUID generator mutex poisoned");
+        let now_ms = i128::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("memory UUID clock precedes Unix epoch")
+                .as_millis(),
+        )
+        .expect("system clock fits in i128");
+        let shifted = now_ms + i128::from(*offset_ms);
+        let millis = u64::try_from(shifted.max(0)).expect("memory UUID timestamp exceeds 48 bits");
+        return isolated.mint(millis, *Uuid::new_v4().as_bytes(), store_number, floor);
+    }
+    mint_memory_uuid(store_number, floor)
+}
+
+#[cfg(not(any(test, feature = "testkit")))]
+fn mint_with(
+    _generator: &MemoryUuidGenerator,
+    store_number: u16,
+    floor: Option<Uuid>,
+) -> Option<Uuid> {
+    mint_memory_uuid(store_number, floor)
+}
+
 /// Mint a time-ordered `UUIDv8` carrying the configured store number.
 ///
 /// All calls in this process share one timestamp and counter. Frozen or

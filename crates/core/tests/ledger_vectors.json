@@ -2595,6 +2595,34 @@
   {"out": false, "in": ["content", "grant"]},
   {"out": false, "in": ["content", "ownerSettings"]},
   {"out": false, "in": ["content", "copyProvenanceElsewhere"]}],
+ "Proxiima.Erased.standsAgainstTheEarlier":
+ [{"out": "above", "in": ["itsClockAlone", "ahead"]},
+  {"out": "below", "in": ["itsClockAlone", "atOrBehind"]},
+  {"out": "above", "in": ["theStoreAsItsFloor", "ahead"]},
+  {"out": "above", "in": ["theStoreAsItsFloor", "atOrBehind"]}],
+ "Proxiima.Erased.keptOfAnErase":
+ [{"out": "nothing", "in": ["aged"]},
+  {"out": "itsKeysAndTheYes", "in": [{"personDeleted": ["leave"]}]},
+  {"out": "itsKeysAndTheYes", "in": [{"personDeleted": ["takeBack"]}]}],
+ "Proxiima.Erased.earlierAgainstBound":
+ [{"out": "belowBound", "in": ["noTurn", "belowBound"]},
+  {"out": "fromBoundOn", "in": ["noTurn", "fromBoundOn"]},
+  {"out": "belowBound", "in": ["belowBound", "belowBound"]},
+  {"out": "belowBound", "in": ["belowBound", "fromBoundOn"]},
+  {"out": "belowBound", "in": ["fromBoundOn", "belowBound"]},
+  {"out": "fromBoundOn", "in": ["fromBoundOn", "fromBoundOn"]}],
+ "Proxiima.Erased.answers":
+ [{"out": "stored", "in": ["newInAConversationNeverErased"]},
+  {"out": "asStoredBefore", "in": ["storedAlready"]},
+  {"out": "erased", "in": ["underAnErasedMessagesKey"]},
+  {"out": "erased", "in": ["saidBeforeTheYes"]},
+  {"out": "stored", "in": ["saidAfterTheYes"]},
+  {"out": "stored", "in": ["withNoTimeInAnErasedConversation"]}],
+ "Proxiima.Erased.afterYesJudgedBy":
+ [{"out": "stored", "in": ["timeInTheId", "atOrBehind"]},
+  {"out": "erased", "in": ["timeInTheId", "ahead"]},
+  {"out": "stored", "in": ["theStoresClock", "atOrBehind"]},
+  {"out": "stored", "in": ["theStoresClock", "ahead"]}],
  "Proxiima.Embeddings.writeSpaces":
  [{"out": [], "in": ["absent"]},
   {"out": ["current"], "in": ["current"]},
