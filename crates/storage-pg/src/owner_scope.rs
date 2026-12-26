@@ -1,6 +1,6 @@
 //! Storage is the only writer of the transaction-local owner scope.
 
-use proxiima_core::{MemoryKind, OwnerId, OwnerScope, StorageError};
+use proxiima_core::{MemoryKind, OwnerId, OwnerScope, SqlText, StorageError};
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
@@ -20,12 +20,7 @@ pub async fn begin_owner_transaction(
     pool: &PgPool,
     scope: &OwnerScope,
 ) -> Result<Transaction<'static, Postgres>, StorageError> {
-    let mut transaction = pool
-        .begin_with(crate::platform_scope::BEGIN_READ_COMMITTED)
-        .await
-        .map_err(map_err)?;
-    bind_owner_scope(&mut transaction, scope).await?;
-    Ok(transaction)
+    begin_scoped(pool, crate::platform_scope::BEGIN_READ_COMMITTED, scope).await
 }
 
 /// [`begin_owner_transaction`] for a read whose statements must see one state
@@ -38,11 +33,26 @@ pub(crate) async fn begin_owner_snapshot(
     pool: &PgPool,
     scope: &OwnerScope,
 ) -> Result<Transaction<'static, Postgres>, StorageError> {
-    let mut transaction = pool
-        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        .await
-        .map_err(map_err)?;
-    bind_owner_scope(&mut transaction, scope).await?;
+    begin_scoped(
+        pool,
+        "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
+        scope,
+    )
+    .await
+}
+
+/// `begin` and `scope`'s settings in one round trip: every owner read and
+/// write opens a transaction, so a second one is paid by each of them.
+async fn begin_scoped(
+    pool: &PgPool,
+    begin: &'static str,
+    scope: &OwnerScope,
+) -> Result<Transaction<'static, Postgres>, StorageError> {
+    let mut sql = SqlText::new(begin);
+    sql.push("; ").push_text(&owner_scope_sql(scope)?);
+    let transaction = pool.begin_with(sql).await.map_err(map_err)?;
+    // After the wait for a connection, which the authority may not outlive.
+    refuse_expired(scope)?;
     Ok(transaction)
 }
 
@@ -75,7 +85,7 @@ pub(crate) async fn finish_transaction<T>(
 }
 
 /// The transaction-local owner settings of `scope`, name and text value:
-/// the one list [`bind_owner_scope`] writes and [`live_memory_owners_as`]
+/// the one list [`owner_scope_sql`] writes and [`live_memory_owners_as`]
 /// hands to `proxiima_core.live_memory_owners_as`.
 // RLS applies separate ceilings for memory reads and writes, alongside Goal and admin permissions.
 fn owner_scope_settings(scope: &OwnerScope) -> [(&'static str, String); 12] {
@@ -123,6 +133,22 @@ fn owner_scope_settings(scope: &OwnerScope) -> [(&'static str, String); 12] {
                 .unwrap_or_default(),
         ),
     ]
+}
+
+/// The statement that binds `scope`'s settings to its transaction.
+// No header, owner text, or caller-supplied role can enter this text in place
+// of the witness: every value is a UUID or a word of this file.
+fn owner_scope_sql(scope: &OwnerScope) -> Result<SqlText, StorageError> {
+    let mut sql = SqlText::new("SELECT set_config(s.name, s.value, true) FROM (VALUES ");
+    for (position, (name, value)) in owner_scope_settings(scope).into_iter().enumerate() {
+        sql.push(if position == 0 { "('" } else { ", ('" })
+            .push(name)
+            .push("', ")
+            .push_literal(&value)?
+            .push(")");
+    }
+    sql.push(") AS s(name, value)");
+    Ok(sql)
 }
 
 fn refuse_expired(scope: &OwnerScope) -> Result<(), StorageError> {
@@ -241,18 +267,10 @@ pub(crate) async fn bind_owner_scope(
     scope: &OwnerScope,
 ) -> Result<(), StorageError> {
     refuse_expired(scope)?;
-    // No header, owner text, or caller-supplied role can enter this
-    // function in place of the witness.
-    let (names, values): (Vec<&str>, Vec<String>) = owner_scope_settings(scope).into_iter().unzip();
-    sqlx::query(
-        "SELECT set_config(s.name, s.value, true)
-           FROM unnest($1::text[], $2::text[]) AS s(name, value)",
-    )
-    .bind(names)
-    .bind(values)
-    .execute(connection)
-    .await
-    .map_err(map_err)?;
+    sqlx::raw_sql(owner_scope_sql(scope)?)
+        .execute(connection)
+        .await
+        .map_err(map_err)?;
     Ok(())
 }
 
@@ -268,6 +286,45 @@ mod tests {
     use super::{begin_owner_transaction, live_memory_owners_as};
     use crate::test_fixtures::create_core_db;
     use crate::verbs::forget::forget_pg_tests::{draft, ingest_stamped};
+
+    /// Authority that runs out while its transaction waits for a connection
+    /// opens none.
+    #[tokio::test]
+    async fn a_scope_that_expires_in_the_pools_queue_begins_no_transaction() {
+        let (_pg, database) = crate::test_fixtures::fresh_pg("proxiima_expired_scope").await;
+        let (url, _) = proxiima_pg_testkit::split_role_urls(&database)
+            .await
+            .expect("split roles");
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&url)
+            .await
+            .expect("one-connection pool");
+        let held = pool.acquire().await.expect("the pool's connection");
+        let lifetime = std::time::Duration::from_millis(500);
+        let context = proxiima_core::test_fixtures::authenticated_context(
+            proxiima_core::AuthzContext::for_subject(
+                UserId::new(Uuid::now_v7()),
+                proxiima_core::AuthPath::HostBearer,
+            )
+            .with_expires_at(Some(std::time::SystemTime::now() + lifetime)),
+        );
+        let scope = context.owner_scope().expect("sealed scope");
+        let (transaction, snapshot, ()) = tokio::join!(
+            begin_owner_transaction(&pool, scope),
+            super::begin_owner_snapshot(&pool, scope),
+            async {
+                tokio::time::sleep(lifetime).await;
+                drop(held);
+            }
+        );
+        for begun in [transaction, snapshot] {
+            assert!(
+                matches!(begun, Err(proxiima_core::StorageError::Forbidden(_))),
+                "{begun:?}"
+            );
+        }
+    }
 
     async fn owner_setting(tx: &mut sqlx::PgConnection) -> String {
         sqlx::query_scalar("SELECT current_setting('app.owner')")

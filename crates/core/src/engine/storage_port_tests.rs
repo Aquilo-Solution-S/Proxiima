@@ -13,9 +13,13 @@ pub(crate) type SearchedVectorRecord = (Vec<OwnerId>, Option<Vec<f32>>);
 #[derive(Debug, Default)]
 pub(crate) struct ReadOnlyFake {
     pub(crate) search_rows: Vec<crate::verbs::query::MemorySearchResult>,
+    /// A Goal shows the caller every row, whoever owns it.
+    pub(crate) goal_shows_all: bool,
     /// Memories forgotten between a search and its payload read, which then
     /// has no row for them.
     pub(crate) forgotten: Vec<crate::MemoryId>,
+    /// The object every payload row cites.
+    pub(crate) cited: Option<crate::verbs::query::FactCitationReadback>,
     /// Refuse every search that reads vectors as a stale route revision, as
     /// storage does once a model move raised an Owner's minimum.
     pub(crate) refuse_vectors: bool,
@@ -120,7 +124,7 @@ impl crate::MemoryReadPort for ReadOnlyFake {
         let results = self
             .search_rows
             .iter()
-            .filter(|row| req.read_owners.contains(&row.owner_id))
+            .filter(|row| self.goal_shows_all || req.read_owners.contains(&row.owner_id))
             .filter(|row| {
                 let asked = req.schema_id.as_ref();
                 asked.is_none_or(|asked| *asked == row.schema_id)
@@ -221,6 +225,7 @@ impl crate::MemoryReadPort for ReadOnlyFake {
                 title: None,
                 body: None,
                 turn: None,
+                citation: self.cited.clone(),
             })
             .collect())
     }

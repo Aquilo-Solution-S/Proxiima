@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use proxiima_core::read_models::{MemorySchemaSpec, MemorySnapshot, resolve_memory_schema};
 use proxiima_core::storage::{MemoryGraphIdentity, MemoryGraphPayloadRow};
+use proxiima_core::verbs::query::FactCitationReadback;
 use proxiima_core::{
     EntityKind, GoalId, MemoryId, OwnerId, SchemaId, SidecarPayload, StorageError,
 };
@@ -128,6 +129,48 @@ pub(crate) async fn load_series_head_on_connection(
     Ok(head.map(MemoryId::new))
 }
 
+/// What a memory's row says of its payload and the object it cites.
+#[derive(sqlx::FromRow)]
+struct StoredIdentity {
+    t: uuid::Uuid,
+    kind: PgMemoryKind,
+    schema_id: String,
+    sidecar_tables: Vec<String>,
+    blob_id: Option<uuid::Uuid>,
+    blob_schema_id: Option<String>,
+}
+
+impl StoredIdentity {
+    fn citation(&self) -> Option<FactCitationReadback> {
+        Some(FactCitationReadback {
+            cited_object_id: self.blob_id?,
+            cited_object_schema_id: SchemaId::new(self.blob_schema_id.clone()?),
+        })
+    }
+}
+
+async fn load_stored_identities(
+    connection: &mut PgConnection,
+    identities: &[MemoryGraphIdentity],
+) -> Result<HashMap<uuid::Uuid, StoredIdentity>, StorageError> {
+    let ids: Vec<uuid::Uuid> = identities
+        .iter()
+        .map(|i| i.memory_id.into_inner())
+        .collect();
+    let rows: Vec<StoredIdentity> = sqlx::query_as(
+        "SELECT m.t, m.kind, m.schema_id, m.sidecar_tables,
+                b.blob_id, b.schema_id AS blob_schema_id
+           FROM proxiima_core.live_memory m
+           LEFT JOIN proxiima_core.blob b ON b.blob_id = m.blob_id AND m.kind = 'fact'
+          WHERE m.t = ANY($1::uuid[])",
+    )
+    .bind(&ids)
+    .fetch_all(connection)
+    .await
+    .map_err(map_err)?;
+    Ok(rows.into_iter().map(|row| (row.t, row)).collect())
+}
+
 /// # Errors
 /// Returns storage errors from query execution or invalid stored data.
 pub(crate) async fn load_memory_graph_payloads_on_connection(
@@ -140,15 +183,7 @@ pub(crate) async fn load_memory_graph_payloads_on_connection(
     if identities.is_empty() {
         return Ok(Vec::new());
     }
-    let ids: Vec<uuid::Uuid> = identities
-        .iter()
-        .map(|i| i.memory_id.into_inner())
-        .collect();
-    let raw: Vec<(uuid::Uuid, PgMemoryKind, String, Vec<String>)> = sqlx::query_as("SELECT m.t, m.kind, m.schema_id, m.sidecar_tables FROM proxiima_core.live_memory m WHERE m.t = ANY($1::uuid[])").bind(&ids).fetch_all(&mut *connection).await.map_err(map_err)?;
-    let by_id = raw
-        .into_iter()
-        .map(|(id, kind, schema_id, tables)| (id, (EntityKind::from(kind), schema_id, tables)))
-        .collect::<HashMap<_, _>>();
+    let by_id = load_stored_identities(connection, identities).await?;
     // Admission was an earlier read: a memory forgotten since has no row.
     let identities = identities
         .iter()
@@ -156,8 +191,9 @@ pub(crate) async fn load_memory_graph_payloads_on_connection(
         .collect::<Vec<_>>();
     let mut ids_by_key = HashMap::new();
     for identity in &identities {
-        let (kind, schema_id, tables) = &by_id[&identity.memory_id.into_inner()];
-        if *kind != identity.kind || schema_id != identity.schema_id.as_str() {
+        let stored = &by_id[&identity.memory_id.into_inner()];
+        let kind = EntityKind::from(stored.kind);
+        if kind != identity.kind || stored.schema_id != identity.schema_id.as_str() {
             return Err(StorageError::ConstraintViolation(format!(
                 "admitted memory {:?} changed identity during graph hydration",
                 identity.memory_id
@@ -166,8 +202,8 @@ pub(crate) async fn load_memory_graph_payloads_on_connection(
         validate_and_queue_payload(
             &mut ids_by_key,
             pg_sidecars,
-            resolve_memory_schema(schemas, *kind, &identity.schema_id)?,
-            tables,
+            resolve_memory_schema(schemas, kind, &identity.schema_id)?,
+            &stored.sidecar_tables,
             identity.memory_id,
         )?;
     }
@@ -219,6 +255,7 @@ pub(crate) async fn load_memory_graph_payloads_on_connection(
                     .then(|| spec.display_body(payload, sketch.map(String::as_str)))
                     .flatten(),
                 turn: display.as_ref().and_then(|display| display.turn.clone()),
+                citation: by_id[&identity.memory_id.into_inner()].citation(),
             })
         })
         .collect()

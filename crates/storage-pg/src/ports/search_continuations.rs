@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use proxiima_core::{SearchContinuationPlan, SearchContinuationPort, StorageError};
+use proxiima_core::{SearchContinuationPlan, SearchContinuationPort, SqlText, StorageError};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
@@ -34,13 +34,14 @@ const BOUNDS: PlanBounds = PlanBounds {
 
 /// Delete every plan past its time to live: the store's own expiry, run
 /// wherever a plan is stored or looked up.
+const DELETE_EXPIRED_SQL: &str =
+    "DELETE FROM proxiima_core.search_continuation_plans WHERE expires_at <= clock_timestamp()";
+
 async fn delete_expired(conn: &mut PgConnection) -> Result<(), StorageError> {
-    sqlx::query(
-        "DELETE FROM proxiima_core.search_continuation_plans WHERE expires_at <= clock_timestamp()",
-    )
-    .execute(&mut *conn)
-    .await
-    .map_err(map_err)?;
+    sqlx::query(DELETE_EXPIRED_SQL)
+        .execute(&mut *conn)
+        .await
+        .map_err(map_err)?;
     Ok(())
 }
 
@@ -54,12 +55,16 @@ async fn store(
     bounds: PlanBounds,
 ) -> Result<(), StorageError> {
     // Stores take turns, so concurrent stores on any replica cannot both
-    // count a plan the other evicts.
-    sqlx::query("LOCK TABLE proxiima_core.search_continuation_plans IN SHARE ROW EXCLUSIVE MODE")
+    // count a plan the other evicts. One message, since every other search
+    // that stores a plan waits while this transaction makes round trips.
+    let mut lock = SqlText::new(
+        "LOCK TABLE proxiima_core.search_continuation_plans IN SHARE ROW EXCLUSIVE MODE; ",
+    );
+    lock.push(DELETE_EXPIRED_SQL);
+    sqlx::raw_sql(lock)
         .execute(&mut *conn)
         .await
         .map_err(map_err)?;
-    delete_expired(conn).await?;
     let plan_bytes: i32 = sqlx::query_scalar(
         "INSERT INTO proxiima_core.search_continuation_plans
              (plan_id, base_fingerprint, fingerprint, body, expires_at)

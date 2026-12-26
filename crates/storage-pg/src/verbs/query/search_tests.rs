@@ -34,8 +34,8 @@ fn the_relevance_window_grows_by_doubling_up_to_the_cap() {
 
 /// The plan pins test the migrated candidate functions, so the scan must
 /// call them: with either one dropped, the search that reaches it fails.
-/// An empty store reaches both arms, the substring one because the ranked
-/// arm returns nothing for any schema.
+/// A note the ranked arm does not find reaches the substring arm; a store that
+/// holds none of the schema does not.
 #[tokio::test]
 async fn each_scan_arm_calls_its_migrated_candidate_function() {
     use proxiima_core::storage_ports::MemoryReadPort;
@@ -53,12 +53,19 @@ async fn each_scan_arm_calls_its_migrated_candidate_function() {
     req.read_owners = vec![owner];
     req.scope = proxiima_core::verbs::query::MemorySearchScope::Owner(owner);
     req.tags.clear();
-    for function in [
-        None,
-        Some("search_lexical_candidates"),
-        Some("search_substring_candidates"),
+    for (function, holds_note, answers) in [
+        (None, true, true),
+        (Some("search_lexical_candidates"), false, false),
+        (Some("search_substring_candidates"), true, false),
+        (Some("search_substring_candidates"), false, true),
     ] {
         let (pg, _db) = crate::test_fixtures::fresh_pg("search_arm_fns").await;
+        if holds_note {
+            crate::test_fixtures::TestNote::new("Unrelated", "Says something else")
+                .create(&pg, owner)
+                .await
+                .expect("a note");
+        }
         if let Some(function) = function {
             let mut drop = proxiima_core::SqlText::new(
                 "DO $$ BEGIN EXECUTE 'DROP FUNCTION ' || (
@@ -78,9 +85,9 @@ async fn each_scan_arm_calls_its_migrated_candidate_function() {
             .search_memories(Some(&scope), &req, std::slice::from_ref(&note))
             .await;
         assert_eq!(
-            found.is_err(),
-            function.is_some(),
-            "{function:?}: {found:?}"
+            found.is_ok(),
+            answers,
+            "{function:?}, holds a note: {holds_note}: {found:?}"
         );
     }
 }
@@ -369,15 +376,15 @@ fn the_semantic_arm_probes_each_participating_spiice() {
         .expect("docs probe");
     assert!(core < foreign, "probes render in `spiices` order");
     assert!(two.contains(") OR EXISTS ("), "one probe per spiice, OR'ed");
-    let first = two.find("p.schema_id = ANY($8::text[])").expect("$8");
-    let second = two.find("p.schema_id = ANY($9::text[])").expect("$9");
+    let first = two.find("p.schema_id = ANY($9::text[])").expect("$9");
+    let second = two.find("p.schema_id = ANY($10::text[])").expect("$10");
     assert!(
         core < first && first < foreign && foreign < second,
-        "$8 and $9 are the schema sets of the first and second spiice, in that order"
+        "$9 and $10 are the schema sets of the first and second spiice, in that order"
     );
     assert!(
-        !two.contains("$10"),
-        "two spiices bind nine parameters; a tenth is a shift"
+        !two.contains("$11"),
+        "two spiices bind ten parameters; an eleventh is a shift"
     );
 
     // The table name reaches the SQL only through `PgIdent`.
@@ -391,14 +398,14 @@ fn the_semantic_arm_probes_each_participating_spiice() {
     );
 
     // Without tags the same per-spiice probes remain, with schema sets
-    // starting at `$7`.
+    // starting at `$8`.
     req.tags.clear();
     let untagged = super::semantic_candidate_admission_sql(&spiices, &req).expect("semantic");
     let untagged = untagged.as_str();
     assert!(untagged.contains("FROM proxiima_core.projection p"));
-    assert!(untagged.contains("p.schema_id = ANY($7::text[])"));
-    assert!(untagged.contains("FROM proxiima_docs.projection p"));
     assert!(untagged.contains("p.schema_id = ANY($8::text[])"));
+    assert!(untagged.contains("FROM proxiima_docs.projection p"));
+    assert!(untagged.contains("p.schema_id = ANY($9::text[])"));
     assert!(!untagged.contains("p.tag"));
     assert!(super::semantic_candidate_admission_sql(&hostile, &req).is_err());
 }
@@ -707,12 +714,11 @@ async fn insert_test_vector(
     .unwrap()
 }
 
-/// Final hybrid admission re-checks each remote semantic score's generation in
-/// the final MVCC snapshot: if `G+1` committed between the semantic leg and
-/// final admission, the superseded score is cleared (excluding semantic-only
-/// hits and preventing stale semantic RRF ranks) while any independently
-/// admitted lexical hit survives intact.
+/// The one admission of a hybrid search checks each host-index score's
+/// generation: if `G+1` committed after the index answered, the score is
+/// dropped, with the memory unless a word found it.
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn hybrid_admission_drops_superseded_remote_generation_and_preserves_lexical_hit() {
     use proxiima_core::storage_ports::InMemoryVectorIndex;
     use proxiima_core::{EmbeddingDim, EmbeddingSpace, SpaceVector, UserId};
@@ -744,7 +750,7 @@ async fn hybrid_admission_drops_superseded_remote_generation_and_preserves_lexic
     let g_sem_old = insert_test_vector(&pg, owner, semantic_only_superseded, &space, 0.6).await;
     let g_cur = insert_test_vector(&pg, owner, both_current, &space, 0.6).await;
 
-    // Commit G+1 for the two superseded memories between semantic leg and final admission.
+    // Commit G+1 for the two superseded memories after the index answered.
     let _ = insert_test_vector(&pg, owner, both_superseded, &space, 0.99).await;
     let _ = insert_test_vector(&pg, owner, semantic_only_superseded, &space, 0.99).await;
 
@@ -755,46 +761,60 @@ async fn hybrid_admission_drops_superseded_remote_generation_and_preserves_lexic
     req.tags.clear();
     let mut query_vals = vec![0.0_f32; 384];
     query_vals[0] = 1.0;
-    req.semantic = Some(SpaceVector::new(space, query_vals).unwrap());
+    let query = SpaceVector::new(space, query_vals).unwrap();
+    req.semantic = Some(query.clone());
 
-    let mut hits = BTreeMap::from([
-        (
-            both_superseded,
-            super::Hit {
-                t: both_superseded,
-                lexical_score: Some(0.8),
-                similarity_score: Some(0.95),
-                similarity_generation: Some(g_both_old),
-            },
-        ),
-        (
-            semantic_only_superseded,
-            super::Hit {
-                t: semantic_only_superseded,
-                lexical_score: None,
-                similarity_score: Some(0.99),
-                similarity_generation: Some(g_sem_old),
-            },
-        ),
-        (
-            both_current,
-            super::Hit {
-                t: both_current,
-                lexical_score: Some(0.5),
-                similarity_score: Some(0.75),
-                similarity_generation: Some(g_cur),
-            },
-        ),
-    ]);
+    let candidate = |t, score, generation| proxiima_core::storage_ports::VectorCandidate {
+        memory_id: proxiima_core::MemoryId::new(t),
+        similarity_score: score,
+        generation,
+    };
+    let round = proxiima_core::storage_ports::VectorCandidatePage::new(
+        vec![
+            candidate(both_superseded, 0.95, g_both_old),
+            candidate(semantic_only_superseded, 0.99, g_sem_old),
+            candidate(both_current, 0.75, g_cur),
+        ],
+        proxiima_core::storage_ports::CandidateBound::Complete,
+    );
+    let registry = proxiima_core::SpiiceRegistry::new().freeze_or_panic_for_tests();
+    let spiices = super::core_search_spiices(&req, registry.search_projections());
+    let lexical = super::HitBatch {
+        rows: vec![
+            super::Hit::lexical(both_superseded, 0.8),
+            super::Hit::lexical(both_current, 0.5),
+        ],
+        ..super::HitBatch::empty()
+    };
     let mut tx = crate::owner_scope::begin_owner_transaction(pg.pool_for_tests(), &scope)
         .await
         .unwrap();
-    let vectors = crate::vector_index::StoreVectors::Remote(index);
-    let mut admitted = super::admit_hits_on_connection(tx.as_mut(), &req, &mut hits, &vectors)
-        .await
-        .unwrap();
+    let leg = super::SemanticLeg::new(
+        &req,
+        &spiices,
+        &query,
+        super::SemanticCandidates::Remote {
+            index: index.as_ref(),
+            routes: Vec::new(),
+        },
+        super::semantic_candidate_admission_sql_mode(&spiices, &req, true).unwrap(),
+        200,
+        Some(super::CandidateRound {
+            page: round,
+            left_out: f32::NEG_INFINITY,
+        }),
+    );
+    let semantic = leg.scan(&mut tx, &req, &lexical).await.unwrap();
     tx.commit().await.unwrap();
-    super::hybrid::apply_hybrid_fusion(&req, &mut admitted, &hits);
+    let mut hits = super::SearchHits {
+        rows: BTreeMap::new(),
+        bound: proxiima_core::storage_ports::CandidateBound::Complete,
+        recency_resume_before: None,
+    };
+    super::merge_hits(&mut hits, lexical);
+    super::merge_hits(&mut hits, semantic.batch);
+    let mut admitted = super::admitted_results(&req, &hits.rows, semantic.admitted);
+    super::hybrid::apply_hybrid_fusion(&req, &mut admitted, &hits.rows);
 
     let by_id: BTreeMap<uuid::Uuid, _> = admitted
         .into_iter()

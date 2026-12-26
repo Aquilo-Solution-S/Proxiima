@@ -524,6 +524,7 @@ async fn hot_path_plans_use_expected_indexes() {
             .bind(None::<&str>)
             .bind(None::<time::OffsetDateTime>)
             .bind(None::<time::OffsetDateTime>)
+            .bind(vec![leaf])
             .bind(&schema_ids)
             .fetch_one(&mut *tx)
             .await?;

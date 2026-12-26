@@ -509,24 +509,27 @@ impl MemoryReadPort for PgStorage {
             crate::owner_scope::require_owner_scope(owner_scope)?,
         )
         .await?;
-        if matches!(
-            req.scope,
-            proxiima_core::verbs::query::MemorySearchScope::Owner(_)
-                | proxiima_core::verbs::query::MemorySearchScope::Owners(_)
-        ) {
-            sqlx::query("SELECT set_config('app.goal_subject', '', true)")
-                .execute(tx.as_mut())
-                .await
-                .map_err(crate::error::map_err)?;
-        }
         let result = async {
             // Requested owners narrow the authenticated routes; they never add
             // authority. Goal candidates include exact admitted publications.
-            let authenticated_owners: Vec<uuid::Uuid> =
-                sqlx::query_scalar(verbs::query::SEARCH_OWNERS_SQL)
-                    .fetch_one(tx.as_mut())
-                    .await
-                    .map_err(crate::error::map_err)?;
+            let authenticated_owners: Vec<uuid::Uuid> = match req.scope {
+                // An owner search reads as its owners alone: no Goal adds one
+                // here or in a later statement of this transaction.
+                proxiima_core::verbs::query::MemorySearchScope::Owner(_)
+                | proxiima_core::verbs::query::MemorySearchScope::Owners(_) => sqlx::query_as(
+                    "SELECT proxiima_core.search_owner_ids(),
+                            set_config('app.goal_subject', '', true)",
+                )
+                .fetch_one(tx.as_mut())
+                .await
+                .map(|(owners, _): (_, String)| owners),
+                proxiima_core::verbs::query::MemorySearchScope::Readable => {
+                    sqlx::query_scalar(verbs::query::SEARCH_OWNERS_SQL)
+                        .fetch_one(tx.as_mut())
+                        .await
+                }
+            }
+            .map_err(crate::error::map_err)?;
             let mut req = req.clone();
             req.kind = req
                 .time_basis

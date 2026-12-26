@@ -399,7 +399,7 @@ impl Engine {
         memory_ids: &[MemoryId],
     ) -> Result<Vec<crate::read_models::MemorySketch>, ProtocolError> {
         let read_owners = self.authorize_row_read(authz).await?;
-        if read_owners.is_empty() {
+        if read_owners.is_empty() || memory_ids.is_empty() {
             return Ok(Vec::new());
         }
         self.storage
@@ -901,7 +901,7 @@ pub(in crate::engine) async fn search_authorized(
             schema_id: row.schema_id.clone(),
         })
         .collect::<Vec<_>>();
-    let payloads = if identities.is_empty() {
+    let mut payloads = if identities.is_empty() {
         Vec::new()
     } else {
         crate::stage_timing::timed(
@@ -923,23 +923,18 @@ pub(in crate::engine) async fn search_authorized(
         .map(|payload| payload.memory_id)
         .collect::<std::collections::HashSet<_>>();
     memories.retain(|row| stored.contains(&row.memory_id));
-    let facts = memories
+    // A hit a Goal shows from an Owner the caller does not read carries no
+    // citation: every row gives its own up, and the response keeps the others.
+    let citing = memories
         .iter()
-        .filter(|row| row.kind == crate::EntityKind::Fact)
+        .filter(|row| read_owners.contains(&row.owner_id))
         .map(|row| row.memory_id)
-        .collect::<Vec<_>>();
-    let citations = if facts.is_empty() {
-        FactCitations::new()
-    } else {
-        crate::stage_timing::timed(
-            "storage_citations",
-            ports
-                .citation
-                .citations_of_facts(owner_scope, read_owners, &facts),
-        )
-        .await
-        .map_err(|err| storage_error("citations_of_facts", &err))?
-    };
+        .collect::<std::collections::HashSet<_>>();
+    let citations = payloads
+        .iter_mut()
+        .filter_map(|payload| Some((payload.memory_id, payload.citation.take()?)))
+        .filter(|(memory, _)| citing.contains(memory))
+        .collect::<FactCitations>();
     let neighbor_edges = if let Some(scope) = req.neighbor_edges.scope()
         && !memories.is_empty()
     {

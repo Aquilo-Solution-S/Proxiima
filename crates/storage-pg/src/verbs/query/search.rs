@@ -83,11 +83,13 @@ use hybrid::{HYBRID_CANDIDATE_WINDOW, apply_hybrid_fusion, uses_hybrid_fusion};
 const REQUEST_OVERFETCH_FACTOR: u32 =
     proxiima_core::ledger!(Proxiima.Search.requestOverfetchFactor);
 
-/// The tagged semantic scan's tag-array bind…
-const SEMANTIC_TAGS_BIND: NonZeroU16 = NonZeroU16::new(7).unwrap();
-/// …and the first of its per-spiice schema-set binds, one per participating
+/// The vector candidates' bind in the semantic admission statement…
+const SEMANTIC_CANDIDATES_BIND: NonZeroU16 = NonZeroU16::new(7).unwrap();
+/// …the tag array's, when the request has tags…
+const SEMANTIC_TAGS_BIND: NonZeroU16 = NonZeroU16::new(8).unwrap();
+/// …and then the first of the per-spiice schema sets', one per participating
 /// spiice in `spiices` order.
-const SEMANTIC_SCHEMA_BIND_BASE: NonZeroU16 = NonZeroU16::new(8).unwrap();
+const SEMANTIC_SCHEMA_BIND_BASE: NonZeroU16 = NonZeroU16::new(9).unwrap();
 
 #[derive(Debug, Clone)]
 struct Hit {
@@ -95,10 +97,6 @@ struct Hit {
     // Membership is distinct from a zero raw score.
     lexical_score: Option<f32>,
     similarity_score: Option<f32>,
-    /// Committed generation verified for a remote `VectorIndex` score;
-    /// re-validated in final hybrid admission so a score from generation `G`
-    /// cannot survive after `G+1` commits between the two reads.
-    similarity_generation: Option<i64>,
 }
 
 impl Hit {
@@ -107,7 +105,6 @@ impl Hit {
             t,
             lexical_score: Some(score.max(0.0)),
             similarity_score: None,
-            similarity_generation: None,
         }
     }
 }
@@ -145,11 +142,12 @@ struct AdmitRow {
     occurred_at: Option<time::OffsetDateTime>,
 }
 
+/// An admitted memory, and whether the vector leg may rank it.
 #[derive(Debug, sqlx::FromRow)]
-struct HybridAdmitRow {
+struct SemanticAdmitRow {
     #[sqlx(flatten)]
-    base: AdmitRow,
-    similarity_current: bool,
+    row: AdmitRow,
+    similar: bool,
 }
 
 /// Request search on a caller-owned transaction connection. All candidate,
@@ -200,7 +198,7 @@ pub(crate) async fn search_memories_on_connection(
                 &mut hits,
                 scan_spiices_on_connection(connection.as_mut(), req, &spiices, limit, true).await?,
             );
-            admit_hits_on_connection(connection.as_mut(), req, &mut hits.rows, vectors).await?
+            admit_hits_on_connection(connection.as_mut(), req, &hits.rows).await?
         }
         SearchMode::Semantic => {
             let semantic = scan_embeddings_on_connection(
@@ -210,26 +208,26 @@ pub(crate) async fn search_memories_on_connection(
                 tuning,
                 candidate_overfetch(req, limit, SEMANTIC_SCAN_CAP),
                 vectors,
+                &HitBatch::empty(),
             )
             .await?;
             merge_hits(&mut hits, semantic.batch);
             purge_epochs = semantic.purge_epochs;
-            semantic
-                .admitted
-                .into_values()
-                .filter_map(|row| admit_row_to_result(req, &hits.rows, row))
-                .collect()
+            admitted_results(req, &hits.rows, semantic.admitted)
         }
         SearchMode::Hybrid => {
             let (lexical, semantic) =
                 scan_hybrid_legs_on_connection(connection, req, &spiices, tuning, limit, vectors)
                     .await?;
             merge_hits(&mut hits, lexical);
-            if let Some(semantic) = semantic {
-                merge_hits(&mut hits, semantic.batch);
-                purge_epochs = semantic.purge_epochs;
+            match semantic {
+                Some(semantic) => {
+                    merge_hits(&mut hits, semantic.batch);
+                    purge_epochs = semantic.purge_epochs;
+                    admitted_results(req, &hits.rows, semantic.admitted)
+                }
+                None => admit_hits_on_connection(connection.as_mut(), req, &hits.rows).await?,
             }
-            admit_hits_on_connection(connection.as_mut(), req, &mut hits.rows, vectors).await?
         }
     };
     if uses_hybrid_fusion(req) {
@@ -653,16 +651,10 @@ async fn listing_on_connection(
 async fn admit_listed_on_connection(
     connection: &mut PgConnection,
     req: &MemorySearchRequest,
-    mut listed: Listed,
+    listed: Listed,
     limit: u32,
 ) -> Result<MemorySearchPage, StorageError> {
-    let admitted = admit_hits_on_connection(
-        connection,
-        req,
-        &mut listed.hits,
-        &crate::vector_index::StoreVectors::Local,
-    )
-    .await?;
+    let admitted = admit_hits_on_connection(connection, req, &listed.hits).await?;
     let mut page = page_hits(req, limit, admitted, CandidateBound::Complete, None);
     page.has_more = listed.resume.is_some();
     page.recency_resume_before = listed.resume;
@@ -741,7 +733,6 @@ async fn list_on_connection(
                     t,
                     lexical_score: None,
                     similarity_score: None,
-                    similarity_generation: None,
                 },
             )
         })
@@ -806,13 +797,11 @@ struct SearchHits {
     recency_resume_before: Option<(time::OffsetDateTime, MemoryId)>,
 }
 
-/// The semantic leg's hits and the admission row of each, both from its last
-/// round's one admission statement: admission's statement narrowed further.
-/// A semantic search pages these rows; a hybrid search admits both legs' hits
-/// again in one statement.
+/// The semantic leg's hits, and the admission rows of these and of the lexical
+/// hits given to it: all from the one statement of its last round.
 struct SemanticHits {
     batch: HitBatch,
-    admitted: BTreeMap<uuid::Uuid, AdmitRow>,
+    admitted: Vec<AdmitRow>,
     /// [`MemorySearchPage::purge_epochs`] of the vector read.
     purge_epochs: Vec<(OwnerId, u64)>,
 }
@@ -821,7 +810,7 @@ impl SemanticHits {
     fn empty() -> Self {
         Self {
             batch: HitBatch::empty(),
-            admitted: BTreeMap::new(),
+            admitted: Vec::new(),
             purge_epochs: Vec::new(),
         }
     }
@@ -836,17 +825,8 @@ fn merge_hits(into: &mut SearchHits, batch: HitBatch) {
             .entry(hit.t)
             .and_modify(|existing| {
                 existing.lexical_score = maximum_present(existing.lexical_score, hit.lexical_score);
-                match (existing.similarity_score, hit.similarity_score) {
-                    (Some(left), Some(right)) if right > left => {
-                        existing.similarity_score = Some(right);
-                        existing.similarity_generation = hit.similarity_generation;
-                    }
-                    (None, Some(right)) => {
-                        existing.similarity_score = Some(right);
-                        existing.similarity_generation = hit.similarity_generation;
-                    }
-                    _ => {}
-                }
+                existing.similarity_score =
+                    maximum_present(existing.similarity_score, hit.similarity_score);
             })
             .or_insert(hit);
     }
@@ -1350,52 +1330,50 @@ async fn substring_fallback_groups<'a>(
             }
         }
     }
-    // When a ranked query saturated its shared LIMIT or ran past a recency
-    // cursor, resolve ranked presence for EVERY missing `(owner, schema)` pair
-    // in one set-based query before enabling substring fallback.
-    if recency_t.is_some() || ranked_saturated {
-        let mut probe_owners = Vec::new();
-        let mut probe_schemas = Vec::new();
-        for &owner_id in owner_ids {
-            for &schema_id in &substring_schemas {
-                if !present.contains(&(owner_id, schema_id.to_owned())) {
-                    probe_owners.push(owner_id);
-                    probe_schemas.push(schema_id);
-                }
+    let mut missing_owners = Vec::new();
+    let mut missing_schemas = Vec::new();
+    for &owner_id in owner_ids {
+        for &schema_id in &substring_schemas {
+            if !present.contains(&(owner_id, schema_id.to_owned())) {
+                missing_owners.push(owner_id);
+                missing_schemas.push(schema_id);
             }
         }
-        if !probe_owners.is_empty() {
-            let presence_sql =
-                crate::search_candidates::ranked_presence_sql(&spiice.head().projection_table)?;
-            let found: Vec<(uuid::Uuid, String)> = sqlx::query_as(presence_sql)
-                .bind(&req.query)
-                .bind(tags)
-                .bind(req.since)
-                .bind(req.until)
-                .bind(&probe_owners)
-                .bind(&probe_schemas)
-                .bind(rescue)
-                .bind(matches!(req.supersession, SupersessionStatus::HeadsOnly))
-                .bind(kind_literal(req.kind))
-                .bind(matches!(req.tag_match, TagMatch::All))
-                .fetch_all(&mut *connection)
-                .await
-                .map_err(map_err)?;
-            present.extend(found);
-        }
     }
+    if missing_owners.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    // When a ranked query saturated its shared LIMIT or ran past a recency
+    // cursor, a missing pair may still have ranked candidates.
+    let owed_sql = crate::search_candidates::substring_owed_sql(
+        &spiice.head().projection_table,
+        recency_t.is_some() || ranked_saturated,
+    )?;
+    let owed: BTreeSet<(uuid::Uuid, String)> = sqlx::query_as(owed_sql)
+        .bind(&req.query)
+        .bind(tags)
+        .bind(req.since)
+        .bind(req.until)
+        .bind(&missing_owners)
+        .bind(&missing_schemas)
+        .bind(rescue)
+        .bind(matches!(req.supersession, SupersessionStatus::HeadsOnly))
+        .bind(kind_literal(req.kind))
+        .bind(matches!(req.tag_match, TagMatch::All))
+        .fetch_all(&mut *connection)
+        .await
+        .map_err(map_err)?
+        .into_iter()
+        .collect();
     let mut fallback_groups: BTreeMap<Vec<&'a str>, Vec<uuid::Uuid>> = BTreeMap::new();
     for &owner_id in owner_ids {
-        let missing_ids: Vec<&'a str> = substring_schemas
+        let owed_ids: Vec<&'a str> = substring_schemas
             .iter()
             .copied()
-            .filter(|schema_id| !present.contains(&(owner_id, (*schema_id).to_owned())))
+            .filter(|schema_id| owed.contains(&(owner_id, (*schema_id).to_owned())))
             .collect();
-        if !missing_ids.is_empty() {
-            fallback_groups
-                .entry(missing_ids)
-                .or_default()
-                .push(owner_id);
+        if !owed_ids.is_empty() {
+            fallback_groups.entry(owed_ids).or_default().push(owner_id);
         }
     }
     Ok(fallback_groups)
@@ -2732,10 +2710,7 @@ fn tsquery_sql(multilingual: bool, template: &'static str, text: &'static str) -
     )
 }
 
-/// Admit vector-port candidates through the ordinary memory read and the
-/// participating projections. The same memory predicate is used for final
-/// admission, so authorization and request filters have one author, and a
-/// semantic search pages the rows this statement returns.
+/// [`semantic_candidate_admission_sql_mode`] for the store's own vectors.
 #[cfg(any(test, feature = "testkit"))]
 fn semantic_candidate_admission_sql(
     spiices: &[SpiiceScan<'_>],
@@ -2744,11 +2719,12 @@ fn semantic_candidate_admission_sql(
     semantic_candidate_admission_sql_mode(spiices, req, false)
 }
 
-/// Admit vector-port candidates in one MVCC snapshot. When
-/// `require_committed_generation` is true (host vector index), the same
-/// statement also joins each `(candidate_id, generation)` against
-/// `embedding_heads.vector_generation` so authorization, series-head status,
-/// and generation verification cannot observe two different snapshots.
+/// Admit both legs' hits (`$1`) in one MVCC snapshot, through the statement
+/// every other search admits with, so authorization and request filters have one
+/// author. `similar` says of each whether the vector leg may rank it: it is a
+/// vector candidate (`$7`) of a participating projection and, when
+/// `require_committed_generation` (a host vector index), its score's generation
+/// is the committed one. A lexical hit stays when its score is not.
 fn semantic_candidate_admission_sql_mode(
     spiices: &[SpiiceScan<'_>],
     req: &MemorySearchRequest,
@@ -2785,7 +2761,7 @@ fn semantic_candidate_admission_sql_mode(
         probe
         .push_ident(&table)
         .push(" p
-                          WHERE p.memory_id = m.t
+                          WHERE p.memory_id = base.t
                             AND (p.owner_id = ANY($2::uuid[])
                                  OR (NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL
                                      AND p.memory_id IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_ids() WHERE owner_id=ANY($2::uuid[]))))
@@ -2799,11 +2775,11 @@ fn semantic_candidate_admission_sql_mode(
     if spiices.is_empty() {
         projection_pred.push("FALSE");
     }
-    let mut sql = search_admit_sql(
-        matches!(req.supersession, SupersessionStatus::HeadsOnly),
-        req.time_basis,
-    );
-    sql.push(" AND (").push_text(&projection_pred).push(")");
+    let mut sql = SqlText::new("SELECT base.*, base.t = ANY(");
+    sql.push_param(SEMANTIC_CANDIDATES_BIND)
+        .push("::uuid[]) AND (")
+        .push_text(&projection_pred)
+        .push(")");
     if require_committed_generation {
         let base = usize::from(schema_bind_base.get()) + spiices.len();
         let next_param = |offset: usize| {
@@ -2819,14 +2795,16 @@ fn semantic_candidate_admission_sql_mode(
             " AND EXISTS (
                   SELECT 1
                     FROM proxiima_core.embedding_heads eh
-                    JOIN unnest($1::uuid[], ",
+                    JOIN unnest(",
         )
+        .push_param(SEMANTIC_CANDIDATES_BIND)
+        .push("::uuid[], ")
         .push_param(gen_bind)
         .push(
             "::bigint[]) AS cg(entity_id, generation)
                       ON cg.entity_id = eh.entity_id
                      AND cg.generation = eh.vector_generation
-                   WHERE eh.entity_id = m.t
+                   WHERE eh.entity_id = base.t
                      AND eh.model_id = ",
         )
         .push_param(model_bind)
@@ -2834,6 +2812,12 @@ fn semantic_candidate_admission_sql_mode(
         .push_param(dim_bind)
         .push(" AND eh.vector_generation > 0)");
     }
+    sql.push(" AS similar FROM (")
+        .push_text(&search_admit_sql(
+            matches!(req.supersession, SupersessionStatus::HeadsOnly),
+            req.time_basis,
+        ))
+        .push(") base");
     Ok(sql)
 }
 
@@ -3009,7 +2993,7 @@ async fn scan_hybrid_legs_on_connection(
             let semantic = match req.semantic {
                 Some(_) => Some(
                     scan_embeddings_on_connection(
-                        connection, req, spiices, tuning, overfetch, vectors,
+                        connection, req, spiices, tuning, overfetch, vectors, &lexical,
                     )
                     .await?,
                 ),
@@ -3041,7 +3025,8 @@ async fn scan_hybrid_legs_on_connection(
         overfetch,
         Some(first_round),
     );
-    Ok((lexical, Some(leg.scan(connection, req).await?)))
+    let semantic = leg.scan(connection, req, &lexical).await?;
+    Ok((lexical, Some(semantic)))
 }
 
 /// Prepare the admission statement and both access routes once per search.
@@ -3098,9 +3083,10 @@ async fn scan_embeddings_on_connection(
     tuning: &PgTuning,
     overfetch: u32,
     vectors: &crate::vector_index::StoreVectors,
+    lexical: &HitBatch,
 ) -> Result<SemanticHits, StorageError> {
     match SemanticLeg::open(connection, req, spiices, tuning, overfetch, vectors).await? {
-        Some(leg) => leg.scan(connection, req).await,
+        Some(leg) => leg.scan(connection, req, lexical).await,
         None => Ok(SemanticHits::empty()),
     }
 }
@@ -3183,10 +3169,13 @@ impl<'a> SemanticLeg<'a> {
         }
     }
 
+    /// Read vector candidates until enough of them are admitted, and admit the
+    /// `lexical` hits with them.
     async fn scan(
         mut self,
         connection: &mut Transaction<'static, Postgres>,
         req: &MemorySearchRequest,
+        lexical: &HitBatch,
     ) -> Result<SemanticHits, StorageError> {
         let require_committed_generation =
             matches!(self.candidates, SemanticCandidates::Remote { .. });
@@ -3250,13 +3239,12 @@ impl<'a> SemanticLeg<'a> {
                 req,
                 &self.owner_ids,
                 &self.schema_sets,
+                lexical,
                 &candidate_ids,
                 remote_generations,
             )
             .await?;
-            // The statement reads discovered `t`s only, so each row has its hit.
-            let hits =
-                semantic_hits_for_admitted(&discovered, &admitted, require_committed_generation);
+            let hits = semantic_hits_for_admitted(&discovered, &admitted);
             let (usable, wanted) = if uses_hybrid_fusion(req) {
                 (hits.len(), self.overfetch)
             } else {
@@ -3293,7 +3281,7 @@ impl<'a> SemanticLeg<'a> {
         };
         Ok(SemanticHits {
             batch,
-            admitted,
+            admitted: admitted.into_values().map(|hit| hit.row).collect(),
             purge_epochs: purge_epochs.unwrap_or_default(),
         })
     }
@@ -3333,49 +3321,56 @@ async fn admit_search_route(
 
 fn semantic_hits_for_admitted(
     discovered: &BTreeMap<uuid::Uuid, (f32, i64)>,
-    admitted: &BTreeMap<uuid::Uuid, AdmitRow>,
-    require_committed_generation: bool,
+    admitted: &BTreeMap<uuid::Uuid, SemanticAdmitRow>,
 ) -> BTreeMap<uuid::Uuid, Hit> {
     discovered
         .iter()
-        .filter(|(t, _)| admitted.contains_key(t))
-        .map(|(&t, &(score, generation))| {
+        .filter(|(t, _)| admitted.get(t).is_some_and(|hit| hit.similar))
+        .map(|(&t, &(score, _))| {
             (
                 t,
                 Hit {
                     t,
                     lexical_score: None,
                     similarity_score: Some(score),
-                    similarity_generation: require_committed_generation.then_some(generation),
                 },
             )
         })
         .collect()
 }
 
-/// The rows of `candidate_ids` that `sql`, the
-/// [`semantic_candidate_admission_sql_mode`], admits, by `t`: one statement
-/// and one MVCC snapshot for authorization, supersession, and (for remote host
-/// indexes) committed `embedding_heads.vector_generation`.
+/// The rows of `lexical` and `candidate_ids` that `sql`, the
+/// [`semantic_candidate_admission_sql_mode`], admits, by `t`.
+#[allow(clippy::too_many_arguments)]
 async fn admit_semantic_candidates_on_connection(
     connection: &mut PgConnection,
     sql: &SqlText,
     req: &MemorySearchRequest,
     owner_ids: &[uuid::Uuid],
     schema_sets: &[Vec<&str>],
+    lexical: &HitBatch,
     candidate_ids: &[uuid::Uuid],
     remote_generations: Option<(&[i64], &proxiima_core::SpaceVector)>,
-) -> Result<BTreeMap<uuid::Uuid, AdmitRow>, StorageError> {
-    if candidate_ids.is_empty() {
+) -> Result<BTreeMap<uuid::Uuid, SemanticAdmitRow>, StorageError> {
+    let hit_ids: Vec<uuid::Uuid> = lexical
+        .rows
+        .iter()
+        .map(|hit| hit.t)
+        .chain(candidate_ids.iter().copied())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if hit_ids.is_empty() {
         return Ok(BTreeMap::new());
     }
     let mut query = sqlx::query_as(sql.clone())
-        .bind(candidate_ids)
+        .bind(hit_ids)
         .bind(owner_ids)
         .bind(kind_literal(req.kind))
         .bind(req.schema_id.as_ref().map(SchemaId::as_str))
         .bind(req.since)
-        .bind(req.until);
+        .bind(req.until)
+        .bind(candidate_ids);
     if !req.tags.is_empty() {
         query = query.bind(&req.tags);
     }
@@ -3388,108 +3383,27 @@ async fn admit_semantic_candidates_on_connection(
             .bind(semantic.space().model_id())
             .bind(crate::pgvector::Lane::of(semantic.space().dim()).width);
     }
-    let rows: Vec<AdmitRow> = query.fetch_all(connection).await.map_err(map_err)?;
-    Ok(rows.into_iter().map(|row| (row.t, row)).collect())
+    let rows: Vec<SemanticAdmitRow> = query.fetch_all(connection).await.map_err(map_err)?;
+    Ok(rows.into_iter().map(|hit| (hit.row.t, hit)).collect())
 }
 
-/// Final hybrid admission for a remote vector index: wraps [`search_admit_sql`]
-/// in one statement and one MVCC snapshot so every remote semantic score's
-/// generation is re-checked against `embedding_heads.vector_generation` without
-/// duplicating authorization or supersession predicates.
-fn hybrid_remote_admit_sql(heads_only: bool, time_basis: SearchTimeBasis) -> SqlText {
-    let mut sql = SqlText::new(
-        "SELECT base.t,
-                base.series,
-                base.is_current,
-                base.owner_id,
-                base.kind,
-                base.schema_id,
-                base.created_at,
-                base.occurred_at,
-                base.\"by\",
-                base.via,
-                EXISTS (
-                    SELECT 1
-                      FROM proxiima_core.embedding_heads eh
-                      JOIN unnest($1::uuid[], $7::bigint[]) AS cg(entity_id, generation)
-                        ON cg.entity_id = eh.entity_id
-                       AND cg.generation = eh.vector_generation
-                     WHERE eh.entity_id = base.t
-                       AND eh.model_id = $8
-                       AND eh.dim = $9
-                       AND eh.vector_generation > 0
-                ) AS similarity_current
-           FROM (",
-    );
-    sql.push_text(&search_admit_sql(heads_only, time_basis))
-        .push(") base");
-    sql
-}
-
-/// Admit `hits` in one statement. When `hits` carries remote semantic
-/// generations, re-validates each score's generation in the same admission
-/// snapshot: a superseded remote semantic score is cleared from `hits` (so
-/// hybrid fusion never spends a semantic rank on it), preserving any
-/// independently admitted lexical hit and dropping semantic-only stale hits.
+/// Admit `hits` in one statement.
 async fn admit_hits_on_connection(
     connection: &mut PgConnection,
     req: &MemorySearchRequest,
-    hits: &mut BTreeMap<uuid::Uuid, Hit>,
-    vectors: &crate::vector_index::StoreVectors,
+    hits: &BTreeMap<uuid::Uuid, Hit>,
 ) -> Result<Vec<MemorySearchResult>, StorageError> {
     if hits.is_empty() {
         return Ok(Vec::new());
     }
-    let owner_ids = search_owner_ids(req);
     let hit_ts: Vec<uuid::Uuid> = hits.keys().copied().collect();
-    let heads_only = matches!(req.supersession, SupersessionStatus::HeadsOnly);
-    let check_remote_generations = matches!(vectors, crate::vector_index::StoreVectors::Remote(_))
-        && req.semantic.is_some()
-        && hits.values().any(|hit| hit.similarity_generation.is_some());
-    if check_remote_generations && let Some(semantic) = req.semantic.as_ref() {
-        let generations: Vec<i64> = hit_ts
-            .iter()
-            .map(|t| {
-                hits.get(t)
-                    .and_then(|hit| hit.similarity_generation)
-                    .unwrap_or(0)
-            })
-            .collect();
-        let sql = hybrid_remote_admit_sql(heads_only, req.time_basis);
-        let rows: Vec<HybridAdmitRow> = sqlx::query_as(sql)
-            .bind(&hit_ts)
-            .bind(&owner_ids)
-            .bind(kind_literal(req.kind))
-            .bind(req.schema_id.as_ref().map(SchemaId::as_str))
-            .bind(req.since)
-            .bind(req.until)
-            .bind(&generations)
-            .bind(semantic.space().model_id())
-            .bind(crate::pgvector::Lane::of(semantic.space().dim()).width)
-            .fetch_all(&mut *connection)
-            .await
-            .map_err(map_err)?;
-        let mut results = Vec::with_capacity(rows.len());
-        for row in rows {
-            if let Some(hit) = hits.get_mut(&row.base.t) {
-                if hit.similarity_generation.is_some() && !row.similarity_current {
-                    hit.similarity_score = None;
-                    hit.similarity_generation = None;
-                }
-                if hit.lexical_score.is_none() && hit.similarity_score.is_none() {
-                    continue;
-                }
-            }
-            if let Some(result) = admit_row_to_result(req, hits, row.base) {
-                results.push(result);
-            }
-        }
-        return Ok(results);
-    }
-    let sql = search_admit_sql(heads_only, req.time_basis);
+    let sql = search_admit_sql(
+        matches!(req.supersession, SupersessionStatus::HeadsOnly),
+        req.time_basis,
+    );
     let rows: Vec<AdmitRow> = sqlx::query_as(sql)
         .bind(&hit_ts)
-        .bind(&owner_ids)
+        .bind(search_owner_ids(req))
         .bind(kind_literal(req.kind))
         .bind(req.schema_id.as_ref().map(SchemaId::as_str))
         .bind(req.since)
@@ -3497,10 +3411,19 @@ async fn admit_hits_on_connection(
         .fetch_all(&mut *connection)
         .await
         .map_err(map_err)?;
-    Ok(rows
-        .into_iter()
+    Ok(admitted_results(req, hits, rows))
+}
+
+/// The results of the admitted `rows`. A row without a hit is a vector
+/// candidate its leg may not rank and no word found.
+fn admitted_results(
+    req: &MemorySearchRequest,
+    hits: &BTreeMap<uuid::Uuid, Hit>,
+    rows: Vec<AdmitRow>,
+) -> Vec<MemorySearchResult> {
+    rows.into_iter()
         .filter_map(|row| admit_row_to_result(req, hits, row))
-        .collect())
+        .collect()
 }
 
 /// An admitted row's result, scored from its hit in `hits`, where both legs'
