@@ -324,9 +324,12 @@ const PLEASE: Untimed = ("user", false, "Yes, please.");
 const DOOR: Untimed = ("agent", false, "Shall we paint the door?");
 const BLUE: Untimed = ("user", false, "Make it blue.");
 
+/// A turn as a decision quotes it, and the place of the question it answers.
+type Quote<'a> = (Untimed<'a>, Option<usize>);
+
 /// `turns` as an agent quotes them, each answer with its question's place.
-fn quoted(conversation: &str, turns: &[(Untimed<'_>, Option<usize>)]) -> Value {
-    let sentence = |((speaker, _, words), answers): &(Untimed<'_>, Option<usize>)| {
+fn quoted(conversation: &str, turns: &[Quote<'_>]) -> Value {
+    let sentence = |((speaker, _, words), answers): &Quote<'_>| {
         let mut sentence = said(conversation, (speaker, 0, words));
         if let Some(question) = answers {
             sentence["answers"] = json!(question);
@@ -355,6 +358,58 @@ impl Shop {
     }
 }
 
+const NOTED: &str = "noted";
+const PROVEN: &str = "proven";
+
+/// The turns one batch sends, what a decision quotes of them, and the proof of
+/// each quote.
+const BATCHES: [(&[Untimed], &[Quote], &[&str]); 6] = [
+    (
+        &[GATE, CLOSE, PLEASE],
+        &[(GATE, None), (CLOSE, None), (PLEASE, Some(1))],
+        &[PROVEN, PROVEN, PROVEN],
+    ),
+    // Two questions with their answers, all in one moment.
+    (
+        &[CLOSE, PLEASE, DOOR, BLUE],
+        &[
+            (CLOSE, None),
+            (PLEASE, Some(0)),
+            (DOOR, None),
+            (BLUE, Some(2)),
+        ],
+        &[PROVEN, PROVEN, PROVEN, PROVEN],
+    ),
+    // Neither answer belongs to the other question.
+    (
+        &[CLOSE, PLEASE, DOOR, BLUE],
+        &[
+            (CLOSE, None),
+            (BLUE, Some(0)),
+            (DOOR, None),
+            (PLEASE, Some(2)),
+        ],
+        &[PROVEN, NOTED, PROVEN, NOTED],
+    ),
+    // Directly after each other, one speaker's turns may be one message.
+    (
+        &[GATE, BLUE, CLOSE],
+        &[(GATE, None), (BLUE, None), (CLOSE, None)],
+        &[NOTED, NOTED, PROVEN],
+    ),
+    (
+        &[CLOSE, PLEASE, BLUE],
+        &[(CLOSE, None), (PLEASE, Some(0)), (BLUE, None)],
+        &[PROVEN, NOTED, NOTED],
+    ),
+    // The question that was asked last is the one that was answered.
+    (
+        &[DOOR, GATE, CLOSE, PLEASE],
+        &[(DOOR, None), (PLEASE, Some(0)), (GATE, Some(0))],
+        &[PROVEN, NOTED, PROVEN],
+    ),
+];
+
 /// Turns sent in one batch without a time are stored in one moment. The moment
 /// makes them no pieces of one message, and an answer still follows its own
 /// question, whether the decision, its share or the batch comes first.
@@ -363,56 +418,8 @@ impl Shop {
 #[tokio::test]
 async fn decision_arrival_of_a_batch_without_times_proves_its_turns() -> TestResult {
     let shop = Shop::new("proxiima_arrival_untimed").await?;
-    let noted = "noted";
-    let proven = "proven";
-    let cases: [(&[Untimed<'_>], Vec<(Untimed<'_>, Option<usize>)>, &[&str]); 6] = [
-        (
-            &[GATE, CLOSE, PLEASE],
-            vec![(GATE, None), (CLOSE, None), (PLEASE, Some(1))],
-            &[proven, proven, proven],
-        ),
-        // Two questions with their answers, all in one moment.
-        (
-            &[CLOSE, PLEASE, DOOR, BLUE],
-            vec![
-                (CLOSE, None),
-                (PLEASE, Some(0)),
-                (DOOR, None),
-                (BLUE, Some(2)),
-            ],
-            &[proven, proven, proven, proven],
-        ),
-        // Neither answer belongs to the other question.
-        (
-            &[CLOSE, PLEASE, DOOR, BLUE],
-            vec![
-                (CLOSE, None),
-                (BLUE, Some(0)),
-                (DOOR, None),
-                (PLEASE, Some(2)),
-            ],
-            &[proven, noted, proven, noted],
-        ),
-        // Directly after each other, one speaker's turns may be one message.
-        (
-            &[GATE, BLUE, CLOSE],
-            vec![(GATE, None), (BLUE, None), (CLOSE, None)],
-            &[noted, noted, proven],
-        ),
-        (
-            &[CLOSE, PLEASE, BLUE],
-            vec![(CLOSE, None), (PLEASE, Some(0)), (BLUE, None)],
-            &[proven, noted, noted],
-        ),
-        // The question that was asked last is the one that was answered.
-        (
-            &[DOOR, GATE, CLOSE, PLEASE],
-            vec![(DOOR, None), (PLEASE, Some(0)), (GATE, Some(0))],
-            &[proven, noted, proven],
-        ),
-    ];
     for order in ["the batch", "the decision", "the share"] {
-        for (number, (turns, quotes, expected)) in cases.iter().enumerate() {
+        for (number, (turns, quotes, expected)) in BATCHES.iter().enumerate() {
             let mut in_one_moment = false;
             for round in 0..20 {
                 let conversation = format!("codex/{order} {number} {round}");
@@ -420,15 +427,15 @@ async fn decision_arrival_of_a_batch_without_times_proves_its_turns() -> TestRes
                 let read = match order {
                     "the batch" => {
                         in_one_moment = shop.send(&conversation, turns).await?;
-                        shop.decide(quotes).await?
+                        shop.decide(quotes.clone()).await?
                     }
                     "the decision" => {
-                        let decision = shop.decide(quotes).await?;
+                        let decision = shop.decide(quotes.clone()).await?;
                         in_one_moment = shop.send(&conversation, turns).await?;
                         decision
                     }
                     _ => {
-                        let made = shop.correct_as(&shop.me, quotes).await?;
+                        let made = shop.correct_as(&shop.me, quotes.clone()).await?;
                         let give = (0..expected.len()).map(|at| slot(&made, at)).collect();
                         let shared = shop.share_as(&shop.me, &handle_of(&made)?, give).await?;
                         in_one_moment = shop.send(&conversation, turns).await?;
@@ -520,12 +527,12 @@ async fn decision_arrival_of_a_batch_proves_what_its_turns_would() -> TestResult
     for (number, (length, users, timed)) in shapes.enumerate() {
         let turns: Vec<Untimed<'_>> = (0..length)
             .map(|at| {
-                let speaker = if users >> at & 1 == 1 {
+                let speaker = if (users >> at) & 1 == 1 {
                     "user"
                 } else {
                     "agent"
                 };
-                (speaker, timed >> at & 1 == 1, words[at])
+                (speaker, (timed >> at) & 1 == 1, words[at])
             })
             .collect();
         // Every turn, and every later answer to every question.
