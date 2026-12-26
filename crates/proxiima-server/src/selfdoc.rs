@@ -1055,10 +1055,10 @@ fn push_search_arguments(out: &mut String, s: Surface) {
         out.push_str("takes space keys; ");
     }
     out.push_str(
-        "empty or omitted searches the current owner. `all_spaces: true` searches every space \
-         you may read, with `spaces` left empty. `cursor` is the previous response's \
-         `next_cursor` and returns the page after it: the query, mode, filters, order, spaces, \
-         score arguments and `skip` must stay unchanged, while `limit`, `include_body` and \
+        "empty or omitted, the host chooses: to search one space, name it (`current` is this \
+         session's space). `all_spaces: true`, `spaces` empty, searches all you may \
+         read. `cursor`, a response's `next_cursor`, pages on: keep query, mode, \
+         filters, order, spaces, score arguments and `skip`; `limit`, `include_body` and \
          `neighbor_edges` may vary.\n\n",
     );
 }
