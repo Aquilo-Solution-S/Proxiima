@@ -19,10 +19,10 @@ fn connection_exhaustion_is_read_from_the_pool_and_server_messages() {
 use time::OffsetDateTime;
 
 use super::{
-    ADMIN_URL_UNSET, ADMIN_URL_VAR, BUILTIN_FAMILIES, MAX_FAMILY_PREFIX_BYTES, RESERVED_PREFIXES,
-    SPLIT_ROLE_PASSWORD, TemplateFamily, TemplateFamilyError, connect_admin, create_db, db_url,
-    db_url_from_admin, drop_unused_db_on, name_is_stale_clone, redacted_url, role_url_from_admin,
-    template_family, trimmed_url, unique_db_name,
+    ADMIN_URL_UNSET, ADMIN_URL_VAR, BUILTIN_FAMILIES, CloneCopy, MAX_FAMILY_PREFIX_BYTES,
+    RESERVED_PREFIXES, SPLIT_ROLE_PASSWORD, TemplateFamily, TemplateFamilyError, connect_admin,
+    create_db, db_url, db_url_from_admin, drop_unused_db_on, name_is_stale_clone, redacted_url,
+    role_url_from_admin, template_family, trimmed_url, unique_db_name,
 };
 
 /// Provisioning twice leaves the fixture roles with one, fixed SCRAM
@@ -642,4 +642,23 @@ async fn wait_for_blocked_backend(
             return;
         }
     }
+}
+
+#[test]
+fn a_template_is_copied_as_files_only_without_fsync_and_from_version_15() {
+    let statement = |fsync, version_num| {
+        CloneCopy::for_server(fsync, version_num)
+            .statement("clone", "source")
+            .expect("statement")
+            .as_str()
+            .to_owned()
+    };
+    let default = r#"CREATE DATABASE "clone" TEMPLATE "source""#;
+    let files = r#"CREATE DATABASE "clone" TEMPLATE "source" STRATEGY FILE_COPY"#;
+
+    assert_eq!(statement(false, 180_000), files);
+    assert_eq!(statement(false, 150_000), files);
+    assert_eq!(statement(false, 149_999), default, "no STRATEGY before 15");
+    assert_eq!(statement(true, 180_000), default, "fsync is on");
+    assert_eq!(statement(true, 149_999), default);
 }

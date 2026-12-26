@@ -44,6 +44,8 @@ const DROP_RETRY_DELAY: Duration = Duration::from_millis(proxiima_core::ledger!(
 ));
 const SQLSTATE_DATABASE_ACCESSED: &str = "55006";
 const SQLSTATE_UNDEFINED_DATABASE: &str = "3D000";
+/// The first `server_version_num` whose `CREATE DATABASE` takes a `STRATEGY`.
+const FIRST_VERSION_WITH_STRATEGY: i32 = 150_000;
 /// Untracked leftovers (pre-harness leaks) older than this are swept at boot.
 const UNTRACKED_GRACE: time::Duration = time::Duration::seconds(proxiima_core::ledger!(
     Proxiima.Repository.cloneGraceSeconds
@@ -1422,6 +1424,53 @@ pub async fn drop_stale_templates(keep: &str) -> Result<usize, sqlx::Error> {
     Ok(dropped)
 }
 
+/// How the server copies a template into a clone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloneCopy {
+    /// The server's own choice: since `PostgreSQL` 15 block by block through
+    /// the WAL.
+    ServerDefault,
+    /// Whole files, between two forced checkpoints.
+    Files,
+}
+
+impl CloneCopy {
+    /// A checkpoint writes what every test has unwritten. With `fsync` on it
+    /// then waits for the disk, and the other tests with it.
+    const fn for_server(fsync: bool, version_num: i32) -> Self {
+        if !fsync && version_num >= FIRST_VERSION_WITH_STRATEGY {
+            Self::Files
+        } else {
+            Self::ServerDefault
+        }
+    }
+
+    async fn on(conn: &mut PgConnection) -> Result<Self, sqlx::Error> {
+        let (fsync, version_num) = sqlx::query_as(
+            "SELECT current_setting('fsync')::boolean,
+                    current_setting('server_version_num')::integer",
+        )
+        .fetch_one(conn)
+        .await?;
+        Ok(Self::for_server(fsync, version_num))
+    }
+
+    fn statement(self, name: &str, template: &str) -> Result<SqlText, sqlx::Error> {
+        let mut statement = SqlText::new("CREATE DATABASE ");
+        statement
+            .push_ident(&ident(name)?)
+            .push(" TEMPLATE ")
+            .push_ident(&ident(template)?);
+        match self {
+            Self::ServerDefault => {}
+            Self::Files => {
+                statement.push(" STRATEGY FILE_COPY");
+            }
+        }
+        Ok(statement)
+    }
+}
+
 /// Create a unique database cloned from `template`.
 ///
 /// Retries the transient `55006` source-template-accessed error raised
@@ -1445,11 +1494,7 @@ pub async fn create_db_from_template(prefix: &str, template: &str) -> Result<Str
 /// As [`create_db_from_template`].
 pub async fn create_named_db_from_template(name: &str, template: &str) -> Result<(), sqlx::Error> {
     let mut conn = connect_admin().await?;
-    let mut statement = SqlText::new("CREATE DATABASE ");
-    statement
-        .push_ident(&ident(name)?)
-        .push(" TEMPLATE ")
-        .push_ident(&ident(template)?);
+    let statement = CloneCopy::on(&mut conn).await?.statement(name, template)?;
     let mut last_error = None;
 
     for _ in 0..DROP_RETRIES {
