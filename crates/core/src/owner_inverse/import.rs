@@ -58,6 +58,13 @@ pub enum OwnerImportRefusal {
     StoreNumber { stream: u16, store: u16 },
     #[error("{id} was minted under another store number than the stream's")]
     ForeignId { id: Uuid },
+    /// An imported mint floor exceeds the clock skew allowed by
+    /// `Proxiima.Identity.importIdTimeAllowed`.
+    #[error(
+        "{id} is more than {} minutes ahead of the database clock",
+        crate::OCCURRED_AT_FUTURE_BOUND.whole_minutes()
+    )]
+    FutureId { id: Uuid },
     #[error("pin from {source_t} starts at no version the stream holds")]
     PinOutsideStream { source_t: Uuid },
     #[error("the pins the rows project differ from the stream's pin records")]
@@ -533,6 +540,47 @@ impl OwnerImport {
     #[must_use]
     pub const fn versions(&self) -> &BTreeSet<Uuid> {
         &self.rows.versions
+    }
+
+    /// Check every ID that can advance the shared generator against the
+    /// import transaction's database clock (`Proxiima.Identity.importIdTimeAllowed`).
+    /// A pin endpoint alone never supplies a version or an erase witness.
+    ///
+    /// # Errors
+    ///
+    /// A missing or unreadable erase bound, or [`OwnerImportRefusal::FutureId`]
+    /// naming the greatest floor if it lies too far ahead.
+    pub fn check_mint_floor(
+        &self,
+        database_now: time::OffsetDateTime,
+    ) -> Result<(), OwnerImportRefusal> {
+        // The timestamp leads the UUID, so bounding the greatest ID bounds
+        // every version (including forgotten ones) and every erase bound.
+        let mut floor = self.versions().last().copied();
+        let (table, column) = crate::spiice::spiice0::CONVERSATION_ERASE_BOUND;
+        for row in self
+            .taken()
+            .iter()
+            .filter(|staged| staged.surface.table == table)
+            .flat_map(StagedSurface::rows)
+        {
+            let Some(id) = uuid_field(row, column) else {
+                let table = table.to_owned();
+                let column = column.to_owned();
+                return Err(if row.contains_key(&column) {
+                    OwnerImportRefusal::BadValue { table, column }
+                } else {
+                    OwnerImportRefusal::MissingColumn { table, column }
+                });
+            };
+            floor = floor.max(Some(id));
+        }
+        if let Some(id) = floor
+            && crate::memory_uuid::created_at(id) > database_now + crate::OCCURRED_AT_FUTURE_BOUND
+        {
+            return Err(OwnerImportRefusal::FutureId { id });
+        }
+        Ok(())
     }
 
     /// The pin targets the stream does not hold.

@@ -70,7 +70,7 @@ pub enum EraseCause {
 pub struct ConversationErasure {
     /// Memory id strictly above every id the store held at the yes: the
     /// bound for what goes (`t < until`) and the floor for later writes in
-    /// this conversation. Nothing reads a wall-clock time out of it.
+    /// this conversation. Its time never says which message came before the yes.
     pub until: MemoryId,
     /// Database `clock_timestamp()` read in the same transaction after the
     /// exclusive fence: a new message in this conversation said before this

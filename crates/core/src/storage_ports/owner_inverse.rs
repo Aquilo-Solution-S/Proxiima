@@ -81,7 +81,9 @@ pub trait OwnerInversePort: Send + Sync {
     /// its completed receipts name `objects`. The transaction takes each
     /// object's key lock after the owner's fence, and refuses an object the
     /// purge queue owes or `objects` finds gone
-    /// (`Proxiima.ObjectMaintenance.purgeOrder`).
+    /// (`Proxiima.ObjectMaintenance.purgeOrder`). Before it writes, it holds
+    /// `import` against its own clock with
+    /// [`crate::owner_inverse::OwnerImport::check_mint_floor`].
     ///
     /// Defaults to failing, so a backend without an import says so.
     async fn import_owner(

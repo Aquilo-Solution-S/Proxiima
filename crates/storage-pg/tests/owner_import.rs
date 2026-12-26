@@ -441,6 +441,78 @@ async fn every_read_answers_the_same_in_both_stores() -> TestResult {
 }
 
 #[tokio::test]
+async fn an_import_bounds_every_mint_floor_before_it_can_date_another_owners_fact() -> TestResult {
+    let source = Store::new("owner_import_clock_source").await;
+    let user = UserId::new(Uuid::now_v7());
+    let owner = OwnerId::from(user);
+    create_user(source.pg.pool_for_tests(), user).await?;
+    let before: time::OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(source.pg.pool_for_tests())
+        .await?;
+    let note = TestNote::new("garden", "sow beans")
+        .create(&source.pg, owner)
+        .await?;
+    let goal = TestGoal::new("harvest").create(&source.pg, owner).await?;
+    let erasure = source
+        .engine
+        .begin_conversation_erase(&source.witness, owner, "garden")
+        .await?;
+    let stream = String::from_utf8(
+        source
+            .export(OwnerExportTarget::PersonalOwner { user_id: user })
+            .await?,
+    )?;
+
+    let receiving = Store::new("owner_import_clock_destination").await;
+    let fast_clock =
+        proxiima_core::MemoryUuidGenerator::with_clock_offset_for_tests(time::Duration::days(365));
+    for original in [
+        note.memory_id.into_inner(),
+        goal.t,
+        erasure.until.into_inner(),
+    ] {
+        // Move one ID everywhere it occurs, including its sidecars and pins.
+        let id = fast_clock.new_uuid(source.engine.store_number());
+        let ahead = stream.replace(&original.to_string(), &id.to_string());
+        assert_eq!(
+            receiving.refused(ahead.as_bytes()).await,
+            OwnerImportRefusal::FutureId { id }
+        );
+    }
+
+    receiving.import(stream.as_bytes()).await?;
+    // A slow, isolated writer must actually take the imported version as its
+    // floor. The next owner's Fact uses that same generator and no supplied time.
+    let writer = receiving
+        .pg
+        .with_clock_offset_for_tests(time::Duration::days(-365));
+    let revision = TestNote::new("garden", "sow beans after the frost")
+        .handle(note.handle)
+        .create(&writer, owner)
+        .await?;
+    assert_eq!(revision.displaced, Some(note.memory_id));
+    assert!(revision.memory_id > note.memory_id);
+    let other = UserId::new(Uuid::now_v7());
+    create_user(writer.pool_for_tests(), other).await?;
+    let fact = TestNote::new("weather", "no frost")
+        .create(&writer, OwnerId::from(other))
+        .await?;
+    assert!(fact.memory_id > revision.memory_id);
+    let (occurred, after): (time::OffsetDateTime, time::OffsetDateTime) = sqlx::query_as(
+        "SELECT occurred_at, clock_timestamp() FROM proxiima_core.live_memory
+          WHERE t = $1 AND owner_id = $2",
+    )
+    .bind(fact.memory_id.into_inner())
+    .bind(other.into_inner())
+    .fetch_one(writer.pool_for_tests())
+    .await?;
+    assert_eq!(occurred, fact.memory_id.created_at());
+    // The test may cross UTC midnight.
+    assert!((before.date()..=after.date()).contains(&occurred.date()));
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_reexport_gives_the_same_rows_and_pins() -> TestResult {
     let source = Store::new("owner_import_reexport_a").await;
     let history = History::write(&source).await?;

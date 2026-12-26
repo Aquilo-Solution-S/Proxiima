@@ -7908,6 +7908,13 @@ stateDiagram-v2
 
 - timestampOverflow
 
+**Imported id**: An ID an owner import brings, including a pin target absent from the stream.
+
+- memoryVersion
+- goalVersion
+- conversationEraseBound
+- pinEndpoint
+
 **Store number state**: The persisted store number relative to the configured number.
 
 - absent
@@ -7991,6 +7998,19 @@ stateDiagram-v2
 | atOrBehind | exhausted | overflow | refused: timestampOverflow |
 
 - monotonic mint: A mint advances past the revision floor and the last mint, even when the clock stalls.
+
+| imported id | past bound | import id time allowed |
+| --- | --- | --- |
+| memoryVersion | yes | no |
+| memoryVersion | no | yes |
+| goalVersion | yes | no |
+| goalVersion | no | yes |
+| conversationEraseBound | yes | no |
+| conversationEraseBound | no | yes |
+| pinEndpoint | yes | yes |
+| pinEndpoint | no | yes |
+
+- import id time allowed: An owner import is refused before any of its rows is written if a mint floor it brings lies more than `Proxiima.Memory.futureOccurrenceMinutes` ahead of the database clock, and the refusal names the greatest one. An absent pin target sets no floor.
 
 | store number state | store number event | store number lifecycle |
 | --- | --- | --- |
