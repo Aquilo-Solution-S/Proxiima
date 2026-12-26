@@ -5295,15 +5295,16 @@ stateDiagram-v2
 
 - claim eligible: Claim only pending rows whose locks and owner-space bindings permit work.
 
-| job state | backlog group | diagnostic claim age |
-| --- | --- | --- |
-| pending | queued | no |
-| processing | queued | yes |
-| failed | failed | no |
-| failedPermanent | failed | no |
+| job state | backlog group | diagnostic claim age | transfer job |
+| --- | --- | --- | --- |
+| pending | queued | no | pending |
+| processing | queued | yes | pending |
+| failed | failed | no | failed |
+| failedPermanent | failed | no | failedPermanent |
 
 - backlog group: The backlog groups pending and processing, and both kinds of failure.
 - diagnostic claim age: Only processing diagnostics expose claim age.
+- transfer job: Changing a job's Owner ends its claim in the same transaction, clearing its token and claim time without changing its queue position or error.
 
 | claim event | settle claim |
 | --- | --- |

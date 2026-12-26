@@ -859,7 +859,8 @@ async fn persist_series_head_transfer(
 /// - [`TransferLeg::Rehomed`] sets the surface's declared owner column,
 ///   selecting on the column the key names against the series' `t` set and
 ///   the source owner. That covers `memory`, `sketch`, the three
-///   embedding tables and EVERY spiice's projection with one statement shape.
+///   embedding tables and EVERY spiice's projection with one statement shape,
+///   which on the embedding queue also ends the claims of the moved jobs.
 /// - [`TransferLeg::Dropped`] deletes them — one member, `ingest_keys`,
 ///   whose receipt proves admission by the SOURCE and does not travel.
 ///
@@ -917,7 +918,17 @@ fn series_leg_sql(table: &str, leg: TransferLeg) -> Result<SqlText, StorageError
             sql.push_ident(&table)
                 .push(" SET ")
                 .push_ident(&owner)
-                .push(" = $2 WHERE ")
+                .push(" = $2");
+            if table.as_str() == EMBEDDING_JOBS_SURFACE {
+                // `Proxiima.Embeddings.transferJob`. A claim belongs to the
+                // source owner, even when both owners use the same space.
+                sql.push(
+                    ", status = CASE WHEN status = 'processing' THEN 'pending' ELSE status END,
+                       claimed_at = NULL,
+                       claim_token = NULL",
+                );
+            }
+            sql.push(" WHERE ")
                 .push_ident(&key)
                 .push(" = ANY($1::uuid[]) AND ")
                 .push_ident(&owner)
@@ -1101,6 +1112,9 @@ async fn goal_linked_series(
 /// orchestration lives rather than inside it.
 pub(super) const BLOB_SURFACE: &str = "proxiima_core.blob";
 const CONTENT_SURFACE: &str = "proxiima_core.content";
+/// The queue whose moved rows also lose their claim
+/// (`Proxiima.Embeddings.transferJob`).
+const EMBEDDING_JOBS_SURFACE: &str = "proxiima_core.embedding_jobs";
 
 /// The dedupe arm's payload, carried as itself.
 ///

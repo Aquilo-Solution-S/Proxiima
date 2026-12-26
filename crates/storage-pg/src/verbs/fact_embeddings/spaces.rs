@@ -334,8 +334,7 @@ WITH keep AS (
 /// in canonical `(entity_id, model_id, dim)` order, the order a publication
 /// settles its claims in. A job another transaction holds is waited for, and
 /// its status is rechecked once that transaction commits: a requeue from
-/// `failed` to `pending` still goes, and a claim settling as `processing`
-/// stays in an Owner's purge and goes in a series'. A caller holds no
+/// `failed` to `pending` still goes, and a claim stays. A caller holds no
 /// embedding-key lock and no head or vector row while this waits, since a
 /// publisher settling its claim locks the row before it waits on its key lock,
 /// and a forget deletes a memory's jobs before its heads and vectors.
@@ -345,7 +344,7 @@ WITH doomed_jobs AS (
        FROM proxiima_core.embedding_jobs j
       WHERE j.owner_id = $1
         AND ($4::uuid[] IS NULL OR j.entity_id = ANY($4::uuid[]))
-        AND ($4::uuid[] IS NOT NULL OR j.status <> 'processing')
+        AND j.status <> 'processing'
         AND NOT EXISTS (
             SELECT 1
               FROM unnest($2::text[], $3::smallint[]) AS k(model_id, dim)
@@ -430,12 +429,9 @@ pub(crate) async fn purge_embedding_spaces(
     crate::owner_scope::finish_transaction(tx, result).await
 }
 
-/// A destination with no route keeps none of the series' embedding state,
-/// so this statement names no space, and deletes a `processing` claim too
-/// ([`JobsPurged::Series`]). Its job delete waits on locked rows: a
-/// transfer holds both owners' fences exclusively, and a publisher takes its
-/// owner's fence shared before it locks a job row, so no publisher holds one
-/// of these rows while waiting on the transfer.
+/// A destination with no route keeps none of the series' embedding state
+/// ([`JobsPurged::Series`]). The move of the jobs already locked their rows,
+/// so this waits for none of them.
 const DROP_SERIES_EMBEDDINGS_SQL: &str = "
 WITH vectors AS (
      DELETE FROM proxiima_core.embeddings
@@ -456,9 +452,8 @@ WITH vectors AS (
         (SELECT count(*) FROM heads)::bigint AS heads,
         (SELECT count(*) FROM jobs)::bigint AS jobs";
 
-/// A transfer's leg: after the rows of the series whose versions are `ts`
-/// moved to `owner_id`, drop their vectors, heads and jobs in spaces the
-/// destination's route does not name, a `processing` claim among them
+/// After the versions in `ts` move to `owner_id`, drop their vectors, heads
+/// and jobs in spaces the destination's route does not name
 /// ([`JobsPurged::Series`]).
 pub(crate) async fn purge_series_embedding_spaces_in_tx(
     tx: &mut Transaction<'_, Postgres>,
@@ -569,12 +564,10 @@ enum JobsPurged<'a> {
     /// records the claim's space as retired, so a schema evolution queues no
     /// successor there, and a later batch deletes the claim once it settled.
     Owner,
-    /// The transferred series' versions, a `processing` claim included: the
-    /// claim stays fenced by the Owner and token it was taken under, so its
-    /// publisher meets `Conflict` and drops its vector, and the destination,
-    /// whose retired spaces a transfer does not record, keeps no job in a
-    /// space its route does not name for an evolution to queue a successor
-    /// from.
+    /// All jobs of the transferred versions outside the destination's route:
+    /// the move already ended their claims (`Proxiima.Embeddings.transferJob`).
+    /// A transfer records no retired spaces, so it leaves no unrouted job
+    /// from which a schema evolution could queue a successor.
     Series(&'a [uuid::Uuid]),
 }
 

@@ -31,7 +31,7 @@ mod pg_tests {
     use proxiima_core::{
         AgentDerivationV1, DerivationIdentity, DerivedMemory, MemoryId, OperatorId, SeriesHandle,
     };
-    use proxiima_core::{EmbeddingSpace, SpaceVector};
+    use proxiima_core::{EmbeddingJobClaim, EmbeddingJobPort, EmbeddingSpace, SpaceVector};
 
     use super::super::{
         EmbeddingHeadWrite, EmbeddingReconcileOptions, EmbeddingReconcileScope,
@@ -1964,8 +1964,10 @@ mod pg_tests {
     }
 
     #[derive(Debug, PartialEq, Eq, sqlx::FromRow)]
-    struct BackfillJobSnapshot {
+    struct JobSnapshot {
         job_id: Uuid,
+        owner_id: Uuid,
+        retry_position: Option<Uuid>,
         status: String,
         last_error: Option<String>,
         claim_token: Option<Uuid>,
@@ -1975,10 +1977,10 @@ mod pg_tests {
     #[derive(Debug)]
     struct BackfillProgress {
         enqueued: Vec<usize>,
-        permanent_before: BackfillJobSnapshot,
-        permanent_after: BackfillJobSnapshot,
-        other_model_before: BackfillJobSnapshot,
-        other_model_after: BackfillJobSnapshot,
+        permanent_before: JobSnapshot,
+        permanent_after: JobSnapshot,
+        other_model_before: JobSnapshot,
+        other_model_after: JobSnapshot,
         later_target_jobs: i64,
         foreign_owner_jobs: i64,
     }
@@ -2050,8 +2052,8 @@ mod pg_tests {
             "provider rejects this input forever",
         )
         .await?;
-        let permanent_before = backfill_job_snapshot(pool, earlier, "stub-fact-embed").await?;
-        let other_model_before = backfill_job_snapshot(pool, later, "other-model").await?;
+        let permanent_before = job_snapshot(pool, earlier, "stub-fact-embed").await?;
+        let other_model_before = job_snapshot(pool, later, "other-model").await?;
         let registry = SpiiceRegistry::new().freeze_or_panic_for_tests();
         let configured_pg = pg.clone().with_spiices(&registry);
         let engine =
@@ -2072,9 +2074,9 @@ mod pg_tests {
         Ok(BackfillProgress {
             enqueued,
             permanent_before,
-            permanent_after: backfill_job_snapshot(pool, earlier, "stub-fact-embed").await?,
+            permanent_after: job_snapshot(pool, earlier, "stub-fact-embed").await?,
             other_model_before,
-            other_model_after: backfill_job_snapshot(pool, later, "other-model").await?,
+            other_model_after: job_snapshot(pool, later, "other-model").await?,
             later_target_jobs: sqlx::query_scalar(
                 "SELECT count(*) FROM proxiima_core.embedding_jobs
                   WHERE owner_id = $1 AND entity_id = $2 AND model_id = 'stub-fact-embed'",
@@ -2121,13 +2123,14 @@ mod pg_tests {
         Ok(written.memory_id)
     }
 
-    async fn backfill_job_snapshot(
+    async fn job_snapshot(
         pool: &sqlx::PgPool,
         memory_id: MemoryId,
         model: &str,
-    ) -> Result<BackfillJobSnapshot, sqlx::Error> {
+    ) -> Result<JobSnapshot, sqlx::Error> {
         sqlx::query_as(
-            "SELECT job_id, status::text, last_error, claim_token, claimed_at IS NULL AS unclaimed
+            "SELECT job_id, owner_id, retry_position, status::text, last_error, claim_token,
+                    claimed_at IS NULL AS unclaimed
                FROM proxiima_core.embedding_jobs WHERE entity_id = $1 AND model_id = $2",
         )
         .bind(memory_id.into_inner())
@@ -2373,100 +2376,224 @@ mod pg_tests {
         result
     }
 
+    async fn assert_claim_fenced(
+        pg: &crate::PgStorage,
+        stale: &EmbeddingJobClaim,
+    ) -> Result<(), StorageError> {
+        let claims = std::slice::from_ref(stale);
+        assert_eq!(pg.renew_embedding_jobs(claims).await?, 0);
+        for transition in [
+            pg.complete_embedding_job(stale).await,
+            pg.fail_embedding_job(stale, "stale failure").await,
+            pg.fail_embedding_job_permanently(stale, None, "stale refusal")
+                .await,
+            pg.release_embedding_jobs(claims, "stale release").await,
+            pg.defer_embedding_jobs(claims, "stale deferral").await,
+            insert_claimed_fact_embedding(pg, stale, [0.1, 0.2, 0.3])
+                .await
+                .map(|_| ()),
+        ] {
+            assert!(
+                matches!(transition, Err(StorageError::Conflict(_))),
+                "a former claim cannot change the job or publish a vector: {transition:?}"
+            );
+        }
+        Ok(())
+    }
+
+    // `Proxiima.Embeddings.transferJob`.
+    async fn assert_destination_can_claim_immediately(
+        pg: &crate::PgStorage,
+        stale: &EmbeddingJobClaim,
+        destination: OwnerId,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let pool = pg.pool_for_tests();
+        let job = job_snapshot(pool, stale.entity_id, stale.space.model_id()).await?;
+        assert_eq!(job.owner_id, destination.into_inner());
+        assert_eq!(job.job_id, stale.job_id);
+        assert_eq!(job.status, "pending");
+        assert!(job.unclaimed, "the move clears the claim time");
+        assert_eq!(job.claim_token, None);
+        assert_claim_fenced(pg, stale).await?;
+
+        let claims = pg.claim_pending_embedding_jobs(1, &[], &[]).await?;
+        assert_eq!(claims.len(), 1);
+        let successor = &claims[0];
+        assert_eq!(successor.job_id, stale.job_id);
+        assert_eq!(successor.owner, destination);
+        assert_ne!(successor.claim_token, stale.claim_token);
+        assert_claim_fenced(pg, stale).await?;
+        let former_owner = EmbeddingJobClaim {
+            owner: stale.owner,
+            ..successor.clone()
+        };
+        assert_claim_fenced(pg, &former_owner).await?;
+        insert_claimed_fact_embedding(pg, successor, [0.4, 0.5, 0.6]).await?;
+        assert_eq!(count_fact_embeddings(pool, stale.entity_id).await?, 1);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn source_claim_cannot_finalize_a_job_after_owner_transfer()
     -> Result<(), Box<dyn std::error::Error>> {
-        let (pg, db_name) = fresh_pg("proxiima_spg_embed").await;
-        let _platform = pg.platform_scope_for_host();
-        let result: Result<(), Box<dyn std::error::Error>> = async {
-            let source = owner_fixture();
-            let permit = owner_fact_write_permit(&source).await?;
-            let written = pg
-                .ingest_fact_atomic(
-                    &permit,
-                    &fact_draft("claim crosses transfer"),
-                    Some("stub-fact-embed"),
-                )
-                .await?;
-            let pool = pg.pool_for_tests();
-            let claims = claim_pending_embedding_jobs(pool, 1, &[], &[]).await?;
-            let stale = claims[0].clone();
-            let destination = OwnerId::from(GroupId::new(Uuid::now_v7()));
-            let transfer_permit =
-                OwnerWritePermit::transfer_for_tests(source, MemoryKind::Fact, destination);
-            let registry = SpiiceRegistry::new().freeze_or_panic_for_tests();
-            let surfaces = proxiima_core::owner_inverse::OwnerSurfaces::for_registry(&registry);
-            let mut wake = proxiima_core::write_wake::WriteWake::subscribe();
+        let (pg, _database) = fresh_pg("proxiima_spg_embed").await;
+        let source = owner_fixture();
+        let permit = owner_fact_write_permit(&source).await?;
+        let written = pg
+            .ingest_fact_atomic(
+                &permit,
+                &fact_draft("claim crosses transfer"),
+                Some(STUB_SPACE.model_id()),
+            )
+            .await?;
+        let claims = pg.claim_pending_embedding_jobs(1, &[], &[]).await?;
+        let destination = OwnerId::from(GroupId::new(Uuid::now_v7()));
+        let registry = SpiiceRegistry::new().freeze_or_panic_for_tests();
+        let surfaces = proxiima_core::owner_inverse::OwnerSurfaces::for_registry(&registry);
+        let mut wake = proxiima_core::write_wake::WriteWake::subscribe();
+        assert!(
+            pg.transfer_to_owner(
+                &OwnerWritePermit::transfer_for_tests(source, MemoryKind::Fact, destination),
+                EntityId::Memory(written.memory_id),
+                destination,
+                &surfaces,
+                &proxiima_core::WriteSpaces::new(destination, vec![STUB_SPACE.clone()], None),
+            )
+            .await?,
+            "the transfer moves the processing job with its Memory"
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(1), wake.changed())
+            .await
+            .map_err(|_| "a committed transfer wakes the drains")?;
+        assert_destination_can_claim_immediately(&pg, &claims[0], destination).await
+    }
 
+    #[tokio::test]
+    async fn a_whole_group_move_ends_only_the_processing_claim()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (pg, _database) = fresh_pg("proxiima_spg_group_move").await;
+        let pool = pg.pool_for_tests();
+        let group = GroupId::new(Uuid::now_v7());
+        let source = OwnerId::from(group);
+        let destination = owner_fixture();
+        let user = destination.as_user();
+        crate::test_fixtures::add_member(pool, group, user, proxiima_core::Relation::Admin).await?;
+        let authz = authenticated_context(AuthzContext::for_subject_with_role(
+            user,
+            [(source, proxiima_core::Role::admin())],
+            AuthPath::HostBearer,
+        ));
+        let engine = Engine::new_or_panic_for_tests(
+            SpiiceRegistry::new().freeze_or_panic_for_tests(),
+            Arc::new(pg.clone()).storage_ports(),
+        )
+        .with_embedding_router(routed(RecordingBatchEmbedding {
+            batch_widths: Arc::default(),
+        }));
+
+        for text in ["failed", "refused", "retried"] {
+            queued_note(&pg, source, text).await?;
+        }
+        let jobs = pg.claim_pending_embedding_jobs(3, &[], &[]).await?;
+        let [failed, refused, retry] = jobs.as_slice() else {
+            return Err("expected three queued notes".into());
+        };
+        pg.fail_embedding_job(failed, "transient").await?;
+        pg.fail_embedding_job_permanently(refused, None, "refused")
+            .await?;
+        pg.defer_embedding_jobs(std::slice::from_ref(retry), "retry")
+            .await?;
+        let claims = pg.claim_pending_embedding_jobs(1, &[], &[]).await?;
+        let stale = &claims[0];
+        let retried = job_snapshot(pool, stale.entity_id, STUB_SPACE.model_id()).await?;
+        assert!(retried.retry_position.is_some());
+        let pending = MemoryId::new(queued_note(&pg, source, "pending").await?);
+        let mut unchanged = Vec::new();
+        for id in [failed.entity_id, refused.entity_id, pending] {
+            let job = job_snapshot(pool, id, STUB_SPACE.model_id()).await?;
+            unchanged.push((id, job));
+        }
+
+        let movement = engine.prepare_group_move(&authz, group).await?;
+        let platform = pg.platform_scope_for_host();
+        let mut rolled_back = platform.begin_group_move(&movement).await?;
+        assert_eq!(rolled_back.move_whole_group().await?, 4);
+        rolled_back.rollback().await?;
+        assert_eq!(pg.renew_embedding_jobs(&claims).await?, 1);
+
+        let mut moving = platform.begin_group_move(&movement).await?;
+        assert_eq!(moving.move_whole_group().await?, 4);
+        // A heartbeat that saw the source claim must recheck it once the
+        // move releases the job row.
+        let heartbeat = pg.renew_embedding_jobs(&claims);
+        tokio::pin!(heartbeat);
+        tokio::select! {
+            result = &mut heartbeat => panic!("renewed past the uncommitted move: {result:?}"),
+            () = crate::test_fixtures::wait_for_lock_waiters(pool, 1) => {}
+        }
+        moving.commit_with_holder_caps().await?;
+        assert_eq!(heartbeat.await?, 0);
+        for (id, before) in unchanged {
+            assert_eq!(
+                job_snapshot(pool, id, STUB_SPACE.model_id()).await?,
+                JobSnapshot {
+                    owner_id: destination.into_inner(),
+                    ..before
+                }
+            );
+        }
+        let moved = job_snapshot(pool, stale.entity_id, STUB_SPACE.model_id()).await?;
+        assert_eq!(moved.retry_position, retried.retry_position);
+        assert_eq!(moved.last_error, retried.last_error);
+        assert_destination_can_claim_immediately(&pg, stale, destination).await
+    }
+
+    #[tokio::test]
+    async fn a_transfer_drops_a_claim_outside_the_destination_route()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (pg, _database) = fresh_pg("proxiima_spg_transfer_route").await;
+        let source = owner_fixture();
+        let registry = SpiiceRegistry::new().freeze_or_panic_for_tests();
+        let surfaces = proxiima_core::owner_inverse::OwnerSurfaces::for_registry(&registry);
+        for space in [
+            None,
+            Some(EmbeddingSpace::new("other-model", EmbeddingDim::D1024)),
+        ] {
+            let destination = OwnerId::from(GroupId::new(Uuid::now_v7()));
+            let id = queued_note(&pg, source, "leaving the source space").await?;
+            let claims = pg.claim_pending_embedding_jobs(1, &[], &[]).await?;
+            let stale = &claims[0];
+            assert_eq!(stale.entity_id.into_inner(), id);
+            let spaces =
+                proxiima_core::WriteSpaces::new(destination, space.iter().cloned().collect(), None);
             assert!(
                 pg.transfer_to_owner(
-                    &transfer_permit,
-                    EntityId::Memory(written.memory_id),
+                    &OwnerWritePermit::transfer_for_tests(source, MemoryKind::Fact, destination),
+                    EntityId::Memory(stale.entity_id),
                     destination,
                     &surfaces,
-                    &proxiima_core::WriteSpaces::new(destination, vec![STUB_SPACE.clone()], None),
+                    &spaces,
                 )
-                .await?,
-                "the transfer moves the processing job with its Memory"
+                .await?
             );
-            // The transfer enqueues the destination's series-head job: it
-            // wakes the embedding drain like any other enqueuing write.
-            tokio::time::timeout(std::time::Duration::from_secs(1), wake.changed())
-                .await
-                .map_err(|_| "a committed transfer wakes the drains")?;
-            let (job_owner, job_token): (Uuid, Option<Uuid>) = sqlx::query_as(
-                "SELECT owner_id, claim_token
-                   FROM proxiima_core.embedding_jobs
-                  WHERE job_id = $1",
-            )
-            .bind(stale.job_id)
-            .fetch_one(pool)
-            .await?;
-            assert_eq!(job_owner, destination.into_inner());
-            assert_eq!(job_token, Some(stale.claim_token));
-
-            assert_eq!(
-                renew_embedding_jobs(pool, std::slice::from_ref(&stale)).await?,
-                0,
-                "a source-owner heartbeat cannot renew the destination's job"
-            );
-            for transition in [
-                complete_embedding_job(pool, &stale).await,
-                fail_embedding_job(pool, &stale, "stale source failure").await,
-                release_embedding_jobs(pool, std::slice::from_ref(&stale), "stale source release")
-                    .await,
-            ] {
-                assert!(
-                    matches!(transition, Err(StorageError::Conflict(_))),
-                    "a pre-transfer claim cannot mutate the rehomed job: {transition:?}"
-                );
+            assert_claim_fenced(&pg, stale).await?;
+            let remaining = count_jobs(pg.pool_for_tests(), id).await?;
+            if let Some(space) = space {
+                assert_eq!(remaining, 1, "only the new space needs a job");
+                let claims = pg.claim_pending_embedding_jobs(1, &[], &[]).await?;
+                assert_eq!(claims.len(), 1);
+                let fresh = &claims[0];
+                assert_ne!(fresh.job_id, stale.job_id);
+                assert_eq!(fresh.owner, destination);
+                assert_eq!(fresh.entity_id, stale.entity_id);
+                assert_eq!(fresh.space, space);
+                assert_claim_fenced(&pg, stale).await?;
+                insert_claimed_fact_embedding(&pg, fresh, [0.4, 0.5, 0.6]).await?;
+            } else {
+                assert_eq!(remaining, 0, "no space keeps the source job");
             }
-
-            sqlx::query(
-                "UPDATE proxiima_core.embedding_jobs
-                    SET claimed_at = now() - make_interval(secs => $2::double precision)
-                  WHERE job_id = $1",
-            )
-            .bind(stale.job_id)
-            .bind(f64::from(u32::try_from(stale_claim_seconds())?) * 2.0)
-            .execute(pool)
-            .await?;
-            assert_eq!(
-                reclaim_stale_embedding_jobs(pool, stale_claim_seconds()).await?,
-                1,
-                "the destination can reclaim the abandoned source claim"
-            );
-            let successor = claim_pending_embedding_jobs(pool, 1, &[], &[]).await?;
-            assert_eq!(successor.len(), 1);
-            assert_eq!(successor[0].owner, destination);
-            insert_claimed_fact_embedding(&pg, &successor[0], [0.4, 0.5, 0.6]).await?;
-            assert_eq!(count_fact_embeddings(pool, written.memory_id).await?, 1);
-            Ok(())
         }
-        .await;
-        drop(pg);
-        drop_db(&db_name).await?;
-        result
+        Ok(())
     }
 
     /// Reconcile is the maintenance entry point, so it is what has to carry
