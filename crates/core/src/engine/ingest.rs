@@ -609,14 +609,28 @@ impl Engine {
         &self,
         authorized: &AuthorizedFactWrite,
     ) -> Result<Result<FactIngestOutcome, StorageError>, ProtocolError> {
-        self.validate_write_permit(authorized.owner_write_permit())?;
+        let permit = authorized.owner_write_permit();
+        self.validate_write_permit(permit)?;
+        let fact_ingest = &self.storage().ingest.fact_ingest;
+        let schema = authorized.draft().schema_id.as_str();
+        // The write's own transaction checks the Owner's minimum revision
+        // under its lock, so the route this process holds needs no read of
+        // that minimum first. One below it is refused with nothing written,
+        // and the write runs again as any other route does.
+        if let Some((spaces, _write_guard)) = self.held_write_spaces(permit.owner(), schema).await?
+        {
+            match fact_ingest
+                .ingest_authorized_fact(authorized, &spaces)
+                .await
+            {
+                Err(StorageError::RouteRevisionStale(_)) => {}
+                outcome => return Ok(outcome),
+            }
+        }
         let (embedding_spaces, _write_guard) = self
-            .embedding_spaces_for_fact(authorized.owner_write_permit(), authorized.draft(), None)
+            .embedding_spaces_for_fact(permit, authorized.draft(), None)
             .await?;
-        Ok(self
-            .storage()
-            .ingest
-            .fact_ingest
+        Ok(fact_ingest
             .ingest_authorized_fact(authorized, &embedding_spaces)
             .await)
     }

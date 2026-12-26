@@ -298,14 +298,13 @@ pub async fn commit_with_holder_caps(
     mut tx: Transaction<'static, Postgres>,
 ) -> Result<(), StorageError> {
     tokio::spawn(async move {
-        sqlx::query("SET CONSTRAINTS ALL IMMEDIATE")
-            .execute(&mut *tx)
-            .await
-            .map_err(map_err)?;
-        sqlx::query("SELECT proxiima_core.holder_cap_commit_check()")
-            .execute(&mut *tx)
-            .await
-            .map_err(map_err)?;
+        // The simple protocol takes both in one message, in this order.
+        sqlx::raw_sql(
+            "SET CONSTRAINTS ALL IMMEDIATE; SELECT proxiima_core.holder_cap_commit_check()",
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(map_err)?;
         tx.commit().await.map_err(map_err)
     })
     .await

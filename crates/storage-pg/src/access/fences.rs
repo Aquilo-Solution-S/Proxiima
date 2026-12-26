@@ -163,14 +163,28 @@ async fn lock_owner_fences(
     Ok(())
 }
 
-/// Source admission fence.  The owner portion is deliberately repeated in
-/// the key, so a source label shared by two owners never serializes them.
-pub(crate) async fn lock_source_fence_shared_tx(
+/// Source admission fences, taken in the order given.  The owner portion is
+/// deliberately repeated in the key, so a source label shared by two owners
+/// never serializes them.
+pub(crate) async fn lock_source_fences_shared_tx(
     tx: &mut Transaction<'_, Postgres>,
     owner: &OwnerId,
-    source: &str,
+    sources: &[String],
 ) -> Result<(), StorageError> {
-    lock_source_fence(tx, owner, source, false).await
+    if sources.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock_shared(
+                    hashtextextended('proxiima-source-fence:' || $1::text || ':' || source, 0))
+           FROM unnest($2::text[]) AS source",
+    )
+    .bind(owner.into_inner())
+    .bind(sources)
+    .execute(&mut **tx)
+    .await
+    .map_err(map_err)?;
+    Ok(())
 }
 
 /// Exclusive source-scope erase fence.  The caller must already hold the
@@ -180,37 +194,15 @@ pub(crate) async fn lock_source_fence_exclusive_tx(
     owner: &OwnerId,
     source: &str,
 ) -> Result<(), StorageError> {
-    lock_source_fence(tx, owner, source, true).await
-}
-
-const LOCK_SOURCE_FENCE_SHARED_SQL: &str = "\
-SELECT pg_advisory_xact_lock_shared(
-           hashtextextended('proxiima-source-fence:' || $1::text || ':' || $2, 0)
-       )";
-
-const LOCK_SOURCE_FENCE_EXCLUSIVE_SQL: &str = "\
-SELECT pg_advisory_xact_lock(
-           hashtextextended('proxiima-source-fence:' || $1::text || ':' || $2, 0)
-       )";
-
-/// One key, one bind chain; only the lock function differs by mode.
-async fn lock_source_fence(
-    tx: &mut Transaction<'_, Postgres>,
-    owner: &OwnerId,
-    source: &str,
-    exclusive: bool,
-) -> Result<(), StorageError> {
-    let sql = if exclusive {
-        LOCK_SOURCE_FENCE_EXCLUSIVE_SQL
-    } else {
-        LOCK_SOURCE_FENCE_SHARED_SQL
-    };
-    sqlx::query(sql)
-        .bind(owner.into_inner())
-        .bind(source)
-        .execute(&mut **tx)
-        .await
-        .map_err(map_err)?;
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(
+                    hashtextextended('proxiima-source-fence:' || $1::text || ':' || $2, 0))",
+    )
+    .bind(owner.into_inner())
+    .bind(source)
+    .execute(&mut **tx)
+    .await
+    .map_err(map_err)?;
     Ok(())
 }
 

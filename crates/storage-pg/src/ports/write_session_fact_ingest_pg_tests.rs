@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use proxiima_core::storage_ports::{OwnerWritePermit, WriteSession};
 use proxiima_core::verbs::fact_ingest::{AuthorizedFactWrite, FactIngestOutcome, FactWriteCommand};
+use proxiima_core::verbs::idempotency::{ContentFingerprint, IdempotencyKey, KeyScope, RequestKey};
 use proxiima_core::{
     EmbeddingDim, EmbeddingSpace, MemoryKind, OwnerId, SchemaId, SchemaVersion, StorageError,
     UserId, WriteSpaces,
@@ -261,6 +262,78 @@ async fn a_route_the_session_raised_the_minimum_past_is_refused_again() -> TestR
             matches!(stale, Err(StorageError::RouteRevisionStale(_))),
             "{stale:?}"
         );
+        Ok(())
+    })
+    .await
+}
+
+/// An erase of a request ledger's source keeps every write that would claim a
+/// key there out until it ends.
+#[tokio::test]
+async fn a_keyed_write_waits_for_its_ledgers_source_fence() -> TestResult {
+    with_db(|pg| async move {
+        let owner = new_owner();
+        let scope = KeyScope::Note;
+        let keyed = |key: &str| {
+            let mut draft = fact(key);
+            draft.request = Some(RequestKey::new(
+                scope,
+                IdempotencyKey::new(key).expect("valid key"),
+                ContentFingerprint::builder(scope).text("key", key).build(),
+            ));
+            draft
+        };
+        let mut eraser = pg.pool_for_tests().begin().await?;
+        crate::access::fences::lock_source_fence_exclusive_tx(
+            &mut eraser,
+            &owner,
+            &scope.ledger_source(),
+        )
+        .await?;
+        let mut session = counted_session(&pg, owner).await?;
+        let spaces = routed(owner, 1);
+        let mut write = Box::pin(session.ingest(owner, keyed("first"), &spaces));
+        tokio::select! {
+            early = &mut write => panic!("wrote past the fence: {early:?}"),
+            () = tokio::time::sleep(Duration::from_millis(300)) => {}
+        }
+        eraser.rollback().await?;
+        write.as_mut().await?;
+        drop(write);
+        session.ingest(owner, keyed("second"), &spaces).await?;
+        Ok(())
+    })
+    .await
+}
+
+/// The minimum a session answers without asking is the stored one, whatever
+/// route its last write took.
+#[tokio::test]
+async fn a_session_answers_its_owners_stored_minimum_after_every_route() -> TestResult {
+    with_db(|pg| async move {
+        let owner = new_owner();
+        let mut session = counted_session(&pg, owner).await?;
+        for (key, spaces, minimum) in [
+            ("unrouted", WriteSpaces::unrouted(owner), None),
+            ("at-five", routed(owner, 5), Some(5)),
+            ("declined", WriteSpaces::declined(), Some(5)),
+            ("unrouted-again", WriteSpaces::unrouted(owner), Some(5)),
+            ("at-six", routed(owner, 6), Some(6)),
+        ] {
+            session.ingest(owner, fact(key), &spaces).await?;
+            let session = &mut session.session;
+            let stored = crate::verbs::fact_embeddings::route_min_revision_tx(
+                session.tx_mut()?.as_mut(),
+                &owner,
+            )
+            .await?;
+            assert_eq!(stored, minimum, "{key}");
+            assert_eq!(
+                session.embedding_route_min_revision(&owner).await?,
+                minimum,
+                "{key}"
+            );
+        }
         Ok(())
     })
     .await

@@ -104,8 +104,9 @@ pub(crate) async fn judge_request(
     judge(Some((replay, fingerprint_matches)), request.key()).map_err(conflict_to_storage)
 }
 
-/// Claim both ledger rows for a freshly admitted `t`. On a race, re-judges
-/// and returns the concurrent verdict instead of admitting twice.
+/// Claim both ledger rows for a freshly admitted `t`, under the fence of the
+/// ledger's source that its preparation took. On a race, re-judges and
+/// returns the concurrent verdict instead of admitting twice.
 pub(crate) async fn claim_request(
     tx: &mut Transaction<'_, Postgres>,
     owner: &OwnerId,
@@ -114,42 +115,38 @@ pub(crate) async fn claim_request(
 ) -> Result<KeyVerdict<RequestReplay>, StorageError> {
     let owner_id = owner.into_inner();
     let source = request.scope().ledger_source();
-    crate::access::fences::lock_source_fence_shared_tx(tx, owner, &source).await?;
 
     let request_row = request.request_row_key();
     let fingerprint_row = request.fingerprint_row_key();
 
-    let claimed = sqlx::query(
-        "INSERT INTO proxiima_core.ingest_keys (owner_id, source_id, ingest_key, t)
-         VALUES ($1, $2, $3, $4)
-         ON CONFLICT (owner_id, source_id, ingest_key) DO NOTHING",
+    // The fingerprint row follows a claimed request row, never a lost one.
+    let claimed: bool = sqlx::query_scalar(
+        "WITH request AS (
+             INSERT INTO proxiima_core.ingest_keys (owner_id, source_id, ingest_key, t)
+             VALUES ($1, $2, $3, $5)
+             ON CONFLICT (owner_id, source_id, ingest_key) DO NOTHING
+             RETURNING owner_id, source_id, t
+         ),
+         fingerprint AS (
+             INSERT INTO proxiima_core.ingest_keys (owner_id, source_id, ingest_key, t)
+             SELECT owner_id, source_id, $4, t FROM request
+             ON CONFLICT (owner_id, source_id, ingest_key) DO NOTHING
+         )
+         SELECT EXISTS (SELECT 1 FROM request)",
     )
     .bind(owner_id)
     .bind(&source)
     .bind(&request_row)
+    .bind(&fingerprint_row)
     .bind(t)
-    .execute(tx.as_mut())
+    .fetch_one(tx.as_mut())
     .await
     .map_err(map_err)?;
 
     // A concurrent claim uses the same `Proxiima.Admission.requestVerdict`.
-    if claimed.rows_affected() == 0 {
+    if !claimed {
         return judge_request(tx, owner, request).await;
     }
-
-    sqlx::query(
-        "INSERT INTO proxiima_core.ingest_keys (owner_id, source_id, ingest_key, t)
-         VALUES ($1, $2, $3, $4)
-         ON CONFLICT (owner_id, source_id, ingest_key) DO NOTHING",
-    )
-    .bind(owner_id)
-    .bind(&source)
-    .bind(&fingerprint_row)
-    .bind(t)
-    .execute(tx.as_mut())
-    .await
-    .map_err(map_err)?;
-
     Ok(KeyVerdict::Fresh)
 }
 

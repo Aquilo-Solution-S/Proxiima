@@ -986,6 +986,28 @@ impl Engine {
         Ok((self.routed(route.write_spaces(*owner)), guard))
     }
 
+    /// The spaces of the route this process holds for `owner`, whatever its
+    /// durable minimum revision, and the guard that admits the write. `None`
+    /// when [`Self::ingest_route_in`] has to decide: the schema takes no
+    /// vector, or the route names no space. A route the host refuses refuses
+    /// the write, as there.
+    pub(in crate::engine) async fn held_write_spaces(
+        &self,
+        owner: &OwnerId,
+        schema_id: &str,
+    ) -> Result<Option<(crate::WriteSpaces, WriteRouteGuard)>, ProtocolError> {
+        if !self.registry().schema_is_embeddable(schema_id) {
+            return Ok(None);
+        }
+        let guard = self.embedding_control.admit_write(*owner);
+        let route = self.embedding_route(owner).await;
+        let route = refused_write(owner, route.map_err(FloorRouteError::Route))?;
+        if route.spaces().is_empty() {
+            return Ok(None);
+        }
+        Ok(Some((self.routed(route.write_spaces(*owner)), guard)))
+    }
+
     /// `spaces` as this engine routes them: without a router, a write owes
     /// no catch-up, since no drain runs to settle it.
     fn routed(&self, spaces: crate::WriteSpaces) -> crate::WriteSpaces {

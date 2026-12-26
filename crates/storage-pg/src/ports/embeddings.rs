@@ -127,14 +127,7 @@ impl PgStorage {
         writes: &[proxiima_core::storage_ports::EmbeddingWrite<'_>],
         spaces: &[&EmbeddingSpace],
     ) -> Result<Vec<EmbeddingWriteOutcome>, StorageError> {
-        let head_writes: Vec<verbs::fact_embeddings::EmbeddingHeadWrite<'_>> = writes
-            .iter()
-            .map(|write| verbs::fact_embeddings::EmbeddingHeadWrite {
-                owner: write.owner,
-                entity: write.entity,
-                vectors: write.vectors,
-            })
-            .collect();
+        let head_writes = head_writes(writes);
         let lock_keys = verbs::fact_embeddings::embedding_head_lock_keys(&head_writes)?;
         let fence_targets: Vec<(OwnerId, proxiima_core::EmbeddableEntityRef)> = writes
             .iter()
@@ -337,30 +330,9 @@ impl EmbeddingWritePort for PgStorage {
                         .await?;
                 verbs::fact_embeddings::complete_embedding_job_claims(&mut tx, writes, &spaces)
                     .await?;
-                let lock_keys: Vec<(uuid::Uuid, String, i16)> = writes
-                    .iter()
-                    .zip(&spaces)
-                    .map(|(write, space)| {
-                        (
-                            write.entity.entity_id(),
-                            space.model_id().to_owned(),
-                            crate::pgvector::Lane::of(space.dim()).width,
-                        )
-                    })
-                    .collect();
-                verbs::fact_embeddings::lock_embedding_keys_batch(tx.as_mut(), &lock_keys).await?;
-                let mut outcomes = Vec::with_capacity(writes.len());
-                for write in writes {
-                    outcomes.push(
-                        verbs::fact_embeddings::insert_embedding(
-                            &mut tx,
-                            write.owner,
-                            write.entity,
-                            write.vectors,
-                        )
-                        .await?,
-                    );
-                }
+                let outcomes =
+                    verbs::fact_embeddings::insert_embeddings(&mut tx, &head_writes(writes))
+                        .await?;
                 route.persist(tx.as_mut()).await?;
                 tx.commit().await.map_err(crate::error::map_err)?;
                 Ok(outcomes)
@@ -740,6 +712,20 @@ impl EmbeddingMaintenancePort for PgStorage {
         )
         .await
     }
+}
+
+/// What each write stores, without the claim and route that admit it.
+fn head_writes<'a>(
+    writes: &[proxiima_core::storage_ports::EmbeddingWrite<'a>],
+) -> Vec<verbs::fact_embeddings::EmbeddingHeadWrite<'a>> {
+    writes
+        .iter()
+        .map(|write| verbs::fact_embeddings::EmbeddingHeadWrite {
+            owner: write.owner,
+            entity: write.entity,
+            vectors: write.vectors,
+        })
+        .collect()
 }
 
 /// Each write's Owner and the revision of the route that embedded it, for the

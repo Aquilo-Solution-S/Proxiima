@@ -66,6 +66,9 @@ pub(crate) struct MemoryAdmissionDraft<'a> {
     /// scope and whose caller leaves this empty would admit a row a
     /// concurrent scope erase cannot see.
     pub(crate) scopes: &'a [ScopeFenceTarget],
+    /// The typed payloads its one-line sketch is read from; without one, the
+    /// draft's text is.
+    pub(crate) payloads: &'a [SidecarPayload],
     /// The host's read set (#677), kept as `read` pins. Required so each
     /// admission names where its read set comes from; empty for a write no
     /// host session made.
@@ -127,12 +130,13 @@ impl LockedPreparedMemoryAdmission {
 /// Where an admission's series handle comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HandleOrigin {
-    /// Minted by this admission for a new series. No other transaction can
-    /// name it before this one commits, so it has no head to read and no
-    /// handle lock to wait for; `memory_head_pkey` still refuses a collision.
+    /// Minted by this admission for a new series, with or without a natural
+    /// key: a natural-key miss holds that key's lock until this transaction
+    /// ends. No other transaction can name the handle before this one
+    /// commits, so it has no head to read and no handle lock to wait for;
+    /// `memory_head_pkey` still refuses a collision.
     Minted,
-    /// A new series at a handle another caller can name: a reserved identity
-    /// or a natural-key miss.
+    /// A new series at a reserved identity, a handle another caller can name.
     NewSeries,
     /// A handle the caller named, or a natural-key hit: the series may exist.
     Named,
@@ -154,6 +158,8 @@ pub(crate) struct FencesHeld {
     owner: bool,
     /// The source's shared fence is held.
     source: bool,
+    /// The shared fence of the request ledger's source is held.
+    request: bool,
 }
 
 /// The owner fences, `owners` rows and source fences the admissions of one
@@ -168,15 +174,13 @@ pub(crate) struct HeldOwnerFences {
 }
 
 impl HeldOwnerFences {
-    /// What this transaction already holds for a write of `owner` from `source`.
-    pub(crate) fn held(&self, owner: &OwnerId, source: Option<&str>) -> FencesHeld {
+    /// What this transaction already holds for a write of `draft` for `owner`.
+    pub(crate) fn held(&self, owner: &OwnerId, draft: &FactWriteCommand) -> FencesHeld {
+        let holds = |source: String| self.sources.contains(&(*owner, source));
         FencesHeld {
             owner: self.owners.contains(owner),
-            source: source.is_some_and(|source| {
-                self.sources
-                    .iter()
-                    .any(|(held, id)| held == owner && id == source)
-            }),
+            source: draft.source_id.clone().is_some_and(holds),
+            request: request_source(draft).is_some_and(holds),
         }
     }
 
@@ -188,12 +192,18 @@ impl HeldOwnerFences {
     /// Record a new admission's fences and `owners` row: call it only once
     /// the admission's savepoint was released into the transaction, and not
     /// for a replay, which may answer before any fence.
-    pub(crate) fn record(&mut self, owner: OwnerId, source: Option<&str>) {
+    pub(crate) fn record(&mut self, owner: OwnerId, draft: &FactWriteCommand) {
         self.owners.insert(owner);
-        if let Some(source) = source {
-            self.sources.insert((owner, source.to_owned()));
-        }
+        let sources = draft.source_id.clone().into_iter();
+        self.sources
+            .extend(sources.chain(request_source(draft)).map(|id| (owner, id)));
     }
+}
+
+/// The source whose ledger rows a write's request key claims.
+fn request_source(draft: &FactWriteCommand) -> Option<String> {
+    let request = draft.request.as_ref()?;
+    Some(request.scope().ledger_source())
 }
 
 #[derive(Debug)]
@@ -211,6 +221,8 @@ pub(crate) struct PreparedMemoryAdmissionNew {
     /// The host's read set, checked when the admission materializes.
     reads: BoundReadSet,
     sidecar_tables: Vec<String>,
+    /// The one line recall and think show for it.
+    sketch: String,
     handle: Uuid,
     handle_origin: HandleOrigin,
     t: Uuid,
@@ -318,6 +330,7 @@ pub(crate) async fn ingest_unpinned_fact_at(
             // A Goal's lifecycle Facts (write-act, goal change) carry no
             // declared scope.
             scopes: &[],
+            payloads: &[],
             // ... and no read set: the engine writes them, not a session.
             reads: &BoundReadSet::default(),
         },
@@ -516,6 +529,11 @@ pub(crate) async fn prepare_memory_admission_at(
                 .map(|(id, _)| id.into_inner()),
         )
         .collect();
+    let sketch = super::sketch::sketch_line(
+        kind.into(),
+        draft.rendered_text.as_deref(),
+        admission.payloads,
+    );
     let mut draft = draft.clone();
     if reobservation_key.is_some() {
         draft.ingest_key = reobservation_key;
@@ -533,6 +551,7 @@ pub(crate) async fn prepare_memory_admission_at(
             guided_by,
             reads: admission.reads.clone(),
             sidecar_tables: admission.sidecar_tables.to_vec(),
+            sketch,
             handle,
             handle_origin,
             t,
@@ -563,11 +582,16 @@ async fn take_admission_fences(
     if !held.owner {
         crate::access::fences::lock_owner_fence_shared_tx(tx, owner).await?;
     }
-    if let Some(source_id) = admission.draft.source_id.as_deref()
-        && !held.source
-    {
-        crate::access::fences::lock_source_fence_shared_tx(tx, owner, source_id).await?;
-    }
+    // The request key's claim needs its ledger's fence too, and every lock an
+    // admission takes later comes after the fences.
+    let source = admission.draft.source_id.clone();
+    let sources = [
+        source.filter(|_| !held.source),
+        request_source(admission.draft).filter(|_| !held.request),
+    ];
+    let mut sources: Vec<String> = sources.into_iter().flatten().collect();
+    sources.sort_unstable();
+    crate::access::fences::lock_source_fences_shared_tx(tx, owner, &sources).await?;
     // `Proxiima.Payloads.scopeAdmissionOrder` avoids a lock cycle with scope erase.
     fence_declared_scopes(tx, owner, admission.scopes).await?;
     if !held.owner {
@@ -633,23 +657,17 @@ async fn admission_handle(
     if let Some(handle) = admission.draft.handle {
         return Ok((handle, HandleOrigin::Named));
     }
-    let Some(key) = admission.natural_key else {
-        return Ok((
-            proxiima_core::new_memory_uuid(admission.store_number),
-            HandleOrigin::Minted,
-        ));
-    };
-    Ok(
-        match resolve_natural_series_handle(tx, admission.owner, &admission.draft.schema_id, key)
-            .await?
-        {
-            Some(handle) => (handle, HandleOrigin::Named),
-            None => (
-                proxiima_core::new_memory_uuid(admission.store_number),
-                HandleOrigin::NewSeries,
-            ),
-        },
-    )
+    if let Some(key) = admission.natural_key
+        && let Some(handle) =
+            resolve_natural_series_handle(tx, admission.owner, &admission.draft.schema_id, key)
+                .await?
+    {
+        return Ok((handle, HandleOrigin::Named));
+    }
+    Ok((
+        proxiima_core::new_memory_uuid(admission.store_number),
+        HandleOrigin::Minted,
+    ))
 }
 
 /// Runs after owner/source/scope fences and before handle/lifecycle locks.
@@ -1181,7 +1199,14 @@ async fn materialize_validated(
     advance_memory_head(tx, &prepared).await?;
     insert_memory_revision(tx, &prepared, content_id, &read_pins).await?;
     record_other_store_reads(tx, prepared.t, &reads.other_store).await?;
-    refresh_memory_sketch(tx, &prepared).await?;
+    super::sketch::upsert_sketch(
+        tx,
+        prepared.owner_id,
+        prepared.t,
+        prepared.kind.into(),
+        &prepared.sketch,
+    )
+    .await?;
     Ok(FactIngestOutcome {
         receipt_id: None,
         memory_id: MemoryId::new(prepared.t),
@@ -1404,24 +1429,6 @@ async fn insert_memory_revision(
     .execute(tx.as_mut())
     .await
     .map_err(map_err)?;
-    Ok(())
-}
-
-/// Refresh the Memory sketch after the admission.
-async fn refresh_memory_sketch(
-    tx: &mut Transaction<'_, Postgres>,
-    prepared: &PreparedMemoryAdmissionNew,
-) -> Result<(), StorageError> {
-    let kind = prepared.kind;
-    super::sketch::upsert_sketch(
-        tx,
-        prepared.owner_id,
-        prepared.t,
-        kind.into(),
-        &super::sketch::sketch_line(kind.into(), prepared.draft.rendered_text.as_deref(), &[]),
-    )
-    .await?;
-
     Ok(())
 }
 

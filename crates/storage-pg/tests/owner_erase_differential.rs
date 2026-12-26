@@ -99,6 +99,11 @@
 //! replaced by one placeholder and that one field removed, both files are
 //! line-identical to the previous goldens.
 //!
+//! A typed Fact written in its own transaction stores its payload's line as
+//! its sketch, as one written in a unit of work does. Checked, not assumed:
+//! nine sketch lines say their note's title instead of `fact`, and nothing
+//! else moved.
+//!
 //! ## What this does NOT cover
 //!
 //! Read the claim narrowly. This is an EQUIVALENCE gate over a corpus, and a

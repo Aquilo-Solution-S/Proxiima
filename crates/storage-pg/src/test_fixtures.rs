@@ -1032,6 +1032,7 @@ pub async fn admit_fact_with_sidecar(
             references: &[],
             sidecar_tables,
             scopes: &[],
+            payloads: &[],
             reads: &proxiima_core::BoundReadSet::default(),
         },
         None,
@@ -1234,13 +1235,19 @@ impl EmbeddingHome for sqlx::PgPool {
                     .into(),
             ));
         }
-        let outcome =
-            crate::verbs::fact_embeddings::insert_embedding(&mut tx, owner, entity, vectors)
-                .await?;
+        let written = crate::verbs::fact_embeddings::insert_embeddings(
+            &mut tx,
+            &[crate::verbs::fact_embeddings::EmbeddingHeadWrite {
+                owner,
+                entity,
+                vectors,
+            }],
+        )
+        .await?;
         tx.commit()
             .await
             .map_err(|err| StorageError::Unavailable(err.to_string()))?;
-        Ok(outcome.embedding_version)
+        Ok(written[0].embedding_version)
     }
 }
 
