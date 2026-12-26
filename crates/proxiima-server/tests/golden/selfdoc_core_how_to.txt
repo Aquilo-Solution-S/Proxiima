@@ -67,9 +67,9 @@ When the user decides something, call `core_decide` in the same turn, without as
 
 A decision stays in the user's own space until they share it. The group then reads the statement and only the sentences the user ticked. It also sees who wrote each version, with which app and when, and how many sentences each version has.
 
-1. `core_share` `preview` shows the sentences and what stands in the way. Without `to` it lists the groups.
+1. `core_preview_share` shows the sentences and what stands in the way. Without `to` it lists the groups.
 2. Show the user every sentence and let them choose. Never choose for them.
-3. `share` with the group they saw in `to` and exactly the ids they ticked in `give`; `[]` gives none.
+3. `core_share` `share` with the group they saw in `to` and exactly the ids they ticked in `give`; `[]` gives none.
 
 - **A question and its answer** go together.
 - **Later:** `give` adds one sentence, `take_back` removes one from every version. Taking back always works.

@@ -745,6 +745,20 @@ mod tests {
                 .is_none(),
             "list_members is not an action of the write tool"
         );
+        let preview = path_item(
+            &document,
+            &format!("/v1/tools/{}", protocol_tool::CORE_PREVIEW_SHARE),
+        );
+        assert!(
+            preview.get("query").is_some(),
+            "the preview must advertise QUERY: {preview:#}",
+        );
+        assert!(
+            document
+                .pointer("/paths/~1v1~1tools~1core_share~1preview")
+                .is_none(),
+            "preview is not an action of the write tool"
+        );
         assert!(
             document
                 .pointer("/paths/~1v1~1tools~1core_upload~1read_url")

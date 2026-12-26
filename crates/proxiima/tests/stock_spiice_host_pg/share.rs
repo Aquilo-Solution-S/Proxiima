@@ -1,11 +1,14 @@
-//! `core_share` over HTTP for each kind of sign-in: whose sentences a take back
-//! takes, and who hands something to a group
+//! `core_share` and `core_preview_share` over HTTP for each kind of sign-in:
+//! whose sentences a take back takes, and who hands something to a group
 //! (`Proxiima.OwnerAuthority.handsOver`, `Proxiima.Decisions.takeBackAnswer`).
 
+use std::collections::BTreeMap;
+
 use super::*;
-use proxiima_core::{GroupId, Relation};
+use proxiima_core::{GroupId, Relation, ScopeKey, ToolScope};
 
 const SHARE: &str = "core_share";
+const PREVIEW: &str = "core_preview_share";
 const ITS: &str = "Forty people were outside.";
 const THEIRS: &str = "The hall was cold.";
 
@@ -77,16 +80,16 @@ impl Shared {
     }
 
     /// Everything that hands something to a group, for each decision here.
-    fn handing_over(&self) -> Vec<Value> {
+    fn handing_over(&self) -> Vec<(&'static str, Value)> {
         let mut calls = Vec::new();
         for decision in [&self.forwarders, &self.members, &self.private] {
             let (handle, said) = (&decision["handle"], sentence(decision));
             calls.extend([
-                json!({"action": "preview", "decision": handle}),
-                json!({"action": "preview", "decision": handle, "to": self.group}),
-                json!({"action": "share", "decision": handle, "to": self.group, "give": []}),
-                json!({"action": "share", "decision": handle, "to": self.group, "give": [said]}),
-                json!({"action": "give", "decision": handle, "sentence": said}),
+                (PREVIEW, json!({"decision": handle})),
+                (PREVIEW, json!({"decision": handle, "to": self.group})),
+                (SHARE, json!({"action": "share", "decision": handle, "to": self.group, "give": []})),
+                (SHARE, json!({"action": "share", "decision": handle, "to": self.group, "give": [said]})),
+                (SHARE, json!({"action": "give", "decision": handle, "sentence": said})),
             ]);
         }
         calls
@@ -121,29 +124,38 @@ impl Client {
             .await
     }
 
-    /// Whether the client is offered `core_share`: the list and the how-to
-    /// agree.
-    async fn is_offered_sharing(&self) -> TestResult<bool> {
+    /// The tools the client is offered, by name.
+    async fn tools(&self) -> TestResult<BTreeMap<String, Value>> {
         let listed = self.rpc("tools/list", json!({})).await?;
-        let listed = listed["result"]["tools"]
-            .as_array()
-            .ok_or("tools")?
+        let listed = listed["result"]["tools"].as_array().ok_or("tools")?;
+        Ok(listed
             .iter()
-            .any(|tool| tool["name"] == SHARE);
+            .map(|tool| (tool["name"].as_str().unwrap().to_owned(), tool.clone()))
+            .collect())
+    }
+
+    /// Whether the client is offered `core_share` and its preview: the list and
+    /// the how-to agree.
+    async fn is_offered_sharing(&self) -> TestResult<bool> {
+        let tools = self.tools().await?;
+        let listed = tools.contains_key(SHARE);
+        assert_eq!(listed, tools.contains_key(PREVIEW), "one without the other");
         let how_to = json!({"uri": "proxiima://how-to"});
         let how_to = self.rpc("resources/read", how_to).await?.to_string();
-        assert_eq!(listed, how_to.contains(SHARE), "{how_to}");
+        for name in [SHARE, PREVIEW] {
+            assert_eq!(listed, how_to.contains(name), "{name}: {how_to}");
+        }
         Ok(listed)
     }
 
     /// Nothing that hands something over goes through or names a group.
     async fn hands_nothing_over(&self, shared: &Shared) -> TestResult {
-        for args in shared.handing_over() {
-            let answer = self.share(args.clone()).await?;
+        for (tool, args) in shared.handing_over() {
+            let answer = tool_output(&self.call(tool, args.clone()).await?)?;
             assert_eq!(
                 answer["refusals"],
                 json!([{"code": "needs_own_sign_in"}]),
-                "{args}: {answer}"
+                "{tool} {args}: {answer}"
             );
             assert!(!answer.to_string().contains(&shared.group.to_string()));
             assert!(answer.get("sentences").is_none(), "{answer}");
@@ -156,15 +168,16 @@ impl Client {
         assert!(!self.is_offered_sharing().await?);
         let mut calls = shared.handing_over();
         for decision in [&shared.forwarders, &shared.members] {
-            calls.push(json!({"action": "take_back", "sentence": sentence(decision)}));
+            let take_back = json!({"action": "take_back", "sentence": sentence(decision)});
+            calls.push((SHARE, take_back));
         }
-        for args in calls {
-            let answer = self.call(SHARE, args.clone()).await?;
-            assert_eq!(answer["result"]["isError"], true, "{args}: {answer}");
+        for (tool, args) in calls {
+            let answer = self.call(tool, args.clone()).await?;
+            assert_eq!(answer["result"]["isError"], true, "{tool} {args}: {answer}");
             let text = answer["result"]["content"][0]["text"].as_str();
             assert!(
                 text.is_some_and(|text| text.contains("has no own space")),
-                "{args}: {answer}"
+                "{tool} {args}: {answer}"
             );
         }
         Ok(())
@@ -274,4 +287,118 @@ async fn a_request_for_a_group_changes_no_sentence() {
     .await;
     stack.cleanup();
     result.expect("a request for a group");
+}
+
+/// The host's own sign-in: the bearer names a person and the exact keys their
+/// client was granted.
+struct Scoped;
+
+#[async_trait::async_trait]
+impl Authenticator for Scoped {
+    async fn authenticate(&self, credentials: &Credentials) -> Result<AuthzContext, AuthError> {
+        let Credentials::Bearer(token) = credentials;
+        let (person, keys) = token.split_once('.').ok_or(AuthError::InvalidCredentials)?;
+        let person = person.parse().map_err(|_| AuthError::InvalidCredentials)?;
+        let keys: Result<Vec<_>, _> = keys.split(',').map(ScopeKey::parse).collect();
+        let keys = keys.map_err(|_| AuthError::InvalidCredentials)?;
+        Ok(
+            AuthzContext::for_subject(UserId::new(person), AuthPath::HostBearer)
+                .with_tool_scope(ToolScope::Palette(keys)),
+        )
+    }
+}
+
+struct ScopedHost;
+
+impl SpiiceBundle for ScopedHost {
+    fn register(_registry: &mut SpiiceRegistry) -> Result<(), SpiiceRegistryError> {
+        Ok(())
+    }
+
+    fn migrators() -> Vec<NamedMigrator> {
+        Vec::new()
+    }
+}
+
+impl SpiiceApp for ScopedHost {
+    fn app_info() -> AppInfo {
+        SpiiceHost::app_info()
+    }
+
+    fn configure(builder: RuntimeBuilder) -> RuntimeBuilder {
+        SpiiceHost::configure(builder).authenticator(Arc::new(Scoped))
+    }
+}
+
+/// The preview has a key of its own. A client that holds it alone looks and
+/// writes nothing, and one that holds every write is neither offered nor given
+/// the look.
+#[tokio::test]
+async fn a_preview_has_a_scope_of_its_own() {
+    let stack = Stack::new().await;
+    let result: TestResult = async {
+        let shared = Shared::new(&stack).await?;
+        let (running, base) = stack.boot_app::<(ScopedHost,)>(&[]).await?;
+        let client = async |keys: &str| {
+            let bearer = format!("Bearer {}.{keys}", stack.member);
+            Client::open(&base, bearer, stack.member).await
+        };
+        let (handle, said) = (&shared.private["handle"], sentence(&shared.private));
+        let look = json!({"decision": handle, "to": shared.group});
+        let writes = [
+            json!({"action": "share", "decision": handle, "to": shared.group, "give": [said]}),
+            json!({"action": "give", "decision": shared.members["handle"],
+                   "sentence": sentence(&shared.members)}),
+            json!({"action": "take_back", "sentence": sentence(&shared.members)}),
+        ];
+
+        let looks = client(PREVIEW).await?;
+        let tools = looks.tools().await?;
+        assert_eq!(tools.keys().collect::<Vec<_>>(), [PREVIEW]);
+        assert_eq!(tools[PREVIEW]["annotations"]["readOnlyHint"], true);
+        let sheet = tool_output(&looks.call(PREVIEW, look.clone()).await?)?;
+        assert_eq!(sheet["sentences"][0]["sentence"], *said, "{sheet}");
+        assert_eq!(
+            sheet["refusals"],
+            json!([{"code": "not_offered"}]),
+            "this client cannot share: {sheet}"
+        );
+        for args in &writes {
+            let answer = looks.call(SHARE, args.clone()).await?;
+            assert!(answer.get("result").is_none(), "{args}: {answer}");
+        }
+
+        let hands_over = client("core_share:share,core_share:give,core_share:take_back").await?;
+        let tools = hands_over.tools().await?;
+        assert_eq!(tools.keys().collect::<Vec<_>>(), [SHARE]);
+        assert_eq!(tools[SHARE]["annotations"]["readOnlyHint"], false);
+        assert!(
+            !tools[SHARE]["inputSchema"]
+                .to_string()
+                .contains("preview\""),
+            "{}",
+            tools[SHARE]
+        );
+        let answer = hands_over.call(PREVIEW, look.clone()).await?;
+        assert!(answer.get("result").is_none(), "{answer}");
+        let mut old = look;
+        old["action"] = json!("preview");
+        let answer = hands_over.call(SHARE, old).await?;
+        assert_eq!(answer["result"]["isError"], true, "{answer}");
+        assert_eq!(
+            answer["result"]["content"][0]["text"],
+            "invalid input: unknown action \"preview\" for tool core_share"
+        );
+        assert_eq!(shared.given(&stack).await?, [ITS, THEIRS]);
+        for args in writes {
+            let done = tool_output(&hands_over.call(SHARE, args.clone()).await?)?;
+            assert!(done.get("refusals").is_none(), "{args}: {done}");
+        }
+        assert_eq!(shared.given(&stack).await?, [ITS, "Nobody knows this."]);
+        running.shutdown().await;
+        Ok(())
+    }
+    .await;
+    stack.cleanup();
+    result.expect("a client with exact keys");
 }

@@ -1564,17 +1564,20 @@ async fn query_on_a_write_action_is_405_with_allow_post() {
     assert_eq!(answer.header(header::ALLOW), Some("POST"));
 }
 
-/// Listing members is its own read, so QUERY reaches that tool and not the
-/// membership writes.
+/// Listing members and previewing a share are their own reads, so QUERY
+/// reaches those tools and not the writes beside them.
 #[tokio::test]
-async fn the_member_list_keeps_query_and_the_writes_refuse_it() {
+async fn a_read_tool_keeps_query_and_its_sibling_writes_refuse_it() {
     let router = app(host());
     let ctx = auth(ToolScope::All);
 
-    for (uri, sibling) in [(
-        "/v1/tools/core_list_members",
-        "/v1/tools/core_membership/add_member",
-    )] {
+    for (uri, sibling) in [
+        (
+            "/v1/tools/core_list_members",
+            "/v1/tools/core_membership/add_member",
+        ),
+        ("/v1/tools/core_preview_share", "/v1/tools/core_share/share"),
+    ] {
         let read = call(
             &router,
             Method::QUERY,

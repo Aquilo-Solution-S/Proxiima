@@ -50,7 +50,7 @@ pub use memory_spaces::MemorySpacesTool;
 pub use recall::RecallTool;
 pub use retention::{RetentionTool, SetRetentionTool};
 pub use search_memories::SearchMemoriesTool;
-pub use share::CoreShareTool;
+pub use share::{CorePreviewShareTool, CoreShareTool};
 pub use think::ThinkTool;
 pub use transfer::CoreTransferTool;
 pub use upload::CoreUploadTool;
@@ -120,6 +120,7 @@ fn install_substrate_tools(
     registry.try_add_tool::<CoreMembershipTool>("core")?;
     registry.try_add_tool::<CoreListMembersTool>("core")?;
     registry.try_add_tool::<CoreTransferTool>("core")?;
+    registry.try_add_tool::<CorePreviewShareTool>("core")?;
     registry.try_add_tool::<CoreShareTool>("core")?;
     registry.try_add_tool::<CoreUploadTool>("core")?;
     registry.try_add_tool::<RetentionTool>("core")?;
@@ -152,6 +153,7 @@ mod substrate_build_tests {
         assert!(names(&first).contains(&"core_goal"));
         assert!(names(&first).contains(&"core_set_retention"));
         assert!(names(&first).contains(&"core_list_members"));
+        assert!(names(&first).contains(&"core_preview_share"));
     }
 }
 

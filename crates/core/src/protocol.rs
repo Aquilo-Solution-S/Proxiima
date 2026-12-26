@@ -19,6 +19,7 @@ pub mod tool {
     pub const CORE_MEMBERSHIP: &str = "core_membership";
     pub const CORE_LIST_MEMBERS: &str = "core_list_members";
     pub const CORE_TRANSFER: &str = "core_transfer";
+    pub const CORE_PREVIEW_SHARE: &str = "core_preview_share";
     pub const CORE_SHARE: &str = "core_share";
     pub const CORE_UPLOAD: &str = "core_upload";
     pub const CORE_FORGET: &str = "core_forget";
@@ -52,7 +53,6 @@ pub mod action {
 
     pub const CORE_TRANSFER_TO_OWNER: &str = "core_transfer:transfer_to_owner";
 
-    pub const CORE_SHARE_PREVIEW: &str = "core_share:preview";
     pub const CORE_SHARE_SHARE: &str = "core_share:share";
     pub const CORE_SHARE_GIVE: &str = "core_share:give";
     pub const CORE_SHARE_TAKE_BACK: &str = "core_share:take_back";

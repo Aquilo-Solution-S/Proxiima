@@ -1307,11 +1307,23 @@ fn core_tool_effects_encode_expected_semantics() {
     assert_eq!(membership.read_only, Some(false));
     assert_eq!(membership.destructive, Some(true));
     assert_eq!(membership.open_world, Some(false));
-    let listed = hints(protocol_tool::CORE_LIST_MEMBERS);
-    assert_eq!(listed.read_only, Some(true));
-    assert_eq!(listed.destructive, Some(false));
-    assert_eq!(listed.open_world, Some(false));
-    assert_eq!(listed.idempotent, None);
+    for read in [
+        protocol_tool::CORE_LIST_MEMBERS,
+        protocol_tool::CORE_PREVIEW_SHARE,
+    ] {
+        let read = hints(read);
+        assert_eq!(read.read_only, Some(true));
+        assert_eq!(read.destructive, Some(false));
+        assert_eq!(read.open_world, Some(false));
+        assert_eq!(read.idempotent, None);
+    }
+
+    // Taking a sentence back removes words, and naming it twice is safe.
+    let share = hints(protocol_tool::CORE_SHARE);
+    assert_eq!(share.read_only, Some(false));
+    assert_eq!(share.destructive, Some(true));
+    assert_eq!(share.open_world, Some(false));
+    assert_eq!(share.idempotent, Some(true));
 
     // Spiice-shipped / unknown tools are not in the substrate registry.
     assert!(registry.mcp_tool("company/upsert").is_none());
