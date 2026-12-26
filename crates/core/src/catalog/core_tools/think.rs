@@ -2,6 +2,7 @@
 
 use crate::PinTargetKind;
 use crate::catalog::ToolEffect;
+use crate::engine::row_reader::RowReader;
 use crate::query::SupersessionStatus;
 use futures::future::BoxFuture;
 use schemars::JsonSchema;
@@ -158,12 +159,12 @@ async fn think(ctx: ToolCtx, args: ThinkArgs) -> Result<ThinkOutput, ToolError> 
         .iter()
         .map(|raw| ctx.resolve_memory(raw))
         .collect::<Result<Vec<_>, _>>()?;
-    let engine = ctx.engine();
+    let reader = ctx.engine().row_reader(ctx.authz()).await?;
     match args.direction {
         ThinkDirection::Ancestors | ThinkDirection::Descendants => {
             pin_bfs(
                 &ctx,
-                engine,
+                &reader,
                 WalkInput {
                     raw_seeds: &args.seeds,
                     seeds: &seeds,
@@ -181,7 +182,7 @@ async fn think(ctx: ToolCtx, args: ThinkArgs) -> Result<ThinkOutput, ToolError> 
         ThinkDirection::EpisodeSiblings => {
             episode_siblings(
                 &ctx,
-                engine,
+                &reader,
                 &args.seeds,
                 &seeds,
                 args.cursor.as_deref(),
@@ -234,7 +235,7 @@ impl Visit {
 
 async fn pin_bfs(
     ctx: &ToolCtx,
-    engine: &crate::Engine,
+    reader: &RowReader<'_>,
     walk: WalkInput<'_>,
 ) -> Result<ThinkOutput, ToolError> {
     let fingerprint = think_fingerprint(
@@ -247,7 +248,7 @@ async fn pin_bfs(
         .cursor
         .map(|raw| THINK_CURSOR.decode::<ThinkPageCursor>(&fingerprint, raw))
         .transpose()?;
-    let seed_pins = engine.pin_nodes(ctx.authz(), walk.seeds).await?;
+    let seed_pins = reader.pin_nodes(walk.seeds).await?;
     if seed_pins.is_empty() {
         return Err(ToolError::memory_not_found(&walk.raw_seeds[0]));
     }
@@ -259,7 +260,7 @@ async fn pin_bfs(
     // Each other-store leaf is read once per call, however often it widens.
     let mut leaves = RemoteLeaves::new();
     loop {
-        let ordered = collect_visits(ctx, engine, &walk, &seed_pins, after.as_ref(), bound).await?;
+        let ordered = collect_visits(ctx, reader, &walk, &seed_pins, after.as_ref(), bound).await?;
         let start = walk_start(&ordered, after.as_ref())?;
         let rest = &ordered[start.min(ordered.len())..];
         let window = rest.len().min(bound);
@@ -292,7 +293,7 @@ async fn pin_bfs(
                 },
             )
         });
-        let visits = hydrate_visits(engine, ctx, page, &leaves).await?;
+        let visits = hydrate_visits(reader, ctx, page, &leaves).await?;
         return Ok(ThinkOutput {
             direction: walk.direction,
             visits,
@@ -320,7 +321,7 @@ fn remote_handles(visits: &[Visit]) -> Vec<uuid::Uuid> {
 /// the cursor or the walk ends.
 async fn collect_visits(
     ctx: &ToolCtx,
-    engine: &crate::Engine,
+    reader: &RowReader<'_>,
     walk: &WalkInput<'_>,
     seed_pins: &[crate::PinNode],
     after: Option<&ThinkPageCursor>,
@@ -348,7 +349,7 @@ async fn collect_visits(
         // First edge (in deterministic edge order) to reach a target wins.
         let mut next: Vec<(MemoryId, bool, EdgeKind)> = Vec::new();
         for (target, remote, kind) in
-            next_hop(engine, ctx, walk.direction, walk.edges, &frontier).await?
+            next_hop(reader, ctx, walk.direction, walk.edges, &frontier).await?
         {
             if seen.insert(target) {
                 next.push((target, remote, kind));
@@ -362,7 +363,7 @@ async fn collect_visits(
         let pins = if local.is_empty() {
             Vec::new()
         } else {
-            engine.pin_nodes(ctx.authz(), &local).await?
+            reader.pin_nodes(&local).await?
         };
         let kinds: std::collections::HashMap<MemoryId, crate::EntityKind> = pins
             .into_iter()
@@ -392,7 +393,7 @@ async fn collect_visits(
 /// their stores answered the caller (`leaves`); one its store refused the
 /// caller, or that no store knows, is redacted.
 async fn hydrate_visits(
-    engine: &crate::Engine,
+    reader: &RowReader<'_>,
     ctx: &ToolCtx,
     page: &[Visit],
     leaves: &RemoteLeaves,
@@ -402,7 +403,7 @@ async fn hydrate_visits(
         .filter(|row| !row.is_remote())
         .map(|row| row.id)
         .collect();
-    let sketches = hydrate_sketches(engine, ctx, &local_ids).await?;
+    let sketches = hydrate_sketches(reader, &local_ids).await?;
     Ok(page
         .iter()
         .map(|visit| {
@@ -502,7 +503,7 @@ fn should_stop_walk(ordered: &[Visit], after: Option<&ThinkPageCursor>, bound: u
 /// asymmetry is stated here rather than hidden: descendants find what
 /// pinned you as an origin or a read, not what named you.
 async fn next_hop(
-    engine: &crate::Engine,
+    reader: &RowReader<'_>,
     ctx: &ToolCtx,
     direction: ThinkDirection,
     edges: EdgeScope,
@@ -510,7 +511,7 @@ async fn next_hop(
 ) -> Result<Vec<(MemoryId, bool, EdgeKind)>, ToolError> {
     match direction {
         ThinkDirection::Ancestors => Ok(super::ancestry::ancestor_edges(
-            engine, ctx, frontier, edges,
+            reader, ctx, frontier, edges,
         )
         .await?
         .into_iter()
@@ -522,20 +523,17 @@ async fn next_hop(
         ThinkDirection::Descendants => {
             let mut next = Vec::new();
             for &kind in edges.local_descendant_kinds() {
-                let inbound = engine
-                    .inbound_pin_nodes(
-                        ctx.authz(),
-                        InboundPinQuery {
-                            owner: None,
-                            memory_kind: None,
-                            targets: frontier,
-                            target_kind: PinTargetKind::Memory,
-                            kind: InboundPinFilter::Only(kind),
-                            supersession: SupersessionStatus::IncludeSuperseded,
-                            after: None,
-                            limit: HOP_PAGE,
-                        },
-                    )
+                let inbound = reader
+                    .inbound_pin_nodes(InboundPinQuery {
+                        owner: None,
+                        memory_kind: None,
+                        targets: frontier,
+                        target_kind: PinTargetKind::Memory,
+                        kind: InboundPinFilter::Only(kind),
+                        supersession: SupersessionStatus::IncludeSuperseded,
+                        after: None,
+                        limit: HOP_PAGE,
+                    })
                     .await?;
                 next.extend(inbound.into_iter().map(|node| (node.id, false, kind)));
             }
@@ -546,19 +544,18 @@ async fn next_hop(
 }
 
 async fn hydrate_sketches(
-    engine: &crate::Engine,
-    ctx: &ToolCtx,
+    reader: &RowReader<'_>,
     ids: &[MemoryId],
 ) -> Result<Vec<crate::read_models::MemorySketch>, ToolError> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    Ok(engine.load_sketches(ctx.authz(), ids).await?)
+    Ok(reader.load_sketches(ids).await?)
 }
 
 async fn episode_siblings(
     ctx: &ToolCtx,
-    engine: &crate::Engine,
+    reader: &RowReader<'_>,
     raw_seeds: &[String],
     seeds: &[MemoryId],
     cursor: Option<&str>,
@@ -568,7 +565,7 @@ async fn episode_siblings(
     let after = cursor
         .map(|raw| THINK_CURSOR.decode::<MemoryId>(&fingerprint, raw))
         .transpose()?;
-    let pins = engine.pin_nodes(ctx.authz(), seeds).await?;
+    let pins = reader.pin_nodes(seeds).await?;
     let mut targets: Vec<MemoryId> = Vec::new();
     for node in &pins {
         targets.extend(node.refs.iter().copied());
@@ -583,20 +580,17 @@ async fn episode_siblings(
             next_cursor: None,
         });
     }
-    let inbound = engine
-        .inbound_pin_nodes(
-            ctx.authz(),
-            InboundPinQuery {
-                owner: None,
-                memory_kind: None,
-                targets: &targets,
-                target_kind: PinTargetKind::Memory,
-                kind: InboundPinFilter::Only(crate::EdgeKind::Reference),
-                supersession: SupersessionStatus::IncludeSuperseded,
-                after,
-                limit: limit.saturating_add(u32::try_from(seeds.len()).unwrap_or(u32::MAX) + 1),
-            },
-        )
+    let inbound = reader
+        .inbound_pin_nodes(InboundPinQuery {
+            owner: None,
+            memory_kind: None,
+            targets: &targets,
+            target_kind: PinTargetKind::Memory,
+            kind: InboundPinFilter::Only(crate::EdgeKind::Reference),
+            supersession: SupersessionStatus::IncludeSuperseded,
+            after,
+            limit: limit.saturating_add(u32::try_from(seeds.len()).unwrap_or(u32::MAX) + 1),
+        })
         .await?;
     let seed_set: std::collections::HashSet<MemoryId> = seeds.iter().copied().collect();
     let page: Vec<_> = inbound
@@ -610,7 +604,7 @@ async fn episode_siblings(
         THINK_CURSOR.encode(&fingerprint, &last.id)
     });
     let ids: Vec<MemoryId> = page.iter().map(|node| node.id).collect();
-    let sketches = hydrate_sketches(engine, ctx, &ids).await?;
+    let sketches = hydrate_sketches(reader, &ids).await?;
     let visits = page
         .into_iter()
         .map(|node| {

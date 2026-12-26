@@ -107,6 +107,7 @@ pub struct EntryReadPermit {
     owner: OwnerId,
     kind: crate::EntityKind,
     schema_id: Option<crate::SchemaId>,
+    forgotten: bool,
 }
 
 impl EntryReadPermit {
@@ -117,6 +118,22 @@ impl EntryReadPermit {
 
     pub(in crate::engine) const fn kind(&self) -> crate::EntityKind {
         self.kind
+    }
+
+    /// The kind of the permitted memory `named`, as a write pins it. A write
+    /// refuses a forgotten source as an absent one
+    /// (`Proxiima.Edges.pinAdmissionWitness`,
+    /// `Proxiima.Edges.a_named_source_is_kept_on_the_fresh_witness`,
+    /// `Proxiima.Edges.refusal_discloses_no_existence`).
+    pub(in crate::engine) fn live_kind(
+        &self,
+        named: MemoryId,
+    ) -> Result<crate::EntityKind, ProtocolError> {
+        if self.forgotten {
+            Err(ProtocolError::source_not_found(named))
+        } else {
+            Ok(self.kind)
+        }
     }
 
     pub(in crate::engine) fn schema_id(&self) -> Option<&crate::SchemaId> {
@@ -756,7 +773,8 @@ impl Engine {
     /// The read gate for the memories a write names as its sources, in order: the first one the
     /// caller does not read refuses the write, named as [`ProtocolError::source_not_found`]
     /// (`Proxiima.Edges.admitSource`, `Proxiima.Edges.declared_unreadable_source_is_refused`).
-    /// A forgotten memory passes; the write's own live read refuses it.
+    /// A forgotten memory passes: a repeated write may name one
+    /// ([`EntryReadPermit::live_kind`]).
     pub(in crate::engine) async fn authorize_source_reads<A>(
         &self,
         authority: &A,
@@ -794,14 +812,14 @@ impl Engine {
         let authz = operation.authz();
         let shown = authz.shown();
         self.admit_system_citation(authz)?;
-        let read = self.row_read_candidates(&shown).await?;
+        let read = self.readable_set(&shown)?;
         let homes = self
             .storage()
             .pipeline
             .owner_access_read
             .visible_entries(authz.owner_scope(), entities, &read)
             .await
-            .map_err(|err| storage_error("visible_home_owner", &err))?;
+            .map_err(|err| storage_error("visible_entries", &err))?;
         homes
             .into_iter()
             .enumerate()
@@ -828,6 +846,7 @@ impl Engine {
                     owner,
                     kind,
                     schema_id: entry.schema,
+                    forgotten: entry.forgotten,
                 })
             })
             .collect()

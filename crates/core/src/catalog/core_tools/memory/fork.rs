@@ -96,7 +96,9 @@ async fn restated_other_store_pins(
 ) -> Result<Vec<ReadOrigin>, ToolError> {
     let mut pins: Vec<uuid::Uuid> = ctx
         .engine()
-        .external_edges(ctx.authz(), &[source])
+        .row_reader(ctx.authz())
+        .await?
+        .external_edges(&[source])
         .await?
         .into_iter()
         .filter_map(|(_, target, kind)| match kind {

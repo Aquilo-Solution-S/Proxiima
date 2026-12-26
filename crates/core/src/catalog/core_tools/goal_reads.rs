@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::GoalId;
 use crate::OwnerId;
 use crate::catalog::cursor as wire_cursor;
+use crate::engine::row_reader::RowReader;
 use crate::verbs::goal_write::{GoalState, GoalStateParseError};
 use crate::verbs::query::{EntityKind, QueryCursor, QueryPage, QueryRequest, SupersessionStatus};
 use crate::{ToolCtx, ToolError};
@@ -294,7 +295,7 @@ pub async fn list_goals(ctx: ToolCtx, args: ListGoalsArgs) -> Result<ListGoalsOu
         .transpose()?;
     let limit = super::resolve_page_limit(args.limit)?;
 
-    let engine = ctx.engine();
+    let reader = ctx.engine().row_reader(ctx.authz()).await?;
     let mut req = QueryRequest::readable();
     req.entity_kind = Some(EntityKind::Goal);
     req.goal_states = states.clone();
@@ -303,8 +304,8 @@ pub async fn list_goals(ctx: ToolCtx, args: ListGoalsArgs) -> Result<ListGoalsOu
     req.include_payloads = false;
     req.supersession = SupersessionStatus::HeadsOnly;
     let response = match target_owner {
-        Some(owner) => engine.query_for_owner(ctx.authz(), owner, &req).await?,
-        None => engine.query(ctx.authz(), &req).await?,
+        Some(owner) => reader.of_owner(owner).query(&req).await?,
+        None => reader.query(&req).await?,
     };
 
     let goals = project_goals(&ctx, response.goals);
@@ -338,23 +339,33 @@ pub async fn list_goals(ctx: ToolCtx, args: ListGoalsArgs) -> Result<ListGoalsOu
 /// Returns malformed/unknown goal references, authorization, or storage
 /// failures.
 pub async fn get_goal(ctx: ToolCtx, raw: &str) -> Result<GoalRead, ToolError> {
-    let id = ctx.resolve_goal(raw)?.into_inner();
-    let engine = ctx.engine();
-    let handle = series_handle(&ctx, engine, id).await?;
+    let named = ctx.resolve_goal(raw)?;
+    let reader = ctx.engine().row_reader(ctx.authz()).await?;
+    read_goal(&ctx, &reader, named).await
+}
+
+/// [`get_goal`] as `reader`.
+pub(super) async fn read_goal(
+    ctx: &ToolCtx,
+    reader: &RowReader<'_>,
+    named: GoalId,
+) -> Result<GoalRead, ToolError> {
+    let id = named.into_inner();
+    let handle = series_handle(reader, id).await?;
     let mut req = QueryRequest::readable();
     req.entity_kind = Some(EntityKind::Goal);
     req.goal_handles = vec![handle];
     req.limit = 1;
     req.include_payloads = false;
-    let response = engine.query(ctx.authz(), &req).await?;
+    let response = reader.query(&req).await?;
     let row = response
         .goals
         .into_iter()
         .next()
-        .ok_or_else(|| ToolError::NotFound(format!("goal {raw} not found")))?;
-    let links = engine.goal_links(ctx.authz(), row.handle).await?;
+        .ok_or_else(|| ToolError::NotFound(format!("goal {id} not found")))?;
+    let links = reader.goal_links(row.handle).await?;
     Ok(GoalRead {
-        goal: project_goal(&ctx, row),
+        goal: project_goal(ctx, row),
         structure: links.into(),
     })
 }
@@ -374,8 +385,8 @@ pub async fn goal_versions(
 ) -> Result<GoalVersionsOutput, ToolError> {
     let id = ctx.resolve_goal(&args.goal)?.into_inner();
     let limit = super::resolve_page_limit(args.limit)?;
-    let engine = ctx.engine();
-    let handle = series_handle(&ctx, engine, id).await?;
+    let reader = ctx.engine().row_reader(ctx.authz()).await?;
+    let handle = series_handle(&reader, id).await?;
     let after = args
         .cursor
         .as_deref()
@@ -390,7 +401,7 @@ pub async fn goal_versions(
     req.page = QueryPage { after };
     req.include_payloads = false;
     // `Proxiima.Query.goalPageKeys`: one series, so its versions by `t`.
-    let response = engine.query(ctx.authz(), &req).await?;
+    let response = reader.query(&req).await?;
     if first_page && response.goals.is_empty() {
         return Err(ToolError::NotFound(format!("goal {} not found", args.goal)));
     }
@@ -449,17 +460,13 @@ fn decode_versions_cursor(raw: &str, handle: uuid::Uuid) -> Result<QueryCursor, 
 /// The series a `<uuid>` names. A readable version resolves to its series;
 /// anything else is taken as a series handle. Version ids and handles are
 /// distinct UUIDs, so the version lookup cannot select another series.
-async fn series_handle(
-    ctx: &ToolCtx,
-    engine: &crate::Engine,
-    id: uuid::Uuid,
-) -> Result<uuid::Uuid, ToolError> {
+async fn series_handle(reader: &RowReader<'_>, id: uuid::Uuid) -> Result<uuid::Uuid, ToolError> {
     let mut req = QueryRequest::readable();
     req.entity_kind = Some(EntityKind::Goal);
     req.goal_ids = vec![GoalId::new(id)];
     req.limit = 1;
     req.include_payloads = false;
-    let response = engine.query(ctx.authz(), &req).await?;
+    let response = reader.query(&req).await?;
     Ok(response.goals.first().map_or(id, |version| version.handle))
 }
 

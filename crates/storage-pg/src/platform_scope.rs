@@ -8,6 +8,7 @@ use proxiima_core::StorageError;
 use sqlx::{PgPool, Postgres, Transaction};
 
 use crate::error::map_err;
+use crate::read_transaction::ReadTransaction;
 
 /// Default bound on the export/erase fence wait, matching the erase body's
 /// own wait for that fence.
@@ -147,22 +148,21 @@ impl PgPlatformScope {
     /// checks, and the persisted store number, read in one platform
     /// transaction so a boot takes one platform connection for both.
     pub(crate) async fn boot_catalog(&self) -> Result<(Vec<String>, Option<i32>), StorageError> {
-        let mut transaction = self.begin().await?;
+        let mut read = self.begin_read().await?;
         let mut schemas = self.schemas.to_vec();
         let registered: Vec<String> = sqlx::query_scalar(
             "SELECT DISTINCT split_part(table_name, '.', 1)
                FROM proxiima_core.spiice_surface",
         )
-        .fetch_all(&mut *transaction)
+        .fetch_all(&mut *read)
         .await
         .map_err(map_err)?;
         let store_number: Option<i32> = sqlx::query_scalar(
             "SELECT store_number FROM proxiima_core.store_identity WHERE singleton",
         )
-        .fetch_optional(&mut *transaction)
+        .fetch_optional(&mut *read)
         .await
         .map_err(map_err)?;
-        transaction.commit().await.map_err(map_err)?;
         schemas.extend(registered);
         schemas.sort();
         schemas.dedup();
@@ -194,6 +194,13 @@ impl PgPlatformScope {
         let mut sql = proxiima_core::SqlText::new(BEGIN_READ_COMMITTED);
         sql.push("; ").push_text(&self.bind_sql());
         self.pool.begin_with(sql).await.map_err(bind_refused)
+    }
+
+    /// [`Self::begin`] for a read.
+    pub(crate) async fn begin_read(&self) -> Result<ReadTransaction, StorageError> {
+        ReadTransaction::begin(&self.pool, &self.bind_sql())
+            .await
+            .map_err(bind_refused)
     }
 
     /// Borrow the host's transaction for protected authority reads and its

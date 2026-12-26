@@ -1,11 +1,14 @@
 //! Lifecycle scope is for forget, restore, erase, transfer, export and replay, and the type is crate-private so no host or spiice can construct it.
 //!
-//! Only this module sets lifecycle scope, and its callers finish it even on logical refusal.
+//! Only this module sets lifecycle scope for a statement of this crate, and its callers finish it even on logical refusal. `proxiima_core.visible_entries` sets it for its own read alone.
 
-use proxiima_core::StorageError;
-use sqlx::PgConnection;
+use proxiima_core::{OwnerScope, SqlText, StorageError};
+use sqlx::{PgConnection, PgPool};
 
 use crate::error::map_err;
+use crate::read_transaction::ReadTransaction;
+
+const ENTER: &str = "SELECT set_config('app.proxiima_lifecycle', 'on', true)";
 
 /// Proof that a transaction was opened in the lifecycle scope.
 ///
@@ -41,7 +44,7 @@ impl PgLifecycleScope {
     /// Widen a transaction already bound to owner scope. The setting is
     /// transaction-local: commit and rollback remove it.
     pub(crate) async fn enter(connection: &mut PgConnection) -> Result<Self, StorageError> {
-        sqlx::query("SELECT set_config('app.proxiima_lifecycle', 'on', true)")
+        sqlx::query(ENTER)
             .execute(connection)
             .await
             .map_err(map_err)?;
@@ -88,6 +91,39 @@ impl PgLifecycleScope {
             .await
             .map_err(map_err)?;
         Ok(())
+    }
+}
+
+/// A read in the lifecycle scope from its first statement until it is dropped.
+/// A statement of it that wants live memories alone names `live_memory`.
+pub(crate) struct LifecycleRead {
+    read: ReadTransaction,
+    lifecycle: PgLifecycleScope,
+}
+
+impl LifecycleRead {
+    /// Begin a read under `scope`, in one round trip.
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::owner_scope::begin_owner_read`].
+    pub(crate) async fn begin(
+        pool: &PgPool,
+        scope: Option<&OwnerScope>,
+    ) -> Result<Self, StorageError> {
+        let scope = crate::owner_scope::require_owner_scope(scope)?;
+        let mut enter = SqlText::new("; ");
+        enter.push(ENTER);
+        Ok(Self {
+            read: crate::owner_scope::begin_owner_read_with(pool, scope, &enter).await?,
+            lifecycle: PgLifecycleScope { _sealed: () },
+        })
+    }
+
+    /// The connection, and the proof a statement about forgotten memories
+    /// asks for.
+    pub(crate) fn parts(&mut self) -> (&mut PgConnection, &PgLifecycleScope) {
+        (&mut self.read, &self.lifecycle)
     }
 }
 

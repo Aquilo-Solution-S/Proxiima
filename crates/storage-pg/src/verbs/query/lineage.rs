@@ -14,6 +14,7 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::error::map_err;
+use crate::lifecycle_scope::PgLifecycleScope;
 use crate::pg_enums::PgMemoryKind;
 use crate::pin_fields;
 use crate::projection::{projection_key_ident, snippet_sql};
@@ -258,7 +259,7 @@ async fn assemble_lineage_page_on_connection(
         .map(|h| h.tgt)
         .filter(|t| !live.contains_key(&MemoryId::new(*t)))
         .collect();
-    let unread = unread_targets_on_connection(&mut *connection, &unseen, owner_ids).await?;
+    let unread = unread_targets_amid_live_reads(&mut *connection, &unseen, owner_ids).await?;
     let mut edges: Vec<MemoryLineageEdge> = hops
         .iter()
         .map(|h| project_lineage_edge(h, &live, &unread))
@@ -324,11 +325,8 @@ async fn lineage_node_rows_on_connection(
         .into_iter()
         .map(|(id, kind, schema)| (id, kind.into(), schema))
         .collect();
-    let keys: Vec<(Uuid, String)> = rows
-        .iter()
-        .map(|(id, _, schema)| (*id, schema.clone()))
-        .collect();
-    let snippets = load_lineage_snippets_on_connection(connection, projections, &keys).await?;
+    let keys = rows.iter().map(|(id, _, schema)| (*id, schema.as_str()));
+    let snippets = load_snippets_on_connection(connection, projections, keys).await?;
     Ok((rows, snippets))
 }
 
@@ -357,11 +355,10 @@ pub(crate) async fn lineage_nodes_on_connection(
 /// read live: the one probe every "forgotten target" and "erased target"
 /// answer reads (pins, neighbours, lineage).
 ///
-/// Forgotten rows, as lineage nodes (no snippet; distance 0): the probe
-/// widens the caller's OWNER transaction to the lifecycle scope for this one
-/// statement, so the owner read policy still applies the reader's owner and
-/// kind permits — an id the reader could not read in either state is absent
-/// and stays redacted.
+/// Forgotten rows, as lineage nodes (no snippet; distance 0): read under the
+/// caller's OWNER scope, so the owner read policy still applies the reader's
+/// owner and kind permits — an id the reader could not read in either state
+/// is absent and stays redacted.
 ///
 /// Erased ids: the erase witness of an id that a live memory the reader can
 /// read still pins (#671). The witness's owner read policy states the same
@@ -371,27 +368,20 @@ pub(crate) async fn lineage_nodes_on_connection(
 /// erasures the reader has no permit for.
 pub(crate) async fn unread_targets_on_connection(
     connection: &mut PgConnection,
+    _forgotten_too: &PgLifecycleScope,
     memory_ids: &[Uuid],
     owner_ids: &[Uuid],
 ) -> Result<UnreadTargets, StorageError> {
     if memory_ids.is_empty() || owner_ids.is_empty() {
         return Ok(UnreadTargets::default());
     }
-    let lifecycle = crate::lifecycle_scope::PgLifecycleScope::enter(&mut *connection).await?;
-    let rows: Result<Vec<(Uuid, PgMemoryKind, String)>, StorageError> = sqlx::query_as(
+    let mut sql = SqlText::new(
         "SELECT m.t, m.kind, m.schema_id
            FROM proxiima_core.memory_including_forgotten m
           WHERE m.t = ANY($1::uuid[]) AND m.owner_id = ANY($2::uuid[])
-            AND m.forgotten_at IS NOT NULL",
-    )
-    .bind(memory_ids)
-    .bind(owner_ids)
-    .fetch_all(&mut *connection)
-    .await
-    .map_err(map_err);
-    let rows = lifecycle.finish(&mut *connection, rows).await?;
-    let mut erased_sql = SqlText::new(
-        "SELECT erased.t
+            AND m.forgotten_at IS NOT NULL
+         UNION ALL
+         SELECT erased.t, NULL, NULL
            FROM proxiima_core.erased_pin_target erased
           WHERE erased.t = ANY($1::uuid[])
             AND EXISTS (
@@ -399,32 +389,49 @@ pub(crate) async fn unread_targets_on_connection(
                   FROM proxiima_core.live_memory pinning
                  WHERE (",
     );
-    erased_sql
-        .push_text(&pin_fields::memory_pin_predicate("pinning.", "erased.t"))
+    sql.push_text(&pin_fields::memory_pin_predicate("pinning.", "erased.t"))
         .push(
             ")
                    AND pinning.owner_id = ANY($2::uuid[])
             )",
         );
-    let erased: Vec<Uuid> = sqlx::query_scalar(erased_sql)
+    let rows: Vec<(Uuid, Option<PgMemoryKind>, Option<String>)> = sqlx::query_as(sql)
         .bind(memory_ids)
         .bind(owner_ids)
         .fetch_all(&mut *connection)
         .await
         .map_err(map_err)?;
-    Ok(UnreadTargets {
-        forgotten: rows
-            .into_iter()
-            .map(|(id, kind, schema)| MemoryLineageNode {
-                memory_id: MemoryId::new(id),
+    let mut unread = UnreadTargets::default();
+    for (id, kind, schema) in rows {
+        let memory_id = MemoryId::new(id);
+        match kind.zip(schema) {
+            Some((kind, schema)) => unread.forgotten.push(MemoryLineageNode {
+                memory_id,
                 kind: kind.into(),
                 schema_id: SchemaId::new(schema),
                 snippet: String::new(),
                 distance: 0,
-            })
-            .collect(),
-        erased: erased.into_iter().map(MemoryId::new).collect(),
-    })
+            }),
+            None => unread.erased.push(memory_id),
+        }
+    }
+    Ok(unread)
+}
+
+/// [`unread_targets_on_connection`] in a transaction whose other statements
+/// see live memories alone.
+pub(crate) async fn unread_targets_amid_live_reads(
+    connection: &mut PgConnection,
+    memory_ids: &[Uuid],
+    owner_ids: &[Uuid],
+) -> Result<UnreadTargets, StorageError> {
+    if memory_ids.is_empty() || owner_ids.is_empty() {
+        return Ok(UnreadTargets::default());
+    }
+    let lifecycle = PgLifecycleScope::enter(&mut *connection).await?;
+    let unread =
+        unread_targets_on_connection(&mut *connection, &lifecycle, memory_ids, owner_ids).await;
+    lifecycle.finish(connection, unread).await
 }
 
 /// Other-store edges `(memory, other-store memory, kind)` recorded for
@@ -652,57 +659,59 @@ struct SnippetRow {
     snippet: Option<String>,
 }
 
-async fn load_lineage_snippets_on_connection(
+/// The declared snippet of each of `rows` (`t`, schema) whose schema has a
+/// search projection, by its sidecar key: one statement for the page.
+///
+/// Lineage, search and retracted grounds all read it here, so the snippet
+/// expression has one place.
+pub(super) async fn load_snippets_on_connection<'a>(
     connection: &mut PgConnection,
     projections: &[MemorySearchProjection],
-    rows: &[(Uuid, String)],
+    rows: impl IntoIterator<Item = (Uuid, &'a str)>,
 ) -> Result<HashMap<Uuid, String>, StorageError> {
     let mut by_schema = BTreeMap::<&str, Vec<Uuid>>::new();
     for (t, schema) in rows {
-        by_schema.entry(schema.as_str()).or_default().push(*t);
+        by_schema.entry(schema).or_default().push(t);
     }
-    let mut result = HashMap::new();
-    for (schema, ts) in by_schema {
-        if let Some(p) = projections.iter().find(|p| p.schema_id.as_str() == schema) {
-            result.extend(load_one_schema_snippets_on_connection(connection, p, ts).await?);
+    let legs: Vec<(&MemorySearchProjection, Vec<Uuid>)> = by_schema
+        .into_iter()
+        .filter_map(|(schema, ts)| {
+            let projection = projections
+                .iter()
+                .find(|projection| projection.schema_id.as_str() == schema)?;
+            Some((projection, ts))
+        })
+        .collect();
+    if legs.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut sql = SqlText::new("");
+    for (position, (projection, _)) in legs.iter().enumerate() {
+        let table = PgIdent::table(&projection.sidecar_table)?;
+        let key = projection_key_ident(projection)?;
+        if position > 0 {
+            sql.push(" UNION ALL ");
         }
+        sql.push("SELECT c.")
+            .push_ident(&key)
+            .push(" AS t, ")
+            .push_text(&snippet_sql(projection)?)
+            .push(" AS snippet FROM ")
+            .push_ident(&table)
+            .push(" c WHERE c.")
+            .push_ident(&key)
+            .push(" = ANY($")
+            .push_i64(i64::try_from(position + 1).unwrap_or(i64::MAX))
+            .push("::uuid[])");
     }
-    Ok(result)
-}
-
-/// One primary-key lookup over one sidecar, rendering the declared snippet
-/// expression for the ids given.
-///
-/// Shared with `search`, which hydrates the snippets of the rows that made its
-/// page the same way. A second copy of "group by schema, look the projection
-/// up, `c.t = ANY($1)`" would be a second place for the snippet expression to
-/// drift.
-pub(super) async fn load_one_schema_snippets_on_connection(
-    connection: &mut PgConnection,
-    projection: &MemorySearchProjection,
-    ts: Vec<Uuid>,
-) -> Result<Vec<(Uuid, String)>, StorageError> {
-    if ts.is_empty() {
-        return Ok(Vec::new());
+    let mut query = sqlx::query_as::<_, SnippetRow>(sql);
+    for (_, ts) in legs {
+        query = query.bind(ts);
     }
-    let table = PgIdent::table(&projection.sidecar_table)?;
-    let key = projection_key_ident(projection)?;
-    let snippet = snippet_sql(projection)?;
-    let mut sql = SqlText::new("SELECT c.");
-    sql.push_ident(&key)
-        .push(" AS t, ")
-        .push_text(&snippet)
-        .push(" AS snippet FROM ")
-        .push_ident(&table)
-        .push(" c WHERE c.")
-        .push_ident(&key)
-        .push(" = ANY($1::uuid[])");
-    let rows: Vec<SnippetRow> = sqlx::query_as(sql)
-        .bind(&ts)
-        .fetch_all(&mut *connection)
+    Ok(query
+        .fetch_all(connection)
         .await
-        .map_err(map_err)?;
-    Ok(rows
+        .map_err(map_err)?
         .into_iter()
         .map(|row| (row.t, row.snippet.unwrap_or_default()))
         .collect())

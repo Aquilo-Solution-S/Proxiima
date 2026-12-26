@@ -75,13 +75,13 @@ macro_rules! talk {
 /// Those `writer` recorded that `read_owners` hold now count beside them.
 pub(crate) async fn conversation_turns_on_connection(
     connection: &mut PgConnection,
+    _forgotten_too: &PgLifecycleScope,
     owner: OwnerId,
     read_owners: &[OwnerId],
     writer: Uuid,
     wanted: TurnsWanted<'_>,
 ) -> Result<Vec<StoredTurn>, StorageError> {
     let read_owners: Vec<Uuid> = read_owners.iter().map(|owner| owner.into_inner()).collect();
-    let lifecycle = PgLifecycleScope::enter(&mut *connection).await?;
     let query = match wanted {
         TurnsWanted::Newest(conversation) => sqlx::query_as(talk!(
             "$2",
@@ -115,8 +115,7 @@ pub(crate) async fn conversation_turns_on_connection(
         .bind(writer)
         .bind(&read_owners),
     };
-    let rows: Result<Vec<TurnRow>, _> = query.fetch_all(&mut *connection).await.map_err(map_err);
-    let mut rows = lifecycle.finish(connection, rows).await?;
+    let mut rows: Vec<TurnRow> = query.fetch_all(connection).await.map_err(map_err)?;
     rows.sort_by_key(|row| (row.occurred_at, row.t));
     rows.into_iter()
         .map(|row| {
@@ -145,41 +144,62 @@ pub(crate) async fn conversation_turns_on_connection(
         .collect()
 }
 
+/// The columns of a sentence: all of them set, or all blank.
 #[derive(sqlx::FromRow)]
-struct FilledRow {
-    slot: Uuid,
-    words: String,
-    speaker: String,
-    proof: String,
+struct SentenceColumns {
+    words: Option<String>,
+    speaker: Option<String>,
+    proof: Option<String>,
     said_at: Option<OffsetDateTime>,
     tool: Option<String>,
     answers: Option<Uuid>,
-    recorded_apart: bool,
+    recorded_apart: Option<bool>,
 }
 
-impl FilledRow {
-    fn sentence(self) -> Result<Sentence, StorageError> {
-        let unknown = |column: &str, value: &str| {
-            StorageError::Internal(format!("sentence {} has {column} {value}", self.slot))
+impl SentenceColumns {
+    /// The sentence `slot` holds, `None` when it is blank.
+    fn sentence(self, slot: Uuid) -> Result<Option<Sentence>, StorageError> {
+        let Some(words) = self.words else {
+            return Ok(None);
         };
-        Ok(Sentence {
-            speaker: SentenceSpeaker::parse(&self.speaker)
-                .ok_or_else(|| unknown("speaker", &self.speaker))?,
-            proof: SentenceProof::parse(&self.proof)
-                .ok_or_else(|| unknown("proof", &self.proof))?,
-            words: self.words,
+        let unknown = |column: &str, value: Option<&str>| {
+            StorageError::Internal(format!("sentence {slot} has {column} {value:?}"))
+        };
+        let speaker = self.speaker.as_deref();
+        let proof = self.proof.as_deref();
+        Ok(Some(Sentence {
+            speaker: speaker
+                .and_then(SentenceSpeaker::parse)
+                .ok_or_else(|| unknown("speaker", speaker))?,
+            proof: proof
+                .and_then(SentenceProof::parse)
+                .ok_or_else(|| unknown("proof", proof))?,
+            words,
             said_at: self.said_at,
             tool: ConversationTool::from(self.tool),
             answers: self.answers,
-            recorded_apart: self.recorded_apart,
-        })
+            recorded_apart: self
+                .recorded_apart
+                .ok_or_else(|| unknown("recorded_apart", None))?,
+        }))
     }
+}
+
+/// Where a sentence is and what it says there.
+#[derive(sqlx::FromRow)]
+struct HomeRow {
+    slot: Uuid,
+    space: Uuid,
+    series: Uuid,
+    #[sqlx(flatten)]
+    columns: SentenceColumns,
 }
 
 #[derive(sqlx::FromRow)]
 struct OriginalRow {
+    slot: Uuid,
     #[sqlx(flatten)]
-    filled: FilledRow,
+    columns: SentenceColumns,
     given: bool,
     turn: Option<Uuid>,
     conversation_id: Option<String>,
@@ -202,9 +222,8 @@ pub(crate) async fn givable(
     sayer: OwnerId,
     decision: MemoryId,
 ) -> Result<BTreeMap<Uuid, Givable>, StorageError> {
-    let held: Vec<(Uuid, bool, bool, bool)> = sqlx::query_as(
-        "SELECT o.slot, s.owner_id = m.owner_id, o.given AND s.owner_id = m.owner_id,
-                o.words IS NULL
+    let held: Vec<(Uuid, bool, bool)> = sqlx::query_as(
+        "SELECT o.slot, s.owner_id = m.owner_id, o.given AND s.owner_id = m.owner_id
            FROM proxiima_core.decision_statement d
            JOIN proxiima_core.memory_including_forgotten m ON m.t = d.t
            JOIN proxiima_core.decision_sentence s ON s.slot = ANY(d.sentences)
@@ -219,14 +238,10 @@ pub(crate) async fn givable(
     let slots: Vec<Uuid> = held.iter().map(|(slot, ..)| *slot).collect();
     let mut originals = originals(connection, &[sayer.into_inner()], &slots).await?;
     held.into_iter()
-        .map(|(slot, held_there, given, deleted)| {
-            let original = if deleted {
-                Original::Deleted
-            } else {
-                originals.remove(&slot).ok_or_else(|| {
-                    StorageError::Internal(format!("sentence {slot} lost its original"))
-                })?
-            };
+        .map(|(slot, held_there, given)| {
+            let original = originals.remove(&slot).ok_or_else(|| {
+                StorageError::Internal(format!("sentence {slot} lost its original"))
+            })?;
             let sentence = Givable {
                 original,
                 held_there,
@@ -237,7 +252,7 @@ pub(crate) async fn givable(
         .collect()
 }
 
-/// The originals among `slots` that `owners` still hold.
+/// The originals of `slots` that `owners` hold, or held and deleted.
 async fn originals(
     connection: &mut PgConnection,
     owners: &[Uuid],
@@ -249,7 +264,7 @@ async fn originals(
                 EXISTS (SELECT 1 FROM proxiima_core.live_memory m WHERE m.t = o.turn)
                     AS turn_stored
            FROM proxiima_core.decision_sentence_original o
-          WHERE o.slot = ANY($1::uuid[]) AND o.owner_id = ANY($2::uuid[]) AND o.words IS NOT NULL",
+          WHERE o.slot = ANY($1::uuid[]) AND o.owner_id = ANY($2::uuid[])",
     )
     .bind(slots)
     .bind(owners)
@@ -258,42 +273,71 @@ async fn originals(
     .map_err(map_err)?;
     rows.into_iter()
         .map(|row| {
-            Ok((
-                row.filled.slot,
-                Original::Held(SentenceOriginal {
-                    sentence: row.filled.sentence()?,
+            let original = match row.columns.sentence(row.slot)? {
+                None => Original::Deleted,
+                Some(sentence) => Original::Held(SentenceOriginal {
+                    sentence,
                     given: row.given,
                     turn: row.turn.map(MemoryId::new),
                     conversation_id: row.conversation_id,
                     turn_stored: row.turn_stored,
                 }),
-            ))
+            };
+            Ok((row.slot, original))
         })
         .collect()
+}
+
+#[derive(sqlx::FromRow)]
+struct WhyRow {
+    space_kind: Option<String>,
+    previous: Option<Uuid>,
+    previous_forgotten: Option<bool>,
+    /// The sentences of a decision; `None` for any other memory.
+    sentences: Option<Vec<Uuid>>,
+    corrects: Option<Uuid>,
 }
 
 /// `read_owners` is the one owner predicate; row security repeats it. The
 /// audience of a Goal reads the decision and none of its spaces, so every
 /// sentence it gets is without words (`Proxiima.Decisions.shows`).
 /// `decision_sentences::put_in_order` follows, for the order of the sentences.
+/// The version before can be forgotten, as can the one that introduced a
+/// sentence; the decision and its correction are live.
 pub(crate) async fn why_rows_on_connection(
     connection: &mut PgConnection,
+    _forgotten_too: &PgLifecycleScope,
     read_owners: &[OwnerId],
     memory: MemoryId,
 ) -> Result<WhyRows, StorageError> {
     let owners: Vec<Uuid> = read_owners.iter().map(|owner| owner.into_inner()).collect();
-    let (space, previous) = around(connection, &owners, memory).await?;
-    let decision: Option<(Vec<Uuid>, Option<Uuid>)> = sqlx::query_as(
-        "SELECT s.sentences, d.corrects
-           FROM proxiima_core.decision_statement s
-           LEFT JOIN proxiima_core.decision_v1 d ON d.t = s.t
-          WHERE s.t = $1",
+    let row: WhyRow = sqlx::query_as(
+        "SELECT o.kind::text AS space_kind, before.t AS previous,
+                before.forgotten AS previous_forgotten, s.sentences, d.corrects
+           FROM (VALUES ($1::uuid)) AS named(t)
+           LEFT JOIN proxiima_core.memory_including_forgotten m
+                  ON m.t = named.t AND m.owner_id = ANY($2::uuid[])
+           LEFT JOIN proxiima_core.owners o ON o.owner_id = m.owner_id
+           LEFT JOIN LATERAL (
+                SELECT p.t, p.forgotten_at IS NOT NULL AS forgotten
+                  FROM proxiima_core.memory_including_forgotten p
+                 WHERE p.handle = m.handle AND p.owner_id = m.owner_id AND p.t < m.t
+                 ORDER BY p.t DESC LIMIT 1) before ON true
+           LEFT JOIN proxiima_core.live_memory live ON live.t = named.t
+           LEFT JOIN proxiima_core.decision_statement s ON s.t = live.t
+           LEFT JOIN proxiima_core.decision_v1 d ON d.t = s.t",
     )
     .bind(memory.into_inner())
-    .fetch_optional(&mut *connection)
+    .bind(&owners)
+    .fetch_one(&mut *connection)
     .await
     .map_err(map_err)?;
-    let Some((slots, corrects)) = decision else {
+    let space = row.space_kind.as_deref().map(space_kind).transpose()?;
+    let previous = row.previous.map(|t| match row.previous_forgotten {
+        Some(true) => PreviousVersion::Forgotten,
+        Some(false) | None => PreviousVersion::Live(MemoryId::new(t)),
+    });
+    let Some(slots) = row.sentences else {
         return Ok(WhyRows {
             space,
             previous,
@@ -318,7 +362,7 @@ pub(crate) async fn why_rows_on_connection(
         space,
         previous,
         decision: Some(DecisionRows {
-            corrects: corrects.map(MemoryId::new),
+            corrects: row.corrects.map(MemoryId::new),
             sentences: sentence_rows(connection, &owners, slots).await?,
         }),
         correction: correction.map(|(t, statement)| OwnCorrection {
@@ -328,52 +372,15 @@ pub(crate) async fn why_rows_on_connection(
     })
 }
 
-/// The space that holds the memory and the version before it, forgotten ones
-/// included, for a reader of that space.
-async fn around(
-    connection: &mut PgConnection,
-    owners: &[Uuid],
-    memory: MemoryId,
-) -> Result<(Option<SpaceKind>, Option<PreviousVersion>), StorageError> {
-    let lifecycle = PgLifecycleScope::enter(&mut *connection).await?;
-    let row = sqlx::query_as::<_, (String, Option<Uuid>, Option<bool>)>(
-        "SELECT o.kind::text, previous.t, previous.forgotten
-           FROM proxiima_core.memory_including_forgotten m
-           JOIN proxiima_core.owners o ON o.owner_id = m.owner_id
-           LEFT JOIN LATERAL (
-                SELECT p.t, p.forgotten_at IS NOT NULL AS forgotten
-                  FROM proxiima_core.memory_including_forgotten p
-                 WHERE p.handle = m.handle AND p.owner_id = m.owner_id AND p.t < m.t
-                 ORDER BY p.t DESC LIMIT 1) previous ON true
-          WHERE m.t = $1 AND m.owner_id = ANY($2::uuid[])",
-    )
-    .bind(memory.into_inner())
-    .bind(owners)
-    .fetch_optional(&mut *connection)
-    .await
-    .map_err(map_err);
-    let Some((kind, previous, forgotten)) = lifecycle.finish(connection, row).await? else {
-        return Ok((None, None));
-    };
-    let space = match kind.as_str() {
-        "personal" => SpaceKind::Personal,
-        "group" => SpaceKind::Group,
-        other => {
-            return Err(StorageError::Internal(format!(
-                "unknown owner kind {other}"
-            )));
-        }
-    };
-    Ok((
-        Some(space),
-        previous.map(|t| {
-            if forgotten == Some(true) {
-                PreviousVersion::Forgotten
-            } else {
-                PreviousVersion::Live(MemoryId::new(t))
-            }
-        }),
-    ))
+/// What `kind` of `proxiima_core.owners` names.
+fn space_kind(kind: &str) -> Result<SpaceKind, StorageError> {
+    match kind {
+        "personal" => Ok(SpaceKind::Personal),
+        "group" => Ok(SpaceKind::Group),
+        other => Err(StorageError::Internal(format!(
+            "unknown owner kind {other}"
+        ))),
+    }
 }
 
 async fn sentence_rows(
@@ -381,30 +388,9 @@ async fn sentence_rows(
     owners: &[Uuid],
     slots: Vec<Uuid>,
 ) -> Result<Vec<SentenceRow>, StorageError> {
-    let filled: Vec<FilledRow> = sqlx::query_as(
-        "SELECT slot, words, speaker, proof, said_at, tool, answers, recorded_apart
-           FROM proxiima_core.decision_sentence
-          WHERE slot = ANY($1::uuid[]) AND owner_id = ANY($2::uuid[]) AND words IS NOT NULL",
-    )
-    .bind(&slots)
-    .bind(owners)
-    .fetch_all(&mut *connection)
-    .await
-    .map_err(map_err)?;
-    let mut kept = originals(connection, owners, &slots).await?;
-    let deleted: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT slot FROM proxiima_core.decision_sentence_original
-          WHERE slot = ANY($1::uuid[]) AND owner_id = ANY($2::uuid[]) AND words IS NULL",
-    )
-    .bind(&slots)
-    .bind(owners)
-    .fetch_all(&mut *connection)
-    .await
-    .map_err(map_err)?;
-    // The version that introduced a sentence can be forgotten.
-    let lifecycle = PgLifecycleScope::enter(&mut *connection).await?;
-    let homes: Result<Vec<(Uuid, Uuid, Uuid)>, _> = sqlx::query_as(
-        "SELECT s.slot, s.owner_id, m.handle
+    let homes: Vec<HomeRow> = sqlx::query_as(
+        "SELECT s.slot, s.owner_id AS space, m.handle AS series, s.words, s.speaker, s.proof,
+                s.said_at, s.tool, s.answers, s.recorded_apart
            FROM proxiima_core.decision_sentence s
            JOIN proxiima_core.memory_including_forgotten m ON m.t = s.t
           WHERE s.slot = ANY($1::uuid[]) AND s.owner_id = ANY($2::uuid[])",
@@ -413,28 +399,26 @@ async fn sentence_rows(
     .bind(owners)
     .fetch_all(&mut *connection)
     .await
-    .map_err(map_err);
-    let homes: HashMap<Uuid, SentenceHome> = lifecycle
-        .finish(connection, homes)
-        .await?
-        .into_iter()
-        .map(|(slot, space, series)| {
-            let space = OwnerId::new(space);
-            (slot, SentenceHome { space, series })
-        })
-        .collect();
-    let mut given = HashMap::new();
-    for row in filled {
-        given.insert(row.slot, row.sentence()?);
+    .map_err(map_err)?;
+    let mut originals = originals(connection, owners, &slots).await?;
+    let mut held = HashMap::with_capacity(homes.len());
+    for row in homes {
+        let home = SentenceHome {
+            space: OwnerId::new(row.space),
+            series: row.series,
+        };
+        held.insert(row.slot, (home, row.columns.sentence(row.slot)?));
     }
-    kept.extend(deleted.into_iter().map(|slot| (slot, Original::Deleted)));
     Ok(slots
         .into_iter()
-        .map(|slot| SentenceRow {
-            slot,
-            home: homes.get(&slot).copied(),
-            given: given.remove(&slot),
-            original: kept.remove(&slot),
+        .map(|slot| {
+            let (home, given) = held.remove(&slot).unzip();
+            SentenceRow {
+                slot,
+                home,
+                given: given.flatten(),
+                original: originals.remove(&slot),
+            }
         })
         .collect())
 }

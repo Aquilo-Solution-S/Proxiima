@@ -89,14 +89,11 @@ fn parse_to_owner(raw: &str) -> Result<crate::OwnerId, ToolError> {
 /// the typed "goals do not transfer" error instead of a parse error.
 async fn resolve_transferable_entity(ctx: &ToolCtx, raw: &str) -> Result<EntityId, ToolError> {
     let memory_id = ctx.resolve_memory(raw)?;
-    let engine = ctx.engine();
-    let memories = engine
-        .get_memories(
-            ctx.authz(),
-            &crate::GetMemoriesReadRequest {
-                memory_ids: vec![memory_id],
-            },
-        )
+    let reader = ctx.engine().row_reader(ctx.authz()).await?;
+    let memories = reader
+        .get_memories(&crate::GetMemoriesReadRequest {
+            memory_ids: vec![memory_id],
+        })
         .await?;
     if !memories.memories.is_empty() {
         return Ok(EntityId::Memory(memory_id));
@@ -107,11 +104,11 @@ async fn resolve_transferable_entity(ctx: &ToolCtx, raw: &str) -> Result<EntityI
     request.goal_ids = vec![goal_id];
     request.limit = 1;
     request.include_payloads = false;
-    let mut goals = engine.query(ctx.authz(), &request).await?;
+    let mut goals = reader.query(&request).await?;
     if goals.goals.is_empty() {
         request.goal_ids.clear();
         request.goal_handles = vec![goal_id.into_inner()];
-        goals = engine.query(ctx.authz(), &request).await?;
+        goals = reader.query(&request).await?;
     }
     if goals.goals.is_empty() {
         Ok(EntityId::Memory(memory_id))

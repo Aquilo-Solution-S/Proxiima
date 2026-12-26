@@ -103,19 +103,12 @@ struct EmbeddingOrphanSweepRow {
 /// Maps SQL failures through the shared mapper.
 /// `Proxiima.Embeddings.recallComparison`.
 pub(crate) async fn embedding_ann_observability(
-    pool: &PgPool,
     platform: &crate::PgPlatformScope,
     stale_claim_timeout_seconds: i64,
     vectors: crate::VectorStorage,
 ) -> Result<EmbeddingAnnObservability, StorageError> {
-    let mut tx = crate::platform_scope::begin_platform_transaction(pool, platform).await?;
-    let result = embedding_ann_observability_on_connection(
-        tx.as_mut(),
-        stale_claim_timeout_seconds,
-        vectors,
-    )
-    .await;
-    crate::owner_scope::finish_transaction(tx, result).await
+    let mut read = platform.begin_read().await?;
+    embedding_ann_observability_on_connection(&mut read, stale_claim_timeout_seconds, vectors).await
 }
 
 async fn embedding_ann_observability_on_connection(
@@ -210,17 +203,14 @@ async fn embedding_ann_observability_on_connection(
 ///
 /// Maps SQL failures through the shared mapper.
 pub(crate) async fn embedding_job_backlog(
-    pool: &PgPool,
     platform: &crate::PgPlatformScope,
 ) -> Result<EmbeddingJobBacklog, StorageError> {
-    let mut tx = crate::platform_scope::begin_platform_transaction(pool, platform).await?;
-    let row =
-        sqlx::query_as::<_, EmbeddingJobBacklogRow>(concat!("SELECT ", job_backlog_columns!()))
-            .fetch_one(tx.as_mut())
-            .await
-            .map_err(map_err);
-    let result = row.and_then(|row| row.backlog());
-    crate::owner_scope::finish_transaction(tx, result).await
+    let mut read = platform.begin_read().await?;
+    sqlx::query_as::<_, EmbeddingJobBacklogRow>(concat!("SELECT ", job_backlog_columns!()))
+        .fetch_one(&mut *read)
+        .await
+        .map_err(map_err)?
+        .backlog()
 }
 
 fn observability_from_row(

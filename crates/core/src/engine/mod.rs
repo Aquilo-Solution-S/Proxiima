@@ -20,6 +20,7 @@ mod query;
 mod read_verbs;
 mod retention;
 mod retired_fact;
+pub(crate) mod row_reader;
 mod sidecar_heads;
 mod source_cursors;
 #[cfg(test)]

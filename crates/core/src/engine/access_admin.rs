@@ -9,8 +9,8 @@ use crate::owner_inverse::OwnerEraseTarget;
 use crate::spiice::TransferRule;
 use crate::storage::StorageError;
 use crate::storage_ports::{
-    GroupMoveCounts, GroupMovePermit, MembershipEndpointAuthority, MembershipMemberAuthority,
-    MembershipWritePermit, Receives,
+    EntryReadRoute, GroupMoveCounts, GroupMovePermit, MembershipEndpointAuthority,
+    MembershipMemberAuthority, MembershipWritePermit, Receives,
 };
 use crate::{GroupId, MemoryId, OwnerId, UserId};
 
@@ -515,14 +515,18 @@ impl Engine {
         }
         // Find the source among readable owners before authorization so a refusal cannot disclose its home.
         let read = authz.readable_owners(MemoryKind::Fact);
-        let (current_owner, _, schema) = self
+        let entry = self
             .storage()
             .access_admin
             .owner_access_read
-            .visible_home_owner(authz.owner_scope(), entity, &read)
+            .visible_entries(authz.owner_scope(), &[entity], &read)
             .await
-            .map_err(|err| storage_error("visible_home_owner", &err))?
+            .map_err(|err| storage_error("visible_entries", &err))?
+            .remove(0)
+            // What only a Goal shows has a home the caller is not told of.
+            .filter(|entry| entry.route == EntryReadRoute::Owner)
             .ok_or_else(|| ProtocolError::not_found("entity not found"))?;
+        let (current_owner, schema) = (entry.owner, entry.schema);
         let mut permit = self.authorize_owner_admin(authz, &current_owner).await?;
         if OwnerId::from(authz.subject()) != current_owner {
             require_group_manage(authz, &current_owner)?;
@@ -940,24 +944,13 @@ mod tests {
             }])
         }
 
-        async fn visible_home_owner(
+        async fn visible_entries(
             &self,
             _owner_scope: Option<&crate::OwnerScope>,
-            _entity: crate::EntityId,
+            entities: &[crate::EntityId],
             _read_owners: &[OwnerId],
-        ) -> Result<
-            Option<(OwnerId, crate::EntityKind, Option<crate::SchemaId>)>,
-            crate::StorageError,
-        > {
-            Ok(None)
-        }
-
-        async fn home_owner(
-            &self,
-            _owner_scope: Option<&crate::OwnerScope>,
-            _entity: crate::EntityId,
-        ) -> Result<Option<OwnerId>, crate::StorageError> {
-            Ok(None)
+        ) -> Result<Vec<Option<crate::storage_ports::VisibleEntry>>, crate::StorageError> {
+            Ok(vec![None; entities.len()])
         }
     }
 

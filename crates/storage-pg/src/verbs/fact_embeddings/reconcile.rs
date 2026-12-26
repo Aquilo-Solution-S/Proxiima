@@ -1921,7 +1921,6 @@ SELECT owner_id
 /// Returns `ConstraintViolation` for negative limits, otherwise maps SQL
 /// failures through the shared mapper.
 pub(crate) async fn embedding_owner_page(
-    pool: &PgPool,
     platform: &crate::PgPlatformScope,
     after: Option<OwnerId>,
     limit: i64,
@@ -1930,15 +1929,14 @@ pub(crate) async fn embedding_owner_page(
     if limit == 0 {
         return Ok(Vec::new());
     }
-    let mut tx = crate::platform_scope::begin_platform_transaction(pool, platform).await?;
-    let result = sqlx::query_scalar::<_, uuid::Uuid>(EMBEDDING_OWNER_PAGE_SQL)
+    let mut read = platform.begin_read().await?;
+    sqlx::query_scalar::<_, uuid::Uuid>(EMBEDDING_OWNER_PAGE_SQL)
         .bind(after.map(OwnerId::into_inner))
         .bind(limit)
-        .fetch_all(tx.as_mut())
+        .fetch_all(&mut *read)
         .await
         .map_err(map_err)
-        .map(|rows| rows.into_iter().map(OwnerId::new).collect());
-    crate::owner_scope::finish_transaction(tx, result).await
+        .map(|rows| rows.into_iter().map(OwnerId::new).collect())
 }
 
 /// [`embedding_owner_page`] under the same deadline- and stop-aware

@@ -16,25 +16,17 @@ impl CitationPort for PgStorage {
         after: Option<proxiima_core::verbs::query::FactCitationCursor>,
         limit: u32,
     ) -> Result<proxiima_core::verbs::query::FactCitationPage, StorageError> {
-        let mut tx = crate::owner_scope::begin_owner_transaction(
-            &self.pool,
-            crate::owner_scope::require_owner_scope(owner_scope)?,
+        let mut read = crate::owner_scope::begin_owner_read(&self.pool, owner_scope).await?;
+        verbs::query::facts_citing_object_on_connection(
+            &mut read,
+            &self.sidecars,
+            read_owners,
+            cited_object_id,
+            schemas,
+            after,
+            limit,
         )
-        .await?;
-        let result = async {
-            verbs::query::facts_citing_object_on_connection(
-                &mut tx,
-                &self.sidecars,
-                read_owners,
-                cited_object_id,
-                schemas,
-                after,
-                limit,
-            )
-            .await
-        }
-        .await;
-        crate::owner_scope::finish_transaction(tx, result).await
+        .await
     }
 
     async fn citations_of_facts(
@@ -43,16 +35,8 @@ impl CitationPort for PgStorage {
         read_owners: &[OwnerId],
         fact_memory_ids: &[MemoryId],
     ) -> Result<FactCitations, StorageError> {
-        let mut tx = crate::owner_scope::begin_owner_transaction(
-            &self.pool,
-            crate::owner_scope::require_owner_scope(owner_scope)?,
-        )
-        .await?;
-        let result = async {
-            verbs::query::citations_of_facts_on_connection(&mut tx, read_owners, fact_memory_ids)
-                .await
-        }
-        .await;
-        crate::owner_scope::finish_transaction(tx, result).await
+        let mut read = crate::owner_scope::begin_owner_read(&self.pool, owner_scope).await?;
+        verbs::query::citations_of_facts_on_connection(&mut read, read_owners, fact_memory_ids)
+            .await
     }
 }

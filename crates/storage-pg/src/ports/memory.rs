@@ -4,14 +4,15 @@ use proxiima_core::storage_ports::{
 };
 use proxiima_core::verbs::query::{
     MemoryLineageRequest, MemoryLineageResponse, MemorySearchPage, MemorySearchRequest,
-    QueryRequest, QueryResponse, SearchTimeBasis,
+    QueryRequest, QueryResponse,
 };
 use proxiima_core::{
     AuthorDerivedOutcome, AuthorDerivedRequest, MemoryGraphIdentity, MemoryGraphPayloadRow,
-    MemoryId, MemoryKindRow, OwnerId, StorageError,
+    MemoryId, OwnerId, StorageError,
 };
 
-use crate::error::{map_err, with_bounded_retry};
+use crate::error::with_bounded_retry;
+use crate::lifecycle_scope::LifecycleRead;
 use crate::{PgStorage, verbs};
 
 #[async_trait::async_trait]
@@ -103,47 +104,6 @@ impl MemoryAuthoringPort for PgStorage {
         .await
     }
 
-    async fn load_memory_kinds(
-        &self,
-        owner_scope: Option<&proxiima_core::OwnerScope>,
-        owner: &OwnerId,
-        memory_ids: &[MemoryId],
-    ) -> Result<Vec<MemoryKindRow>, StorageError> {
-        if memory_ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let ids = memory_ids
-            .iter()
-            .copied()
-            .map(MemoryId::into_inner)
-            .collect::<Vec<_>>();
-        let owner_id = owner.into_inner();
-        let mut tx = crate::owner_scope::begin_owner_transaction(
-            &self.pool,
-            crate::owner_scope::require_owner_scope(owner_scope)?,
-        )
-        .await?;
-        let rows: Vec<(uuid::Uuid, crate::pg_enums::PgMemoryKind)> = sqlx::query_as(
-            "SELECT m.t, m.kind
-             FROM proxiima_core.live_memory m
-             WHERE m.owner_id = $1
-               AND m.t = ANY($2::uuid[])",
-        )
-        .bind(owner_id)
-        .bind(&ids)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(map_err)?;
-        crate::write_wake::commit(tx).await?;
-        Ok(rows
-            .into_iter()
-            .map(|(memory_id, kind)| MemoryKindRow {
-                memory_id: MemoryId::new(memory_id),
-                kind: kind.into(),
-            })
-            .collect())
-    }
-
     async fn forget_memory(
         &self,
         permit: &OwnerWritePermit,
@@ -208,24 +168,6 @@ impl MemoryAuthoringPort for PgStorage {
 
 // PostgreSQL stores whole occurrence ticks. Round both inclusive bounds
 // inward before binding them so an instant between ticks matches no rows.
-fn align_observation_bounds(req: &mut MemorySearchRequest) -> Result<(), StorageError> {
-    const TICK_NS: u32 = proxiima_core::ledger!(Proxiima.Memory.occurrenceQuantumNanoseconds);
-    if let Some(since) = &mut req.since {
-        let ns = since.nanosecond();
-        let advance = ns.next_multiple_of(TICK_NS) - ns;
-        *since = since
-            .checked_add(time::Duration::nanoseconds(i64::from(advance)))
-            .ok_or_else(|| {
-                StorageError::ConstraintViolation("since exceeds the last observation tick".into())
-            })?;
-    }
-    if let Some(until) = &mut req.until {
-        let remainder = until.nanosecond() % TICK_NS;
-        *until -= time::Duration::nanoseconds(i64::from(remainder));
-    }
-    Ok(())
-}
-
 #[async_trait::async_trait]
 impl MemoryReadPort for PgStorage {
     fn store_number(&self) -> u16 {
@@ -238,22 +180,14 @@ impl MemoryReadPort for PgStorage {
         owner: &OwnerId,
         memory_id: MemoryId,
     ) -> Result<Option<String>, StorageError> {
-        let mut tx = crate::owner_scope::begin_owner_transaction(
-            &self.pool,
-            crate::owner_scope::require_owner_scope(owner_scope)?,
+        let mut read = crate::owner_scope::begin_owner_read(&self.pool, owner_scope).await?;
+        verbs::fact_embeddings::load_fact_text_on_connection(
+            &mut read,
+            owner,
+            memory_id,
+            &self.embed_units,
         )
-        .await?;
-        let result = async {
-            verbs::fact_embeddings::load_fact_text_in_tx(
-                &mut tx,
-                owner,
-                memory_id,
-                &self.embed_units,
-            )
-            .await
-        }
-        .await;
-        crate::owner_scope::finish_transaction(tx, result).await
+        .await
     }
 
     async fn load_memory_graph_payloads(
@@ -265,23 +199,16 @@ impl MemoryReadPort for PgStorage {
     ) -> Result<Vec<MemoryGraphPayloadRow>, StorageError> {
         // One snapshot: a memory forgotten during the read is wholly there or
         // wholly absent, never a row without its payload.
-        let mut tx = crate::owner_scope::begin_owner_snapshot(
-            &self.pool,
-            crate::owner_scope::require_owner_scope(owner_scope)?,
+        let mut read =
+            crate::owner_scope::begin_owner_read_snapshot(&self.pool, owner_scope).await?;
+        verbs::consolidate::load_memory_graph_payloads_on_connection(
+            &mut read,
+            &self.sidecars,
+            identities,
+            schemas,
+            include_body,
         )
-        .await?;
-        let result = async {
-            verbs::consolidate::load_memory_graph_payloads_on_connection(
-                &mut tx,
-                &self.sidecars,
-                identities,
-                schemas,
-                include_body,
-            )
-            .await
-        }
-        .await;
-        crate::owner_scope::finish_transaction(tx, result).await
+        .await
     }
 
     async fn load_sketches(
@@ -290,26 +217,18 @@ impl MemoryReadPort for PgStorage {
         read_owners: &[OwnerId],
         memory_ids: &[MemoryId],
     ) -> Result<Vec<proxiima_core::read_models::MemorySketch>, StorageError> {
-        let mut tx = crate::owner_scope::begin_owner_transaction(
-            &self.pool,
-            crate::owner_scope::require_owner_scope(owner_scope)?,
-        )
-        .await?;
-        let result = async {
-            let rows = verbs::sketch::load_sketches_on_connection(&mut tx, read_owners, memory_ids)
-                .await?;
-            Ok(rows
-                .into_iter()
-                .map(|row| proxiima_core::read_models::MemorySketch {
-                    id: row.id,
-                    owner: row.owner,
-                    kind: row.kind,
-                    text: row.text,
-                })
-                .collect())
-        }
-        .await;
-        crate::owner_scope::finish_transaction(tx, result).await
+        let mut read = crate::owner_scope::begin_owner_read(&self.pool, owner_scope).await?;
+        let rows =
+            verbs::sketch::load_sketches_on_connection(&mut read, read_owners, memory_ids).await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| proxiima_core::read_models::MemorySketch {
+                id: row.id,
+                owner: row.owner,
+                kind: row.kind,
+                text: row.text,
+            })
+            .collect())
     }
 
     async fn load_pin_nodes(
@@ -318,16 +237,8 @@ impl MemoryReadPort for PgStorage {
         read_owners: &[OwnerId],
         memory_ids: &[MemoryId],
     ) -> Result<Vec<proxiima_core::PinNode>, StorageError> {
-        let mut tx = crate::owner_scope::begin_owner_transaction(
-            &self.pool,
-            crate::owner_scope::require_owner_scope(owner_scope)?,
-        )
-        .await?;
-        let result = async {
-            verbs::query::load_pin_nodes_on_connection(&mut tx, read_owners, memory_ids).await
-        }
-        .await;
-        crate::owner_scope::finish_transaction(tx, result).await
+        let mut read = crate::owner_scope::begin_owner_read(&self.pool, owner_scope).await?;
+        verbs::query::load_pin_nodes_on_connection(&mut read, read_owners, memory_ids).await
     }
 
     async fn surrounding_pins(
@@ -338,15 +249,9 @@ impl MemoryReadPort for PgStorage {
         offset: u32,
         limit: u32,
     ) -> Result<Vec<proxiima_core::verbs::query::SurroundingPin>, StorageError> {
-        let mut tx = crate::owner_scope::begin_owner_transaction(
-            &self.pool,
-            crate::owner_scope::require_owner_scope(owner_scope)?,
-        )
-        .await?;
-        let result =
-            verbs::query::surrounding_pins_on_connection(&mut tx, read_owners, star, offset, limit)
-                .await;
-        crate::owner_scope::finish_transaction(tx, result).await
+        let mut read = crate::owner_scope::begin_owner_read(&self.pool, owner_scope).await?;
+        verbs::query::surrounding_pins_on_connection(&mut read, read_owners, star, offset, limit)
+            .await
     }
 
     async fn goal_link_rows(
@@ -354,13 +259,8 @@ impl MemoryReadPort for PgStorage {
         owner_scope: Option<&proxiima_core::OwnerScope>,
         goal: uuid::Uuid,
     ) -> Result<proxiima_core::verbs::query::GoalLinkRows, StorageError> {
-        let mut tx = crate::owner_scope::begin_owner_transaction(
-            &self.pool,
-            crate::owner_scope::require_owner_scope(owner_scope)?,
-        )
-        .await?;
-        let result = verbs::query::goal_link_rows_on_connection(&mut tx, goal).await;
-        crate::owner_scope::finish_transaction(tx, result).await
+        let mut read = crate::owner_scope::begin_owner_read(&self.pool, owner_scope).await?;
+        verbs::query::goal_link_rows_on_connection(&mut read, goal).await
     }
 
     async fn conversation_turns(
@@ -371,20 +271,17 @@ impl MemoryReadPort for PgStorage {
         writer: uuid::Uuid,
         wanted: proxiima_core::verbs::decision::TurnsWanted<'_>,
     ) -> Result<Vec<proxiima_core::verbs::decision::StoredTurn>, StorageError> {
-        let mut tx = crate::owner_scope::begin_owner_transaction(
-            &self.pool,
-            crate::owner_scope::require_owner_scope(owner_scope)?,
-        )
-        .await?;
-        let result = verbs::query::conversation_turns_on_connection(
-            &mut tx,
+        let mut read = LifecycleRead::begin(&self.pool, owner_scope).await?;
+        let (connection, lifecycle) = read.parts();
+        verbs::query::conversation_turns_on_connection(
+            connection,
+            lifecycle,
             *owner,
             read_owners,
             writer,
             wanted,
         )
-        .await;
-        crate::owner_scope::finish_transaction(tx, result).await
+        .await
     }
 
     async fn why_rows(
@@ -393,13 +290,13 @@ impl MemoryReadPort for PgStorage {
         read_owners: &[OwnerId],
         memory_id: MemoryId,
     ) -> Result<proxiima_core::verbs::decision::WhyRows, StorageError> {
-        let mut tx = crate::owner_scope::begin_owner_transaction(
-            &self.pool,
-            crate::owner_scope::require_owner_scope(owner_scope)?,
-        )
-        .await?;
-        let result = verbs::query::why_rows_on_connection(&mut tx, read_owners, memory_id).await;
-        let mut why = crate::owner_scope::finish_transaction(tx, result).await?;
+        let mut read = LifecycleRead::begin(&self.pool, owner_scope).await?;
+        let (connection, lifecycle) = read.parts();
+        let mut why =
+            verbs::query::why_rows_on_connection(connection, lifecycle, read_owners, memory_id)
+                .await?;
+        // The next read takes this one's connection.
+        drop(read);
         if let Some(decision) = &mut why.decision {
             verbs::decision_sentences::put_in_order(&self.platform_scope, &mut decision.sentences)
                 .await?;
@@ -413,16 +310,8 @@ impl MemoryReadPort for PgStorage {
         read_owners: &[OwnerId],
         goal_ids: &[proxiima_core::GoalId],
     ) -> Result<Vec<proxiima_core::GoalId>, StorageError> {
-        let mut tx = crate::owner_scope::begin_owner_transaction(
-            &self.pool,
-            crate::owner_scope::require_owner_scope(owner_scope)?,
-        )
-        .await?;
-        let result = async {
-            verbs::query::load_visible_goal_ids_on_connection(&mut tx, read_owners, goal_ids).await
-        }
-        .await;
-        crate::owner_scope::finish_transaction(tx, result).await
+        let mut read = crate::owner_scope::begin_owner_read(&self.pool, owner_scope).await?;
+        verbs::query::load_visible_goal_ids_on_connection(&mut read, read_owners, goal_ids).await
     }
 
     async fn load_inbound_pin_nodes(
@@ -431,16 +320,8 @@ impl MemoryReadPort for PgStorage {
         read_owners: &[OwnerId],
         query: proxiima_core::InboundPinQuery<'_>,
     ) -> Result<Vec<proxiima_core::PinNode>, StorageError> {
-        let mut tx = crate::owner_scope::begin_owner_transaction(
-            &self.pool,
-            crate::owner_scope::require_owner_scope(owner_scope)?,
-        )
-        .await?;
-        let result = async {
-            verbs::query::load_inbound_pin_nodes_on_connection(&mut tx, read_owners, query).await
-        }
-        .await;
-        crate::owner_scope::finish_transaction(tx, result).await
+        let mut read = crate::owner_scope::begin_owner_read(&self.pool, owner_scope).await?;
+        verbs::query::load_inbound_pin_nodes_on_connection(&mut read, read_owners, query).await
     }
 
     async fn query_memories(
@@ -450,23 +331,15 @@ impl MemoryReadPort for PgStorage {
         req: &QueryRequest,
         schemas: &[MemorySchemaSpec],
     ) -> Result<QueryResponse, StorageError> {
-        let mut tx = crate::owner_scope::begin_owner_transaction(
-            &self.pool,
-            crate::owner_scope::require_owner_scope(owner_scope)?,
+        let mut read = crate::owner_scope::begin_owner_read(&self.pool, owner_scope).await?;
+        verbs::query::query_memories_on_connection(
+            &mut read,
+            &self.sidecars,
+            read_owners,
+            req,
+            schemas,
         )
-        .await?;
-        let result = async {
-            verbs::query::query_memories_on_connection(
-                &mut tx,
-                &self.sidecars,
-                read_owners,
-                req,
-                schemas,
-            )
-            .await
-        }
-        .await;
-        crate::owner_scope::finish_transaction(tx, result).await
+        .await
     }
 
     async fn count_memories(
@@ -474,14 +347,8 @@ impl MemoryReadPort for PgStorage {
         owner_scope: Option<&proxiima_core::OwnerScope>,
         read_owners: &[OwnerId],
     ) -> Result<proxiima_core::read_models::MemoryCounts, StorageError> {
-        let mut tx = crate::owner_scope::begin_owner_transaction(
-            &self.pool,
-            crate::owner_scope::require_owner_scope(owner_scope)?,
-        )
-        .await?;
-        let result =
-            async { verbs::query::count_memories_on_connection(&mut tx, read_owners).await }.await;
-        crate::owner_scope::finish_transaction(tx, result).await
+        let mut read = crate::owner_scope::begin_owner_read(&self.pool, owner_scope).await?;
+        verbs::query::count_memories_on_connection(&mut read, read_owners).await
     }
 
     async fn search_memories(
@@ -490,53 +357,15 @@ impl MemoryReadPort for PgStorage {
         req: &MemorySearchRequest,
         projections: &[proxiima_core::verbs::schema::MemorySearchProjection],
     ) -> Result<MemorySearchPage, StorageError> {
-        let mut tx = crate::owner_scope::begin_owner_transaction(
+        verbs::query::search_memories(
             &self.pool,
             crate::owner_scope::require_owner_scope(owner_scope)?,
+            req,
+            projections,
+            &self.tuning,
+            &self.vectors,
         )
-        .await?;
-        let result = async {
-            // Requested owners narrow the authenticated routes; they never add
-            // authority. Goal candidates include exact admitted publications.
-            let authenticated_owners: Vec<uuid::Uuid> = match req.scope {
-                // An owner search reads as its owners alone: no Goal adds one
-                // here or in a later statement of this transaction.
-                proxiima_core::verbs::query::MemorySearchScope::Owner(_)
-                | proxiima_core::verbs::query::MemorySearchScope::Owners(_) => sqlx::query_as(
-                    "SELECT proxiima_core.search_owner_ids(),
-                            set_config('app.goal_subject', '', true)",
-                )
-                .fetch_one(tx.as_mut())
-                .await
-                .map(|(owners, _): (_, String)| owners),
-                proxiima_core::verbs::query::MemorySearchScope::Readable => {
-                    sqlx::query_scalar(verbs::query::SEARCH_OWNERS_SQL)
-                        .fetch_one(tx.as_mut())
-                        .await
-                }
-            }
-            .map_err(crate::error::map_err)?;
-            let mut req = req.clone();
-            req.kind = req
-                .time_basis
-                .search_kind(req.kind)
-                .map_err(|why| StorageError::ConstraintViolation(why.into()))?;
-            if req.time_basis == SearchTimeBasis::Observed {
-                align_observation_bounds(&mut req)?;
-            }
-            req.read_owners
-                .retain(|owner| authenticated_owners.contains(&owner.into_inner()));
-            verbs::query::search_memories_on_connection(
-                &mut tx,
-                &req,
-                projections,
-                &self.tuning,
-                &self.vectors,
-            )
-            .await
-        }
-        .await;
-        crate::owner_scope::finish_transaction(tx, result).await
+        .await
     }
 
     async fn walk_memory_lineage(
@@ -545,22 +374,14 @@ impl MemoryReadPort for PgStorage {
         read_owners: &[OwnerId],
         req: &MemoryLineageRequest,
     ) -> Result<MemoryLineageResponse, StorageError> {
-        let mut tx = crate::owner_scope::begin_owner_transaction(
-            &self.pool,
-            crate::owner_scope::require_owner_scope(owner_scope)?,
+        let mut read = crate::owner_scope::begin_owner_read(&self.pool, owner_scope).await?;
+        verbs::query::walk_memory_lineage_on_connection(
+            &mut read,
+            read_owners,
+            req,
+            &self.search_projections,
         )
-        .await?;
-        let result = async {
-            verbs::query::walk_memory_lineage_on_connection(
-                &mut tx,
-                read_owners,
-                req,
-                &self.search_projections,
-            )
-            .await
-        }
-        .await;
-        crate::owner_scope::finish_transaction(tx, result).await
+        .await
     }
 
     async fn external_edges(
@@ -583,15 +404,8 @@ impl MemoryReadPort for PgStorage {
             .copied()
             .map(proxiima_core::MemoryId::into_inner)
             .collect();
-        let mut tx = crate::owner_scope::begin_owner_transaction(
-            &self.pool,
-            crate::owner_scope::require_owner_scope(owner_scope)?,
-        )
-        .await?;
-        let result =
-            async { verbs::query::external_edges_on_connection(&mut tx, &ids, &owner_ids).await }
-                .await;
-        crate::owner_scope::finish_transaction(tx, result).await
+        let mut read = crate::owner_scope::begin_owner_read(&self.pool, owner_scope).await?;
+        verbs::query::external_edges_on_connection(&mut read, &ids, &owner_ids).await
     }
 
     async fn lineage_nodes(
@@ -613,22 +427,14 @@ impl MemoryReadPort for PgStorage {
             .copied()
             .map(proxiima_core::MemoryId::into_inner)
             .collect();
-        let mut tx = crate::owner_scope::begin_owner_transaction(
-            &self.pool,
-            crate::owner_scope::require_owner_scope(owner_scope)?,
+        let mut read = crate::owner_scope::begin_owner_read(&self.pool, owner_scope).await?;
+        verbs::query::lineage_nodes_on_connection(
+            &mut read,
+            &ids,
+            &owner_ids,
+            &self.search_projections,
         )
-        .await?;
-        let result = async {
-            verbs::query::lineage_nodes_on_connection(
-                &mut tx,
-                &ids,
-                &owner_ids,
-                &self.search_projections,
-            )
-            .await
-        }
-        .await;
-        crate::owner_scope::finish_transaction(tx, result).await
+        .await
     }
 
     async fn unread_targets(
@@ -650,15 +456,9 @@ impl MemoryReadPort for PgStorage {
             .copied()
             .map(proxiima_core::MemoryId::into_inner)
             .collect();
-        let mut tx = crate::owner_scope::begin_owner_transaction(
-            &self.pool,
-            crate::owner_scope::require_owner_scope(owner_scope)?,
-        )
-        .await?;
-        let result =
-            async { verbs::query::unread_targets_on_connection(&mut tx, &ids, &owner_ids).await }
-                .await;
-        crate::owner_scope::finish_transaction(tx, result).await
+        let mut read = LifecycleRead::begin(&self.pool, owner_scope).await?;
+        let (connection, lifecycle) = read.parts();
+        verbs::query::unread_targets_on_connection(connection, lifecycle, &ids, &owner_ids).await
     }
 
     async fn list_retracted_grounds(
@@ -669,25 +469,17 @@ impl MemoryReadPort for PgStorage {
         grounding: &[proxiima_core::read_models::GroundingSchemaSpec],
         schemas: &[MemorySchemaSpec],
     ) -> Result<proxiima_core::read_models::RetractedGroundsPage, StorageError> {
-        let mut tx = crate::owner_scope::begin_owner_transaction(
-            &self.pool,
-            crate::owner_scope::require_owner_scope(owner_scope)?,
+        let mut read = crate::owner_scope::begin_owner_read(&self.pool, owner_scope).await?;
+        verbs::query::list_retracted_grounds_on_connection(
+            &mut read,
+            &self.sidecars,
+            read_owners,
+            req,
+            grounding,
+            schemas,
+            &self.search_projections,
         )
-        .await?;
-        let result = async {
-            verbs::query::list_retracted_grounds_on_connection(
-                &mut tx,
-                &self.sidecars,
-                read_owners,
-                req,
-                grounding,
-                schemas,
-                &self.search_projections,
-            )
-            .await
-        }
-        .await;
-        crate::owner_scope::finish_transaction(tx, result).await
+        .await
     }
 
     async fn retracted_grounds_for(
@@ -707,24 +499,16 @@ impl MemoryReadPort for PgStorage {
         if read_owners.is_empty() || memory_ids.is_empty() {
             return Ok(std::collections::HashMap::new());
         }
-        let mut tx = crate::owner_scope::begin_owner_transaction(
-            &self.pool,
-            crate::owner_scope::require_owner_scope(owner_scope)?,
+        let mut read = crate::owner_scope::begin_owner_read(&self.pool, owner_scope).await?;
+        verbs::query::retracted_grounds_for_ids_on_connection(
+            &mut read,
+            &self.sidecars,
+            read_owners,
+            memory_ids,
+            grounding,
+            schemas,
         )
-        .await?;
-        let result = async {
-            verbs::query::retracted_grounds_for_ids_on_connection(
-                &mut tx,
-                &self.sidecars,
-                read_owners,
-                memory_ids,
-                grounding,
-                schemas,
-            )
-            .await
-        }
-        .await;
-        crate::owner_scope::finish_transaction(tx, result).await
+        .await
     }
 
     async fn sidecar_heads_by_key(
@@ -733,14 +517,8 @@ impl MemoryReadPort for PgStorage {
         read_owners: &[OwnerId],
         query: &proxiima_core::verbs::query::ResolvedSidecarHeads<'_>,
     ) -> Result<proxiima_core::verbs::query::SidecarHeadsPage, StorageError> {
-        let mut tx = crate::owner_scope::begin_owner_transaction(
-            &self.pool,
-            crate::owner_scope::require_owner_scope(owner_scope)?,
-        )
-        .await?;
-        let result =
-            verbs::query::sidecar_heads_by_key_on_connection(&mut tx, read_owners, query).await;
-        crate::owner_scope::finish_transaction(tx, result).await
+        let mut read = crate::owner_scope::begin_owner_read(&self.pool, owner_scope).await?;
+        verbs::query::sidecar_heads_by_key_on_connection(&mut read, read_owners, query).await
     }
 
     async fn owned_series_handle(
@@ -751,13 +529,8 @@ impl MemoryReadPort for PgStorage {
         sidecar_table: &str,
         columns: &[(&str, proxiima_core::verbs::query::SidecarAtom)],
     ) -> Result<Option<uuid::Uuid>, StorageError> {
-        let mut tx = crate::owner_scope::begin_owner_transaction(
-            &self.pool,
-            crate::owner_scope::require_owner_scope(owner_scope)?,
-        )
-        .await?;
-        let result = async {
-            let key_column = self
+        let mut read = crate::owner_scope::begin_owner_read(&self.pool, owner_scope).await?;
+        let key_column = self
             .sidecars
             .memory_key_column(sidecar_table)
             .ok_or_else(|| {
@@ -767,18 +540,15 @@ impl MemoryReadPort for PgStorage {
                  column is declared"
                 ))
             })?;
-            verbs::query::owned_head_handle(
-                &mut *tx,
-                owner,
-                schema_id,
-                sidecar_table,
-                key_column,
-                columns,
-            )
-            .await
-        }
-        .await;
-        crate::owner_scope::finish_transaction(tx, result).await
+        verbs::query::owned_head_handle(
+            &mut *read,
+            owner,
+            schema_id,
+            sidecar_table,
+            key_column,
+            columns,
+        )
+        .await
     }
 }
 
@@ -790,22 +560,14 @@ impl MemoryInspectPort for PgStorage {
         memory_id: proxiima_core::MemoryId,
         schemas: &[MemorySchemaSpec],
     ) -> Result<Option<MemorySnapshot>, StorageError> {
-        let mut tx = crate::owner_scope::begin_owner_transaction(
-            &self.pool,
-            crate::owner_scope::require_owner_scope(owner_scope)?,
+        let mut read = crate::owner_scope::begin_owner_read(&self.pool, owner_scope).await?;
+        verbs::consolidate::load_memory_by_id_on_connection(
+            &mut read,
+            &self.sidecars,
+            memory_id,
+            schemas,
         )
-        .await?;
-        let result = async {
-            verbs::consolidate::load_memory_by_id_on_connection(
-                &mut tx,
-                &self.sidecars,
-                memory_id,
-                schemas,
-            )
-            .await
-        }
-        .await;
-        crate::owner_scope::finish_transaction(tx, result).await
+        .await
     }
 
     async fn load_memories_by_ids(
@@ -815,23 +577,15 @@ impl MemoryInspectPort for PgStorage {
         memory_ids: &[MemoryId],
         schemas: &[MemorySchemaSpec],
     ) -> Result<Vec<MemorySnapshot>, StorageError> {
-        let mut tx = crate::owner_scope::begin_owner_transaction(
-            &self.pool,
-            crate::owner_scope::require_owner_scope(owner_scope)?,
+        let mut read = crate::owner_scope::begin_owner_read(&self.pool, owner_scope).await?;
+        verbs::consolidate::load_memories_by_ids_on_connection(
+            &mut read,
+            &self.sidecars,
+            read_owners,
+            memory_ids,
+            schemas,
         )
-        .await?;
-        let result = async {
-            verbs::consolidate::load_memories_by_ids_on_connection(
-                &mut tx,
-                &self.sidecars,
-                read_owners,
-                memory_ids,
-                schemas,
-            )
-            .await
-        }
-        .await;
-        crate::owner_scope::finish_transaction(tx, result).await
+        .await
     }
 
     async fn load_series_head(
@@ -840,31 +594,7 @@ impl MemoryInspectPort for PgStorage {
         read_owners: &[OwnerId],
         memory_id: MemoryId,
     ) -> Result<Option<MemoryId>, StorageError> {
-        let mut tx = crate::owner_scope::begin_owner_transaction(
-            &self.pool,
-            crate::owner_scope::require_owner_scope(owner_scope)?,
-        )
-        .await?;
-        let result =
-            verbs::consolidate::load_series_head_on_connection(&mut tx, read_owners, memory_id)
-                .await;
-        crate::owner_scope::finish_transaction(tx, result).await
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use proxiima_core::verbs::query::MemorySearchScope;
-
-    #[test]
-    fn lower_bound_past_the_last_whole_tick_is_refused() {
-        let mut req = MemorySearchRequest::listing(MemorySearchScope::Readable, 1);
-        req.time_basis = SearchTimeBasis::Observed;
-        req.since = Some(time::PrimitiveDateTime::MAX.assume_utc());
-        assert!(matches!(
-            align_observation_bounds(&mut req),
-            Err(StorageError::ConstraintViolation(_))
-        ));
+        let mut read = crate::owner_scope::begin_owner_read(&self.pool, owner_scope).await?;
+        verbs::consolidate::load_series_head_on_connection(&mut read, read_owners, memory_id).await
     }
 }

@@ -56,7 +56,7 @@ use crate::read_models::{
 };
 use crate::storage::{
     AuthorDerivedOutcome, AuthorDerivedRequest, MemoryGraphIdentity, MemoryGraphPayloadRow,
-    MemoryKindRow, StorageError,
+    StorageError,
 };
 use crate::verbs::query::SupersessionStatus;
 use crate::{GoalId, MemoryId, OwnerId, OwnerScope};
@@ -84,13 +84,6 @@ pub trait MemoryAuthoringPort: Send + Sync {
         permit: &OwnerWritePermit,
         proof: OperatorWriteProof,
     ) -> Result<AuthorDerivedOutcome, StorageError>;
-
-    async fn load_memory_kinds(
-        &self,
-        owner_scope: Option<&OwnerScope>,
-        owner: &OwnerId,
-        memory_ids: &[MemoryId],
-    ) -> Result<Vec<MemoryKindRow>, StorageError>;
 
     /// Forget one memory `t`: mark its row `forgotten_at`, so owner reads stop
     /// seeing it, and delete what search and embedding rebuild. The payload

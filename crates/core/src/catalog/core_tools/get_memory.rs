@@ -134,15 +134,13 @@ pub async fn get_memory(ctx: ToolCtx, args: GetMemoryArgs) -> Result<GetMemoryOu
         )
         .await;
     }
-    let response = engine
-        .get_memory(
-            ctx.authz(),
-            &GetMemoryReadRequest {
-                memory_id,
-                neighbor_edges: args.neighbor_edges,
-                at: args.version.read_at(),
-            },
-        )
+    let reader = engine.row_reader(ctx.authz()).await?;
+    let response = reader
+        .get_memory(&GetMemoryReadRequest {
+            memory_id,
+            neighbor_edges: args.neighbor_edges,
+            at: args.version.read_at(),
+        })
         .await
         .map_err(|err| {
             // Re-word the engine's handle-less not-found with the wire
@@ -161,8 +159,8 @@ pub async fn get_memory(ctx: ToolCtx, args: GetMemoryArgs) -> Result<GetMemoryOu
         .neighbor_edges_truncated
         .map(|_| neighbor_edges_from_rows(&ctx, response.neighbor_edges));
     let retracted_grounds = if DerivedMemoryKind::of(snapshot.kind).is_some() {
-        engine
-            .retracted_grounds_for(ctx.authz(), &[snapshot.memory_id])
+        reader
+            .retracted_grounds_for(&[snapshot.memory_id])
             .await?
             .get(&snapshot.memory_id)
             .and_then(RetractedGroundsSummary::counts)

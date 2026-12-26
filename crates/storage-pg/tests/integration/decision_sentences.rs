@@ -4,10 +4,12 @@ use proxiima_core::owner_inverse::{
     EraseAuthorization, OwnerEraseOutcome, OwnerEraseTarget, OwnerSurfaces,
 };
 use proxiima_core::storage_ports::{
-    FactIngestPort, MemoryAuthoringPort, OwnerInversePort, OwnerTransferPort, OwnerWritePermit,
+    FactIngestPort, MemoryAuthoringPort, MemoryReadPort, OwnerInversePort, OwnerTransferPort,
+    OwnerWritePermit,
 };
+use proxiima_core::test_fixtures::owner_scope_for_tests;
 use proxiima_core::verbs::decision::{
-    GiveOutcome, GiveRefusal, GiveRefused, Given, GivenChange, ShareOutcome,
+    GiveOutcome, GiveRefusal, GiveRefused, Given, GivenChange, PreviousVersion, ShareOutcome,
 };
 use proxiima_core::verbs::fact_ingest::{AuthorizedFactWrite, FactWriteCommand};
 use proxiima_core::{
@@ -581,6 +583,31 @@ async fn decision_erase_leaves_no_row() -> TestResult {
             assert_eq!(rows_of(pool, &[first]).await?, left, "{case}");
         }
     }
+    drop_db(&name).await?;
+    Ok(())
+}
+
+/// The version that followed a forgotten one still names it and the home of
+/// the sentence it introduced; the forgotten one itself is no decision.
+#[tokio::test]
+async fn decision_why_of_a_forgotten_version_shows_no_decision() -> TestResult {
+    let (name, pg) = fresh().await?;
+    let person = owner(pg.pool_for_tests(), "personal").await?;
+    let first = decide(&pg, person).await?;
+    let second = decide_on(&pg, person, Vec::new(), Some(first)).await?;
+    let permit = OwnerWritePermit::new_for_tests(person, MemoryKind::Fact);
+    MemoryAuthoringPort::forget_memory(&pg, &permit, first).await?;
+    let scope = owner_scope_for_tests(&[person]);
+
+    let standing = MemoryReadPort::why_rows(&pg, Some(&scope), &[person], second).await?;
+    assert_eq!(standing.previous, Some(PreviousVersion::Forgotten));
+    let sentences = standing.decision.expect("a live decision").sentences;
+    assert_eq!(sentences.len(), 1);
+    assert!(sentences[0].home.is_some());
+
+    let forgotten = MemoryReadPort::why_rows(&pg, Some(&scope), &[person], first).await?;
+    assert!(forgotten.space.is_some());
+    assert!(forgotten.decision.is_none());
     drop_db(&name).await?;
     Ok(())
 }

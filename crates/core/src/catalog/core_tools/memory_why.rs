@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use crate::engine::row_reader::RowReader;
 use crate::read_models::MemorySnapshot;
 use crate::storage_ports::other_stores::ReadAt;
 use crate::verbs::decision::{DecisionRows, PreviousVersion, SentenceRow, Shown, SpaceKind};
@@ -198,14 +199,15 @@ pub async fn memory_why(ctx: ToolCtx, args: MemoryWhyArgs) -> Result<MemoryWhyOu
             "why requires a local memory version".into(),
         ));
     }
-    let snapshot = snapshot(&ctx, memory, ReadAt::Version).await?;
-    let rows = ctx.engine().why_rows(ctx.authz(), memory).await?;
+    let reader = ctx.engine().row_reader(ctx.authz()).await?;
+    let snapshot = snapshot(&reader, memory, ReadAt::Version).await?;
+    let rows = reader.why_rows(memory).await?;
     let replaced = match (rows.space, rows.previous) {
         (None, _) => WhyReplaced::NotReadable,
         (Some(_), None) => WhyReplaced::None,
         (Some(_), Some(PreviousVersion::Forgotten)) => WhyReplaced::Gone,
         (Some(_), Some(PreviousVersion::Live(previous))) => {
-            let previous = self::snapshot(&ctx, previous, ReadAt::Version).await?;
+            let previous = self::snapshot(&reader, previous, ReadAt::Version).await?;
             WhyReplaced::Readable {
                 handle: previous.memory_id.into_inner(),
                 statement: headline(&previous),
@@ -232,7 +234,7 @@ pub async fn memory_why(ctx: ToolCtx, args: MemoryWhyArgs) -> Result<MemoryWhyOu
                     None => None,
                     Some(corrected) => Some(Corrected {
                         handle: corrected.into_inner(),
-                        is_head: is_head(&ctx, corrected).await?,
+                        is_head: is_head(&reader, corrected).await?,
                     }),
                 },
                 your_correction: rows.correction.map(|own| Statement {
@@ -244,7 +246,7 @@ pub async fn memory_why(ctx: ToolCtx, args: MemoryWhyArgs) -> Result<MemoryWhyOu
         ),
         _ => (None, WhySentences::NotADecision),
     };
-    let came_of = came_of(&ctx, memory).await?;
+    let came_of = came_of(&reader, memory).await?;
     Ok(MemoryWhyOutput {
         decision,
         sentences,
@@ -255,26 +257,23 @@ pub async fn memory_why(ctx: ToolCtx, args: MemoryWhyArgs) -> Result<MemoryWhyOu
 }
 
 pub(super) async fn snapshot(
-    ctx: &ToolCtx,
+    reader: &RowReader<'_>,
     memory: MemoryId,
     at: ReadAt,
 ) -> Result<MemorySnapshot, ToolError> {
-    ctx.engine()
-        .get_memory(
-            ctx.authz(),
-            &crate::GetMemoryReadRequest {
-                memory_id: memory,
-                neighbor_edges: crate::NeighborEdges::None,
-                at,
-            },
-        )
+    reader
+        .get_memory(&crate::GetMemoryReadRequest {
+            memory_id: memory,
+            neighbor_edges: crate::NeighborEdges::None,
+            at,
+        })
         .await?
         .memory
         .ok_or_else(|| ToolError::memory_not_found(memory.into_inner()))
 }
 
-async fn is_head(ctx: &ToolCtx, memory: MemoryId) -> Result<Option<bool>, ToolError> {
-    match snapshot(ctx, memory, ReadAt::SeriesHead).await {
+async fn is_head(reader: &RowReader<'_>, memory: MemoryId) -> Result<Option<bool>, ToolError> {
+    match snapshot(reader, memory, ReadAt::SeriesHead).await {
         Ok(head) => Ok(Some(head.memory_id == memory)),
         Err(error) if error.kind() == crate::catalog::ToolErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
@@ -350,30 +349,23 @@ fn yours(row: &SentenceRow) -> Option<YourSentence> {
     })
 }
 
-async fn came_of(ctx: &ToolCtx, memory: MemoryId) -> Result<WhyCameOf, ToolError> {
-    let engine = ctx.engine();
-    let pins = engine
-        .inbound_pin_nodes(
-            ctx.authz(),
-            InboundPinQuery {
-                targets: &[memory],
-                kind: InboundPinFilter::Scope(EdgeScope::Structural),
-                owner: None,
-                memory_kind: None,
-                supersession: SupersessionStatus::HeadsOnly,
-                after: None,
-                limit: CAME_OF_MAX + 1,
-                target_kind: PinTargetKind::Memory,
-            },
-        )
+async fn came_of(reader: &RowReader<'_>, memory: MemoryId) -> Result<WhyCameOf, ToolError> {
+    let pins = reader
+        .inbound_pin_nodes(InboundPinQuery {
+            targets: &[memory],
+            kind: InboundPinFilter::Scope(EdgeScope::Structural),
+            owner: None,
+            memory_kind: None,
+            supersession: SupersessionStatus::HeadsOnly,
+            after: None,
+            limit: CAME_OF_MAX + 1,
+            target_kind: PinTargetKind::Memory,
+        })
         .await?;
-    let memories = engine
-        .get_memories(
-            ctx.authz(),
-            &crate::GetMemoriesReadRequest {
-                memory_ids: pins.iter().map(|pin| pin.id).collect(),
-            },
-        )
+    let memories = reader
+        .get_memories(&crate::GetMemoriesReadRequest {
+            memory_ids: pins.iter().map(|pin| pin.id).collect(),
+        })
         .await?
         .memories;
     let mut goals = QueryRequest::readable();
@@ -381,7 +373,7 @@ async fn came_of(ctx: &ToolCtx, memory: MemoryId) -> Result<WhyCameOf, ToolError
     goals.goal_memory_pins = vec![memory];
     goals.include_payloads = false;
     goals.limit = CAME_OF_MAX + 1;
-    let goals = engine.query(ctx.authz(), &goals).await?.goals;
+    let goals = reader.query(&goals).await?.goals;
     let mut items: Vec<_> = memories
         .iter()
         .map(|memory| CameOf {

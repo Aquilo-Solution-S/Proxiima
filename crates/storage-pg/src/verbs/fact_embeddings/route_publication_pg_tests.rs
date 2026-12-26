@@ -217,9 +217,9 @@ async fn a_settle_clears_only_the_catch_ups_it_read() {
         }
     };
     let read = |cursor| {
-        let (pool, platform) = (pool.clone(), platform.clone());
+        let platform = platform.clone();
         async move {
-            super::embedding_catch_ups(&pool, &platform, cursor, 10)
+            super::embedding_catch_ups(&platform, cursor, 10)
                 .await
                 .unwrap()
         }

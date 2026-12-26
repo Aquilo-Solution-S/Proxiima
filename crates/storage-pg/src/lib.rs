@@ -68,6 +68,7 @@ mod platform_scope;
 mod pool_config;
 mod ports;
 pub mod projection;
+mod read_transaction;
 mod rls_guard;
 pub mod search_candidates;
 mod session_admission;
@@ -1532,27 +1533,19 @@ impl PgStorage {
         reverse_cap: usize,
         window_cap: Option<usize>,
     ) -> Result<proxiima_core::read_models::RetractedGroundsPage, proxiima_core::StorageError> {
-        let mut tx = crate::owner_scope::begin_owner_transaction(
-            &self.pool,
-            crate::owner_scope::require_owner_scope(owner_scope)?,
+        let mut read = crate::owner_scope::begin_owner_read(&self.pool, owner_scope).await?;
+        verbs::query::list_retracted_grounds_with_bounds_on_connection(
+            &mut read,
+            &self.sidecars,
+            read_owners,
+            req,
+            grounding,
+            schemas,
+            &self.search_projections,
+            reverse_cap,
+            window_cap,
         )
-        .await?;
-        let result = async {
-            verbs::query::list_retracted_grounds_with_bounds_on_connection(
-                &mut tx,
-                &self.sidecars,
-                read_owners,
-                req,
-                grounding,
-                schemas,
-                &self.search_projections,
-                reverse_cap,
-                window_cap,
-            )
-            .await
-        }
-        .await;
-        crate::owner_scope::finish_transaction(tx, result).await
+        .await
     }
 
     #[must_use]
@@ -1784,14 +1777,12 @@ impl PgStorage {
                 async move {
                     lock.renew().await?;
                     let page = verbs::fact_embeddings::embedding_owner_page(
-                        &self.pool,
                         &self.platform_scope,
                         after,
                         page_limit,
                     )
                     .await?;
                     let page_floors = verbs::fact_embeddings::embedding_route_min_revisions(
-                        &self.pool,
                         &self.platform_scope,
                         &page,
                     )
@@ -1814,7 +1805,6 @@ impl PgStorage {
                     let floor = match floor {
                         Some(floor) => floor,
                         None => verbs::fact_embeddings::embedding_route_min_revisions(
-                            &self.pool,
                             &self.platform_scope,
                             std::slice::from_ref(&owner),
                         )
@@ -2003,7 +1993,6 @@ impl PgStorage {
         &self,
     ) -> Result<proxiima_core::EmbeddingAnnObservability, StorageError> {
         verbs::fact_embeddings::embedding_ann_observability(
-            &self.pool,
             &self.platform_scope,
             self.embedding_runtime_policy.stale_claim_timeout_seconds(),
             self.vector_storage(),
@@ -2021,7 +2010,7 @@ impl PgStorage {
     pub async fn embedding_job_backlog(
         &self,
     ) -> Result<proxiima_core::EmbeddingJobBacklog, StorageError> {
-        verbs::fact_embeddings::embedding_job_backlog(&self.pool, &self.platform_scope).await
+        verbs::fact_embeddings::embedding_job_backlog(&self.platform_scope).await
     }
 
     /// Try to take the embedding-maintenance lease.

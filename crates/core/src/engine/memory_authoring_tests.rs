@@ -369,15 +369,6 @@ impl crate::MemoryAuthoringPort for RecordingAuthoring {
         })
     }
 
-    async fn load_memory_kinds(
-        &self,
-        _scope: Option<&crate::OwnerScope>,
-        _owner: &OwnerId,
-        _memory_ids: &[MemoryId],
-    ) -> Result<Vec<crate::MemoryKindRow>, StorageError> {
-        Ok(Vec::new())
-    }
-
     async fn forget_memory(
         &self,
         _permit: &OwnerWritePermit,

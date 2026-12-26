@@ -56,7 +56,8 @@ pub use text::load_embedding_text;
 #[cfg(test)]
 use text::load_embedding_texts;
 pub(crate) use text::{
-    load_embedding_text_on_connection, load_embedding_texts_on_connection, load_fact_text_in_tx,
+    load_embedding_text_on_connection, load_embedding_texts_on_connection,
+    load_fact_text_on_connection,
 };
 pub(crate) use write::{
     EmbeddingHeadWrite, commit_remote_publish_heads, complete_embedding_job_claims,

@@ -11,7 +11,7 @@ pub(crate) mod source_reads;
 
 use crate::access::RegisteredOwner;
 use crate::access::role_columns::RoleColumns;
-use crate::{PgStorage, error::map_err, owner_scope::begin_owner_transaction};
+use crate::{PgStorage, error::map_err, owner_scope::begin_owner_read};
 
 /// Lock lifecycle owners before the existing tree/kind authority gateway.
 /// `subjects` are owners of either kind, registered or not, whose owner-kind
@@ -339,17 +339,16 @@ impl GoalCollaborationPort for PgStorage {
         if scope.goal_principal().is_none() {
             return Ok(Vec::new());
         }
-        let mut tx = begin_owner_transaction(&self.pool, scope).await?;
+        let mut read = begin_owner_read(&self.pool, Some(scope)).await?;
         let rows: Vec<(uuid::Uuid,)> = sqlx::query_as(
             "SELECT DISTINCT owner_id FROM proxiima_core.goal_visible_memory_ids()
              UNION
              SELECT DISTINCT g.owner_id FROM proxiima_core.goal g
                JOIN proxiima_core.goal_grants_held() a ON a.goal_handle = g.handle",
         )
-        .fetch_all(&mut *tx)
+        .fetch_all(&mut *read)
         .await
         .map_err(map_err)?;
-        tx.commit().await.map_err(map_err)?;
         Ok(rows.into_iter().map(|(id,)| OwnerId::new(id)).collect())
     }
 
@@ -361,24 +360,6 @@ impl GoalCollaborationPort for PgStorage {
         if scope.is_expired() || scope.goal_principal().is_none() {
             return Ok(None);
         }
-        let mut tx = self.platform_transaction().await?;
-        let row = sqlx::query(
-            "SELECT owner_id, authority_generation FROM proxiima_core.goal_head WHERE handle=$1",
-        )
-        .bind(goal.into_inner())
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(map_err)?;
-        let Some(row) = row else {
-            return Ok(None);
-        };
-        let owner = OwnerId::new(row.get("owner_id"));
-        let ambient = scope
-            .role_for_owner(&owner)
-            .is_some_and(|role| role.read_ceiling().top().is_some() || role.manages());
-        let grant: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM proxiima_core.goal_grants_of($2) WHERE goal_handle=$1 AND controller_generation=$3)")
-            .bind(goal.into_inner()).bind(scope.subject().into_inner())
-            .bind(row.get::<i64,_>("authority_generation")).fetch_one(&mut *tx).await.map_err(map_err)?;
         let mut admins = scope.managed_owners();
         if scope
             .role_for_owner(&OwnerId::from(scope.subject()))
@@ -386,11 +367,41 @@ impl GoalCollaborationPort for PgStorage {
         {
             admins.push(OwnerId::from(scope.subject()));
         }
-        let source: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM proxiima_core.goal_memory_publication WHERE goal_handle=$1 AND source_owner=ANY($2::uuid[])) OR EXISTS (SELECT 1 FROM proxiima_core.goal_work_binding WHERE goal_handle=$1 AND source_owner=ANY($2::uuid[]))")
-            .bind(goal.into_inner()).bind(admins.into_iter().map(OwnerId::into_inner).collect::<Vec<_>>())
-            .fetch_one(&mut *tx).await.map_err(map_err)?;
-        tx.commit().await.map_err(map_err)?;
-        Ok((ambient || grant || source).then_some(owner))
+        let mut read = self.platform_scope.begin_read().await?;
+        let row: Option<(uuid::Uuid, bool)> = sqlx::query_as(
+            "SELECT h.owner_id,
+                    EXISTS (SELECT 1 FROM proxiima_core.goal_grants_of($2) g
+                             WHERE g.goal_handle = h.handle
+                               AND g.controller_generation = h.authority_generation)
+                    OR EXISTS (SELECT 1 FROM proxiima_core.goal_memory_publication p
+                                WHERE p.goal_handle = h.handle
+                                  AND p.source_owner = ANY($3::uuid[]))
+                    OR EXISTS (SELECT 1 FROM proxiima_core.goal_work_binding b
+                                WHERE b.goal_handle = h.handle
+                                  AND b.source_owner = ANY($3::uuid[]))
+               FROM proxiima_core.goal_head h
+              WHERE h.handle = $1",
+        )
+        .bind(goal.into_inner())
+        .bind(scope.subject().into_inner())
+        .bind(
+            admins
+                .into_iter()
+                .map(OwnerId::into_inner)
+                .collect::<Vec<_>>(),
+        )
+        .fetch_optional(&mut *read)
+        .await
+        .map_err(map_err)?;
+        Ok(row
+            .map(|(owner, held)| (OwnerId::new(owner), held))
+            .filter(|(owner, held)| {
+                *held
+                    || scope
+                        .role_for_owner(owner)
+                        .is_some_and(|role| role.read_ceiling().top().is_some() || role.manages())
+            })
+            .map(|(owner, _)| owner))
     }
 
     async fn goal_handle_for_version(
@@ -401,18 +412,15 @@ impl GoalCollaborationPort for PgStorage {
         if scope.is_expired() {
             return Ok(None);
         }
-        let mut tx = self.platform_transaction().await?;
-        crate::owner_scope::bind_owner_scope(&mut tx, scope).await?;
+        let mut read = begin_owner_read(&self.pool, Some(scope)).await?;
         let handle = sqlx::query_scalar::<_, uuid::Uuid>(
             "SELECT g.handle FROM proxiima_core.goal g WHERE g.t=$1",
         )
         .bind(goal.into_inner())
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut *read)
         .await
-        .map_err(map_err)?
-        .map(GoalHandle::new);
-        tx.commit().await.map_err(map_err)?;
-        Ok(handle)
+        .map_err(map_err)?;
+        Ok(handle.map(GoalHandle::new))
     }
 
     async fn grant_access(

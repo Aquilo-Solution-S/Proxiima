@@ -17,15 +17,14 @@ impl EmbeddingTextPort for PgStorage {
         non_embeddable_schemas: &[String],
         _proof: OperatorMaintenanceProof,
     ) -> Result<Vec<Option<String>>, StorageError> {
-        let mut tx = self.platform_transaction().await?;
-        let result = verbs::fact_embeddings::load_embedding_texts_on_connection(
-            tx.as_mut(),
+        let mut read = self.platform_scope.begin_read().await?;
+        verbs::fact_embeddings::load_embedding_texts_on_connection(
+            &mut read,
             items,
             non_embeddable_schemas,
             &self.embed_units,
         )
-        .await;
-        crate::owner_scope::finish_transaction(tx, result).await
+        .await
     }
 
     async fn load_embedding_text(
@@ -36,22 +35,16 @@ impl EmbeddingTextPort for PgStorage {
         memory_id: MemoryId,
         non_embeddable_schemas: &[String],
     ) -> Result<Option<String>, StorageError> {
-        let mut tx = crate::owner_scope::begin_owner_transaction(
-            &self.pool,
-            crate::owner_scope::require_owner_scope(owner_scope)?,
-        )
-        .await?;
-        let result = verbs::fact_embeddings::load_embedding_text_on_connection(
-            tx.as_mut(),
+        let mut read = crate::owner_scope::begin_owner_read(&self.pool, owner_scope).await?;
+        verbs::fact_embeddings::load_embedding_text_on_connection(
+            &mut read,
             owner,
             entity_kind,
             memory_id,
             non_embeddable_schemas,
             &self.embed_units,
         )
-        .await?;
-        tx.commit().await.map_err(crate::error::map_err)?;
-        Ok(result)
+        .await
     }
 
     async fn load_embedding_texts(
@@ -60,20 +53,14 @@ impl EmbeddingTextPort for PgStorage {
         items: &[(proxiima_core::OwnerId, proxiima_core::EntityKind, MemoryId)],
         non_embeddable_schemas: &[String],
     ) -> Result<Vec<Option<String>>, StorageError> {
-        let mut tx = crate::owner_scope::begin_owner_transaction(
-            &self.pool,
-            crate::owner_scope::require_owner_scope(owner_scope)?,
-        )
-        .await?;
-        let result = verbs::fact_embeddings::load_embedding_texts_on_connection(
-            tx.as_mut(),
+        let mut read = crate::owner_scope::begin_owner_read(&self.pool, owner_scope).await?;
+        verbs::fact_embeddings::load_embedding_texts_on_connection(
+            &mut read,
             items,
             non_embeddable_schemas,
             &self.embed_units,
         )
-        .await?;
-        tx.commit().await.map_err(crate::error::map_err)?;
-        Ok(result)
+        .await
     }
 
     async fn list_memories_missing_embedding(
@@ -84,20 +71,15 @@ impl EmbeddingTextPort for PgStorage {
         limit: usize,
         non_embeddable_schemas: &[String],
     ) -> Result<Vec<MemoryId>, StorageError> {
-        let mut tx = crate::begin_owner_transaction(
-            &self.pool,
-            crate::owner_scope::require_owner_scope(owner_scope)?,
-        )
-        .await?;
-        let result = verbs::fact_embeddings::list_memories_missing_embedding(
-            tx.as_mut(),
+        let mut read = crate::owner_scope::begin_owner_read(&self.pool, owner_scope).await?;
+        verbs::fact_embeddings::list_memories_missing_embedding(
+            &mut *read,
             owner,
             space,
             limit,
             non_embeddable_schemas,
         )
-        .await;
-        crate::owner_scope::finish_transaction(tx, result).await
+        .await
     }
 }
 
@@ -467,13 +449,8 @@ impl EmbeddingJobPort for PgStorage {
         owner_scope: Option<&proxiima_core::OwnerScope>,
         owner: &OwnerId,
     ) -> Result<EmbeddingJobStatusCounts, StorageError> {
-        let mut tx = crate::begin_owner_transaction(
-            &self.pool,
-            crate::owner_scope::require_owner_scope(owner_scope)?,
-        )
-        .await?;
-        let result = verbs::fact_embeddings::count_embedding_job_status(tx.as_mut(), owner).await;
-        crate::owner_scope::finish_transaction(tx, result).await
+        let mut read = crate::owner_scope::begin_owner_read(&self.pool, owner_scope).await?;
+        verbs::fact_embeddings::count_embedding_job_status(&mut *read, owner).await
     }
 
     async fn embedding_job_diagnostics(
@@ -482,14 +459,8 @@ impl EmbeddingJobPort for PgStorage {
         owner: &OwnerId,
         entities: &[proxiima_core::MemoryId],
     ) -> Result<Vec<proxiima_core::EmbeddingJobDiagnostic>, StorageError> {
-        let mut tx = crate::begin_owner_transaction(
-            &self.pool,
-            crate::owner_scope::require_owner_scope(owner_scope)?,
-        )
-        .await?;
-        let result =
-            verbs::fact_embeddings::embedding_job_diagnostics(tx.as_mut(), owner, entities).await;
-        crate::owner_scope::finish_transaction(tx, result).await
+        let mut read = crate::owner_scope::begin_owner_read(&self.pool, owner_scope).await?;
+        verbs::fact_embeddings::embedding_job_diagnostics(&mut *read, owner, entities).await
     }
 }
 
@@ -501,7 +472,6 @@ impl EmbeddingMaintenancePort for PgStorage {
         _proof: OperatorMaintenanceProof,
     ) -> Result<EmbeddingAnnObservability, StorageError> {
         verbs::fact_embeddings::embedding_ann_observability(
-            &self.pool,
             &self.platform_scope,
             policy.stale_claim_timeout_seconds(),
             self.vector_storage(),
@@ -564,8 +534,7 @@ impl EmbeddingMaintenancePort for PgStorage {
         limit: i64,
         _proof: OperatorMaintenanceProof,
     ) -> Result<Vec<OwnerId>, StorageError> {
-        verbs::fact_embeddings::embedding_owner_page(&self.pool, &self.platform_scope, after, limit)
-            .await
+        verbs::fact_embeddings::embedding_owner_page(&self.platform_scope, after, limit).await
     }
 
     async fn embedding_owner_page_until(
@@ -651,8 +620,7 @@ impl EmbeddingMaintenancePort for PgStorage {
         limit: i64,
         _proof: OperatorMaintenanceProof,
     ) -> Result<proxiima_core::EmbeddingCatchUps, StorageError> {
-        verbs::fact_embeddings::embedding_catch_ups(&self.pool, &self.platform_scope, cursor, limit)
-            .await
+        verbs::fact_embeddings::embedding_catch_ups(&self.platform_scope, cursor, limit).await
     }
 
     async fn settle_embedding_catch_up(
@@ -690,12 +658,7 @@ impl EmbeddingMaintenancePort for PgStorage {
         owners: &[OwnerId],
         _proof: OperatorMaintenanceProof,
     ) -> Result<std::collections::HashMap<OwnerId, u64>, StorageError> {
-        verbs::fact_embeddings::embedding_route_min_revisions(
-            &self.pool,
-            &self.platform_scope,
-            owners,
-        )
-        .await
+        verbs::fact_embeddings::embedding_route_min_revisions(&self.platform_scope, owners).await
     }
 
     async fn embedding_route_min_revisions_until(

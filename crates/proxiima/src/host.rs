@@ -540,13 +540,12 @@ pub use proxiima_core::{
 pub use proxiima_core::{
     ActiveGoalSummary, AuthorDerivedOutcome, AuthorDerivedRequest, EmbeddableEntityRef,
     EmbeddingJobClaim, EmbeddingJobStatusCounts, EmbeddingWriteOutcome, MembershipRow,
-    MemoryGraphIdentity, MemoryKindRow, MemorySchemaSpec, OperatorPhase,
-    goal_write::AchieveGoalAtomicRequest, goal_write::CreateGoalAtomicRequest,
-    goal_write::DecomposeGoalAtomicRequest, goal_write::GoalAtomicContext, goal_write::GoalDraft,
-    goal_write::GoalReplayOutcome, goal_write::GoalReplayRequest,
-    goal_write::ModifyGoalAtomicRequest, goal_write::TransitionGoalAtomicRequest,
-    own_erase::SeriesEraseOutcome, own_erase::SeriesEraseReport, own_erase::SeriesEraseRequest,
-    own_erase::SeriesEraseSelection,
+    MemoryGraphIdentity, MemorySchemaSpec, OperatorPhase, goal_write::AchieveGoalAtomicRequest,
+    goal_write::CreateGoalAtomicRequest, goal_write::DecomposeGoalAtomicRequest,
+    goal_write::GoalAtomicContext, goal_write::GoalDraft, goal_write::GoalReplayOutcome,
+    goal_write::GoalReplayRequest, goal_write::ModifyGoalAtomicRequest,
+    goal_write::TransitionGoalAtomicRequest, own_erase::SeriesEraseOutcome,
+    own_erase::SeriesEraseReport, own_erase::SeriesEraseRequest, own_erase::SeriesEraseSelection,
 };
 /// Request, response and outcome types of the [`Engine`] verbs a host calls:
 /// `get_graph`, `read_fact_citation`, `facts_citing_object`,

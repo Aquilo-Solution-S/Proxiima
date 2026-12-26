@@ -153,15 +153,6 @@ impl MemoryAuthoringPort for RejectingStorage {
         ))
     }
 
-    async fn load_memory_kinds(
-        &self,
-        _scope: Option<&crate::OwnerScope>,
-        _owner: &OwnerId,
-        _memory_ids: &[crate::MemoryId],
-    ) -> Result<Vec<crate::MemoryKindRow>, StorageError> {
-        Ok(Vec::new())
-    }
-
     async fn forget_memory(
         &self,
         _permit: &OwnerWritePermit,
@@ -872,21 +863,13 @@ impl OwnerAccessReadPort for RejectingStorage {
         Ok(Vec::new())
     }
 
-    async fn visible_home_owner(
+    async fn visible_entries(
         &self,
         _owner_scope: Option<&crate::OwnerScope>,
-        _entity: EntityId,
+        entities: &[EntityId],
         _read_owners: &[OwnerId],
-    ) -> Result<Option<(OwnerId, crate::EntityKind, Option<crate::SchemaId>)>, StorageError> {
-        Ok(None)
-    }
-
-    async fn home_owner(
-        &self,
-        _owner_scope: Option<&crate::OwnerScope>,
-        _entity: EntityId,
-    ) -> Result<Option<OwnerId>, StorageError> {
-        Ok(None)
+    ) -> Result<Vec<Option<super::VisibleEntry>>, StorageError> {
+        Ok(vec![None; entities.len()])
     }
 }
 

@@ -3107,6 +3107,49 @@ BEGIN
 END;
 $function$;
 
+-- Keeps a search's continuation plan: deletes the expired plans, stores this
+-- one for `ttl_seconds`, then deletes the least recently used others until at
+-- most `most_plans` of at most `most_bytes` together are left. Stores take
+-- turns under the table lock, so concurrent stores on any replica cannot both
+-- count a plan the other evicts, and every other store waits for this one's
+-- transaction. The clock is read as each statement runs, after any wait.
+CREATE OR REPLACE FUNCTION proxiima_core.keep_search_plan(
+    kept_plan uuid, kept_base text, kept_fingerprint text, kept_body bytea,
+    ttl_seconds double precision, most_plans bigint, most_bytes bigint)
+ RETURNS void
+ LANGUAGE plpgsql
+ SET search_path TO 'pg_catalog', 'proxiima_core', 'pg_temp'
+AS $function$
+DECLARE
+    kept_bytes bigint;
+BEGIN
+    LOCK TABLE proxiima_core.search_continuation_plans IN SHARE ROW EXCLUSIVE MODE;
+    DELETE FROM proxiima_core.search_continuation_plans WHERE expires_at <= clock_timestamp();
+    INSERT INTO proxiima_core.search_continuation_plans
+           (plan_id, base_fingerprint, fingerprint, body, expires_at)
+    VALUES (kept_plan, kept_base, kept_fingerprint, kept_body,
+            clock_timestamp() + make_interval(secs => ttl_seconds))
+    RETURNING plan_bytes INTO kept_bytes;
+    IF kept_bytes > most_bytes THEN
+        RAISE EXCEPTION 'a search continuation plan of % bytes exceeds the bound of % bytes',
+            kept_bytes, most_bytes
+            USING ERRCODE = 'PX002';
+    END IF;
+    -- A continuation moves a plan's expiry on by the same time to live, so
+    -- the latest expiry is the most recently used plan.
+    DELETE FROM proxiima_core.search_continuation_plans AS plan
+     USING (SELECT plan_id,
+                   row_number() OVER newest AS place,
+                   sum(plan_bytes) OVER newest AS bytes
+              FROM proxiima_core.search_continuation_plans
+             WHERE plan_id <> kept_plan
+            WINDOW newest AS (ORDER BY expires_at DESC, plan_id DESC
+                              ROWS UNBOUNDED PRECEDING)) AS others
+     WHERE plan.plan_id = others.plan_id
+       AND (others.place >= most_plans OR others.bytes + kept_bytes > most_bytes);
+END;
+$function$;
+
 -- The embedding route rows of `owners`, read under their route revision
 -- locks, and with `floors` under their floor-write locks too, all shared:
 -- every owner's route revision lock in ascending order, then every owner's

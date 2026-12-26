@@ -378,21 +378,13 @@ impl OwnerAccessReadPort for GoalFake {
         Ok(Vec::new())
     }
 
-    async fn visible_home_owner(
+    async fn visible_entries(
         &self,
         _owner_scope: Option<&crate::OwnerScope>,
-        _entity: crate::EntityId,
+        entities: &[crate::EntityId],
         _read_owners: &[OwnerId],
-    ) -> Result<Option<(OwnerId, crate::EntityKind, Option<crate::SchemaId>)>, StorageError> {
-        Ok(None)
-    }
-
-    async fn home_owner(
-        &self,
-        _owner_scope: Option<&crate::OwnerScope>,
-        _entity: crate::EntityId,
-    ) -> Result<Option<OwnerId>, StorageError> {
-        Ok(None)
+    ) -> Result<Vec<Option<crate::storage_ports::VisibleEntry>>, StorageError> {
+        Ok(vec![None; entities.len()])
     }
 }
 

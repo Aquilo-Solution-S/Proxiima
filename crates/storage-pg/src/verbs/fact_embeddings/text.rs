@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use proxiima_core::verbs::schema::MemoryEmbedUnit;
 use proxiima_core::{EntityKind, MemoryId, OwnerId, StorageError};
-use sqlx::{Executor, PgConnection, PgPool, Postgres, Transaction};
+use sqlx::{Executor, PgConnection, PgPool, Postgres};
 use uuid::Uuid;
 
 use crate::error::map_err;
@@ -170,22 +170,22 @@ pub async fn load_embedding_texts_on_connection(
     Ok(out)
 }
 
-/// Owner-scoped read of a Fact row's rendered text inside the caller's transaction.
+/// Owner-scoped read of a Fact row's rendered text on the caller's connection.
 ///
 /// # Errors
 ///
 /// Returns `StorageError::Internal` for SQL failures.
-pub async fn load_fact_text_in_tx(
-    tx: &mut Transaction<'_, Postgres>,
+pub async fn load_fact_text_on_connection(
+    connection: &mut PgConnection,
     owner: &OwnerId,
     memory_id: MemoryId,
     units: &[MemoryEmbedUnit],
 ) -> Result<Option<String>, StorageError> {
-    let schema_id = fetch_schema_id(tx.as_mut(), owner, memory_id).await?;
+    let schema_id = fetch_schema_id(&mut *connection, owner, memory_id).await?;
     let Some(unit) = resolve_unit(schema_id.as_deref(), &[], units) else {
         return Ok(None);
     };
-    fetch_unit_text(tx.as_mut(), memory_id, unit).await
+    fetch_unit_text(connection, memory_id, unit).await
 }
 
 fn resolve_unit<'a>(

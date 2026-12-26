@@ -540,7 +540,6 @@ async fn record_catch_up_raw(
 ///
 /// `ConstraintViolation` for a limit below one; storage errors from the read.
 pub(crate) async fn embedding_catch_ups(
-    pool: &sqlx::PgPool,
     platform: &crate::PgPlatformScope,
     cursor: Option<proxiima_core::CatchUpCursor>,
     limit: i64,
@@ -550,8 +549,8 @@ pub(crate) async fn embedding_catch_ups(
             "embedding catch-up limit must be positive".into(),
         ));
     }
-    let mut tx = crate::platform_scope::begin_platform_transaction(pool, platform).await?;
-    let result = sqlx::query_as::<_, (Option<uuid::Uuid>, uuid::Uuid, uuid::Uuid)>(
+    let mut read = platform.begin_read().await?;
+    let rows = sqlx::query_as::<_, (Option<uuid::Uuid>, uuid::Uuid, uuid::Uuid)>(
         "WITH bound AS (
              SELECT COALESCE($2::uuid,
                              (SELECT catch_up_id FROM proxiima_core.embedding_catch_ups
@@ -568,10 +567,9 @@ pub(crate) async fn embedding_catch_ups(
     .bind(cursor.map(|cursor| cursor.after.into_inner()))
     .bind(cursor.map(|cursor| cursor.until))
     .bind(limit)
-    .fetch_all(tx.as_mut())
+    .fetch_all(&mut *read)
     .await
-    .map_err(map_err);
-    let rows = crate::owner_scope::finish_transaction(tx, result).await?;
+    .map_err(map_err)?;
     let until = rows
         .first()
         .and_then(|(until, ..)| *until)
@@ -1273,16 +1271,14 @@ pub(super) async fn embedding_route_min_revisions_on_conn(
 
 /// The route revision floor of each of `owners` that has one.
 pub(crate) async fn embedding_route_min_revisions(
-    pool: &sqlx::PgPool,
     platform: &crate::PgPlatformScope,
     owners: &[OwnerId],
 ) -> Result<HashMap<OwnerId, u64>, StorageError> {
     if owners.is_empty() {
         return Ok(HashMap::new());
     }
-    let mut tx = crate::platform_scope::begin_platform_transaction(pool, platform).await?;
-    let result = embedding_route_min_revisions_on_conn(tx.as_mut(), owners)
+    let mut read = platform.begin_read().await?;
+    embedding_route_min_revisions_on_conn(&mut read, owners)
         .await
-        .map_err(StorageError::from);
-    crate::owner_scope::finish_transaction(tx, result).await
+        .map_err(StorageError::from)
 }

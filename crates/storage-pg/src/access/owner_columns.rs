@@ -4,10 +4,13 @@ use super::owner_registry::insert_group_row;
 use super::role_columns::RoleColumns;
 use super::transfer::entity_kind;
 use crate::error::{map_err, with_bounded_retry};
-use proxiima_core::storage_ports::{MembershipEndpointAuthority, MembershipMemberAuthority};
+use crate::lifecycle_scope::PgLifecycleScope;
+use proxiima_core::storage_ports::{
+    EntryReadRoute, MembershipEndpointAuthority, MembershipMemberAuthority, VisibleEntry,
+};
 use proxiima_core::{
-    EntityId, EntityKind, GroupId, MembershipRow, MemoryKind, OwnerId, Relation, Role, SchemaId,
-    StorageError, UserId,
+    EntityId, EntityKind, GroupId, MembershipRow, MemoryKind, OwnerId, OwnerScope, Relation, Role,
+    SchemaId, StorageError, UserId,
 };
 use sqlx::{FromRow, PgConnection, PgPool, Row};
 use uuid::Uuid;
@@ -894,30 +897,35 @@ pub(crate) async fn list_group_members_page(
         .collect())
 }
 
-/// A visible entity's row, by `(is_goal, t)`: owner, stored kind, schema.
-type HomeRows = std::collections::HashMap<(bool, uuid::Uuid), (uuid::Uuid, String, Option<String>)>;
+#[derive(sqlx::FromRow)]
+struct EntryRow {
+    is_goal: bool,
+    entry: uuid::Uuid,
+    owner_id: uuid::Uuid,
+    kind: String,
+    schema_id: Option<String>,
+    forgotten: bool,
+}
 
-/// Home owner, kind and schema of each of `entities`, in order, when the row
-/// is in `read_owners`. Absent and foreign are both `None`. A goal row has
-/// no schema.
+/// Where each of `entities` is stored, in order ([`VisibleEntry`]): one in
+/// `read_owners`, or one a Goal shows the transaction's Goal subject. Absent
+/// and foreign are both `None`. A Goal has no schema. Row security judges every
+/// row beside that. A forgotten memory still has a home; a Goal shows none. An
+/// id two owners hold is answered for neither.
 ///
 /// # Errors
 ///
 /// Returns `Internal` on sqlx failure.
-pub(crate) async fn visible_home_owners(
+pub(crate) async fn visible_entries(
     conn: &mut sqlx::PgConnection,
+    _forgotten_too: &PgLifecycleScope,
+    scope: &OwnerScope,
     entities: &[EntityId],
     read_owners: &[OwnerId],
-) -> Result<Vec<Option<(OwnerId, EntityKind, Option<SchemaId>)>>, StorageError> {
-    if read_owners.is_empty() {
-        return Ok(vec![None; entities.len()]);
-    }
-
-    let owner_ids: Vec<uuid::Uuid> = read_owners
-        .iter()
-        .copied()
-        .map(OwnerId::into_inner)
-        .collect();
+) -> Result<Vec<Option<VisibleEntry>>, StorageError> {
+    let owners: Vec<uuid::Uuid> = read_owners.iter().map(|owner| owner.into_inner()).collect();
+    // The entity discriminant is authorization data: a memory is looked up
+    // among memories and a Goal among Goals.
     let (mut memories, mut goals) = (Vec::new(), Vec::new());
     for entity in entities {
         match entity {
@@ -925,111 +933,61 @@ pub(crate) async fn visible_home_owners(
             EntityId::Goal(id) => goals.push(id.into_inner()),
         }
     }
-    // The entity discriminant is authorization data. Memory visibility is the
-    // memory spine, forgotten rows included, while Goal visibility stays on
-    // its own spine. The candidate-owner uniqueness guard makes a malformed
-    // duplicate `(entity, owner)` state fail closed instead of authorizing the
-    // first row returned by PostgreSQL.
-    let mut homes: HomeRows = std::collections::HashMap::new();
-    if !memories.is_empty() {
-        let rows: Vec<(uuid::Uuid, uuid::Uuid, String, String)> = sqlx::query_as(
-            "WITH candidates AS (
-                 SELECT t, owner_id, kind, schema_id FROM proxiima_core.memory_including_forgotten WHERE t = ANY($1::uuid[])
-             )
-             SELECT c.t, c.owner_id, c.kind::text, c.schema_id
-               FROM candidates c
-              WHERE c.owner_id = ANY($2::uuid[])
-                AND NOT EXISTS (
-                    SELECT 1
-                      FROM candidates other
-                     WHERE other.t = c.t
-                       AND other.owner_id <> c.owner_id
-                )",
-        )
-        .bind(&memories)
-        .bind(&owner_ids)
-        .fetch_all(&mut *conn)
-        .await
-        .map_err(map_err)?;
-        homes.extend(
-            rows.into_iter()
-                .map(|(t, owner, kind, schema)| ((false, t), (owner, kind, Some(schema)))),
+    let rows: Vec<EntryRow> = sqlx::query_as(
+        "WITH named AS (
+             SELECT m.t, m.owner_id, m.kind, m.schema_id, m.forgotten_at
+               FROM proxiima_core.memory_including_forgotten m
+              WHERE m.t = ANY($1::uuid[])
+         )
+         SELECT false AS is_goal, n.t AS entry, n.owner_id, n.kind::text AS kind,
+                n.schema_id, n.forgotten_at IS NOT NULL AS forgotten
+           FROM named n
+          WHERE (n.owner_id = ANY($3::uuid[])
+                 OR n.t IN (SELECT shown.memory_t
+                              FROM proxiima_core.goal_visible_memory_ids() shown))
+            AND NOT EXISTS (SELECT 1 FROM named other
+                             WHERE other.t = n.t AND other.owner_id <> n.owner_id)
+         UNION ALL
+         SELECT true, g.t, g.owner_id, 'goal', NULL, false
+           FROM proxiima_core.goal g
+          WHERE g.t = ANY($2::uuid[])
+            AND (g.owner_id = ANY($3::uuid[]) OR proxiima_core.goal_read_admitted(g.t))",
+    )
+    .bind(&memories)
+    .bind(&goals)
+    .bind(&owners)
+    .fetch_all(conn)
+    .await
+    .map_err(map_err)?;
+    let mut found = std::collections::HashMap::with_capacity(rows.len());
+    for row in rows {
+        let (owner, kind) = (OwnerId::new(row.owner_id), entity_kind(&row.kind)?);
+        let route = if scope.may_read_entry(&owner, kind) || scope.goal_principal().is_none() {
+            EntryReadRoute::Owner
+        } else {
+            EntryReadRoute::Goal
+        };
+        found.insert(
+            (row.is_goal, row.entry),
+            VisibleEntry {
+                owner,
+                kind,
+                schema: row.schema_id.map(SchemaId::new),
+                route,
+                forgotten: row.forgotten,
+            },
         );
     }
-    if !goals.is_empty() {
-        let rows: Vec<(uuid::Uuid, uuid::Uuid)> = sqlx::query_as(
-            "SELECT g.t, g.owner_id
-               FROM proxiima_core.goal g
-              WHERE g.t = ANY($1::uuid[]) AND g.owner_id = ANY($2::uuid[])",
-        )
-        .bind(&goals)
-        .bind(&owner_ids)
-        .fetch_all(&mut *conn)
-        .await
-        .map_err(map_err)?;
-        homes.extend(
-            rows.into_iter()
-                .map(|(t, owner)| ((true, t), (owner, "goal".to_owned(), None))),
-        );
-    }
-
-    entities
+    Ok(entities
         .iter()
         .map(|entity| {
             let key = match entity {
                 EntityId::Memory(id) => (false, id.into_inner()),
                 EntityId::Goal(id) => (true, id.into_inner()),
             };
-            homes
-                .get(&key)
-                .map(|(owner, kind, schema)| {
-                    Ok((
-                        OwnerId::new(*owner),
-                        entity_kind(kind)?,
-                        schema.clone().map(SchemaId::new),
-                    ))
-                })
-                .transpose()
+            found.get(&key).cloned()
         })
-        .collect()
-}
-
-/// # Errors
-///
-/// Returns `Internal` on sqlx failure.
-pub(crate) async fn home_owner<'e>(
-    executor: impl sqlx::PgExecutor<'e>,
-    entity: EntityId,
-) -> Result<Option<OwnerId>, StorageError> {
-    // The entity discriminant is authorization data, exactly as in
-    // `visible_home_owner`. A union over both spines on the bare uuid lets a
-    // caller relabel a Memory as a Goal (or vice versa) and resolve the owner
-    // space off the wrong spine, so each arm asks its own spine only.
-    let row: Option<uuid::Uuid> = match entity {
-        EntityId::Memory(memory_id) => {
-            sqlx::query_scalar(
-                "SELECT m.owner_id
-               FROM proxiima_core.memory_including_forgotten m
-              WHERE m.t = $1",
-            )
-            .bind(memory_id.into_inner())
-            .fetch_optional(executor)
-            .await
-        }
-        EntityId::Goal(goal_id) => {
-            sqlx::query_scalar(
-                "SELECT g.owner_id
-               FROM proxiima_core.goal g
-              WHERE g.t = $1",
-            )
-            .bind(goal_id.into_inner())
-            .fetch_optional(executor)
-            .await
-        }
-    }
-    .map_err(map_err)?;
-
-    Ok(row.map(OwnerId::new))
+        .collect())
 }
 
 #[cfg(test)]

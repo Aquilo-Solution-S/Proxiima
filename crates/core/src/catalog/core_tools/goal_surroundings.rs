@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::catalog::cursor as wire_cursor;
+use crate::engine::row_reader::RowReader;
 use crate::storage_ports::other_stores::UnavailableReason;
 use crate::verbs::query::{PinStar, QueryRequest, SurroundingPin};
 use crate::{EntityKind, EntityRef, GoalId, ToolCtx, ToolError};
@@ -129,6 +130,7 @@ type Distances = HashMap<EntityRef, u8>;
 /// Every version of the Goal `series` is the asked Goal, at distance 0.
 async fn load_nodes(
     ctx: &ToolCtx,
+    reader: &RowReader<'_>,
     series: Uuid,
     nodes: &mut Nodes,
     distances: &mut Distances,
@@ -155,7 +157,7 @@ async fn load_nodes(
         // Id hydration is exact; include every admitted version, not only heads.
         request.limit = u32::try_from(missing.len()).unwrap_or(u32::MAX);
         request.supersession = crate::query::SupersessionStatus::IncludeSuperseded;
-        let answer = ctx.engine().query(ctx.authz(), &request).await?;
+        let answer = reader.query(&request).await?;
         for row in answer.memories {
             nodes.insert(
                 EntityRef::Memory(row.id),
@@ -206,6 +208,7 @@ struct WalkPage {
 /// that version declared are not listed as the Goal's.
 async fn walk(
     ctx: &ToolCtx,
+    reader: &RowReader<'_>,
     root: GoalId,
     series: Uuid,
     depth: u8,
@@ -215,7 +218,7 @@ async fn walk(
     let mut nodes = Nodes::new();
     let mut distances = Distances::new();
     let root_ref = EntityRef::Goal(root);
-    load_nodes(ctx, series, &mut nodes, &mut distances, &[root_ref]).await?;
+    load_nodes(ctx, reader, series, &mut nodes, &mut distances, &[root_ref]).await?;
     if !matches!(nodes.get(&root_ref), Some(Some(_))) {
         return Err(ToolError::NotFound("goal not found".into()));
     }
@@ -230,16 +233,13 @@ async fn walk(
         }
         let mut offset = 0;
         loop {
-            let batch = ctx
-                .engine()
-                .surrounding_pins(ctx.authz(), star, offset, limit)
-                .await?;
+            let batch = reader.surrounding_pins(star, offset, limit).await?;
             let count = u32::try_from(batch.len()).unwrap_or(u32::MAX);
             let endpoints: Vec<_> = batch
                 .iter()
                 .flat_map(|pin| [pin.source, pin.target])
                 .collect();
-            load_nodes(ctx, series, &mut nodes, &mut distances, &endpoints).await?;
+            load_nodes(ctx, reader, series, &mut nodes, &mut distances, &endpoints).await?;
             for pin in batch {
                 if !seen.insert(pin.clone()) {
                     continue;
@@ -296,7 +296,9 @@ async fn surroundings(
         u32::try_from(crate::storage_ports::other_stores::MAX_LINEAGE_REMOTE_ORIGINS)
             .expect("the remote origin budget fits a page limit");
     let limit = super::resolve_page_limit(Some(args.limit))?.min(remote_limit);
-    let read = super::goal_reads::get_goal(ctx.clone(), &args.goal).await?;
+    let named = ctx.resolve_goal(&args.goal)?;
+    let reader = ctx.engine().row_reader(ctx.authz()).await?;
+    let read = super::goal_reads::read_goal(ctx, &reader, named).await?;
     let root = ctx.resolve_goal(&read.goal.goal)?;
     let series = ctx.resolve_goal(&read.goal.handle)?.into_inner();
     let root_id = root.into_inner();
@@ -307,7 +309,7 @@ async fn surroundings(
         .map(|raw| CURSOR.decode::<u32>(&fingerprint, raw))
         .transpose()?
         .unwrap_or(0);
-    let page = walk(ctx, root, series, args.depth, skip, limit).await?;
+    let page = walk(ctx, &reader, root, series, args.depth, skip, limit).await?;
     let next_cursor = if page.has_more {
         let next = skip
             .checked_add(limit)

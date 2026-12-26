@@ -8,6 +8,7 @@ use uuid::Uuid;
 
 use super::ancestry::{AncestorTarget, declared_grounds};
 use crate::catalog::cursor as wire_cursor;
+use crate::engine::row_reader::RowReader;
 use crate::verbs::query::{QueryRequest, SupersessionStatus};
 use crate::{
     EdgeKind, EdgeScope, EntityKind, InboundPinFilter, InboundPinQuery, MemoryId, PinTargetKind,
@@ -111,16 +112,17 @@ pub async fn memory_impact(
         .map(|raw| CURSOR.decode::<u32>(&fingerprint, raw))
         .transpose()?
         .unwrap_or(0);
-    let (is_current, head_after_forget) = preview_head(&ctx, root).await?;
+    let reader = ctx.engine().row_reader(ctx.authz()).await?;
+    let (is_current, head_after_forget) = preview_head(&reader, root).await?;
     let mut page = Page {
         skip,
         limit: limit as usize,
         depth: args.depth,
         links: Vec::new(),
     };
-    let stopped_at = page.walk(&ctx, root).await?;
+    let stopped_at = page.walk(&ctx, &reader, root).await?;
     let has_more = stopped_at.is_some_and(|distance| distance <= args.depth);
-    page.mark_heads(&ctx).await?;
+    page.mark_heads(&reader).await?;
     let next_cursor = if has_more {
         let next = skip
             .checked_add(limit)
@@ -144,15 +146,17 @@ pub async fn memory_impact(
 
 // A historical root must itself be visible. A readable sibling cannot grant
 // access. The newest two live versions suffice even across gaps from forgetting.
-async fn preview_head(ctx: &ToolCtx, root: MemoryId) -> Result<(bool, Option<Uuid>), ToolError> {
+async fn preview_head(
+    reader: &RowReader<'_>,
+    root: MemoryId,
+) -> Result<(bool, Option<Uuid>), ToolError> {
     let mut request = QueryRequest::readable();
     request.include_payloads = false;
     request.supersession = SupersessionStatus::IncludeSuperseded;
     request.memory_ids.push(root);
     let missing = || ToolError::memory_not_found(root.into_inner().to_string());
-    let row = ctx
-        .engine()
-        .query(ctx.authz(), &request)
+    let row = reader
+        .query(&request)
         .await?
         .memories
         .into_iter()
@@ -161,7 +165,7 @@ async fn preview_head(ctx: &ToolCtx, root: MemoryId) -> Result<(bool, Option<Uui
     request.memory_ids.clear();
     request.memory_handles.push(row.handle);
     request.limit = 2;
-    let versions = ctx.engine().query(ctx.authz(), &request).await?.memories;
+    let versions = reader.query(&request).await?.memories;
     let head = versions.first().ok_or_else(missing)?;
     Ok((
         head.id == root,
@@ -199,12 +203,17 @@ impl Page {
     // Return the distance of the first omitted link. Looking one step past
     // the boundary distinguishes a leaf from a truncated path without
     // disclosing any extra identifiers or counting candidate references.
-    async fn walk(&mut self, ctx: &ToolCtx, root: MemoryId) -> Result<Option<u8>, ToolError> {
+    async fn walk(
+        &mut self,
+        ctx: &ToolCtx,
+        reader: &RowReader<'_>,
+        root: MemoryId,
+    ) -> Result<Option<u8>, ToolError> {
         let mut seen = HashSet::from([root]);
         let mut frontier = vec![root];
         for distance in 1..=self.depth + 1 {
             let targets: HashSet<_> = frontier.iter().copied().collect();
-            if self.goals(ctx, &frontier, &targets, distance).await? {
+            if self.goals(reader, &frontier, &targets, distance).await? {
                 return Ok(Some(distance));
             }
             let mut next = Vec::new();
@@ -219,10 +228,10 @@ impl Page {
                 target_kind: PinTargetKind::Memory,
             };
             loop {
-                let pins = ctx.engine().inbound_pin_nodes(ctx.authz(), query).await?;
+                let pins = reader.inbound_pin_nodes(query).await?;
                 let kinds: HashMap<_, _> =
                     pins.iter().map(|p| (p.id, p.kind.entity_kind())).collect();
-                let mut grounds = declared_grounds(ctx, &pins).await?;
+                let mut grounds = declared_grounds(ctx, reader, &pins).await?;
                 // Payload hydration can return rows in any order.
                 grounds.sort_by_key(|edge| std::cmp::Reverse((edge.source, edge.target.uuid())));
                 grounds.dedup();
@@ -268,7 +277,7 @@ impl Page {
 
     // Resolve only this page and use the reader's heads, including exact
     // versions published through a Goal. The stored global head can differ.
-    async fn mark_heads(&mut self, ctx: &ToolCtx) -> Result<(), ToolError> {
+    async fn mark_heads(&mut self, reader: &RowReader<'_>) -> Result<(), ToolError> {
         let mut req = QueryRequest::readable();
         req.include_payloads = false;
         req.memory_ids = self
@@ -281,9 +290,8 @@ impl Page {
             return Ok(());
         }
         req.limit = super::MAX_PAGE_LIMIT;
-        let heads: HashSet<_> = ctx
-            .engine()
-            .query(ctx.authz(), &req)
+        let heads: HashSet<_> = reader
+            .query(&req)
             .await?
             .memories
             .into_iter()
@@ -297,7 +305,7 @@ impl Page {
 
     async fn goals(
         &mut self,
-        ctx: &ToolCtx,
+        reader: &RowReader<'_>,
         frontier: &[MemoryId],
         targets: &HashSet<MemoryId>,
         distance: u8,
@@ -308,7 +316,7 @@ impl Page {
         request.include_payloads = false;
         request.limit = super::MAX_PAGE_LIMIT;
         loop {
-            let page = ctx.engine().query(ctx.authz(), &request).await?;
+            let page = reader.query(&request).await?;
             for goal in page.goals {
                 let evidence = goal.evidence.iter().map(|evidence| {
                     (

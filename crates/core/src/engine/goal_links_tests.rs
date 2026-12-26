@@ -84,7 +84,13 @@ async fn a_link_is_named_only_at_a_head_that_still_holds_it() {
         [],
         crate::AuthPath::HostBearer,
     );
-    let links = engine.goal_links(&authz, goal).await.expect("links");
+    let links = engine
+        .row_reader(&authz)
+        .await
+        .expect("reader")
+        .goal_links(goal)
+        .await
+        .expect("links");
     let link = |handle, head| GoalLink {
         handle: uuid::Uuid::from_u128(handle),
         head: uuid::Uuid::from_u128(head),
