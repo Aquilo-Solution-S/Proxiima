@@ -188,6 +188,9 @@ pub(crate) async fn withhold_moved(
     to: Uuid,
     versions: &[Uuid],
 ) -> Result<(), StorageError> {
+    let Some(listed) = listed_by(tx, versions).await? else {
+        return Ok(());
+    };
     let from_a_person: bool = sqlx::query_scalar(
         "SELECT kind = 'personal' FROM proxiima_core.owners WHERE owner_id = $1",
     )
@@ -233,12 +236,11 @@ pub(crate) async fn withhold_moved(
     .execute(&mut **tx)
     .await
     .map_err(map_err)?;
-    let changed = listed_by(tx, versions).await?;
     for space in [from, to] {
         let series = beside(tx, space, versions).await?;
         let settled = versions_of(tx, &series, space).await?;
         hold_originals(tx, &settled).await?;
-        settle(tx, space, &settled, versions, &changed).await?;
+        settle(tx, space, &settled, versions, &listed).await?;
     }
     Ok(())
 }
@@ -337,7 +339,7 @@ pub(crate) async fn hold_listed_by(
     decision: MemoryId,
 ) -> Result<(), StorageError> {
     let listed = listed_by(tx, &[decision.into_inner()]).await?;
-    hold_listed(tx, decision, &listed).await
+    hold_listed(tx, decision, &listed.unwrap_or_default()).await
 }
 
 /// The sentences that the version `t` introduced, for an erase that takes their
@@ -436,17 +438,22 @@ async fn settle(
     write_search_text(tx, space, changed).await
 }
 
-/// The sentences that `versions` rest on.
+/// The sentences that `versions` rest on, `None` when none of them is a
+/// decision.
 async fn listed_by(
     tx: &mut Transaction<'_, Postgres>,
     versions: &[Uuid],
-) -> Result<Vec<Uuid>, StorageError> {
+) -> Result<Option<Vec<Uuid>>, StorageError> {
     sqlx::query_scalar(
-        "SELECT DISTINCT unnest(sentences) FROM proxiima_core.decision_statement
+        "SELECT CASE WHEN count(*) > 0
+                     THEN ARRAY(SELECT DISTINCT unnest(listing.sentences)
+                                  FROM proxiima_core.decision_statement listing
+                                 WHERE listing.t = ANY($1::uuid[])) END
+           FROM proxiima_core.decision_statement
           WHERE t = ANY($1::uuid[])",
     )
     .bind(versions)
-    .fetch_all(&mut **tx)
+    .fetch_one(&mut **tx)
     .await
     .map_err(map_err)
 }

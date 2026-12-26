@@ -1,12 +1,9 @@
-use super::{
-    EntityKind, EvidenceTarget, GoalEvidenceRef, HashSet, OwnerId, Postgres, StorageError,
-    Transaction, map_err,
-};
-use crate::pg_enums::PgMemoryKind;
+use super::{EntityKind, EvidenceTarget, GoalEvidenceRef, HashSet, StorageError};
 
-pub(super) async fn validate_evidence_in_owner(
-    tx: &mut Transaction<'_, Postgres>,
-    _owner: &OwnerId,
+/// The evidence a request declares: each target once, and one another store
+/// holds of the kind its source read. The write reads its local targets once
+/// it holds their locks.
+pub(super) fn declared_evidence(
     evidence: &[GoalEvidenceRef],
 ) -> Result<Vec<EvidenceTarget>, StorageError> {
     let mut seen = HashSet::with_capacity(evidence.len());
@@ -17,41 +14,18 @@ pub(super) async fn validate_evidence_in_owner(
                 "duplicate goal evidence".into(),
             ));
         }
-        out.push(evidence_target(tx, *item).await?);
+        let elsewhere = item.remote_origin().map(|origin| origin.kind());
+        match elsewhere {
+            None | Some(EntityKind::Fact | EntityKind::Abstraction) => out.push(EvidenceTarget {
+                memory_id: item.memory_id(),
+                read_elsewhere: elsewhere.is_some(),
+            }),
+            Some(EntityKind::Perspective | EntityKind::Goal) => {
+                return Err(StorageError::ConstraintViolation(
+                    "evidence must be Fact or Abstraction".into(),
+                ));
+            }
+        }
     }
     Ok(out)
-}
-
-async fn evidence_target(
-    tx: &mut Transaction<'_, Postgres>,
-    item: GoalEvidenceRef,
-) -> Result<EvidenceTarget, StorageError> {
-    // Evidence must be an exact live Fact or Abstraction. Check local targets in the owner
-    // transaction and use the caller's source read for other stores.
-    let kind = if let Some(origin) = item.remote_origin() {
-        origin.kind()
-    } else {
-        let stored: Option<PgMemoryKind> = sqlx::query_scalar(
-            "SELECT kind FROM proxiima_core.live_memory
-                 WHERE t = $1",
-        )
-        .bind(item.memory_id().into_inner())
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(map_err)?;
-        let Some(stored) = stored else {
-            return Err(StorageError::ConstraintViolation(
-                proxiima_core::verbs::goal_write::EVIDENCE_DOES_NOT_EXIST.into(),
-            ));
-        };
-        EntityKind::from(stored)
-    };
-    match kind {
-        EntityKind::Fact | EntityKind::Abstraction => Ok(EvidenceTarget {
-            memory_id: item.memory_id(),
-        }),
-        _ => Err(StorageError::ConstraintViolation(
-            "evidence must be Fact or Abstraction".into(),
-        )),
-    }
 }

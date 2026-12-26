@@ -36,17 +36,11 @@ pub async fn ensure_owner_row(
     let owner_id = owner.into_inner();
     // `owners` is append-only (no UPDATE): a concurrent first insert waits
     // on whichever owner uniqueness constraint it reaches, then does nothing.
-    // No conflict target is intentional: v0.0.30 also enforces
-    // `(owner_id, kind)`, and either arbiter must settle the same first sighting.
-    sqlx::query(
-        "INSERT INTO proxiima_core.owners (owner_id, kind)
-         VALUES ($1, 'personal')
-         ON CONFLICT DO NOTHING",
-    )
-    .bind(owner_id)
-    .execute(&mut *conn)
-    .await
-    .map_err(map_err)?;
+    sqlx::query("SELECT proxiima_core.ensure_owner_row($1)")
+        .bind(owner_id)
+        .execute(&mut *conn)
+        .await
+        .map_err(map_err)?;
     Ok(owner_id)
 }
 

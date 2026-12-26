@@ -683,30 +683,16 @@ fn recorded_refusal(
     }
 }
 
-/// Admit each child's declared prerequisites under the parent Goal version
-/// a decomposition creates them beneath ([`Waiter::ChildOf`]).
+/// Admit each child's declared prerequisites under the series `parent` a
+/// decomposition creates them beneath ([`Waiter::ChildOf`]).
 pub(super) async fn admit_children(
     conn: &mut PgConnection,
     req: &proxiima_core::verbs::goal_write::DecomposeGoalAtomicRequest<'_>,
+    parent: Uuid,
 ) -> Result<(), StorageError> {
-    let declared: Vec<&GoalPrerequisites> = req
-        .children
-        .iter()
-        .map(|child| &child.prerequisites)
-        .filter(|prerequisites| !prerequisites.is_empty())
-        .collect();
-    if declared.is_empty() {
-        return Ok(());
-    }
-    let series: Uuid =
-        sqlx::query_scalar("SELECT handle FROM proxiima_core.goal WHERE t = $1 AND owner_id = $2")
-            .bind(req.parent_goal_id.into_inner())
-            .bind(req.owner.into_inner())
-            .fetch_one(&mut *conn)
-            .await
-            .map_err(map_err)?;
-    for prerequisites in declared {
-        admit_declared(conn, &req.owner, prerequisites, Waiter::ChildOf(series)).await?;
+    let declared = req.children.iter().map(|child| &child.prerequisites);
+    for prerequisites in declared.filter(|prerequisites| !prerequisites.is_empty()) {
+        admit_declared(conn, &req.owner, prerequisites, Waiter::ChildOf(parent)).await?;
     }
     Ok(())
 }

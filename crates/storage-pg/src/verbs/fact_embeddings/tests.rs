@@ -207,13 +207,15 @@ mod pg_tests {
             .begin()
             .await
             .map_err(crate::error::map_err)?;
+        let route = super::super::admit_route_revision_tx(&mut tx, owner, embedding_spaces).await?;
         let outcome = crate::verbs::fact_ingest::ingest_authorized_fact_in_tx(
             &mut tx,
             &mut crate::verbs::fact_ingest::SessionWriteCache::default(),
+            &route,
             pg.sidecars(),
             &authorized,
-            embedding_spaces,
             crate::verbs::fact_ingest::FactAdmissionInput {
+                embedding_spaces,
                 store_number: 1,
                 natural_key: None,
                 sidecar_tables: &[AGENT_NOTE.to_owned()],
@@ -240,6 +242,7 @@ mod pg_tests {
             },
         )
         .await?;
+        route.persist(&mut tx).await?;
         tx.commit().await.map_err(crate::error::map_err)?;
         Ok(outcome)
     }
@@ -9362,7 +9365,7 @@ mod pg_tests {
         let result: Result<(), Box<dyn std::error::Error>> = async {
             let pool = pg.pool_for_tests();
             let owner = owner_with_a_retired_claim(&pg, &platform, Some(2)).await?;
-            let spaces = [STUB_SPACE.clone()];
+            let spaces = proxiima_core::WriteSpaces::new(owner, vec![STUB_SPACE.clone()], Some(2));
 
             let mut holder = platform.begin().await?;
             sqlx::query(
@@ -9376,10 +9379,7 @@ mod pg_tests {
             super::super::hold_route_revision_tx(session.as_mut(), &owner).await?;
             let refused = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
-                super::super::settle_route_without_waiting_tx(
-                    session.as_mut(),
-                    (owner, Some(2), &spaces),
-                ),
+                super::super::admit_held_route_tx(session.as_mut(), &owner, &spaces),
             )
             .await
             .map_err(|_| "the session waited on the floor-write lock")?;
@@ -9393,14 +9393,8 @@ mod pg_tests {
 
             let mut session = platform.begin().await?;
             super::super::hold_route_revision_tx(session.as_mut(), &owner).await?;
-            super::super::settle_route_without_waiting_tx(
-                session.as_mut(),
-                (owner, Some(2), &spaces),
-            )
-            .await?;
             let admission =
-                super::super::admit_write_routes_tx(session.as_mut(), &[(owner, Some(2), &spaces)])
-                    .await?;
+                super::super::admit_held_route_tx(session.as_mut(), &owner, &spaces).await?;
             admission.persist(session.as_mut()).await?;
             session.commit().await?;
             assert!(retired_models(pool, &owner).await?.is_empty());

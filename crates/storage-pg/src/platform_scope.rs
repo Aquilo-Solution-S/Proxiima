@@ -190,13 +190,10 @@ impl PgPlatformScope {
     /// Refuses a pooled connection whose database or effective role changed
     /// since construction, or whose role acquired superuser/BYPASSRLS.
     pub async fn begin(&self) -> Result<Transaction<'static, Postgres>, StorageError> {
-        let mut transaction = self
-            .pool
-            .begin_with(BEGIN_READ_COMMITTED)
-            .await
-            .map_err(map_err)?;
-        self.bind_transaction(&mut transaction).await?;
-        Ok(transaction)
+        // One round trip: every platform read and write opens a transaction.
+        let mut sql = proxiima_core::SqlText::new(BEGIN_READ_COMMITTED);
+        sql.push("; ").push_text(&self.bind_sql());
+        self.pool.begin_with(sql).await.map_err(bind_refused)
     }
 
     /// Borrow the host's transaction for protected authority reads and its
@@ -290,40 +287,26 @@ impl PgPlatformScope {
         Ok(transaction)
     }
 
+    /// The statement that checks the connection's identity and binds platform
+    /// scope to its transaction.
+    fn bind_sql(&self) -> proxiima_core::SqlText {
+        let mut sql = proxiima_core::SqlText::new("SELECT proxiima_core.bind_platform_scope(");
+        sql.push_i64(self.database_oid)
+            .push(", ")
+            .push_i64(self.role_oid)
+            .push(")");
+        sql
+    }
+
+    /// Bind platform scope to the transaction `connection` has open.
     pub(crate) async fn bind_transaction(
         &self,
         connection: &mut sqlx::PgConnection,
     ) -> Result<(), StorageError> {
-        // One statement: the scope settings take effect only for this
-        // transaction, and a refusal drops the transaction (the caller rolls
-        // the whole transaction back on any error), so checking the identity
-        // and setting the scope need not be two round trips.
-        // The database, effective role and restricted role attributes must match platform admission.
-        let valid: bool = sqlx::query_scalar(
-            "SELECT d.oid::bigint = $1 AND r.oid::bigint = $2
-                    AND NOT r.rolsuper AND NOT r.rolbypassrls,
-                    set_config('app.proxiima_scope', 'platform', true),
-                    set_config('app.owner', '{}', true),
-                    set_config('app.read_abstraction', '{}', true),
-                    set_config('app.read_perspective', '{}', true),
-                    set_config('app.read_goal', '{}', true),
-                    set_config('app.write_owner', '{}', true),
-                    set_config('app.write_abstraction', '{}', true),
-                    set_config('app.write_perspective', '{}', true),
-                    set_config('app.work_goal', '{}', true),
-                    set_config('app.manage_owner', '{}', true),
-                    set_config('app.goal_subject', '', true)
-               FROM pg_catalog.pg_database d CROSS JOIN pg_catalog.pg_roles r
-              WHERE d.datname = current_database() AND r.rolname = current_user",
-        )
-        .bind(self.database_oid)
-        .bind(self.role_oid)
-        .fetch_one(&mut *connection)
-        .await
-        .map_err(map_err)?;
-        if !valid {
-            return Err(refused("platform database identity changed after boot"));
-        }
+        sqlx::query(self.bind_sql())
+            .execute(connection)
+            .await
+            .map_err(bind_refused)?;
         Ok(())
     }
 }
@@ -344,6 +327,15 @@ pub(crate) async fn set_local_lock_timeout(
         .await
         .map_err(map_err)?;
     Ok(())
+}
+
+/// [`map_err`] for the statement that binds platform scope: its one backstop
+/// refuses the connection, which a host may have handed in.
+fn bind_refused(error: sqlx::Error) -> StorageError {
+    match crate::error::backstop(&error) {
+        Some(sentence) => refused(sentence),
+        None => map_err(error),
+    }
 }
 
 fn refused(message: &str) -> StorageError {

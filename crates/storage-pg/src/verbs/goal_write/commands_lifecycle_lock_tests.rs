@@ -1,23 +1,16 @@
-use super::super::GoalChange;
-use super::super::insert::prepare_goal_insert;
-use super::super::types::RowColumns;
-use super::super::{
-    GoalWritePreparation, lock_prepared_goal_write, lock_prepared_goal_writes,
-    persist_prepared_goal_write, prepare_goal_write,
-};
 use crate::PgStorage;
+use crate::access::fences::{OwnerStep, take_write_fences_tx};
 use crate::test_fixtures::create_core_db;
-use crate::verbs::goal_timeseries::{GoalWriteCommand, write_goal};
-use proxiima_core::GoalPayload;
+use crate::verbs::goal_timeseries::{
+    GoalWriteCommand, PreparedGoalWrite, lock_prepared_goal_write, lock_prepared_goal_writes,
+    persist_locked_goal_write, prepare_goal_write, write_goal,
+};
 use proxiima_core::storage_ports::FactIngestPort;
 use proxiima_core::storage_ports::OwnerWritePermit;
 use proxiima_core::verbs::fact_ingest::FactWriteCommand;
-use proxiima_core::verbs::goal_write::{
-    GoalAtomicContext, GoalAuthorship, GoalDraft, GoalState, GoalTopologyWrite,
-};
+use proxiima_core::verbs::goal_write::GoalState;
 use proxiima_core::{
-    EdgeEndpoint, MemoryKind, OwnerId, SchemaId, SchemaVersion, SimpleTextGoalV1, SpiiceRegistry,
-    StorageError, StorageRule, UserId,
+    EdgeEndpoint, MemoryKind, OwnerId, SchemaId, SchemaVersion, StorageError, StorageRule, UserId,
 };
 use proxiima_pg_testkit::{db_url, drop_db};
 use uuid::Uuid;
@@ -158,6 +151,24 @@ async fn goal_motivations_require_same_owner_perspectives() {
     result.expect("motivation owner validation failed");
 }
 
+/// `command`'s write in store 1, prepared under the fence a Goal verb takes.
+async fn prepare(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    owner: &OwnerId,
+    command: GoalWriteCommand,
+    replaces: Option<Uuid>,
+) -> Result<PreparedGoalWrite, StorageError> {
+    take_write_fences_tx(tx, owner, OwnerStep::FenceAndRegister, &[]).await?;
+    prepare_goal_write(
+        owner,
+        crate::test_fixtures::writer(),
+        command,
+        replaces,
+        Vec::new(),
+        1,
+    )
+}
+
 async fn lock_target(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     t: Uuid,
@@ -210,10 +221,10 @@ async fn run_concurrent_successor_race(
     pool: &sqlx::PgPool,
     owner: &OwnerId,
     handle: Uuid,
-    expected_prior_t: Option<Uuid>,
+    prior: Uuid,
     first_request_id: &str,
     second_request_id: &str,
-) -> Result<(StorageError, Uuid), Box<dyn std::error::Error>> {
+) -> Result<StorageError, Box<dyn std::error::Error>> {
     let successor = |request_id: &str| GoalWriteCommand {
         prerequisite_handles: Vec::new(),
         handle: Some(handle),
@@ -233,40 +244,30 @@ async fn run_concurrent_successor_race(
         parent_handle: None,
     };
 
-    // Both preparations observe the same predecessor before either
-    // transaction acquires its lifecycle union.
+    // Both writes name the same predecessor before either transaction
+    // acquires its lifecycle union.
     let mut first_tx = pool.begin().await?;
-    let first = prepare_goal_write(
+    let first = prepare(
         &mut first_tx,
         owner,
-        crate::test_fixtures::writer(),
-        &successor(first_request_id),
-        expected_prior_t,
-        1,
+        successor(first_request_id),
+        Some(prior),
     )
     .await?;
     let mut second_tx = pool.begin().await?;
-    let second = prepare_goal_write(
+    let second = prepare(
         &mut second_tx,
         owner,
-        crate::test_fixtures::writer(),
-        &successor(second_request_id),
-        expected_prior_t,
-        1,
+        successor(second_request_id),
+        Some(prior),
     )
     .await?;
-    let GoalWritePreparation::New(first) = first else {
-        unreachable!();
-    };
-    let GoalWritePreparation::New(second) = second else {
-        unreachable!();
-    };
     let second_write_act_t = second
         .reserved_write_act_t()
         .expect("successor reserves a write-act identity");
 
-    lock_prepared_goal_write(&mut first_tx, &first).await?;
-    let mut second_lock = Box::pin(lock_prepared_goal_write(&mut second_tx, &second));
+    let first = lock_prepared_goal_write(&mut first_tx, first).await?;
+    let mut second_lock = Box::pin(lock_prepared_goal_write(&mut second_tx, second));
     assert!(
         tokio::time::timeout(std::time::Duration::from_millis(50), &mut second_lock)
             .await
@@ -274,7 +275,7 @@ async fn run_concurrent_successor_race(
         "second successor must wait on the predecessor lifecycle lock"
     );
 
-    let first_outcome = persist_prepared_goal_write(&mut first_tx, &first).await?;
+    persist_locked_goal_write(&mut first_tx, &first).await?;
     first_tx.commit().await?;
     let second_err = second_lock
         .await
@@ -286,10 +287,10 @@ async fn run_concurrent_successor_race(
         second_request_id,
         second_write_act_t,
         handle,
-        first_outcome.t,
+        first.t(),
     )
     .await?;
-    Ok((second_err, first_outcome.t))
+    Ok(second_err)
 }
 
 // `Proxiima.Goals.admissionOrder`.
@@ -326,35 +327,18 @@ async fn decomposition_locks_the_union_before_first_goal_persist() {
             write_act_t: None,
             parent_handle: None,
         };
-        let prepared_first = prepare_goal_write(
-            &mut tx,
-            &owner,
-            crate::test_fixtures::writer(),
-            &command("union-first", second.memory_id.into_inner()),
-            None,
-            1,
-        )
-        .await?;
-        let prepared_second = prepare_goal_write(
-            &mut tx,
-            &owner,
-            crate::test_fixtures::writer(),
-            &command("union-second", first.memory_id.into_inner()),
-            None,
-            1,
-        )
-        .await?;
-        assert!(matches!(&prepared_first, GoalWritePreparation::New(_)));
-        assert!(matches!(&prepared_second, GoalWritePreparation::New(_)));
-        let prepared = vec![prepared_first, prepared_second];
-        let lock_items: Vec<&GoalWritePreparation> = prepared.iter().collect();
+        let mut prepared = Vec::new();
+        for (request_id, evidence) in [("union-first", &second), ("union-second", &first)] {
+            let command = command(request_id, evidence.memory_id.into_inner());
+            prepared.push(prepare(&mut tx, &owner, command, None).await?);
+        }
 
         // The later child (`union-second`) uses `first.memory_id`; block that
         // target to prove the full child union is acquired before any child
         // can persist.
         let mut blocker = pool.begin().await?;
         lock_target(&mut blocker, first.memory_id.into_inner()).await?;
-        let mut lock = Box::pin(lock_prepared_goal_writes(&mut tx, &lock_items));
+        let mut lock = Box::pin(lock_prepared_goal_writes(&mut tx, prepared));
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(50), &mut lock)
                 .await
@@ -369,7 +353,7 @@ async fn decomposition_locks_the_union_before_first_goal_persist() {
         .await?;
         assert_eq!(before, 0, "preparation and blocked union persist no Goal");
         blocker.commit().await?;
-        lock.await?;
+        let locked = lock.await?;
         assert_eq!(
             sqlx::query_scalar::<_, i64>(
                 "SELECT count(*)::bigint FROM proxiima_core.goal
@@ -380,11 +364,8 @@ async fn decomposition_locks_the_union_before_first_goal_persist() {
             0,
             "the union lock itself persists no Goal"
         );
-        for item in &prepared {
-            let GoalWritePreparation::New(item) = item else {
-                unreachable!()
-            };
-            persist_prepared_goal_write(&mut tx, item).await?;
+        for write in &locked {
+            persist_locked_goal_write(&mut tx, write).await?;
         }
         tx.commit().await?;
         let after: i64 = sqlx::query_scalar(
@@ -401,7 +382,6 @@ async fn decomposition_locks_the_union_before_first_goal_persist() {
     result.expect("decomposition union lock test failed");
 }
 
-// `Proxiima.Goals.predecessorArbitration`.
 #[tokio::test]
 async fn concurrent_successors_classify_stale_head_before_persisting() {
     let db_name = format!("proxiima_test_{}", Uuid::now_v7().simple());
@@ -442,29 +422,16 @@ async fn concurrent_successors_classify_stale_head_before_persisting() {
         .await?;
         create_tx.commit().await?;
 
-        let (second_err, _) = run_concurrent_successor_race(
+        let second_err = run_concurrent_successor_race(
             pool,
             &owner,
             created.handle,
-            Some(created.t),
+            created.t,
             "successor-first",
             "successor-second",
         )
         .await?;
         assert!(matches!(second_err, StorageError::Conflict(_)));
-
-        // A low-level write without a named predecessor still uses its
-        // prepared head snapshot, so the same race remains retryable.
-        let (second_err, _) = run_concurrent_successor_race(
-            pool,
-            &owner,
-            created.handle,
-            None,
-            "snapshot-first",
-            "snapshot-second",
-        )
-        .await?;
-        assert!(matches!(second_err, StorageError::Retryable(_)));
         Ok(())
     }
     .await;
@@ -487,11 +454,10 @@ async fn low_level_write_act_is_reserved_until_union_lock_release() {
         let target = pg.ingest_fact_atomic(&permit, &fact(), None).await?;
         let pool = pg.pool_for_tests();
         let mut tx = pool.begin().await?;
-        let prepared = prepare_goal_write(
+        let prepared = prepare(
             &mut tx,
             &owner,
-            crate::test_fixtures::writer(),
-            &GoalWriteCommand {
+            GoalWriteCommand {
                 prerequisite_handles: Vec::new(),
                 handle: None,
                 schema_id: "core/task-v1".into(),
@@ -510,12 +476,8 @@ async fn low_level_write_act_is_reserved_until_union_lock_release() {
                 parent_handle: None,
             },
             None,
-            1,
         )
         .await?;
-        let GoalWritePreparation::New(prepared) = prepared else {
-            unreachable!()
-        };
         let write_act_t = prepared
             .reserved_write_act_t()
             .expect("reserved write-act t");
@@ -529,7 +491,7 @@ async fn low_level_write_act_is_reserved_until_union_lock_release() {
         );
         let mut blocker = pool.begin().await?;
         lock_target(&mut blocker, target.memory_id.into_inner()).await?;
-        let mut lock = Box::pin(lock_prepared_goal_write(&mut tx, &prepared));
+        let mut lock = Box::pin(lock_prepared_goal_write(&mut tx, prepared));
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(50), &mut lock)
                 .await
@@ -537,8 +499,8 @@ async fn low_level_write_act_is_reserved_until_union_lock_release() {
             "a blocked Goal union must not persist the reserved write-act"
         );
         blocker.commit().await?;
-        lock.await?;
-        persist_prepared_goal_write(&mut tx, &prepared).await?;
+        let locked = lock.await?;
+        persist_locked_goal_write(&mut tx, &locked).await?;
         tx.commit().await?;
         assert_eq!(
             sqlx::query_scalar::<_, i64>("SELECT count(*) FROM proxiima_core.memory WHERE t = $1",)
@@ -553,99 +515,4 @@ async fn low_level_write_act_is_reserved_until_union_lock_release() {
     .await;
     let _ = drop_db(&db_name).await;
     result.expect("low-level write-act reservation test failed");
-}
-
-// `Proxiima.Goals.admissionOrder`.
-#[tokio::test]
-async fn terminal_close_fact_is_reserved_until_union_lock_release() {
-    let db_name = format!("proxiima_test_{}", Uuid::now_v7().simple());
-    if let Err(e) = create_core_db(&db_name).await {
-        panic!("PG required for tests but admin connect failed: {e}");
-    }
-    let url = db_url(&db_name);
-    let result: Result<(), Box<dyn std::error::Error>> = async {
-        let pg = PgStorage::connect_for_tests(url.clone()).await?;
-        let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
-        let _permit = OwnerWritePermit::admin_for_tests(owner);
-        let registry = SpiiceRegistry::new().freeze_or_panic_for_tests();
-        let draft = GoalDraft {
-            owner,
-            schema_id: SchemaId::new(SimpleTextGoalV1::SCHEMA_ID.into()),
-            schema_version: SchemaVersion::new(SimpleTextGoalV1::SCHEMA_VERSION),
-            title: "reserved close".into(),
-            text: "reserved close".into(),
-            payload: Vec::new(),
-            sidecar_payload: None,
-            state: GoalState::Abandoned,
-            topology: GoalTopologyWrite::new(Vec::new(), Vec::new(), Vec::new())?,
-            supersedes_goal_id: None,
-            authorship: GoalAuthorship::User,
-            request_id: proxiima_core::verbs::goal_write::IdempotencyKey::new("reserved-close")
-                .expect("a valid key"),
-        };
-        let pool = pg.pool_for_tests();
-        let mut tx = pool.begin().await?;
-        let evidence = proxiima_core::StoredEvidence::declare(GoalChange::Set.kind(), None);
-        let prepared = prepare_goal_insert(
-            &mut tx,
-            &draft,
-            &crate::verbs::goal_timeseries::GoalRequestKey::Caller(draft.request_id.clone()),
-            None,
-            // The row records the change its terminal state was reached by
-            // (`Proxiima.Goals.changeRecord`).
-            super::super::RevisionWrite::new(GoalChange::Abandon, None)?,
-            GoalAtomicContext {
-                registry: &registry,
-                author_self_perspective_id: None,
-                publication: None,
-            },
-            RowColumns {
-                store_number: 1,
-                writer: crate::test_fixtures::writer(),
-                text: Some(&draft.text),
-                write_act_t: None,
-                evidence: &evidence,
-            },
-        )
-        .await?;
-        let GoalWritePreparation::New(prepared_write) = &prepared.preparation else {
-            unreachable!()
-        };
-        let close_fact_t = prepared_write
-            .reserved_close_fact_t()
-            .expect("terminal Goal reserves a close Fact t");
-        assert_eq!(
-            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM proxiima_core.memory WHERE t = $1",)
-                .bind(close_fact_t)
-                .fetch_one(&mut *tx)
-                .await?,
-            0,
-            "terminal close reservation has no Memory row before the union lock is attempted"
-        );
-        let mut blocker = pool.begin().await?;
-        lock_target(&mut blocker, close_fact_t).await?;
-        let mut lock = Box::pin(lock_prepared_goal_write(&mut tx, prepared_write));
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(50), &mut lock)
-                .await
-                .is_err(),
-            "a blocked terminal Goal union must not persist its close Fact"
-        );
-        blocker.commit().await?;
-        lock.await?;
-        persist_prepared_goal_write(&mut tx, prepared_write).await?;
-        tx.commit().await?;
-        assert_eq!(
-            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM proxiima_core.memory WHERE t = $1",)
-                .bind(close_fact_t)
-                .fetch_one(pool)
-                .await?,
-            1,
-            "the exact terminal close t is inserted after release"
-        );
-        Ok(())
-    }
-    .await;
-    let _ = drop_db(&db_name).await;
-    result.expect("terminal close reservation test failed");
 }

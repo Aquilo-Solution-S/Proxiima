@@ -6938,24 +6938,11 @@ stateDiagram-v2
 - sessionSelf
 - writeAct
 
-**Head comparison**: The outcomes of comparing the predecessor under the locked Goal head.
-
-- unchanged
-- namedStale
-- unnamedDrift
-
-**Commit decision**: The commit decision after comparing the predecessor.
-
-- proceed
-- conflict
-- retry
-
 **Admission step**: The steps of Goal revision persistence, from owner fencing to target revalidation. The owner fence comes before a set, modify or decomposition admits the series it names as prerequisites, so a whole-owner erase either commits before the admission reads the heads or waits for the write's commit and erases what it wrote.
 
 - fenceOwners
 - admitRelations
 - reserveFactIdentity
-- lockMemoryHandles
 - lockLifecycleUnion
 - lockGoalHeads
 - revalidateTargets
@@ -7041,7 +7028,7 @@ stateDiagram-v2
 
 **operator authorship** = "system\_operator": Operators use their authorship category in the durable command and its replay identity.
 
-**admission order** = \[fenceOwners, admitRelations, reserveFactIdentity, lockMemoryHandles, lockLifecycleUnion, lockGoalHeads, revalidateTargets]: Goal revision persistence steps, in order.
+**admission order** = \[fenceOwners, admitRelations, reserveFactIdentity, lockLifecycleUnion, lockGoalHeads, revalidateTargets]: Goal revision persistence steps, in order.
 
 | goal state | is open | terminal | state label |
 | --- | --- | --- | --- |
@@ -7363,14 +7350,6 @@ stateDiagram-v2
 | writeAct | no |
 
 - replay identity: Replay seals the command, including any pause disposition and reason, and excludes attempt attribution.
-
-| head comparison | predecessor arbitration |
-| --- | --- |
-| unchanged | proceed |
-| namedStale | conflict |
-| unnamedDrift | retry |
-
-- predecessor arbitration: A stale named predecessor conflicts and unnamed prediction drift retries the complete transaction.
 
 | listenable | stamped | publish change fact |
 | --- | --- | --- |

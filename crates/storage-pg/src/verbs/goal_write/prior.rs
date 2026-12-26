@@ -8,6 +8,8 @@ use proxiima_core::{GoalChangeKind, GoalPrerequisites};
 
 type PriorRow = (
     uuid::Uuid,
+    Option<uuid::Uuid>,
+    Option<uuid::Uuid>,
     String,
     String,
     Option<String>,
@@ -17,30 +19,65 @@ type PriorRow = (
     Vec<uuid::Uuid>,
 );
 
-pub(super) async fn load_prior_goal(
-    tx: &mut Transaction<'_, Postgres>,
-    owner: &OwnerId,
+/// A stored version as its row holds it. The row never changes, so an edit
+/// reads it once: before its request key's lock for the series the key is
+/// scoped to, and after for what it carries.
+pub(super) struct PriorVersion {
     goal_id: GoalId,
-    registry: &proxiima_core::SpiiceRegistryFrozen,
-) -> Result<StoredGoal, StorageError> {
-    let owner_id = owner.into_inner();
-    let row: Option<PriorRow> = sqlx::query_as(
-        "SELECT g.handle, h.schema_id, g.title, g.text, g.state, g.dependency_t, g.motivated_by,
-                    g.prerequisite_handles
+    row: PriorRow,
+}
+
+impl PriorVersion {
+    pub(super) async fn read(
+        tx: &mut Transaction<'_, Postgres>,
+        owner: &OwnerId,
+        goal_id: GoalId,
+    ) -> Result<Option<Self>, StorageError> {
+        let row: Option<PriorRow> = sqlx::query_as(
+            "SELECT g.handle, g.parent_handle, g.follows_handle, h.schema_id, g.title, g.text,
+                    g.state, g.dependency_t, g.motivated_by, g.prerequisite_handles
                FROM proxiima_core.goal g
                JOIN proxiima_core.goal_head h ON h.handle = g.handle
               WHERE g.t = $1 AND g.owner_id = $2",
-    )
-    .bind(goal_id.into_inner())
-    .bind(owner_id)
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(map_err)?;
-    let Some((handle, schema_id, title, text, state, dependency_t, motivated_by, prerequisites)) =
-        row
-    else {
-        return Err(StorageError::NotFound);
-    };
+        )
+        .bind(goal_id.into_inner())
+        .bind(owner.into_inner())
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(map_err)?;
+        Ok(row.map(|row| Self { goal_id, row }))
+    }
+
+    pub(super) const fn series(&self) -> uuid::Uuid {
+        self.row.0
+    }
+
+    /// Read the row under the Goal schema `registry` holds for its series.
+    pub(super) fn into_stored(
+        self,
+        registry: &proxiima_core::SpiiceRegistryFrozen,
+    ) -> Result<StoredGoal, StorageError> {
+        stored_goal(self.goal_id, self.row, registry)
+    }
+}
+
+fn stored_goal(
+    goal_id: GoalId,
+    row: PriorRow,
+    registry: &proxiima_core::SpiiceRegistryFrozen,
+) -> Result<StoredGoal, StorageError> {
+    let (
+        handle,
+        parent_handle,
+        follows_handle,
+        schema_id,
+        title,
+        text,
+        state,
+        dependency_t,
+        motivated_by,
+        prerequisites,
+    ) = row;
     let schema_id = SchemaId::new(schema_id);
     let mut schemas = registry
         .schemas()
@@ -59,7 +96,10 @@ pub(super) async fn load_prior_goal(
         )));
     }
     Ok(StoredGoal {
+        goal_id,
         handle,
+        parent_handle,
+        follows_handle,
         schema_id,
         schema_version: schema.schema_version,
         title,
@@ -72,45 +112,32 @@ pub(super) async fn load_prior_goal(
     })
 }
 
-pub(super) async fn validate_active_head(
+/// The series of `goal_id`, which must be its live current head.
+pub(super) async fn active_head_series(
     tx: &mut Transaction<'_, Postgres>,
     owner: &OwnerId,
     goal_id: GoalId,
-) -> Result<(), StorageError> {
-    let owner_id = owner.into_inner();
-    let state: Option<GoalState> = sqlx::query_scalar(
-        "SELECT g.state
+) -> Result<uuid::Uuid, StorageError> {
+    let row: Option<(uuid::Uuid, GoalState, bool)> = sqlx::query_as(
+        "SELECT g.handle, g.state,
+                EXISTS (SELECT 1 FROM proxiima_core.goal_head h
+                         WHERE h.handle = g.handle AND h.t = g.t)
            FROM proxiima_core.goal g
           WHERE g.t = $1 AND g.owner_id = $2",
     )
     .bind(goal_id.into_inner())
-    .bind(owner_id)
+    .bind(owner.into_inner())
     .fetch_optional(&mut **tx)
     .await
     .map_err(map_err)?;
-    if !state.is_some_and(GoalState::is_live) {
-        if state.is_none() {
-            return Err(StorageError::NotFound);
-        }
+    let (series, state, is_head) = row.ok_or(StorageError::NotFound)?;
+    if !state.is_live() {
         return Err(StorageError::ConstraintViolation(
             "parent_goal must be Active or InProgress".into(),
         ));
     }
-    let is_head: bool = sqlx::query_scalar(
-        "SELECT EXISTS (
-             SELECT 1
-               FROM proxiima_core.goal g
-               JOIN proxiima_core.goal_head h ON h.handle = g.handle AND h.t = g.t
-              WHERE g.t = $1 AND g.owner_id = $2
-         )",
-    )
-    .bind(goal_id.into_inner())
-    .bind(owner_id)
-    .fetch_one(&mut **tx)
-    .await
-    .map_err(map_err)?;
     if is_head {
-        Ok(())
+        Ok(series)
     } else {
         Err(StorageError::Conflict(
             "parent_goal is not current head".into(),

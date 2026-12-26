@@ -48,6 +48,24 @@ impl PgLifecycleScope {
         Ok(Self { _sealed: () })
     }
 
+    /// [`Self::enter`], after waiting in the same call for the transaction's
+    /// advisory lock `key`: the scoped statements see what its last holder
+    /// committed.
+    pub(crate) async fn enter_locked(
+        connection: &mut PgConnection,
+        key: i64,
+    ) -> Result<Self, StorageError> {
+        sqlx::query(
+            "SELECT set_config('app.proxiima_lifecycle', 'on', true)
+               FROM pg_advisory_xact_lock($1)",
+        )
+        .bind(key)
+        .execute(connection)
+        .await
+        .map_err(map_err)?;
+        Ok(Self { _sealed: () })
+    }
+
     /// Narrow the transaction back to owner reads that hide forgotten
     /// memories, whatever `result` the scoped work produced, and return that
     /// result. The work's own error wins over a failure to narrow: after a

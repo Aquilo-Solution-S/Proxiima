@@ -23,6 +23,7 @@ use proxiima_core::{
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
+use crate::access::fences::{OwnerStep, take_write_fences_tx};
 use crate::access::scope_surfaces::ScopeFenceTarget;
 use crate::error::{internal, map_err};
 use crate::pg_enums::PgMemoryKind;
@@ -117,6 +118,15 @@ pub(crate) enum LockedPreparedMemoryAdmission {
 pub(crate) struct LockedMemoryAdmission(Box<PreparedMemoryAdmissionNew>);
 
 impl LockedPreparedMemoryAdmission {
+    /// Whether this admission starts its series: its locked series has no
+    /// version, a forgotten one included. False for a replay.
+    pub(crate) fn starts_series(&self) -> bool {
+        match self {
+            Self::New(locked) => locked.0.expected_head_t.is_none(),
+            Self::Replay(_) => false,
+        }
+    }
+
     /// The occurrence time a new admission will store; `None` for a replay
     /// (which writes no row) and for an Abstraction or Perspective.
     pub(crate) fn occurred_at(&self) -> Option<time::OffsetDateTime> {
@@ -130,22 +140,14 @@ impl LockedPreparedMemoryAdmission {
 /// Where an admission's series handle comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HandleOrigin {
-    /// Minted by this admission for a new series, with or without a natural
+    /// Minted by this transaction for a new series, with or without a natural
     /// key: a natural-key miss holds that key's lock until this transaction
     /// ends. No other transaction can name the handle before this one
     /// commits, so it has no head to read and no handle lock to wait for;
     /// `memory_head_pkey` still refuses a collision.
     Minted,
-    /// A new series at a reserved identity, a handle another caller can name.
-    NewSeries,
     /// A handle the caller named, or a natural-key hit: the series may exist.
     Named,
-}
-
-impl HandleOrigin {
-    const fn starts_series(self) -> bool {
-        matches!(self, Self::Minted | Self::NewSeries)
-    }
 }
 
 /// Which of an admission's owner and source fences, and its `owners` row,
@@ -164,9 +166,8 @@ pub(crate) struct FencesHeld {
 
 /// The owner fences, `owners` rows and source fences the admissions of one
 /// transaction hold. A transaction-scoped advisory lock taken inside a
-/// savepoint is released when that savepoint rolls back, so a caller records
-/// an admission here only after its savepoint was released into the
-/// transaction ([`Self::record`]).
+/// savepoint is released when that savepoint rolls back, so a caller that
+/// rolls one back starts from an empty record again.
 #[derive(Debug, Default)]
 pub(crate) struct HeldOwnerFences {
     owners: std::collections::BTreeSet<OwnerId>,
@@ -189,9 +190,8 @@ impl HeldOwnerFences {
         self.owners.contains(owner)
     }
 
-    /// Record a new admission's fences and `owners` row: call it only once
-    /// the admission's savepoint was released into the transaction, and not
-    /// for a replay, which may answer before any fence.
+    /// Record a new admission's fences and `owners` row, not a replay's,
+    /// which may answer before any fence.
     pub(crate) fn record(&mut self, owner: OwnerId, draft: &FactWriteCommand) {
         self.owners.insert(owner);
         let sources = draft.source_id.clone().into_iter();
@@ -333,7 +333,7 @@ pub(crate) async fn prepare_derived_memory_admission(
     .await
 }
 
-/// Insert a lifecycle Fact at an identity already held in the Goal’s lock union.
+/// Insert a lifecycle Fact at an identity its Goal's write minted.
 /// The caller supplies sidecar tables only for the typed Fact it will write.
 /// The return time is absent for a replay.
 pub(crate) async fn ingest_unpinned_fact_at(
@@ -368,22 +368,24 @@ pub(crate) async fn ingest_unpinned_fact_at(
             required_head: None,
             guided_by: &[],
             forked_from: None,
-            held: FencesHeld::default(),
+            // The Goal's write took the owner's fence and ensured its row.
+            held: FencesHeld {
+                owner: true,
+                source: false,
+                request: false,
+            },
             utterance_conversation_id: None,
             decision_conversation_ids: &[],
             uuid_generator: &PROCESS_GLOBAL_UUID_GENERATOR,
         },
     )
     .await?;
-    let prepared = match claim_prepared_admission(tx, prepared).await? {
-        PreparedMemoryAdmission::New(prepared) => prepared,
-        PreparedMemoryAdmission::Replay(outcome) => return Ok((outcome, None)),
-    };
-    let occurred_at = prepared.occurred_at;
-    // Reacquiring a Memory handle here would invert the lock order after the Goal lifecycle locks.
-    let outcome =
-        materialize_prepared_memory_admission_after_locks(tx, prepared, draft.blob_id, None)
-            .await?;
+    // Its handle and its `t` are its only targets, so it takes no lock after
+    // the Goal's lifecycle locks.
+    let locked = lock_prepared_memory_admission(tx, prepared).await?;
+    let locked = claim_prepared_memory_admission(tx, locked).await?;
+    let occurred_at = locked.occurred_at();
+    let outcome = materialize_locked_memory_admission(tx, locked, draft.blob_id, None).await?;
     Ok((outcome, occurred_at))
 }
 
@@ -423,6 +425,8 @@ async fn fence_declared_scopes(
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PreparationOptions<'a> {
+    /// The handle and `t` of a new series whose ids this transaction minted
+    /// before its preparation.
     pub(crate) identity: Option<(Uuid, Uuid)>,
     pub(crate) extra_targets: &'a [Uuid],
     /// The version that must be the head under its lock.
@@ -483,27 +487,6 @@ pub(super) fn fact_occurrence(draft: &FactWriteCommand, t: Uuid) -> time::Offset
         .unwrap_or_else(|| MemoryId::new(t).created_at())
 }
 
-async fn inherited_fork_source(
-    tx: &mut Transaction<'_, Postgres>,
-    source: Option<Uuid>,
-    prior: Option<Uuid>,
-) -> Result<Option<Uuid>, StorageError> {
-    Ok(if let Some(anchor) = source {
-        Some(anchor)
-    } else if let Some(head) = prior {
-        sqlx::query_scalar(
-            "SELECT forked_from FROM proxiima_core.memory_including_forgotten WHERE t = $1",
-        )
-        .bind(head)
-        .fetch_optional(tx.as_mut())
-        .await
-        .map_err(map_err)?
-        .flatten()
-    } else {
-        None
-    })
-}
-
 pub(crate) async fn prepare_memory_admission_at(
     tx: &mut Transaction<'_, Postgres>,
     admission: MemoryAdmissionDraft<'_>,
@@ -553,12 +536,12 @@ pub(crate) async fn prepare_memory_admission_at(
 
     let (handle, handle_origin) =
         admission_handle(tx, admission, options.identity, options.uuid_generator).await?;
-    let expected_head_t = expected_series_head(tx, handle, handle_origin).await?;
+    let (expected_head_t, head_fork_anchor) =
+        expected_series_head(tx, handle, handle_origin).await?;
     // `Causa.ForkAnchorAligned`.
     // The anchor is provenance, not a new edge kind, and is copied only from
     // the series head already held by this admission's owner fence.
-    let inherited_fork_anchor =
-        inherited_fork_source(tx, options.forked_from, expected_head_t).await?;
+    let inherited_fork_anchor = options.forked_from.or(head_fork_anchor);
     let floor = expected_head_t
         .into_iter()
         .chain(erased_until_t)
@@ -721,14 +704,16 @@ pub(super) async fn take_write_fences(
     // behind its own uncommitted owner row.
     // A fence an earlier admission of this transaction holds is held until
     // commit, and so is the `owners` row it ensured.
-    if !owner_held {
-        crate::access::fences::lock_owner_fence_shared_tx(tx, owner).await?;
-    }
+    let step = match (owner_held, scopes.is_empty()) {
+        (true, _) => OwnerStep::Held,
+        (false, true) => OwnerStep::FenceAndRegister,
+        (false, false) => OwnerStep::Fence,
+    };
     let sources: Vec<String> = sources.into_iter().collect();
-    crate::access::fences::lock_source_fences_shared_tx(tx, owner, &sources).await?;
+    take_write_fences_tx(tx, owner, step, &sources).await?;
     // `Proxiima.Payloads.scopeAdmissionOrder` avoids a lock cycle with scope erase.
     fence_declared_scopes(tx, owner, scopes).await?;
-    if !owner_held {
+    if step == OwnerStep::Fence {
         crate::access::owner_registry::ensure_owner_row(tx.as_mut(), owner).await?;
     }
     // These fences are held through commit, so a whole-owner/source erase
@@ -737,24 +722,31 @@ pub(super) async fn take_write_fences(
     Ok(())
 }
 
-/// The series head this admission must find under its locks: none for a
-/// handle it minted, which no other transaction can name.
+/// The series head this admission must find under its locks, and the version
+/// that head was forked from: neither for a handle it minted, which no other
+/// transaction can name.
 async fn expected_series_head(
     tx: &mut Transaction<'_, Postgres>,
     handle: Uuid,
     origin: HandleOrigin,
-) -> Result<Option<Uuid>, StorageError> {
+) -> Result<(Option<Uuid>, Option<Uuid>), StorageError> {
     // Read before minting so a version that cannot become head cannot take the higher publication position.
-    Ok(match origin {
-        HandleOrigin::Minted => None,
-        HandleOrigin::NewSeries | HandleOrigin::Named => {
-            sqlx::query_scalar("SELECT t FROM proxiima_core.memory_head WHERE handle = $1")
-                .bind(handle)
-                .fetch_optional(tx.as_mut())
-                .await
-                .map_err(map_err)?
+    match origin {
+        HandleOrigin::Minted => Ok((None, None)),
+        HandleOrigin::Named => {
+            let head: Option<(Uuid, Option<Uuid>)> = sqlx::query_as(
+                "SELECT h.t, m.forked_from
+                   FROM proxiima_core.memory_head h
+                   LEFT JOIN proxiima_core.memory_including_forgotten m ON m.t = h.t
+                  WHERE h.handle = $1",
+            )
+            .bind(handle)
+            .fetch_optional(tx.as_mut())
+            .await
+            .map_err(map_err)?;
+            Ok(head.map_or((None, None), |(t, forked_from)| (Some(t), forked_from)))
         }
-    })
+    }
 }
 
 /// Only Facts can carry a source and ingest key together or an explicit occurrence time.
@@ -787,7 +779,7 @@ async fn admission_handle(
 ) -> Result<(Uuid, HandleOrigin), StorageError> {
     // `Proxiima.Admission.factSeries`.
     if let Some((handle, _)) = reserved {
-        return Ok((handle, HandleOrigin::NewSeries));
+        return Ok((handle, HandleOrigin::Minted));
     }
     if let Some(handle) = admission.draft.handle {
         return Ok((handle, HandleOrigin::Named));
@@ -814,17 +806,13 @@ async fn resolve_natural_series_handle(
 ) -> Result<Option<Uuid>, StorageError> {
     let columns = key.snapshot.columns();
     let lock = natural_key_lock(owner, schema_id, key, columns);
-    sqlx::query("SELECT pg_advisory_xact_lock($1)")
-        .bind(lock)
-        .execute(tx.as_mut())
-        .await
-        .map_err(map_err)?;
     let columns = columns
         .iter()
         .map(|(name, value)| (name.as_str(), value.clone()))
         .collect::<Vec<_>>();
     // `Proxiima.Admission.reuseNaturalSeries`: lifecycle scope exposes forgotten heads.
-    let lifecycle = crate::lifecycle_scope::PgLifecycleScope::enter(tx.as_mut()).await?;
+    let lifecycle =
+        crate::lifecycle_scope::PgLifecycleScope::enter_locked(tx.as_mut(), lock).await?;
     let handle = super::query::owned_head_handle(
         tx.as_mut(),
         *owner,
@@ -1088,22 +1076,6 @@ pub(crate) async fn claim_prepared_memory_admission(
     })
 }
 
-/// [`claim_prepared_memory_admission`] for a caller that holds the lock union
-/// itself and materializes through
-/// [`materialize_prepared_memory_admission_after_locks`].
-async fn claim_prepared_admission(
-    tx: &mut Transaction<'_, Postgres>,
-    prepared: PreparedMemoryAdmission,
-) -> Result<PreparedMemoryAdmission, StorageError> {
-    let PreparedMemoryAdmission::New(prepared) = prepared else {
-        return Ok(prepared);
-    };
-    Ok(match claim_replay(tx, &prepared).await? {
-        Some(replay) => PreparedMemoryAdmission::Replay(replay),
-        None => PreparedMemoryAdmission::New(prepared),
-    })
-}
-
 /// The replay a claim discovers, or `None` when this admission claimed its
 /// keys.
 async fn claim_replay(
@@ -1183,8 +1155,8 @@ pub(crate) async fn lock_prepared_memory_admission(
             return Ok(LockedPreparedMemoryAdmission::Replay(outcome));
         }
     };
-    lock_prepared_memory_targets(tx, &prepared).await?;
-    if let Some(replay) = validate_prepared_memory_head(tx, &prepared).await? {
+    let head = lock_series(tx, &prepared).await?;
+    if let Some(replay) = validate_series_head(tx, &prepared, head).await? {
         return Ok(LockedPreparedMemoryAdmission::Replay(replay));
     }
     Ok(LockedPreparedMemoryAdmission::New(LockedMemoryAdmission(
@@ -1192,31 +1164,52 @@ pub(crate) async fn lock_prepared_memory_admission(
     )))
 }
 
-/// The handle lock, then the sorted lifecycle set. Preparation already took
-/// the owner, source and scope fences in this transaction, and a
-/// [`PreparedMemoryAdmissionNew`] comes only from preparation, so they are
-/// not taken again here.
+/// A series head as its locked row names it.
+#[derive(Debug, Default, sqlx::FromRow)]
+struct LockedHead {
+    head: Option<Uuid>,
+    /// Whether that version is live and still the write's owner's.
+    stands: Option<bool>,
+}
+
+/// The handle lock, the sorted lifecycle set, then the series head.
+/// Preparation already took the owner, source and scope fences in this
+/// transaction, and a [`PreparedMemoryAdmissionNew`] comes only from
+/// preparation, so they are not taken again here.
 ///
-/// A handle this admission minted needs no handle lock: no other transaction
-/// can name it. A Fact whose only target is its own fresh `t` takes no
-/// lifecycle lock here either: `memory_pin_checks` takes the version lock of
-/// `NEW.t` before the row is visible, which is all a row with no pin needs.
-/// Split from [`validate_prepared_memory_head`] so a caller that already owns
-/// these locks can still run the validation.
-async fn lock_prepared_memory_targets(
+/// A handle this admission minted needs no handle lock and has no head: no
+/// other transaction can name it. A Fact whose only target is its own fresh
+/// `t` takes no lifecycle lock here either: `memory_pin_checks` takes the
+/// version lock of `NEW.t` before the row is visible, which is all a row with
+/// no pin needs.
+async fn lock_series(
     tx: &mut Transaction<'_, Postgres>,
     prepared: &PreparedMemoryAdmissionNew,
-) -> Result<(), StorageError> {
+) -> Result<LockedHead, StorageError> {
     // `Proxiima.Admission.memoryLockOrder`.
-    if prepared.handle_origin != HandleOrigin::Minted {
-        crate::verbs::forget::lock_memory_handles_tx(tx, &[prepared.handle]).await?;
-    }
     let unpinned_fact =
         prepared.kind == PgMemoryKind::Fact && prepared.targets.as_slice() == [prepared.t];
-    if unpinned_fact {
-        return Ok(());
+    let targets: &[Uuid] = if unpinned_fact {
+        &[]
+    } else {
+        &prepared.targets
+    };
+    match prepared.handle_origin {
+        HandleOrigin::Minted if targets.is_empty() => Ok(LockedHead::default()),
+        HandleOrigin::Minted => {
+            crate::verbs::forget::lock_lifecycle_targets_tx(tx, targets).await?;
+            Ok(LockedHead::default())
+        }
+        HandleOrigin::Named => {
+            sqlx::query_as("SELECT head, stands FROM proxiima_core.lock_memory_series($1, $2, $3)")
+                .bind(prepared.handle)
+                .bind(prepared.owner_id)
+                .bind(targets)
+                .fetch_one(tx.as_mut())
+                .await
+                .map_err(map_err)
+        }
     }
-    crate::verbs::forget::lock_lifecycle_targets_tx(tx, &prepared.targets).await
 }
 
 /// What a revision does once its series head is locked, with the replay its
@@ -1244,34 +1237,20 @@ fn revision_action<R>(
     }
 }
 
-/// Also used by materialization callers that acquire the locks themselves.
 /// Answers the replay a write that requires the head found for its request
 /// key: the first try of a repeated request may have committed while this one
 /// waited for the lock.
-/// A minted handle has no head another transaction could have moved.
-async fn validate_prepared_memory_head(
+async fn validate_series_head(
     tx: &mut Transaction<'_, Postgres>,
     prepared: &PreparedMemoryAdmissionNew,
+    LockedHead {
+        head: current_head,
+        stands,
+    }: LockedHead,
 ) -> Result<Option<FactIngestOutcome>, StorageError> {
-    if prepared.handle_origin == HandleOrigin::Minted && prepared.required_head.is_none() {
-        return Ok(None);
-    }
-    let locked: Option<(Uuid, bool)> = sqlx::query_as(
-        "SELECT h.t, m.t IS NOT NULL
-           FROM proxiima_core.memory_head h
-           LEFT JOIN proxiima_core.memory_including_forgotten m
-             ON m.t = h.t AND m.owner_id = $2 AND m.forgotten_at IS NULL
-          WHERE h.handle = $1 FOR UPDATE OF h",
-    )
-    .bind(prepared.handle)
-    .bind(prepared.owner_id)
-    .fetch_optional(tx.as_mut())
-    .await
-    .map_err(map_err)?;
-    let current_head = locked.map(|(head, _)| head);
     // A head that was moved to another owner or forgotten since the writer
     // read it is none to revise.
-    let standing_head = locked.and_then(|(head, stands)| stands.then_some(head));
+    let standing_head = current_head.filter(|_| stands == Some(true));
     // The version the writer named comes before the head preparation read: a
     // retry cannot make it the head again.
     let committed = match (prepared.required_head, prepared.draft.request.as_ref()) {
@@ -1321,19 +1300,6 @@ pub(crate) async fn materialize_locked_memory_admission(
     }
 }
 
-/// Materialize under the caller’s lock union and still validate the head here.
-pub(crate) async fn materialize_prepared_memory_admission_after_locks(
-    tx: &mut Transaction<'_, Postgres>,
-    prepared: Box<PreparedMemoryAdmissionNew>,
-    blob_id: Option<Uuid>,
-    content_id: Option<Uuid>,
-) -> Result<FactIngestOutcome, StorageError> {
-    if let Some(replay) = validate_prepared_memory_head(tx, &prepared).await? {
-        return Ok(replay);
-    }
-    materialize_validated(tx, prepared, blob_id, content_id).await
-}
-
 async fn materialize_validated(
     tx: &mut Transaction<'_, Postgres>,
     mut prepared: Box<PreparedMemoryAdmissionNew>,
@@ -1379,7 +1345,7 @@ async fn materialize_validated(
         lexical_language: prepared.draft.lexical_language.as_deref(),
         sketch: &prepared.sketch,
     };
-    if prepared.handle_origin.starts_series() {
+    if prepared.handle_origin == HandleOrigin::Minted {
         start_series(tx, shared, &[version]).await?;
     } else {
         advance_series(tx, &prepared).await?;

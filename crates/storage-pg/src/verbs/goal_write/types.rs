@@ -1,20 +1,14 @@
 use super::{GoalId, GoalState, MemoryId, SchemaId, SchemaVersion};
 
-#[derive(Debug)]
-pub(super) struct InsertedGoal {
-    pub(super) goal_id: GoalId,
-    pub(super) handle: uuid::Uuid,
-    pub(super) idempotent_replay: bool,
-    /// The head move a fresh write made, for the goal-head port; none for
-    /// a replay or when no port is registered. The command reports it once
-    /// its last guard passed, right before its commit.
-    pub(super) head: Option<proxiima_core::storage_ports::GoalHeadMove>,
-}
-
 #[derive(Debug, Clone)]
 pub(super) struct StoredGoal {
+    pub(super) goal_id: GoalId,
     /// The series this version belongs to.
     pub(super) handle: uuid::Uuid,
+    /// The series it was decomposed from.
+    pub(super) parent_handle: Option<uuid::Uuid>,
+    /// The series it follows up.
+    pub(super) follows_handle: Option<uuid::Uuid>,
     pub(super) schema_id: SchemaId,
     pub(super) schema_version: SchemaVersion,
     pub(super) title: String,
@@ -31,6 +25,9 @@ pub(super) struct StoredGoal {
 #[derive(Debug, Clone, Copy)]
 pub(super) struct EvidenceTarget {
     pub(super) memory_id: MemoryId,
+    /// Whether another store holds it and answered the caller's read of it,
+    /// so this store has no row to check.
+    pub(super) read_elsewhere: bool,
 }
 
 /// The row columns outside the draft. Lifecycle writes pass the prior

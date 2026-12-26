@@ -125,6 +125,16 @@ pub fn map_err(e: sqlx::Error) -> StorageError {
     }
 }
 
+/// The sentence of a backstop core SQL raised ([`INTERNAL_SQLSTATE`]).
+pub(crate) fn backstop(e: &sqlx::Error) -> Option<&str> {
+    match e {
+        sqlx::Error::Database(db) if db.code().as_deref() == Some(INTERNAL_SQLSTATE) => {
+            Some(db.message())
+        }
+        _ => None,
+    }
+}
+
 /// A constraint's refusal in this crate's words: which constraint, by its
 /// schema name, and the SQLSTATE. Postgres's sentence can carry values.
 fn refused_by(what: &str, db: &dyn sqlx::error::DatabaseError) -> String {

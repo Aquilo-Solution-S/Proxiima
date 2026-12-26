@@ -505,6 +505,42 @@ async fn keyed_reuse_with_changed_guidance_conflicts() {
     result.expect("keyed guidance mismatch must conflict");
 }
 
+/// A repeated request answers with its version and stores nothing, its text
+/// included.
+#[tokio::test]
+async fn a_keyed_replay_stores_no_content() {
+    let (db_name, pg) = fresh_pg().await;
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
+        let permit = OwnerWritePermit::new_for_tests(owner, MemoryKind::Perspective);
+        let pool = pg.pool_for_tests();
+        let fact = pg.ingest_fact_atomic(&permit, &fact_draft(), None).await?;
+        let mut abstraction = fact_draft();
+        abstraction.kind = MemoryKind::Abstraction;
+        abstraction.additional_references =
+            vec![EdgeEndpoint::memory(MemoryKind::Fact, fact.memory_id)];
+        let origin = pg.ingest_fact_atomic(&permit, &abstraction, None).await?;
+        let origins = [EdgeEndpoint::memory(
+            MemoryKind::Abstraction,
+            origin.memory_id,
+        )];
+        let mut draft = keyed_perspective(owner, Uuid::now_v7(), &[]);
+        let first = append_with_edges(pool, &permit, &draft, &origins, &[]).await?;
+        let contents = "SELECT count(*) FROM proxiima_core.content";
+        let stored: i64 = sqlx::query_scalar(contents).fetch_one(pool).await?;
+        draft.text = "worded otherwise".into();
+        let repeated = append_with_edges(pool, &permit, &draft, &origins, &[]).await?;
+        assert!(repeated.idempotent_replay);
+        assert_eq!(repeated.memory_id, first.memory_id);
+        let after: i64 = sqlx::query_scalar(contents).fetch_one(pool).await?;
+        assert_eq!(after, stored);
+        Ok(())
+    }
+    .await;
+    let _ = drop_db(&db_name).await;
+    result.expect("a keyed replay must store nothing");
+}
+
 /// A new origin set appends a new version under the same handle. Each
 /// version's request key then replays that version even after its input was
 /// forgotten and the head has moved past it: the ledger, not the head's

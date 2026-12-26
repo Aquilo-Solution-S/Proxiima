@@ -2,6 +2,7 @@
 
 use proxiima_core::SqlText;
 use proxiima_core::{Credentials, GroupId, OwnerId, OwnerRoles, Role, UserId};
+use proxiima_storage_pg::test_fixtures::{create_core_db, create_user};
 use proxiima_storage_pg::{PgPlatformScope, assert_runtime_rls, begin_owner_transaction};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -39,55 +40,60 @@ async fn assert_guards_accept(runtime: &PgPool, platform: &PgPool, schema: &str)
 
 #[tokio::test]
 async fn platform_guard_completes_with_one_connection() {
-    let (database, admin, runtime, owner, runtime_role, schema, password) = setup().await;
-    for row_owner in [Uuid::now_v7(), Uuid::now_v7()] {
-        // Raw INSERT: no write path for the memory table reachable from test fixtures; the test creates it
-        sqlx::query(ddl!(
-            "INSERT INTO ",
-            id(&schema),
-            ".memory(id, owner_id) VALUES ($1, $1)"
-        ))
-        .bind(row_owner)
-        .execute(&admin)
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+    async fn owners(connection: impl sqlx::PgExecutor<'_>) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM proxiima_core.owners")
+            .fetch_one(connection)
+            .await
+            .unwrap()
+    }
+    let database = proxiima_pg_testkit::unique_db_name("proxiima_platform_guard");
+    create_core_db(&database)
+        .await
+        .expect("PG required for tests");
+    let _guard = proxiima_pg_testkit::DbGuard::adopt(database.clone());
+    let (_, platform_url) = proxiima_pg_testkit::split_role_urls(&database)
         .await
         .unwrap();
+    let admin = PgPool::connect(&proxiima_pg_testkit::db_url(&database))
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        create_user(&admin, UserId::new(Uuid::now_v7()))
+            .await
+            .unwrap();
     }
-    let options = proxiima_pg_testkit::db_url(&database)
-        .parse::<sqlx::postgres::PgConnectOptions>()
-        .unwrap()
-        .username(&owner)
-        .password(&password);
+    let stored = owners(&admin).await;
+    assert!(stored >= 2);
+    admin.close().await;
     let platform = sqlx::postgres::PgPoolOptions::new()
         .max_connections(1)
-        .connect_with(options)
+        .connect(&platform_url)
         .await
         .unwrap();
     let scope = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        PgPlatformScope::new(platform.clone(), &[&schema]),
+        WAIT,
+        PgPlatformScope::new(platform.clone(), &["proxiima_core"]),
     )
     .await
     .expect("platform validation must complete without acquiring a second connection")
     .unwrap();
-    let mut transaction = tokio::time::timeout(std::time::Duration::from_secs(5), scope.begin())
+    let mut transaction = tokio::time::timeout(WAIT, scope.begin())
         .await
         .expect("platform validation must release the connection")
         .unwrap();
-    let count: i64 = sqlx::query_scalar(ddl!("SELECT count(*) FROM ", id(&schema), ".memory"))
-        .fetch_one(&mut *transaction)
-        .await
-        .unwrap();
-    assert_eq!(count, 2, "the validated scope enables the platform policy");
+    assert_eq!(
+        owners(&mut *transaction).await,
+        stored,
+        "the validated scope enables the platform policy"
+    );
     transaction.commit().await.unwrap();
-    let unscoped_count: i64 =
-        sqlx::query_scalar(ddl!("SELECT count(*) FROM ", id(&schema), ".memory"))
-            .fetch_one(&platform)
-            .await
-            .unwrap();
-    assert_eq!(unscoped_count, 0, "scope must end with the transaction");
-    runtime.close().await;
+    assert_eq!(
+        owners(&platform).await,
+        0,
+        "scope must end with the transaction"
+    );
     platform.close().await;
-    cleanup(&database, admin, &owner, &runtime_role).await;
 }
 
 #[tokio::test]

@@ -906,8 +906,8 @@ impl<'a> UnitOfWork<'a> {
         &mut self,
         memory: crate::DerivedMemory,
     ) -> Result<crate::DerivedMemoryOutcome, ProtocolError> {
-        let (item, forgotten_slot) = self.prepare_derived(memory).await?;
-        self.write_prepared_derived(item, forgotten_slot).await
+        let prepared = self.prepare_derived(memory).await?;
+        self.write_prepared_derived(prepared).await
     }
 
     /// Prepare one derived item. When it names a slot that replayed a
@@ -921,37 +921,26 @@ impl<'a> UnitOfWork<'a> {
     async fn prepare_derived(
         &mut self,
         memory: crate::DerivedMemory,
-    ) -> Result<(PreparedDerived, Option<MemoryId>), ProtocolError> {
-        let authz = self.authz()?;
-        // A session already open holds a connection, which may be the
-        // pool's last: the route's minimum is read in it.
-        let session = self
-            .session
-            .as_mut()
-            .map(|session| session.as_mut() as &mut dyn WriteSession);
-        if self.replayed_forgotten.is_empty() {
-            let (item, write_guard) = self
-                .engine
-                .prepare_derived_memory(
-                    authz,
-                    memory,
-                    &self.written_kinds,
-                    &self.written_goals,
-                    session,
-                )
-                .await?;
-            self.write_route_guards.push(write_guard);
-            return Ok((item, None));
-        }
+    ) -> Result<PreparedUnitDerived, ProtocolError> {
         let kinds = self
             .written_kinds
             .iter()
             .chain(&self.replayed_forgotten)
             .copied()
             .collect::<Vec<_>>();
-        let (item, write_guard) = self
+        let item = self
             .engine
-            .prepare_derived_memory(authz, memory, &kinds, &self.written_goals, session)
+            .prepare_derived_memory(self.authz()?, memory, &kinds, &self.written_goals)
+            .await?;
+        // A session already open holds a connection, which may be the
+        // pool's last: the route's minimum is read in it.
+        let session = self
+            .session
+            .as_mut()
+            .map(|session| session.as_mut() as &mut dyn WriteSession);
+        let (spaces, write_guard) = self
+            .engine
+            .embedding_spaces_for_write_in(&item.owner, item.schema_id.as_str(), session)
             .await?;
         self.write_route_guards.push(write_guard);
         let forgotten_slot = item
@@ -960,7 +949,11 @@ impl<'a> UnitOfWork<'a> {
             .chain(&item.references)
             .filter_map(|endpoint| endpoint.memory_id())
             .find(|id| self.replayed_forgotten.iter().any(|(seen, _)| seen == id));
-        Ok((item, forgotten_slot))
+        Ok(PreparedUnitDerived {
+            item,
+            spaces,
+            forgotten_slot,
+        })
     }
 
     /// Prepare a batch before opening the write transaction, then append every row.
@@ -979,8 +972,8 @@ impl<'a> UnitOfWork<'a> {
             prepared.push(self.prepare_derived(memory).await?);
         }
         let mut outcomes = Vec::with_capacity(prepared.len());
-        for (item, forgotten_slot) in prepared {
-            outcomes.push(self.write_prepared_derived(item, forgotten_slot).await?);
+        for item in prepared {
+            outcomes.push(self.write_prepared_derived(item).await?);
         }
         Ok(outcomes)
     }
@@ -1365,10 +1358,14 @@ impl<'a> UnitOfWork<'a> {
 
     async fn write_prepared_derived(
         &mut self,
-        item: PreparedDerived,
-        forgotten_slot: Option<MemoryId>,
+        prepared: PreparedUnitDerived,
     ) -> Result<DerivedMemoryOutcome, ProtocolError> {
-        let storage_req = item.storage_request();
+        let PreparedUnitDerived {
+            item,
+            spaces,
+            forgotten_slot,
+        } = prepared;
+        let storage_req = item.storage_request(&spaces);
         let (session, latch) = self.mutation_session().await?;
         let authored = session
             .author_derived(&storage_req, item.write_permit.owner_write_permit())
@@ -2299,6 +2296,15 @@ impl std::fmt::Debug for GoalWorkUnitOfWork<'_> {
             .field("incomplete", &self.incomplete)
             .finish()
     }
+}
+
+/// One derived item a unit prepared ([`UnitOfWork::prepare_derived`]), the
+/// spaces its memory is queued for, and the slot it names that replayed a
+/// forgotten memory.
+struct PreparedUnitDerived {
+    item: PreparedDerived,
+    spaces: crate::WriteSpaces,
+    forgotten_slot: Option<MemoryId>,
 }
 
 /// Keeps its unit poisoned while one storage mutation is awaited. A

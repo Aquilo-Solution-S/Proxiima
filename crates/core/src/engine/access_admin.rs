@@ -561,20 +561,16 @@ impl Engine {
             AuthzOperation::EntityTransfer { entity, to_owner },
         )?;
 
-        let (embedding_spaces, _write_guard) = self.write_route(&to_owner).await?;
+        let transfer = &self.storage().access_admin.owner_transfer;
+        let (from, surfaces) = (permit.owner_write_permit(), &surfaces);
         // Old-owner readers lose future access unless they hold a destination role, and past reads are never retracted.
         let transferred = self
-            .storage()
-            .access_admin
-            .owner_transfer
-            .transfer_to_owner(
-                permit.owner_write_permit(),
-                entity,
-                to_owner,
-                &surfaces,
-                &embedding_spaces,
-            )
-            .await
+            .in_write_route(&to_owner, |spaces| async move {
+                transfer
+                    .transfer_to_owner(from, entity, to_owner, surfaces, &spaces)
+                    .await
+            })
+            .await?
             .map_err(|err| match err {
                 StorageError::Forbidden(reason) => ProtocolError::forbidden(reason),
                 other => storage_error("transfer_to_owner", &other),

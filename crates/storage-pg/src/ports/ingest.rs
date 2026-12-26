@@ -62,14 +62,22 @@ impl FactIngestPort for PgStorage {
                 let tables = self.sidecars.tables_for_payloads(&payloads)?;
                 let scopes = self.scopes.targets_for_payloads(&payloads)?;
                 let mut cache = crate::verbs::fact_ingest::SessionWriteCache::default();
+                // The route revision lock comes before every other lock of the owner.
+                let route = verbs::fact_embeddings::admit_route_revision_tx(
+                    &mut tx,
+                    authorized.owner_write_permit().owner(),
+                    embedding_spaces,
+                )
+                .await?;
                 // `Proxiima.Admission.typedFactCommit`.
                 let outcome = verbs::fact_ingest::ingest_authorized_fact_in_tx(
                     &mut tx,
                     &mut cache,
+                    &route,
                     &self.sidecars,
                     authorized,
-                    embedding_spaces,
                     verbs::fact_ingest::FactAdmissionInput {
+                        embedding_spaces,
                         store_number: self.store_number,
                         natural_key: natural_key.as_ref(),
                         sidecar_tables: &tables,
@@ -90,6 +98,7 @@ impl FactIngestPort for PgStorage {
                     },
                 )
                 .await?;
+                route.persist(&mut tx).await?;
                 cache.conversations.prove(&mut tx).await?;
                 tx.commit().await?;
                 Ok(outcome)

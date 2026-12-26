@@ -16,8 +16,9 @@ use proxiima_core::{
     EdgeEndpoint, EdgeKind, EntityKind, MemoryId, MemoryPinField, OperatorPhase, OwnerId,
     ReplayDrift, RevisedVersion, SchemaId, SchemaVersion, SidecarPayload, StorageError,
 };
-use sqlx::{Acquire, Postgres, Row, Transaction};
+use sqlx::{Postgres, Row, Transaction};
 
+use super::memory_timeseries::LockedPreparedMemoryAdmission;
 use crate::error::map_err;
 use crate::pg_enums::PgMemoryKind;
 use crate::sidecars::PgSidecarFuture;
@@ -98,8 +99,8 @@ impl From<FactIngestOutcome> for DerivedOutcome {
 }
 
 /// This transaction holds the derived draft's Owner's route revision lock
-/// shared, with the Owner's minimum route revision checked: only
-/// [`admit_derived_route_tx`] makes one. Every lock a derived write takes on
+/// shared, with the Owner's minimum route revision checked: it is made only of
+/// the route admission that did both. Every lock a derived write takes on
 /// the Owner's rows needs it, so none comes before that lock, which a purge
 /// takes first (`crate::verbs::fact_embeddings`). A revision that held its
 /// prior row while it waited for the lock would close a cycle with a purge
@@ -131,6 +132,19 @@ impl DerivedRouteAdmitted {
     }
 }
 
+/// The admission a write session took for the derived write itself.
+impl From<crate::verbs::fact_embeddings::RouteAdmission> for DerivedRouteAdmitted {
+    fn from(route: crate::verbs::fact_embeddings::RouteAdmission) -> Self {
+        Self(route)
+    }
+}
+
+impl From<DerivedRouteAdmitted> for crate::verbs::fact_embeddings::RouteAdmission {
+    fn from(admitted: DerivedRouteAdmitted) -> Self {
+        admitted.0
+    }
+}
+
 /// Admit `draft`'s write before any other lock its transaction takes
 /// ([`DerivedRouteAdmitted`]), and outside any savepoint, whose rollback
 /// would release the lock.
@@ -153,28 +167,42 @@ pub(crate) async fn admit_derived_route_tx(
 }
 
 /// Admit an owner-written derived `draft` of `req` ([`admit_derived_route_tx`]),
-/// then check its retained pins against the prior row and its new pins as
-/// ordinary source reads, all in this transaction: the standalone port's and
-/// the write session's path. Goal work admits first too, but checks its pins
-/// only after the owner fences of its Goal and sources.
+/// then check it ([`validate_owner_derived_in_tx`]), all in this transaction:
+/// the standalone port's path. Goal work admits first too, but checks its
+/// pins only after the owner fences of its Goal and sources.
 ///
 /// # Errors
 ///
-/// As [`admit_derived_route_tx`], [`validate_retained_pins_in_tx`],
-/// [`validate_derived_origins_in_tx`] and
-/// [`validate_derived_reference_kinds_in_tx`].
+/// As [`admit_derived_route_tx`] and [`validate_owner_derived_in_tx`].
 pub(crate) async fn admit_owner_derived_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     draft: &DerivedDraft<'_>,
     req: &proxiima_core::AuthorDerivedRequest<'_>,
 ) -> Result<DerivedRouteAdmitted, StorageError> {
     let admitted = admit_derived_route_tx(tx, draft).await?;
-    validate_retained_pins_in_tx(tx, &admitted, draft, req.retained_pins).await?;
+    validate_owner_derived_in_tx(tx, &admitted, draft, req).await?;
+    Ok(admitted)
+}
+
+/// Check an owner-written derived `draft` of `req` under its admitted route:
+/// its retained pins against the prior row and its new pins as ordinary
+/// source reads.
+///
+/// # Errors
+///
+/// As [`validate_retained_pins_in_tx`], [`validate_derived_origins_in_tx`] and
+/// [`validate_derived_reference_kinds_in_tx`].
+pub(crate) async fn validate_owner_derived_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    admitted: &DerivedRouteAdmitted,
+    draft: &DerivedDraft<'_>,
+    req: &proxiima_core::AuthorDerivedRequest<'_>,
+) -> Result<(), StorageError> {
+    validate_retained_pins_in_tx(tx, admitted, draft, req.retained_pins).await?;
     let origins = new_origins(req.origins, req.retained_pins);
     let references = new_references(req.references, req.retained_pins);
     validate_derived_origins_in_tx(tx, draft, &origins, &references).await?;
-    validate_derived_reference_kinds_in_tx(tx, draft, &origins, &references).await?;
-    Ok(admitted)
+    validate_derived_reference_kinds_in_tx(tx, draft, &origins, &references).await
 }
 
 /// Content resolution is shared with the Fact routes and lives with the
@@ -311,29 +339,12 @@ async fn append_derived_timeseries(
         &'t DerivedOutcome,
     ) -> PgSidecarFuture<'t>,
 ) -> Result<DerivedOutcome, StorageError> {
-    let mut retried_collision = false;
-    let outcome = loop {
-        let mut attempt = tx.begin().await.map_err(map_err)?;
-        match admit_derived(&mut attempt, draft, writer, reads, input).await {
-            Ok(outcome) => {
-                attempt.commit().await.map_err(map_err)?;
-                break outcome;
-            }
-            Err(StorageError::MemoryIdCollision) if !retried_collision => {
-                attempt.rollback().await.map_err(map_err)?;
-                retried_collision = true;
-            }
-            Err(StorageError::MemoryIdCollision) => return Err(crate::error::collision_exhausted()),
-            Err(error) => return Err(error),
-        }
-    };
+    let outcome = admit_derived(tx, draft, writer, reads, input).await?;
     if outcome.idempotent_replay {
         return Ok(outcome);
     }
     sidecar(tx, &outcome).await?;
-    if !outcome.idempotent_replay {
-        enqueue_derived_embedding_jobs(tx, draft, outcome.memory_id).await?;
-    }
+    enqueue_derived_embedding_jobs(tx, draft, outcome.memory_id).await?;
     Ok(outcome)
 }
 
@@ -370,20 +381,10 @@ async fn admit_derived(
     } else {
         draft.memory_id
     };
-    if let Some(request) = draft.request.as_ref() {
-        match super::request_keys::judge_request(tx, &draft.owner, request).await? {
-            proxiima_core::verbs::idempotency::KeyVerdict::Replay(replay) => {
-                return Ok(DerivedOutcome {
-                    memory_id: proxiima_core::MemoryId::new(replay.memory_id),
-                    idempotent_replay: true,
-                    forgotten: replay.forgotten,
-                    displaced: None,
-                });
-            }
-            proxiima_core::verbs::idempotency::KeyVerdict::Fresh => {}
-        }
-    } else if let Some(replay) =
-        try_derived_replay(tx, handle, draft, kind, input.origins, input.references).await?
+    // A request key answers for its write: preparation judges it.
+    if draft.request.is_none()
+        && let Some(replay) =
+            try_derived_replay(tx, handle, draft, kind, input.origins, input.references).await?
     {
         return Ok(replay);
     }
@@ -415,14 +416,20 @@ async fn admit_derived(
     // preparation. Preparation then observes its head and legitimately
     // passes the locked head comparison. Recheck under the existing fences
     // and handle/lifecycle locks before materializing another version.
-    // When a request key is present the ledger (via claim) is the authority.
+    // When a request key is present the ledger (via claim) is the authority,
+    // and a series that still has no version has none to repeat.
     if draft.request.is_none()
+        && !locked.starts_series()
         && let Some(replay) =
             try_derived_replay(tx, handle, draft, kind, input.origins, input.references).await?
     {
         return Ok(replay);
     }
-    let locked = super::memory_timeseries::claim_prepared_memory_admission(tx, locked).await?;
+    let locked = match super::memory_timeseries::claim_prepared_memory_admission(tx, locked).await?
+    {
+        LockedPreparedMemoryAdmission::Replay(replay) => return Ok(replay.into()),
+        fresh @ LockedPreparedMemoryAdmission::New(_) => fresh,
+    };
     let content_id = resolve_derived_content_id(
         tx,
         draft,
@@ -454,109 +461,81 @@ async fn try_derived_replay(
     if draft.supersedes.is_some() {
         return Ok(None);
     }
-    let lifecycle = crate::lifecycle_scope::PgLifecycleScope::enter(tx.as_mut()).await?;
-    let result = derived_replay_in_lifecycle(tx, handle, draft, kind, origins, references).await;
-    lifecycle.finish(tx.as_mut(), result).await
-}
-
-async fn derived_replay_in_lifecycle(
-    tx: &mut Transaction<'_, Postgres>,
-    handle: uuid::Uuid,
-    draft: &DerivedDraft<'_>,
-    kind: PgMemoryKind,
-    origins: &[EdgeEndpoint],
-    references: &[EdgeEndpoint],
-) -> Result<Option<DerivedOutcome>, StorageError> {
-    // `Proxiima.Memory.derivedHeadAction`.
-    {
-        let existing = load_derived_replay_head(tx, handle, draft, kind).await?;
-        if let Some((t, forgotten)) = existing {
-            let stored_origins = load_pin_ids(tx, t, MemoryPinField::Origins).await?;
-            let incoming_origins = pin_memory_ids(origins);
-            if stored_origins == incoming_origins {
-                let stored_refs = load_pin_ids(tx, t, MemoryPinField::Refs).await?;
-                let stored_goal_refs = load_pin_ids(tx, t, MemoryPinField::GoalRefs).await?;
-                let (refs, goal_refs) = super::memory_timeseries::pin_reference_ids(references);
-                let stored_guided_by = load_pin_ids(tx, t, MemoryPinField::GuidedBy).await?;
-                let guided_by: Vec<uuid::Uuid> =
-                    draft.guided_by.iter().map(|id| id.into_inner()).collect();
-                if stored_refs != refs || stored_goal_refs != goal_refs {
-                    return Err(StorageError::ReplayChanged(ReplayDrift::DerivedRefs));
-                }
-                if stored_guided_by != guided_by {
-                    return Ok(None);
-                }
-                return Ok(Some(DerivedOutcome {
-                    memory_id: MemoryId::new(t),
-                    idempotent_replay: true,
-                    forgotten,
-                    displaced: None,
-                }));
-            }
-        }
+    // A series keeps its head row for as long as it has a version, a
+    // forgotten one included, so a new series needs no lifecycle scope.
+    let started: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM proxiima_core.memory_head WHERE handle = $1)",
+    )
+    .bind(handle)
+    .fetch_one(tx.as_mut())
+    .await
+    .map_err(map_err)?;
+    if !started {
+        return Ok(None);
     }
+    let lifecycle = crate::lifecycle_scope::PgLifecycleScope::enter(tx.as_mut()).await?;
+    let stored = load_replay_candidate(tx, handle, draft, kind, &pin_memory_ids(origins)).await;
+    let Some(version) = lifecycle.finish(tx.as_mut(), stored).await? else {
+        return Ok(None);
+    };
+    // `Proxiima.Memory.derivedHeadAction`.
     // Forget moves the head back to the newest live version, so a replay of
     // a forgotten older-than-head write no longer meets it at the head
     // (#488 review r3). It still answers: any forgotten version with the
     // same pins is that write. A live non-head version that matches is not
     // a replay; re-deriving it appends a version that becomes head, as
     // before #488.
-    let incoming_origins = pin_memory_ids(origins);
-    let forgotten_version: Option<uuid::Uuid> = sqlx::query_scalar(
-        "SELECT t FROM proxiima_core.memory_including_forgotten
-          WHERE handle = $1 AND owner_id = $2
-            AND kind = $3::proxiima_core.memory_kind AND schema_id = $4
-            AND forgotten_at IS NOT NULL AND origins = $5::uuid[]
-          ORDER BY t DESC
+    let (refs, goal_refs) = super::memory_timeseries::pin_reference_ids(references);
+    if version.refs != refs || version.goal_refs != goal_refs {
+        return Err(StorageError::ReplayChanged(ReplayDrift::DerivedRefs));
+    }
+    let guided_by = draft.guided_by.iter().map(|id| id.into_inner());
+    if !version.guided_by.iter().copied().eq(guided_by) {
+        return Ok(None);
+    }
+    Ok(Some(DerivedOutcome {
+        memory_id: MemoryId::new(version.t),
+        idempotent_replay: true,
+        forgotten: version.forgotten,
+        displaced: None,
+    }))
+}
+
+/// A stored version a derived write with the same origins may repeat.
+#[derive(Debug, sqlx::FromRow)]
+struct ReplayCandidate {
+    t: uuid::Uuid,
+    forgotten: bool,
+    refs: Vec<uuid::Uuid>,
+    goal_refs: Vec<uuid::Uuid>,
+    guided_by: Vec<uuid::Uuid>,
+}
+
+/// The version of `draft`'s series with exactly `origins` that a repeat
+/// answers with: its head, or else its newest forgotten one.
+async fn load_replay_candidate(
+    tx: &mut Transaction<'_, Postgres>,
+    handle: uuid::Uuid,
+    draft: &DerivedDraft<'_>,
+    kind: PgMemoryKind,
+    origins: &[uuid::Uuid],
+) -> Result<Option<ReplayCandidate>, StorageError> {
+    sqlx::query_as(
+        "SELECT m.t, m.forgotten_at IS NOT NULL AS forgotten, m.refs, m.goal_refs, m.guided_by
+           FROM proxiima_core.memory_head h
+           JOIN proxiima_core.memory_including_forgotten m ON m.handle = h.handle
+          WHERE h.handle = $1 AND m.owner_id = $2
+            AND m.kind = $3::proxiima_core.memory_kind AND m.schema_id = $4
+            AND m.origins = $5::uuid[]
+            AND (m.t = h.t OR m.forgotten_at IS NOT NULL)
+          ORDER BY m.t = h.t DESC, m.t DESC
           LIMIT 1",
     )
     .bind(handle)
     .bind(draft.owner.into_inner())
     .bind(kind)
     .bind(draft.schema_id.as_str())
-    .bind(&incoming_origins)
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(map_err)?;
-    if let Some(t) = forgotten_version {
-        let stored_refs = load_pin_ids(tx, t, MemoryPinField::Refs).await?;
-        let stored_goal_refs = load_pin_ids(tx, t, MemoryPinField::GoalRefs).await?;
-        let (refs, goal_refs) = super::memory_timeseries::pin_reference_ids(references);
-        let stored_guided_by = load_pin_ids(tx, t, MemoryPinField::GuidedBy).await?;
-        let guided_by: Vec<uuid::Uuid> = draft.guided_by.iter().map(|id| id.into_inner()).collect();
-        if stored_refs != refs || stored_goal_refs != goal_refs {
-            return Err(StorageError::ReplayChanged(ReplayDrift::DerivedRefs));
-        }
-        if stored_guided_by != guided_by {
-            return Ok(None);
-        }
-        return Ok(Some(DerivedOutcome {
-            memory_id: MemoryId::new(t),
-            idempotent_replay: true,
-            forgotten: true,
-            displaced: None,
-        }));
-    }
-    Ok(None)
-}
-
-async fn load_derived_replay_head(
-    tx: &mut Transaction<'_, Postgres>,
-    handle: uuid::Uuid,
-    draft: &DerivedDraft<'_>,
-    kind: PgMemoryKind,
-) -> Result<Option<(uuid::Uuid, bool)>, StorageError> {
-    sqlx::query_as(
-        "SELECT h.t, m.forgotten_at IS NOT NULL
-           FROM proxiima_core.memory_head h
-           JOIN proxiima_core.memory_including_forgotten m ON m.t = h.t
-          WHERE h.handle = $1 AND h.owner_id = $2
-            AND h.kind = $3::proxiima_core.memory_kind AND h.schema_id = $4",
-    )
-    .bind(handle)
-    .bind(draft.owner.into_inner())
-    .bind(kind)
-    .bind(draft.schema_id.as_str())
+    .bind(origins)
     .fetch_optional(&mut **tx)
     .await
     .map_err(map_err)
@@ -617,8 +596,7 @@ async fn resolve_derived_content_id(
     if kind == PgMemoryKind::Fact {
         return Ok(None);
     }
-    let owner_id =
-        crate::access::owner_registry::ensure_owner_row(tx.as_mut(), &draft.owner).await?;
+    let owner_id = draft.owner.into_inner();
     if let Some(payloads) = content_payloads {
         return super::content::ensure_content_from_payloads(
             tx,
@@ -746,12 +724,21 @@ async fn load_stored_pins(
     tx: &mut Transaction<'_, Postgres>,
     t: uuid::Uuid,
 ) -> Result<StoredPins, StorageError> {
-    Ok((
-        load_pin_ids(tx, t, MemoryPinField::Origins).await?,
-        load_pin_ids(tx, t, MemoryPinField::Refs).await?,
-        load_pin_ids(tx, t, MemoryPinField::GoalRefs).await?,
-        load_pin_ids(tx, t, MemoryPinField::GuidedBy).await?,
-    ))
+    let mut sql = SqlText::new("SELECT ");
+    sql.push_text(&crate::pin_fields::pin_ids("", MemoryPinField::Origins))
+        .push(", ")
+        .push_text(&crate::pin_fields::pin_ids("", MemoryPinField::Refs))
+        .push(", ")
+        .push_text(&crate::pin_fields::pin_ids("", MemoryPinField::GoalRefs))
+        .push(", ")
+        .push_text(&crate::pin_fields::pin_ids("", MemoryPinField::GuidedBy))
+        .push(" FROM proxiima_core.memory_including_forgotten WHERE t = $1");
+    let stored: Option<StoredPins> = sqlx::query_as(sql)
+        .bind(t)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(map_err)?;
+    Ok(stored.unwrap_or_default())
 }
 
 /// What a replay of `request` answers, read from the request ledger and the
@@ -902,21 +889,6 @@ fn pin_memory_ids(pins: &[EdgeEndpoint]) -> Vec<uuid::Uuid> {
         }
     }
     ids
-}
-
-async fn load_pin_ids(
-    tx: &mut Transaction<'_, Postgres>,
-    t: uuid::Uuid,
-    field: MemoryPinField,
-) -> Result<Vec<uuid::Uuid>, StorageError> {
-    let mut sql = SqlText::new("SELECT unnest(");
-    sql.push_text(&crate::pin_fields::pin_ids("", field))
-        .push(") FROM proxiima_core.memory_including_forgotten WHERE t = $1");
-    sqlx::query_scalar(sql)
-        .bind(t)
-        .fetch_all(&mut **tx)
-        .await
-        .map_err(map_err)
 }
 
 fn validate_permit_owner(permit: &OwnerWritePermit, owner: &OwnerId) -> Result<(), StorageError> {
