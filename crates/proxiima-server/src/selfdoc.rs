@@ -18,9 +18,9 @@ use std::fmt::Write as _;
 
 use proxiima_core::Tool;
 use proxiima_core::catalog::core_tools::{
-    CoreGoalTool, CoreShareTool, CoreUploadTool, DecideTool, DeriveTool, EpisodeCommitTool,
-    ForgetTool, InterpretTool, MemorySpacesTool, RecallTool, RecordUtteranceBatchTool,
-    RecordUtteranceTool, RememberTool, SearchMemoriesTool, ThinkTool,
+    CoreGoalTool, CorePreviewShareTool, CoreShareTool, CoreUploadTool, DecideTool, DeriveTool,
+    EpisodeCommitTool, ForgetTool, InterpretTool, MemorySpacesTool, RecallTool,
+    RecordUtteranceBatchTool, RecordUtteranceTool, RememberTool, SearchMemoriesTool, ThinkTool,
 };
 use proxiima_core::protocol::action as protocol_action;
 use proxiima_core::protocol::resource as protocol_resource;
@@ -53,6 +53,7 @@ struct Surface {
     decide: bool,
     share: bool,
     share_give: bool,
+    share_preview: bool,
     share_take_back: bool,
     record_utterance: bool,
     record_utterance_batch: bool,
@@ -99,6 +100,7 @@ impl Surface {
             decide: has_tool(DecideTool::NAME),
             share: has_share_action(protocol_action::CORE_SHARE_SHARE),
             share_give: has_share_action(protocol_action::CORE_SHARE_GIVE),
+            share_preview: has_tool(CorePreviewShareTool::NAME),
             share_take_back: has_share_action(protocol_action::CORE_SHARE_TAKE_BACK),
             record_utterance: has_tool(RecordUtteranceTool::NAME),
             record_utterance_batch: has_tool(RecordUtteranceBatchTool::NAME),
@@ -616,14 +618,22 @@ fn push_sharing(out: &mut String, s: Surface) {
     out.push_str(
         "A decision stays in the user's own space until they share it. The group then reads \
          the statement and only the sentences the user ticked. It also sees who wrote each \
-         version, with which app and when, and how many sentences each version has.\n\n\
-         1. `core_share` `preview` shows the sentences and what stands in the way. Without \
-         `to` it lists the groups.\n\
-         2. Show the user every sentence and let them choose. Never choose for them.\n\
-         3. `share` with the group they saw in `to` and exactly the ids they ticked in `give`; \
-         `[]` gives none.\n\n\
-         - **A question and its answer** go together.\n",
+         version, with which app and when, and how many sentences each version has.\n\n",
     );
+    let look = "`core_preview_share` shows the sentences and what stands in the way. Without `to` it \
+                lists the groups.";
+    let steps = [
+        s.share_preview.then_some(look),
+        Some("Show the user every sentence and let them choose. Never choose for them."),
+        Some(
+            "`core_share` `share` with the group they saw in `to` and exactly the ids they ticked \
+             in `give`; `[]` gives none.",
+        ),
+    ];
+    for (n, step) in (1..).zip(steps.into_iter().flatten()) {
+        let _ = writeln!(out, "{n}. {step}");
+    }
+    out.push_str("\n- **A question and its answer** go together.\n");
     out.push_str(match (s.share_give, s.share_take_back) {
         (true, true) => {
             "- **Later:** `give` adds one sentence, `take_back` removes one from every version. \
@@ -1524,9 +1534,22 @@ mod tests {
             let mut tools = whole_surface();
             tools.retain(|key| {
                 key.strip_prefix("core_share:")
-                    .is_none_or(|action| action == "preview" || served.contains(&action))
+                    .is_none_or(|action| served.contains(&action))
             });
             let guide = how_to_markdown(&tools, &resources);
+            assert_eq!(
+                guide.contains("1. `core_preview_share`"),
+                served.contains(&"share"),
+                "{served:?}"
+            );
+            tools.remove(CorePreviewShareTool::NAME);
+            let blind = how_to_markdown(&tools, &resources);
+            assert!(!blind.contains("preview_share"), "{served:?}");
+            assert_eq!(
+                blind.contains("1. Show the user every sentence"),
+                served.contains(&"share"),
+                "{served:?}"
+            );
             for text in ["`share`", "`give` adds", "`take_back`"] {
                 assert_eq!(
                     guide.contains(text),
@@ -1563,9 +1586,10 @@ mod tests {
     }
 
     /// Every tool id the generated texts can name.
-    const NAMEABLE_TOOLS: [&str; 15] = [
+    const NAMEABLE_TOOLS: [&str; 16] = [
         "core_remember",
         "core_decide",
+        "core_preview_share",
         "core_share",
         "core_record_utterance",
         "core_record_utterance_batch",

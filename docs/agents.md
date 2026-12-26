@@ -41,7 +41,7 @@ change with the host build, so this page does not copy their schemas. See the
 |---|---|---|
 | External event or observed result | Fact admission | Records what entered through a source |
 | A decision the user made, or a new rule or change of their own | `core_decide`, in the turn it is made | Keeps the exact sentences of the choice and its reason |
-| A decision others should follow | `core_share`: `preview`, let the user tick the sentences, then `share` | The group reads the ticked sentences and only counts the others |
+| A decision others should follow | `core_preview_share`, let the user tick the sentences, then `core_share` `share` | The group reads the ticked sentences and only counts the others |
 | Pattern over admitted material | Abstraction derivation | Makes inputs and re-derivation explicit |
 | Causal or situated interpretation | Perspective derivation | Keeps claims in the interpretation layer |
 | Desired future state | Goal write | [`Proxiima.Goals`](ledger.md#goals) |

@@ -245,6 +245,7 @@ mod effect_tests {
         for text in [
             crate::protocol::tool::CORE_SEARCH_MEMORIES,
             "core_list_members",
+            "core_preview_share",
             crate::protocol::resource::MEMORY,
             crate::protocol::resource::HOW_TO,
         ] {
@@ -336,6 +337,20 @@ mod effect_tests {
                 "core_share:share",
             ]
         );
+    }
+
+    /// A client that lists only reads, or only writes, can list every core
+    /// tool: none holds both.
+    #[test]
+    fn no_core_tool_mixes_reads_and_writes() {
+        let registry = crate::SpiiceRegistry::new().freeze_or_panic_for_tests();
+        for tool in registry.list_mcp_tools() {
+            let reads: std::collections::BTreeSet<bool> = tool
+                .actions()
+                .map(|(_, effect)| effect.is_read_only())
+                .collect();
+            assert!(reads.len() < 2, "{} reads and writes", tool.name);
+        }
     }
 
     /// The manifest tells a disclosure from a destructive write.

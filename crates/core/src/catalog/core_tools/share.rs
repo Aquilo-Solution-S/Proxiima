@@ -1,5 +1,6 @@
 //! `core_share`: hand a decision to a group with the sentences its person
-//! ticks, give one more later, take one back.
+//! ticks, give one more later, take one back. `core_preview_share` shows
+//! beforehand what a share would do.
 //!
 //! The preview and the share judge with the same functions, so a sheet that
 //! shows the preview holds no rule of its own.
@@ -42,12 +43,6 @@ const LOOKS: usize = 3;
 pub const CORE_SHARE_ACTIONS: &[CoreActionMeta] = &[
     CoreActionMeta {
         tool: CoreShareTool::NAME,
-        action: "preview",
-        scope_key: protocol_action::CORE_SHARE_PREVIEW,
-        produces_schema_ids: &[],
-    },
-    CoreActionMeta {
-        tool: CoreShareTool::NAME,
         action: "share",
         scope_key: protocol_action::CORE_SHARE_SHARE,
         produces_schema_ids: &[DecisionV1::SCHEMA_ID],
@@ -69,11 +64,13 @@ pub const CORE_SHARE_ACTIONS: &[CoreActionMeta] = &[
 #[derive(Debug, Default)]
 pub struct CoreShareTool;
 
+/// The read, served alone, so a host can list its reads apart from its writes.
+#[derive(Debug, Default)]
+pub struct CorePreviewShareTool;
+
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum CoreShareArgs {
-    /// Show what a share would hand over and what blocks it. Writes nothing. The group also sees each version's writer, app, time and sentence count.
-    Preview(SharePreviewArgs),
     /// Hand your decision to a group you write in, with the sentences the person ticked.
     Share(ShareDecisionArgs),
     /// Give the group one more of the person's sentences.
@@ -83,6 +80,7 @@ pub enum CoreShareArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SharePreviewArgs {
     pub decision: String,
     /// Group. Omit to list `destinations`.
@@ -126,7 +124,6 @@ pub struct ShareTakeBackArgs {
 #[derive(Debug, Serialize, JsonSchema)]
 #[serde(untagged)]
 pub enum CoreShareOutput {
-    Preview(SharePreview),
     Shared(ShareDone),
     NotShared(ShareRefused),
     Given(GiveAnswer),
@@ -359,25 +356,45 @@ impl ShareRefusal {
     }
 }
 
+impl Tool for CorePreviewShareTool {
+    const OPEN_WORLD: bool = false;
+    const NAME: &'static str = protocol_tool::CORE_PREVIEW_SHARE;
+    const TITLE: &'static str = "Preview a share";
+    const DESCRIPTION: &'static str = "Show what `core_share` would hand a group of a decision, and what blocks it. The group also sees each version's writer, app, time and sentence count.";
+    const EFFECT: Option<ToolEffect> = Some(ToolEffect::ReadOnly);
+    // Offered to whom `core_share` is.
+    const OMITTED_SPACE: OmittedSpace = CoreShareTool::OMITTED_SPACE;
+    type Args = SharePreviewArgs;
+    type Output = SharePreview;
+
+    fn call(
+        ctx: ToolCtx,
+        args: SharePreviewArgs,
+    ) -> futures::future::BoxFuture<'static, Result<SharePreview, ToolError>> {
+        Box::pin(async move {
+            let choice = args.give.as_deref().map(parse_ids).transpose()?;
+            let decision = ctx.resolve_memory(&args.decision)?;
+            preview(
+                ctx,
+                decision,
+                args.to.as_deref().map(parse_group).transpose()?,
+                choice.as_deref(),
+                args.over.as_deref().map(parse_wire_uuid).transpose()?,
+            )
+            .await
+        })
+    }
+}
+
 impl Tool for CoreShareTool {
     const OPEN_WORLD: bool = false;
     const NAME: &'static str = protocol_tool::CORE_SHARE;
     const TITLE: &'static str = "Choose what a group reads";
-    const DESCRIPTION: &'static str = "Choose what a group reads of a decision: only the sentences the person ticked, and none they took back. Preview first and let them choose.";
+    const DESCRIPTION: &'static str = "Choose what a group reads of a decision: only the sentences the person ticked, and none they took back. Let them choose in `core_preview_share` first.";
     // A sentence is taken back wherever the session is bound.
     const OMITTED_SPACE: OmittedSpace = OmittedSpace::Own;
     const PRODUCES_SCHEMA_IDS: &'static [&'static str] = &[DecisionV1::SCHEMA_ID];
     const ACTION_ARG_SPECS: &'static [ActionArgSpec] = &[
-        ActionArgSpec {
-            action: "preview",
-            title: "Preview a share",
-            allowed_fields: &["decision", "to", "give", "over"],
-            required_fields: &["decision"],
-            effect: ToolEffect::ReadOnly,
-            audience: ToolAudience::Shared,
-            need: OwnerNeed::Memory,
-            answer: ToolAnswer::Value,
-        },
         ActionArgSpec {
             action: "share",
             title: "Share with a group",
@@ -418,19 +435,6 @@ impl Tool for CoreShareTool {
     ) -> futures::future::BoxFuture<'static, Result<CoreShareOutput, ToolError>> {
         Box::pin(async move {
             match args {
-                CoreShareArgs::Preview(args) => {
-                    let choice = args.give.as_deref().map(parse_ids).transpose()?;
-                    let decision = ctx.resolve_memory(&args.decision)?;
-                    preview(
-                        ctx,
-                        decision,
-                        args.to.as_deref().map(parse_group).transpose()?,
-                        choice.as_deref(),
-                        args.over.as_deref().map(parse_wire_uuid).transpose()?,
-                    )
-                    .await
-                    .map(CoreShareOutput::Preview)
-                }
                 CoreShareArgs::Share(args) => {
                     let request = ShareRequest {
                         decision: ctx.resolve_memory(&args.decision)?,
@@ -1165,5 +1169,28 @@ async fn give(ctx: ToolCtx, decision: MemoryId, sentence: Uuid) -> Result<bool, 
         GiveOutcome::Set(given) => Ok(given.changed),
         GiveOutcome::Refused(refused) => Err(sentences_refused(refused)),
         GiveOutcome::NotWithAGroup => Err(ShareRefusalCode::NotShared.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::validate_action_args;
+
+    /// No alias: `preview` is not an action of the write tool.
+    #[test]
+    fn the_preview_is_its_own_tool() {
+        assert_eq!(CorePreviewShareTool::EFFECT, Some(ToolEffect::ReadOnly));
+        assert!(
+            !CoreShareTool::ACTION_ARG_SPECS
+                .iter()
+                .any(|spec| spec.effect.is_read_only())
+        );
+        let old = serde_json::json!({"action": "preview", "decision": Uuid::nil()});
+        let refused =
+            validate_action_args(CoreShareTool::NAME, CoreShareTool::ACTION_ARG_SPECS, &old)
+                .expect_err("the write tool previews nothing");
+        assert!(matches!(refused, ToolError::InvalidInput(_)), "{refused:?}");
+        serde_json::from_value::<SharePreviewArgs>(old).expect_err("the preview takes no action");
     }
 }

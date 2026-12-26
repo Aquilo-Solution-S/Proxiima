@@ -22,6 +22,7 @@ use super::goal_evidence_kinds::handle_of;
 use super::{AuthPath, AuthzContext, OwnerId, ResolvedAuthz, Role, Uuid, space_authz};
 
 const SHARE: &str = "core_share";
+const PREVIEW: &str = "core_preview_share";
 
 /// People whose shares the host keeps for themselves. Each test uses fresh
 /// people, so two tests never meet here.
@@ -111,8 +112,8 @@ impl Shop {
 
     async fn preview(&self, decision: &str) -> TestResult<Value> {
         self.call(
-            SHARE,
-            json!({"action": "preview", "decision": decision, "to": self.group.into_inner()}),
+            PREVIEW,
+            json!({"decision": decision, "to": self.group.into_inner()}),
         )
         .await
     }
@@ -275,7 +276,7 @@ impl Shop {
             }
         }
         let registry = self.env.engine().registry();
-        let mut tools: Vec<_> = registry
+        let tools: Vec<_> = registry
             .mcp_tool_ids()
             .into_iter()
             .filter(|name| {
@@ -284,8 +285,6 @@ impl Shop {
                     .is_some_and(proxiima_core::ToolDescriptor::is_read_only)
             })
             .collect();
-        // Dispatchers with a read beside writes.
-        tools.push(SHARE.to_owned());
         for tool in tools {
             let calls = match tool.as_str() {
                 "core_search_memories" => vec![
@@ -308,10 +307,9 @@ impl Shop {
                     json!({"action": "facts_citing_object", "cited_object_id": decision}),
                 ],
                 "core_read_url" => vec![json!({"memory": decision})],
-                SHARE => vec![
-                    json!({"action": "preview", "decision": decision}),
-                    json!({"action": "preview", "decision": decision,
-                           "to": self.group.into_inner()}),
+                PREVIEW => vec![
+                    json!({"decision": decision}),
+                    json!({"decision": decision, "to": self.group.into_inner()}),
                 ],
                 other => panic!("{other} is a read this test does not make"),
             };
@@ -694,13 +692,13 @@ async fn previews_no_group(
     name: &str,
 ) -> TestResult {
     for to in [Some(shop.group.into_inner()), None] {
-        let mut ask = json!({"action": "preview", "decision": decision});
+        let mut ask = json!({"decision": decision});
         if let Some(to) = to {
             ask["to"] = json!(to);
         }
         let sheet = shop
             .env
-            .call_as_member(shop.person, authz, SHARE, ask)
+            .call_as_member(shop.person, authz, PREVIEW, ask)
             .await?;
         assert_eq!(sheet["can_share"], false, "{name}, {to:?}: {sheet}");
         assert_eq!(refused(&sheet), ["no_write_role"], "{name}, {to:?}");
@@ -773,12 +771,7 @@ async fn share_needs_a_role_that_writes_in_the_group() -> TestResult {
     shop.store(Relation::Editor).await?;
     let listed = shop
         .env
-        .call_as_member(
-            shop.person,
-            &alone,
-            SHARE,
-            json!({"action": "preview", "decision": decision}),
-        )
+        .call_as_member(shop.person, &alone, PREVIEW, json!({"decision": decision}))
         .await?;
     assert_eq!(
         listed["destinations"],
@@ -874,8 +867,8 @@ async fn share_question_and_answer_move_together() -> TestResult {
     );
     let chosen = shop
         .call(
-            SHARE,
-            json!({"action": "preview", "decision": decision,
+            PREVIEW,
+            json!({"decision": decision,
                    "to": shop.group.into_inner(), "give": [yes]}),
         )
         .await?;
@@ -1091,9 +1084,7 @@ async fn share_of_a_correction_leaves_one_series() -> TestResult {
         "a correction changes nothing the group reads"
     );
     assert!(!after.2.contains("20 minutes"), "{}", after.2);
-    let sheet = shop
-        .call(SHARE, json!({"action": "preview", "decision": private}))
-        .await?;
+    let sheet = shop.call(PREVIEW, json!({"decision": private})).await?;
     assert_eq!(sheet["can_share"], true, "{sheet}");
     assert_eq!(
         sheet["corrects"],
@@ -1194,7 +1185,7 @@ async fn share_of_a_correction_matches_ledger_vectors() -> TestResult {
                 .await?;
             newest = first["handle"].clone();
         }
-        let mut look = json!({"action": "preview", "decision": mine["handle"], "give": []});
+        let mut look = json!({"decision": mine["handle"], "give": []});
         let mut share = json!({"action": "share", "to": shop.group.into_inner(),
                                "decision": mine["handle"], "give": []});
         match case {
@@ -1210,7 +1201,7 @@ async fn share_of_a_correction_matches_ledger_vectors() -> TestResult {
             other => panic!("unknown head {other}"),
         }
         let before = shop.rows(shop.person).await?;
-        let sheet = shop.call(SHARE, look).await?;
+        let sheet = shop.call(PREVIEW, look).await?;
         let answer = shop.call(SHARE, share).await?;
         assert_eq!(sheet["can_share"], answer["shared"], "{case}: {sheet}");
         assert_eq!(refused(&sheet), refused(&answer), "{case}");
@@ -1284,8 +1275,13 @@ async fn share_of_a_correction_goes_to_no_group_the_person_was_not_shown() -> Te
     let private = handle_of(&ours)?;
     let me = space_authz(shop.person, vec![shop.group, other], Role::editor());
     let ask = async |args: Value| shop.env.call_as_member(shop.person, &me, SHARE, args).await;
-    let preview = json!({"action": "preview", "decision": private});
-    let shown = ask(preview.clone()).await?;
+    let preview = async || {
+        let look = json!({"decision": private});
+        shop.env
+            .call_as_member(shop.person, &me, PREVIEW, look)
+            .await
+    };
+    let shown = preview().await?;
     assert_eq!(shown["to"]["owner"], json!(shop.group.into_inner()));
     let both = space_authz(shop.colleague, vec![shop.group, other], Role::admin());
     let args = json!({"action": "transfer_to_owner", "entity": decision,
@@ -1305,7 +1301,7 @@ async fn share_of_a_correction_goes_to_no_group_the_person_was_not_shown() -> Te
     assert_eq!(before, after);
 
     // Shown where the decision is now, the person shares there.
-    share["to"] = ask(preview).await?["to"]["owner"].clone();
+    share["to"] = preview().await?["to"]["owner"].clone();
     assert_eq!(share["to"], json!(other.into_inner()));
     assert_eq!(ask(share).await?["given"], 1);
     shop.env.shutdown().await;
@@ -1329,18 +1325,24 @@ async fn share_after_the_sign_in_expired_is_forbidden() -> TestResult {
         .with_expires_at(Some(std::time::UNIX_EPOCH)),
     );
     let before = shop.rows(shop.group).await?;
-    for args in [
-        json!({"action": "preview", "decision": decision}),
-        json!({"action": "share", "to": shop.group.into_inner(), "decision": decision, "give": []}),
-        json!({"action": "give", "decision": decision, "sentence": slot(&made, 1)}),
-        json!({"action": "take_back", "sentence": said}),
+    for (tool, args) in [
+        (PREVIEW, json!({"decision": decision})),
+        (
+            SHARE,
+            json!({"action": "share", "to": shop.group.into_inner(), "decision": decision, "give": []}),
+        ),
+        (
+            SHARE,
+            json!({"action": "give", "decision": decision, "sentence": slot(&made, 1)}),
+        ),
+        (SHARE, json!({"action": "take_back", "sentence": said})),
     ] {
         let answer = shop
             .env
-            .call_as_member(shop.person, &expired, SHARE, args.clone())
+            .call_as_member(shop.person, &expired, tool, args.clone())
             .await;
         let told = answer.expect_err("an expired sign-in").to_string();
-        assert!(told.contains("Forbidden"), "{args}: {told}");
+        assert!(told.contains("Forbidden"), "{tool} {args}: {told}");
     }
     assert_eq!(shop.rows(shop.group).await?, before);
     shop.env.shutdown().await;
@@ -1495,9 +1497,7 @@ async fn share_of_a_decision_a_goal_rests_on() -> TestResult {
         .set_goal(&[&private], &target, "Twenty it is")
         .await?;
     let before = (shop.rows(shop.person).await?, shop.rows(shop.group).await?);
-    let sheet = shop
-        .call(SHARE, json!({"action": "preview", "decision": private}))
-        .await?;
+    let sheet = shop.call(PREVIEW, json!({"decision": private})).await?;
     assert_eq!(refused(&sheet), ["goal_rests_on_it"], "{sheet}");
     let answer = shop
         .call(
@@ -1756,7 +1756,7 @@ async fn share_keeps_the_order_said_however_it_is_given() -> TestResult {
         .await?;
     let theirs = handle_of(&theirs)?;
     let sheet = shop
-        .colleague_calls(SHARE, json!({"action": "preview", "decision": theirs}))
+        .colleague_calls(PREVIEW, json!({"decision": theirs}))
         .await?;
     let done = shop
         .colleague_calls(
@@ -2882,16 +2882,18 @@ async fn share_tells_nobody_outside_that_a_group_is_full() -> TestResult {
     for space in [full, reads_alone, shop.group] {
         shop.env.set_space_cap(space, 0).await?;
     }
-    let ask = async |action: &str, to: OwnerId| -> TestResult<String> {
-        let args = json!({"action": action, "decision": decision,
-                          "to": to.into_inner(), "give": []});
-        let answer = shop.call(SHARE, args).await?;
+    let ask = async |tool: &str, to: OwnerId| -> TestResult<String> {
+        let mut args = json!({"decision": decision, "to": to.into_inner(), "give": []});
+        if tool == SHARE {
+            args["action"] = json!("share");
+        }
+        let answer = shop.call(tool, args).await?;
         Ok(answer
             .to_string()
             .replace(&to.into_inner().to_string(), "the group"))
     };
-    for action in ["preview", "share"] {
-        let unknown = ask(action, none).await?;
+    for tool in [PREVIEW, SHARE] {
+        let unknown = ask(tool, none).await?;
         for row in rows {
             let spaces = match row["in"][0].as_str().unwrap() {
                 "writesIn" => vec![shop.group],
@@ -2901,7 +2903,7 @@ async fn share_tells_nobody_outside_that_a_group_is_full() -> TestResult {
                 other => panic!("unknown group {other}"),
             };
             for space in spaces {
-                let answer = ask(action, space).await?;
+                let answer = ask(tool, space).await?;
                 assert_eq!(row["out"], answer.contains("space_full"), "{row}: {answer}");
                 assert_eq!(row["out"], answer != unknown, "{row}: {answer}");
             }
@@ -3115,9 +3117,7 @@ async fn share_of_a_correction_into_a_full_group() -> TestResult {
         .correct(&decision, "Slots are 20 minutes", "Too tight.")
         .await?;
     let private = handle_of(&ours)?;
-    let sheet = shop
-        .call(SHARE, json!({"action": "preview", "decision": private}))
-        .await?;
+    let sheet = shop.call(PREVIEW, json!({"decision": private})).await?;
     assert_eq!(
         (refused(&sheet), &sheet["can_share"]),
         (vec![], &json!(true))
@@ -3155,22 +3155,22 @@ async fn share_preview_ticks_no_words_of_others_that_stay_behind() -> TestResult
         .env
         .stored_in(shop.colleague, next, Role::admin())
         .await?;
-    let ask = async |args| {
+    let ask = async |tool, args| {
         shop.env
-            .call_as_member(shop.colleague, &admin, SHARE, args)
+            .call_as_member(shop.colleague, &admin, tool, args)
             .await
     };
-    let sheet =
-        ask(json!({"action": "preview", "decision": decision, "to": next.into_inner()})).await?;
+    let look = json!({"decision": decision, "to": next.into_inner()});
+    let sheet = ask(PREVIEW, look).await?;
     assert_eq!(sheet["can_share"], true, "{sheet}");
     assert_eq!(
         sheet["sentences"],
         json!([{"text": FIFTEEN, "speaker": "person", "proof": "noted", "said_at": null,
                 "tool": null, "ticked": false, "blocked": "not_the_sayer"}])
     );
-    let done = ask(json!({"action": "share", "decision": decision, "give": [],
-                          "to": next.into_inner()}))
-    .await?;
+    let share = json!({"action": "share", "decision": decision, "give": [],
+                       "to": next.into_inner()});
+    let done = ask(SHARE, share).await?;
     assert_eq!(done["shared"], true, "{done}");
     let why = shop
         .env
@@ -3235,7 +3235,11 @@ async fn share_of_a_sentence_another_group_holds() -> TestResult {
             .await
     };
 
-    let sheet = ask(json!({"action": "preview", "decision": theirs})).await?;
+    let look = json!({"decision": theirs});
+    let sheet = shop
+        .env
+        .call_as_member(shop.person, &both, PREVIEW, look)
+        .await?;
     let offered: Vec<_> = sheet["sentences"]
         .as_array()
         .unwrap()
@@ -3331,11 +3335,10 @@ async fn share_preview_says_when_the_server_offers_no_share() -> TestResult {
     let decision = handle_of(&made)?;
     let mut unserved = shop.me.clone();
     unserved = unserved.with_served_surface(proxiima_core::ServedSurface::Palette(Vec::new()));
-    let look = json!({"action": "preview", "decision": decision,
-                      "to": shop.group.into_inner()});
+    let look = json!({"decision": decision, "to": shop.group.into_inner()});
     let sheet = shop
         .env
-        .call_as_member(shop.person, &unserved, SHARE, look)
+        .call_as_member(shop.person, &unserved, PREVIEW, look)
         .await?;
     assert_eq!(refused(&sheet), ["not_offered"], "{sheet}");
     assert_eq!(sheet["can_share"], false);

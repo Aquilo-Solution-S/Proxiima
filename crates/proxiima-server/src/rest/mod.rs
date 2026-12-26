@@ -769,6 +769,13 @@ mod tests {
         assert!(!membership.action_is_read_only("remove_member"));
         assert!(descriptor(protocol_tool::CORE_LIST_MEMBERS).is_read_only());
 
+        let share = descriptor(protocol_tool::CORE_SHARE);
+        assert!(!share.is_read_only(), "the share writes are a write tool");
+        for action in ["preview", "share", "give", "take_back"] {
+            assert!(!share.action_is_read_only(action), "{action}");
+        }
+        assert!(descriptor(protocol_tool::CORE_PREVIEW_SHARE).is_read_only());
+
         let upload = descriptor(protocol_tool::CORE_UPLOAD);
         assert!(!upload.is_read_only(), "parent is a write tool");
         assert!(!upload.action_is_read_only("prepare"));

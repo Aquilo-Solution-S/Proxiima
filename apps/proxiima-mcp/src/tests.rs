@@ -903,7 +903,7 @@ fn tool_profile_resolver_builds_deployment_scope() {
         protocol_tool::CORE_FORGET,
         protocol_tool::CORE_RESTORE,
         protocol_action::CORE_GOAL_SET,
-        protocol_action::CORE_SHARE_PREVIEW,
+        protocol_tool::CORE_PREVIEW_SHARE,
         protocol_action::CORE_SHARE_SHARE,
         protocol_action::CORE_SHARE_GIVE,
         protocol_action::CORE_SHARE_TAKE_BACK,
@@ -997,7 +997,7 @@ fn share_actions_are_taught_where_they_are_served() {
         let served =
             resolve_served_surface(profile, None, None, &registered).expect("a served surface");
         let mut admitted = admitted(&frozen_registry(), &served);
-        assert!(admitted.contains(protocol_action::CORE_SHARE_PREVIEW));
+        assert!(admitted.contains(protocol_tool::CORE_PREVIEW_SHARE));
         admitted.insert(protocol_tool::CORE_SHARE.to_owned());
         let keys: BTreeSet<&str> = admitted.iter().map(String::as_str).collect();
         let guide = proxiima::host::how_to_markdown(&keys, &keys);
@@ -1006,6 +1006,10 @@ fn share_actions_are_taught_where_they_are_served() {
             assert_eq!(named, taught.contains(&action), "{profile:?}: {action}");
         }
         assert_eq!(guide.contains("Hand a decision"), taught.len() > 1);
+        assert_eq!(
+            guide.contains(protocol_tool::CORE_PREVIEW_SHARE),
+            taught.len() > 1
+        );
     }
 }
 

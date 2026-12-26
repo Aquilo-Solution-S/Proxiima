@@ -64,13 +64,14 @@ private decision that `corrects` it, and the group reads nothing new. A call
 that cannot be written as given answers `"recorded": false` with one refusal
 per item and writes nothing.
 
-`core_share` hands a decision to a group and takes no `space` either. It is
-offered where `core_decide` is: `take_back` acts for the person the request acts
-for and needs write in their own space. `preview`, `share` and `give` take the
-person's own sign-in, one that is neither forwarded nor confined to one space
-([`Proxiima.OwnerAuthority.handsOver`](ledger.md#owner-authority)). Any other is
-refused with `needs_own_sign_in` and is told of no group.
-`preview` writes nothing and answers what a share sheet shows: the group or
+`core_share` hands a decision to a group and takes no `space` either.
+`core_preview_share` is the read beside it, a tool with a key of its own. Both
+are offered where `core_decide` is: `take_back` acts for the person the request
+acts for and needs write in their own space. The preview, `share` and `give`
+take the person's own sign-in, one that is neither forwarded nor confined to
+one space ([`Proxiima.OwnerAuthority.handsOver`](ledger.md#owner-authority)).
+Any other is refused with `needs_own_sign_in` and is told of no group. The
+preview writes nothing and answers what a share sheet shows: the group or
 the groups to choose from, the statements that go along, the sentences with
 `ticked` and what blocks one, and every refusal the share would give. It takes
 the same `to`, `give` and `over` as the share, and can leave `to` out to list
@@ -85,7 +86,8 @@ required, also when empty, and safe to repeat. `give` adds one sentence later.
 role there and refuses no sentence. A private correction becomes the group's next
 version and the private series is erased with it; `head_moved` names the
 version the caller has not seen, and `over` accepts it. The default tool
-profile serves `preview` and `take_back`; there a preview says `not_offered`.
+profile serves the preview, as every declared read, and `take_back`; there a
+preview says `not_offered`.
 A refusal answers
 `"shared": false` or `"given": false` with its codes and writes nothing. A
 host decides share and give in its authorization hook

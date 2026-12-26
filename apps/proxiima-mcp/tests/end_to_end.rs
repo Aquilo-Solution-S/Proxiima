@@ -67,7 +67,8 @@ const OUTPUT_SCHEMA_URL: &str = "https://proxiima.test/core-fact-output.json";
 /// 39,405 when `core_share` arrived.
 /// 39,645 when `core_decide` says that a change of one's own is a decision and
 /// asks for its reason, and `core_remember` points to it.
-const TOOLS_LIST_BUDGET: usize = 39_645;
+/// 40,065 when `preview` left `core_share` for its own `core_preview_share`.
+const TOOLS_LIST_BUDGET: usize = 40_065;
 
 #[test]
 fn an_explicit_object_root_constrains_every_union_branch() {
@@ -926,40 +927,39 @@ async fn assert_a_decision_is_served_with_its_why(
         "{why}"
     );
 
-    // Nobody shares into the one space this caller has, and the answers of
-    // `core_share` have the shape its schema gives.
+    // Nobody shares into the one space this caller has, and the answers have
+    // the shape the schemas give.
     let sentence = &why["sentences"]["items"][0]["sentence"];
     let unknown = Uuid::now_v7();
-    for (id, args, told) in [
+    for (id, tool, args, told) in [
         (
             33,
-            json!({"action": "preview", "decision": decision}),
+            "core_preview_share",
+            json!({"decision": decision}),
             json!("no_write_role"),
         ),
         (
             34,
+            "core_share",
             json!({"action": "share", "decision": decision, "to": unknown, "give": [sentence]}),
             json!("no_write_role"),
         ),
         (
             35,
+            "core_share",
             json!({"action": "give", "decision": decision, "sentence": sentence}),
             json!("not_shared"),
         ),
         (
             36,
+            "core_share",
             json!({"action": "take_back", "decision": decision, "sentence": sentence}),
             json!(null),
         ),
     ] {
-        let answer = request(
-            id,
-            "tools/call",
-            json!({"name": "core_share", "arguments": args}),
-        )
-        .await?;
+        let answer = request(id, "tools/call", json!({"name": tool, "arguments": args})).await?;
         let output = &answer["result"]["structuredContent"];
-        assert_reply_matches_registered_schema(registry, "core_share", output);
+        assert_reply_matches_registered_schema(registry, tool, output);
         assert_eq!(output["refusals"][0]["code"], told, "{answer}");
     }
     Ok(())
