@@ -15,8 +15,8 @@ pub enum TurnsWanted<'a> {
     Newest(&'a str),
     Turn(MemoryId),
     /// The one turn directly after this one in its conversation, an agent's
-    /// turn before a person's of the same time. None when
-    /// that turn is forgotten, in another space, or recorded by somebody else.
+    /// turn before a person's of the same supplied time. None when that turn
+    /// is forgotten, in another space, or recorded by somebody else.
     Next(MemoryId),
 }
 

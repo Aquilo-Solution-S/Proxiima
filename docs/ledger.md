@@ -3478,9 +3478,14 @@ stateDiagram-v2
 - listItem: The start of a list item: a sign that opens no sentence, or a number or letter with a full stop, a colon or a bracket after it.
 - other
 
+**Same time**: Where two turns with the same time have it from.
+
+- supplied: Somebody supplied it for at least one of them, as for the pieces of one long message.
+- storing: Nobody supplied one, and the store filled in the moment it stored both, as for turns sent in one batch.
+
 **Other turn**: When another turn of the conversation was said, seen from a stored turn.
 
-- sameTime: At the same supplied time, as the pieces of one long message are stored.
+- sameTime: At the same time, and not next to it if the time is that of storing.
 - nextToItUntimed: Next to it in the order said, and one of the two has no supplied time.
 - apart
 
@@ -3496,7 +3501,7 @@ stateDiagram-v2
 - inNoTurn: No such turn holds the words as whole units.
 - mayGoOnElsewhere: They touch an edge of their turn, and another turn may hold the rest (`mayHoldTheRest`).
 - recordedByQuotingSession: The turn was recorded by the attested session that quotes it.
-- notTheNextTurn: An answer from another turn than the person's directly after its question. Any other turn between them breaks the link, also an agent's turn with the same time as the answer, a forgotten one and one the caller recorded that another space they read holds now.
+- notTheNextTurn: An answer from another turn than the person's directly after its question. Any other turn between them breaks the link, also an agent's turn with the same supplied time as the answer, a forgotten one and one the caller recorded that another space they read holds now.
 - saidAfterTheDecision: A turn said later than the decision, by more than `Proxiima.Memory.futureOccurrenceMinutes`. A turn without a supplied time counts as said when it was stored.
 
 **Stored with**: What is stored of a noted sentence, apart from its words.
@@ -3795,16 +3800,31 @@ stateDiagram-v2
 
 - ends unit: Whether a unit of quotation ends at a mark. A doubtful full stop ends none, and a list item stays with the sentence that introduces its list.
 
+| same speaker | later id | same time | may come next |
+| --- | --- | --- | --- |
+| yes | yes | supplied | yes |
+| yes | yes | storing | yes |
+| yes | no | supplied | yes |
+| yes | no | storing | no |
+| no | yes | supplied | yes |
+| no | yes | storing | yes |
+| no | no | supplied | no |
+| no | no | storing | no |
+
+- may come next: Whether a turn with the same time as this one may come next after it. Ids follow the order of storing, and a batch is stored in the order it was sent. So `laterId` decides between turns without a supplied time. Turns of one speaker with one supplied time may be the pieces of one message, stored in any order.
+
 **may hold the rest**: Whether the other turn may hold the rest of the message. A forgotten turn counts like a stored one, and so does one the caller recorded that another space they read holds now. The pieces may be stored in any order.
 
 ```mermaid
 stateDiagram-v2
   state "yes" as s0
   state "no" as s1
-  s0 --> s0 : sameTime
+  s0 --> s0 : sameTime (supplied)
+  s0 --> s1 : sameTime (storing)
   s0 --> s0 : nextToItUntimed
   s0 --> s1 : apart
-  s1 --> s1 : sameTime
+  s1 --> s1 : sameTime (supplied)
+  s1 --> s1 : sameTime (storing)
   s1 --> s1 : nextToItUntimed
   s1 --> s1 : apart
 ```
@@ -4196,9 +4216,17 @@ stateDiagram-v2
 
 `∀ (mark : Proxiima.Decisions.EndMark), Proxiima.Decisions.endsUnit mark Proxiima.Decisions.TextAfter.listItem = false`
 
+✓ **storing keeps the order sent**: An answer sent after its question in one batch follows it, and never the other way round.
+
+`∀ (sameSpeaker laterId : Bool), Proxiima.Decisions.mayComeNext sameSpeaker laterId Proxiima.Decisions.SameTime.storing = laterId`
+
 ✓ **an unknown time leaves a doubt**: Without the two times nobody can tell that a message is complete.
 
 `Proxiima.Decisions.mayHoldTheRest true Proxiima.Decisions.OtherTurn.nextToItUntimed = true`
+
+✓ **a shared moment of storing joins nothing**: The moment of storing is no time somebody spoke at. That two turns share it makes them no pieces of one message.
+
+`∀ (sameSpeaker : Bool), Proxiima.Decisions.mayHoldTheRest sameSpeaker (Proxiima.Decisions.OtherTurn.sameTime Proxiima.Decisions.SameTime.storing) = false`
 
 ✓ **only a stored unit is proven**: Only a stored unit is proven: what may go on in another turn, a turn the quoting session recorded itself, a "Yes." to another question and what was said later all prove nothing.
 

@@ -1438,7 +1438,8 @@ async fn decision_sentences_stand_in_the_order_of_their_turns() -> TestResult {
     Ok(())
 }
 
-// `Proxiima.Decisions.an_unknown_time_leaves_a_doubt`.
+// `Proxiima.Decisions.an_unknown_time_leaves_a_doubt`,
+// `Proxiima.Decisions.SameTime`.
 #[tokio::test]
 async fn decision_pieces_match_ledger_vectors() -> TestResult {
     let shop = Shop::new("proxiima_decision_rest").await?;
@@ -1447,11 +1448,18 @@ async fn decision_pieces_match_ledger_vectors() -> TestResult {
     let rows = vectors["Proxiima.Decisions.mayHoldTheRest"]
         .as_array()
         .ok_or("vectors")?;
-    assert_eq!(rows.len(), 6);
+    assert_eq!(rows.len(), 8);
     for (at, row) in rows.iter().enumerate() {
         let conversation = format!("codex/{at}");
-        let second = match row["in"][1].as_str().ok_or("other turn")? {
-            "sameTime" => Some("2026-03-02T09:00:00Z"),
+        let other = &row["in"][1];
+        let second = match other["sameTime"][0]
+            .as_str()
+            .or(other.as_str())
+            .ok_or("turn")?
+        {
+            "supplied" => Some("2026-03-02T09:00:00Z"),
+            // `decision_arrival_of_a_batch_without_times_proves_its_turns`.
+            "storing" => continue,
             "nextToItUntimed" => None,
             "apart" => Some("2026-03-02T09:01:00Z"),
             other => panic!("unknown turn {other}"),

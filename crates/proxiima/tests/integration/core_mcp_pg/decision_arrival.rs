@@ -302,6 +302,336 @@ async fn decision_arrival_of_a_piece_proves_no_edge() -> TestResult {
     Ok(())
 }
 
+/// Turns in the order said: who, whether at a supplied time, and what. The
+/// supplied time is one for all of them.
+type Untimed<'a> = (&'a str, bool, &'a str);
+
+fn undated(conversation: &str, turns: &[Untimed<'_>]) -> Vec<Value> {
+    let turn = |(at, (speaker, timed, text)): (usize, &Untimed<'_>)| {
+        let mut turn = json!({"conversation_id": conversation, "speaker": speaker, "text": text,
+                              "idempotency_key": format!("{conversation} {at}")});
+        if *timed {
+            turn["observed_at"] = json!("2026-03-02T09:00:00Z");
+        }
+        turn
+    };
+    turns.iter().enumerate().map(turn).collect()
+}
+
+const GATE: Untimed = ("user", false, "Open the gate at nine.");
+const CLOSE: Untimed = ("agent", false, "Shall it close at ten?");
+const PLEASE: Untimed = ("user", false, "Yes, please.");
+const DOOR: Untimed = ("agent", false, "Shall we paint the door?");
+const BLUE: Untimed = ("user", false, "Make it blue.");
+
+/// `turns` as an agent quotes them, each answer with its question's place.
+fn quoted(conversation: &str, turns: &[(Untimed<'_>, Option<usize>)]) -> Value {
+    let sentence = |((speaker, _, words), answers): &(Untimed<'_>, Option<usize>)| {
+        let mut sentence = said(conversation, (speaker, 0, words));
+        if let Some(question) = answers {
+            sentence["answers"] = json!(question);
+        }
+        sentence
+    };
+    turns.iter().map(sentence).collect()
+}
+
+impl Shop {
+    /// Store `turns` in one batch. Says whether all of them have one time.
+    async fn send(&self, conversation: &str, turns: &[Untimed<'_>]) -> TestResult<bool> {
+        let turns = undated(conversation, turns);
+        self.call("core_record_utterance_batch", json!({"turns": turns}))
+            .await?;
+        let admin = self.env.admin().await?;
+        let times: i64 = sqlx::query_scalar(
+            "SELECT count(DISTINCT m.occurred_at) FROM proxiima_core.memory m
+               JOIN proxiima_core.utterance_v1 u USING (t) WHERE u.conversation_id = $1",
+        )
+        .bind(conversation)
+        .fetch_one(&admin)
+        .await?;
+        admin.close().await;
+        Ok(times == 1)
+    }
+}
+
+/// Turns sent in one batch without a time are stored in one moment. The moment
+/// makes them no pieces of one message, and an answer still follows its own
+/// question, whether the decision, its share or the batch comes first.
+// `Proxiima.Decisions.a_shared_moment_of_storing_joins_nothing`,
+// `Proxiima.Decisions.storing_keeps_the_order_sent`.
+#[tokio::test]
+async fn decision_arrival_of_a_batch_without_times_proves_its_turns() -> TestResult {
+    let shop = Shop::new("proxiima_arrival_untimed").await?;
+    let noted = "noted";
+    let proven = "proven";
+    let cases: [(&[Untimed<'_>], Vec<(Untimed<'_>, Option<usize>)>, &[&str]); 6] = [
+        (
+            &[GATE, CLOSE, PLEASE],
+            vec![(GATE, None), (CLOSE, None), (PLEASE, Some(1))],
+            &[proven, proven, proven],
+        ),
+        // Two questions with their answers, all in one moment.
+        (
+            &[CLOSE, PLEASE, DOOR, BLUE],
+            vec![
+                (CLOSE, None),
+                (PLEASE, Some(0)),
+                (DOOR, None),
+                (BLUE, Some(2)),
+            ],
+            &[proven, proven, proven, proven],
+        ),
+        // Neither answer belongs to the other question.
+        (
+            &[CLOSE, PLEASE, DOOR, BLUE],
+            vec![
+                (CLOSE, None),
+                (BLUE, Some(0)),
+                (DOOR, None),
+                (PLEASE, Some(2)),
+            ],
+            &[proven, noted, proven, noted],
+        ),
+        // Directly after each other, one speaker's turns may be one message.
+        (
+            &[GATE, BLUE, CLOSE],
+            vec![(GATE, None), (BLUE, None), (CLOSE, None)],
+            &[noted, noted, proven],
+        ),
+        (
+            &[CLOSE, PLEASE, BLUE],
+            vec![(CLOSE, None), (PLEASE, Some(0)), (BLUE, None)],
+            &[proven, noted, noted],
+        ),
+        // The question that was asked last is the one that was answered.
+        (
+            &[DOOR, GATE, CLOSE, PLEASE],
+            vec![(DOOR, None), (PLEASE, Some(0)), (GATE, Some(0))],
+            &[proven, noted, proven],
+        ),
+    ];
+    for order in ["the batch", "the decision", "the share"] {
+        for (number, (turns, quotes, expected)) in cases.iter().enumerate() {
+            let mut in_one_moment = false;
+            for round in 0..20 {
+                let conversation = format!("codex/{order} {number} {round}");
+                let quotes = quoted(&conversation, quotes);
+                let read = match order {
+                    "the batch" => {
+                        in_one_moment = shop.send(&conversation, turns).await?;
+                        shop.decide(quotes).await?
+                    }
+                    "the decision" => {
+                        let decision = shop.decide(quotes).await?;
+                        in_one_moment = shop.send(&conversation, turns).await?;
+                        decision
+                    }
+                    _ => {
+                        let made = shop.correct_as(&shop.me, quotes).await?;
+                        let give = (0..expected.len()).map(|at| slot(&made, at)).collect();
+                        let shared = shop.share_as(&shop.me, &handle_of(&made)?, give).await?;
+                        in_one_moment = shop.send(&conversation, turns).await?;
+                        let joined = handle_of(&shared)?;
+                        let theirs = shop.colleague_why(&joined).await?;
+                        assert_eq!(
+                            proof_of_each(&theirs, &quotes),
+                            *expected,
+                            "{number}: {theirs}"
+                        );
+                        joined
+                    }
+                };
+                let why = shop.why(&read).await?;
+                assert_eq!(
+                    proof_of_each(&why, &quotes),
+                    *expected,
+                    "{order} first, {number}: {why}"
+                );
+                if in_one_moment {
+                    break;
+                }
+            }
+            assert!(in_one_moment, "no batch was stored in one moment");
+        }
+    }
+    shop.env.shutdown().await;
+    Ok(())
+}
+
+/// The proof of each of `quotes`, in their order.
+fn proof_of_each<'w>(why: &'w Value, quotes: &Value) -> Vec<&'w str> {
+    let items = why["sentences"]["items"].as_array().unwrap();
+    let proof = |quote: &Value| {
+        let item = items.iter().find(|item| item["text"] == quote["said"]);
+        item.unwrap()["proof"].as_str().unwrap()
+    };
+    quotes.as_array().unwrap().iter().map(proof).collect()
+}
+
+/// One supplied time among turns with the same time leaves the doubt for all of
+/// them, also for the one stored in just that moment.
+// `Proxiima.Decisions.SameTime.supplied`.
+#[tokio::test]
+async fn decision_arrival_of_a_supplied_time_leaves_the_doubt() -> TestResult {
+    let shop = Shop::new("proxiima_arrival_supplied").await?;
+    let conversation = "codex/1";
+    shop.send(conversation, &[GATE]).await?;
+    let admin = shop.env.admin().await?;
+    let stored: OffsetDateTime = sqlx::query_scalar(
+        "SELECT m.occurred_at FROM proxiima_core.memory m
+           JOIN proxiima_core.utterance_v1 u USING (t) WHERE u.conversation_id = $1",
+    )
+    .bind(conversation)
+    .fetch_one(&admin)
+    .await?;
+    admin.close().await;
+    for (speaker, _, text) in [CLOSE, BLUE] {
+        let turn = json!({"conversation_id": conversation, "speaker": speaker, "text": text,
+                          "observed_at": stored.format(&Rfc3339)?, "idempotency_key": text});
+        shop.call("core_record_utterance", turn).await?;
+    }
+    let quotes = quoted(conversation, &[(GATE, None), (CLOSE, None), (BLUE, None)]);
+    let why = shop.why(&shop.decide(quotes.clone()).await?).await?;
+    assert_eq!(
+        proof_of_each(&why, &quotes),
+        ["noted", "proven", "noted"],
+        "{why}"
+    );
+    shop.env.shutdown().await;
+    Ok(())
+}
+
+/// A batch proves what the same turns prove one by one, in every order of
+/// speakers and with every choice of turns that name a time.
+#[tokio::test]
+async fn decision_arrival_of_a_batch_proves_what_its_turns_would() -> TestResult {
+    let shop = Shop::new("proxiima_arrival_set").await?;
+    let words = [
+        "Zebras at nine.",
+        "Quaggas at ten.",
+        "Okapis sleep.",
+        "Tapirs swim.",
+    ];
+    let mut in_one_moment = 0;
+    let shapes = (0..64_u32)
+        .map(|n| (3, n & 7, n >> 3))
+        .chain((0..16).map(|n| (4, n, 0)));
+    for (number, (length, users, timed)) in shapes.enumerate() {
+        let turns: Vec<Untimed<'_>> = (0..length)
+            .map(|at| {
+                let speaker = if users >> at & 1 == 1 {
+                    "user"
+                } else {
+                    "agent"
+                };
+                (speaker, timed >> at & 1 == 1, words[at])
+            })
+            .collect();
+        // Every turn, and every later answer to every question.
+        let mut quotes = vec![turns.iter().map(|turn| (*turn, None)).collect::<Vec<_>>()];
+        for (at, question) in turns.iter().enumerate() {
+            for answer in turns.iter().skip(at + 1) {
+                if (question.0, answer.0) == ("agent", "user") {
+                    quotes.push(vec![(*question, None), (*answer, Some(0))]);
+                }
+            }
+        }
+        let mut found = Vec::new();
+        for batch in [true, false] {
+            let conversation = format!("codex/{number} {batch}");
+            if batch {
+                let one = shop.send(&conversation, &turns).await?;
+                in_one_moment += usize::from(one && timed == 0);
+            } else {
+                for turn in undated(&conversation, &turns) {
+                    shop.call("core_record_utterance", turn).await?;
+                }
+            }
+            let mut proofs = Vec::new();
+            for quotes in &quotes {
+                let quotes = quoted(&conversation, quotes);
+                let why = shop.why(&shop.decide(quotes.clone()).await?).await?;
+                proofs.push(proof_of_each(&why, &quotes).join(" "));
+            }
+            found.push(proofs);
+        }
+        assert_eq!(found[0], found[1], "{turns:?}");
+    }
+    assert!(in_one_moment > 5, "{in_one_moment}");
+    shop.env.shutdown().await;
+    Ok(())
+}
+
+/// A sentence that an earlier build left `noted` beside its stored turn gets
+/// its proof with the next write that looks at the conversation: a turn said
+/// at most five minutes after the decision, or a decision that notes a
+/// sentence of it. A read changes nothing, nor does the same batch again, nor
+/// a turn said later.
+#[tokio::test]
+async fn decision_arrival_looks_again_at_a_sentence_left_noted() -> TestResult {
+    let shop = Shop::new("proxiima_arrival_left").await?;
+    let turns = [GATE, CLOSE, PLEASE];
+    let quotes = [(GATE, None), (CLOSE, None), (PLEASE, Some(1))];
+    for (heals, proven) in [
+        ("a read", false),
+        ("the same batch", false),
+        ("a later turn", false),
+        ("a turn", true),
+        ("a decision", true),
+    ] {
+        let decision = shop.decide(quoted(heals, &quotes)).await?;
+        shop.send(heals, &turns).await?;
+        assert_eq!(shop.proofs(&decision).await?, ["proven"; 3]);
+        // What the earlier build left: the two sentences of the person.
+        let admin = shop.env.admin().await?;
+        for table in ["decision_sentence_original", "decision_sentence"] {
+            let mut sql = proxiima_core::SqlText::new("UPDATE proxiima_core.");
+            sql.push(table)
+                .push(" SET proof = 'noted', said_at = NULL, tool = NULL, recorded_apart = false");
+            if table == "decision_sentence_original" {
+                sql.push(", turn = NULL");
+            }
+            sql.push(" WHERE t = $1 AND speaker = 'person'");
+            let left = sqlx::query(sql)
+                .bind(Uuid::parse_str(&decision)?)
+                .execute(&admin)
+                .await?;
+            assert_eq!(left.rows_affected(), 2);
+        }
+        admin.close().await;
+        match heals {
+            "a read" => {}
+            "the same batch" => {
+                shop.send(heals, &turns).await?;
+            }
+            "a later turn" => {
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                let later = OffsetDateTime::now_utc() + time::Duration::seconds(5 * 60 - 1);
+                let turn = json!({"conversation_id": heals, "speaker": "agent", "text": "Done.",
+                                  "observed_at": later.format(&Rfc3339)?,
+                                  "idempotency_key": heals});
+                shop.call("core_record_utterance", turn).await?;
+            }
+            "a turn" => {
+                shop.arrive(heals, ("agent", 1, "Hello.")).await?;
+            }
+            _ => {
+                shop.decide(json!([said(heals, ("user", 1, "Paint the gate."))]))
+                    .await?;
+            }
+        }
+        let expected = if proven { "proven" } else { "noted" };
+        assert_eq!(
+            shop.proofs(&decision).await?,
+            [expected, "proven", expected],
+            "{heals}"
+        );
+    }
+    shop.env.shutdown().await;
+    Ok(())
+}
+
 /// What a colleague says under the same conversation ID is theirs, in their
 /// own space and in the group.
 #[tokio::test]

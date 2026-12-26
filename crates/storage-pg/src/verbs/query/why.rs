@@ -33,11 +33,12 @@ struct TurnRow {
 
 /// The turns of the conversation `$2` names, forgotten ones included, in the
 /// order said, each with whether another may hold the rest of its message
-/// (`Proxiima.Decisions.mayHoldTheRest`): all of the space `$1`, and those
-/// `$3` recorded that another space of `$4` holds. What somebody else recorded
-/// there changes nothing, for a changed proof would tell that it exists. Only
-/// a live turn of the space `$1` that `$3` recorded is `usable`. The others
-/// count, and the query never returns them.
+/// (`Proxiima.Decisions.mayHoldTheRest`) and whether the turns of its time are
+/// `in_order` by id, for none has a supplied time: all of the space `$1`, and
+/// those `$3` recorded that another space of `$4` holds. What somebody else
+/// recorded there changes nothing, for a changed proof would tell that it
+/// exists. Only a live turn of the space `$1` that `$3` recorded is `usable`.
+/// The others count, and the query never returns them.
 macro_rules! talk {
     ($conversation:literal, $wanted:literal) => {
         concat!(
@@ -45,7 +46,9 @@ macro_rules! talk {
                  SELECT m.t, m.\"by\", m.via, m.occurred_at,
                         m.forgotten_at IS NULL AND m.owner_id = $1 AND m.\"by\" = $3 AS usable,
                         proxiima_core.memory_created_at(m.t) AS created_at, u.speaker,
-                        m.occurred_at = proxiima_core.memory_created_at(m.t) AS untimed
+                        m.occurred_at = proxiima_core.memory_created_at(m.t) AS untimed,
+                        bool_and(m.occurred_at = proxiima_core.memory_created_at(m.t))
+                            OVER (PARTITION BY m.occurred_at) AS in_order
                    FROM proxiima_core.utterance_v1 u
                    JOIN proxiima_core.memory_including_forgotten m ON m.t = u.t
                   WHERE (m.owner_id = $1 OR (m.owner_id = ANY($4::uuid[]) AND m.\"by\" = $3))
@@ -53,7 +56,8 @@ macro_rules! talk {
             $conversation,
             "), talk AS (
                  SELECT said.*,
-                        count(*) OVER (PARTITION BY speaker, occurred_at) > 1
+                        (NOT in_order
+                         AND count(*) OVER (PARTITION BY speaker, occurred_at) > 1)
                         OR COALESCE(lag(speaker) OVER line = speaker
                                     AND (untimed OR lag(untimed) OVER line), false)
                         OR COALESCE(lead(speaker) OVER line = speaker
@@ -101,14 +105,17 @@ pub(crate) async fn conversation_turns_on_connection(
         .bind(writer)
         .bind(&read_owners),
         // Pieces of the turn itself come next wherever they were stored, and
-        // of two turns with one time the agent's may be the earlier one.
+        // of two turns with one supplied time the agent's may be the earlier
+        // one. Turns stored in one moment without a time follow their ids
+        // (`Proxiima.Decisions.mayComeNext`).
         TurnsWanted::Next(turn) => sqlx::query_as(talk!(
             "(SELECT conversation_id FROM proxiima_core.utterance_v1 WHERE t = $2)",
             "SELECT n.* FROM talk n JOIN talk named ON named.t = $2
               WHERE n.t <> named.t
                 AND ((n.occurred_at, n.t) > (named.occurred_at, named.t)
-                     OR (n.occurred_at = named.occurred_at AND n.speaker = named.speaker))
-              ORDER BY n.occurred_at, n.speaker = 'user', n.t LIMIT 1"
+                     OR (NOT named.in_order AND n.occurred_at = named.occurred_at
+                         AND n.speaker = named.speaker))
+              ORDER BY n.occurred_at, NOT n.in_order AND n.speaker = 'user', n.t LIMIT 1"
         ))
         .bind(owner.into_inner())
         .bind(turn.into_inner())

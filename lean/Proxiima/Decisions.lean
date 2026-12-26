@@ -110,10 +110,29 @@ theorem a_list_stays_with_its_introduction (mark : EndMark) : endsUnit mark .lis
   | sure => rfl
   | fullStop word => cases word <;> rfl
 
+/-- Where two turns with the same time have it from. -/
+inductive SameTime where
+  /-- Somebody supplied it for at least one of them, as for the pieces of one long message. -/
+  | supplied
+  /-- Nobody supplied one, and the store filled in the moment it stored both, as for turns sent in one batch. -/
+  | storing
+  deriving DecidableEq
+
+/-- Whether a turn with the same time as this one may come next after it. Ids follow the order of storing, and a batch is stored in the order it was sent. So `laterId` decides between turns without a supplied time. Turns of one speaker with one supplied time may be the pieces of one message, stored in any order. -/
+def mayComeNext : (sameSpeaker laterId : Bool) → SameTime → Bool
+  | true, true, .supplied | true, false, .supplied | false, true, .supplied
+  | true, true, .storing | false, true, .storing => true
+  | false, false, .supplied | true, false, .storing | false, false, .storing => false
+
+/-- An answer sent after its question in one batch follows it, and never the other way round. -/
+theorem storing_keeps_the_order_sent (sameSpeaker laterId : Bool) :
+    mayComeNext sameSpeaker laterId .storing = laterId := by
+  cases sameSpeaker <;> cases laterId <;> rfl
+
 /-- When another turn of the conversation was said, seen from a stored turn. -/
 inductive OtherTurn where
-  /-- At the same supplied time, as the pieces of one long message are stored. -/
-  | sameTime
+  /-- At the same time, and not next to it if the time is that of storing. -/
+  | sameTime (time : SameTime)
   /-- Next to it in the order said, and one of the two has no supplied time. -/
   | nextToItUntimed
   | apart
@@ -121,11 +140,17 @@ inductive OtherTurn where
 
 /-- Whether the other turn may hold the rest of the message. A forgotten turn counts like a stored one, and so does one the caller recorded that another space they read holds now. The pieces may be stored in any order. -/
 def mayHoldTheRest : (sameSpeaker : Bool) → OtherTurn → Bool
-  | true, .sameTime | true, .nextToItUntimed => true
-  | true, .apart | false, .sameTime | false, .nextToItUntimed | false, .apart => false
+  | true, .sameTime .supplied | true, .nextToItUntimed => true
+  | true, .sameTime .storing | true, .apart | false, .sameTime .supplied
+  | false, .sameTime .storing | false, .nextToItUntimed | false, .apart => false
 
 /-- Without the two times nobody can tell that a message is complete. -/
 theorem an_unknown_time_leaves_a_doubt : mayHoldTheRest true .nextToItUntimed = true := rfl
+
+/-- The moment of storing is no time somebody spoke at. That two turns share it makes them no pieces of one message. -/
+theorem a_shared_moment_of_storing_joins_nothing (sameSpeaker : Bool) :
+    mayHoldTheRest sameSpeaker (.sameTime .storing) = false := by
+  cases sameSpeaker <;> rfl
 
 /-- What a reader is told about where a sentence comes from. It never says who said it. -/
 inductive Proof where
@@ -147,7 +172,7 @@ inductive Quoted where
   | mayGoOnElsewhere
   /-- The turn was recorded by the attested session that quotes it. -/
   | recordedByQuotingSession
-  /-- An answer from another turn than the person's directly after its question. Any other turn between them breaks the link, also an agent's turn with the same time as the answer, a forgotten one and one the caller recorded that another space they read holds now. -/
+  /-- An answer from another turn than the person's directly after its question. Any other turn between them breaks the link, also an agent's turn with the same supplied time as the answer, a forgotten one and one the caller recorded that another space they read holds now. -/
   | notTheNextTurn
   /-- A turn said later than the decision, by more than `Proxiima.Memory.futureOccurrenceMinutes`. A turn without a supplied time counts as said when it was stored. -/
   | saidAfterTheDecision
