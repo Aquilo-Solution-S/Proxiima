@@ -5,6 +5,7 @@ use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::error::map_err;
+use crate::read_transaction::ReadTransaction;
 
 /// Begin a transaction guarded by authenticated owner authority.
 ///
@@ -20,40 +21,69 @@ pub async fn begin_owner_transaction(
     pool: &PgPool,
     scope: &OwnerScope,
 ) -> Result<Transaction<'static, Postgres>, StorageError> {
-    begin_scoped(pool, crate::platform_scope::BEGIN_READ_COMMITTED, scope).await
-}
-
-/// [`begin_owner_transaction`] for a read whose statements must see one state
-/// of the store.
-///
-/// # Errors
-///
-/// Returns the database's error, or the refusal of an expired scope.
-pub(crate) async fn begin_owner_snapshot(
-    pool: &PgPool,
-    scope: &OwnerScope,
-) -> Result<Transaction<'static, Postgres>, StorageError> {
-    begin_scoped(
-        pool,
-        "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
-        scope,
-    )
-    .await
-}
-
-/// `begin` and `scope`'s settings in one round trip: every owner read and
-/// write opens a transaction, so a second one is paid by each of them.
-async fn begin_scoped(
-    pool: &PgPool,
-    begin: &'static str,
-    scope: &OwnerScope,
-) -> Result<Transaction<'static, Postgres>, StorageError> {
-    let mut sql = SqlText::new(begin);
+    // One round trip: every owner write opens a transaction.
+    let mut sql = SqlText::new(crate::platform_scope::BEGIN_READ_COMMITTED);
     sql.push("; ").push_text(&owner_scope_sql(scope)?);
     let transaction = pool.begin_with(sql).await.map_err(map_err)?;
     // After the wait for a connection, which the authority may not outlive.
     refuse_expired(scope)?;
     Ok(transaction)
+}
+
+/// Begin a read under `scope`.
+///
+/// # Errors
+///
+/// Refuses a missing or an expired scope; otherwise the database's error.
+pub(crate) async fn begin_owner_read(
+    pool: &PgPool,
+    scope: Option<&OwnerScope>,
+) -> Result<ReadTransaction, StorageError> {
+    begin_owner_read_with(pool, require_owner_scope(scope)?, &SqlText::new("")).await
+}
+
+/// [`begin_owner_read`] with `settings`, statements each led by a `;`, that
+/// hold for this read.
+///
+/// # Errors
+///
+/// As [`begin_owner_read`].
+pub(crate) async fn begin_owner_read_with(
+    pool: &PgPool,
+    scope: &OwnerScope,
+    settings: &SqlText,
+) -> Result<ReadTransaction, StorageError> {
+    let mut bind = owner_scope_sql(scope)?;
+    bind.push_text(settings);
+    let read = ReadTransaction::begin(pool, &bind).await.map_err(map_err)?;
+    // After the wait for a connection, which the authority may not outlive.
+    refuse_expired(scope)?;
+    Ok(read)
+}
+
+/// What `proxiima_core.search_owner_ids()` answers in a transaction bound to
+/// `scope`.
+pub(crate) fn search_owners(scope: &OwnerScope) -> Vec<Uuid> {
+    let mut owners = owner_ids(scope.readable_owners(MemoryKind::Fact));
+    owners.extend(owner_ids(scope.writable_owners(MemoryKind::Fact)));
+    owners
+}
+
+/// [`begin_owner_read`] for statements that must see one state of the store.
+///
+/// # Errors
+///
+/// As [`begin_owner_read`].
+pub(crate) async fn begin_owner_read_snapshot(
+    pool: &PgPool,
+    scope: Option<&OwnerScope>,
+) -> Result<ReadTransaction, StorageError> {
+    let scope = require_owner_scope(scope)?;
+    let read = ReadTransaction::begin_snapshot(pool, &owner_scope_sql(scope)?)
+        .await
+        .map_err(map_err)?;
+    refuse_expired(scope)?;
+    Ok(read)
 }
 
 fn owner_ids(owners: Vec<OwnerId>) -> Vec<Uuid> {
@@ -310,20 +340,57 @@ mod tests {
             .with_expires_at(Some(std::time::SystemTime::now() + lifetime)),
         );
         let scope = context.owner_scope().expect("sealed scope");
-        let (transaction, snapshot, ()) = tokio::join!(
+        let (transaction, read, snapshot, ()) = tokio::join!(
             begin_owner_transaction(&pool, scope),
-            super::begin_owner_snapshot(&pool, scope),
+            super::begin_owner_read(&pool, Some(scope)),
+            super::begin_owner_read_snapshot(&pool, Some(scope)),
             async {
                 tokio::time::sleep(lifetime).await;
                 drop(held);
             }
         );
-        for begun in [transaction, snapshot] {
+        for begun in [transaction.map(drop), read.map(drop), snapshot.map(drop)] {
             assert!(
                 matches!(begun, Err(proxiima_core::StorageError::Forbidden(_))),
                 "{begun:?}"
             );
         }
+    }
+
+    /// The next borrower of the connection starts outside the read, under
+    /// nobody's scope.
+    #[tokio::test]
+    async fn a_dropped_read_wrote_nothing_and_leaves_no_scope() {
+        let (_pg, database) = crate::test_fixtures::fresh_pg("proxiima_dropped_read").await;
+        let (url, _) = proxiima_pg_testkit::split_role_urls(&database)
+            .await
+            .expect("split roles");
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&url)
+            .await
+            .expect("one-connection pool");
+        let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
+        let mut read = super::begin_owner_read(&pool, Some(&owner_scope_for_tests(&[owner])))
+            .await
+            .expect("read");
+        assert!(
+            owner_setting(&mut read)
+                .await
+                .contains(&owner.into_inner().to_string())
+        );
+        let refused = sqlx::query("SELECT proxiima_core.ensure_owner_row($1)")
+            .bind(owner.into_inner())
+            .execute(&mut *read)
+            .await
+            .expect_err("a read writes no row");
+        let code = refused
+            .as_database_error()
+            .and_then(sqlx::error::DatabaseError::code);
+        assert_eq!(code.as_deref(), Some("25006"), "{refused}");
+        drop(read);
+        let mut next = pool.acquire().await.expect("the same connection");
+        assert_eq!(owner_setting(&mut next).await, "");
     }
 
     async fn owner_setting(tx: &mut sqlx::PgConnection) -> String {

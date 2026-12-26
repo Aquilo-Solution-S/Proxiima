@@ -433,12 +433,6 @@ fn join_goal_ids(ids: &[crate::GoalId]) -> String {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MemoryKindRow {
-    pub memory_id: MemoryId,
-    pub kind: EntityKind,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemoryGraphPayloadRow {
     pub memory_id: MemoryId,
     pub tags: Option<Vec<String>>,

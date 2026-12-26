@@ -7,7 +7,7 @@ use proxiima_core::storage_ports::{
     CandidateBound, VectorCandidate, VectorCandidatePage, VectorIndex,
 };
 use proxiima_core::{EmbeddingDim, MemoryId, OwnerId, PgIdent, SpaceVector, SqlText, StorageError};
-use sqlx::{Postgres, Transaction};
+use sqlx::PgConnection;
 
 use crate::error::map_err;
 use crate::pgvector::{Lane, vector};
@@ -37,11 +37,11 @@ impl std::fmt::Debug for StoreVectors {
     }
 }
 
-/// Read up to `window` nearest memories in the caller's transaction. The schema
+/// Read up to `window` nearest memories on the caller's connection. The schema
 /// list must contain a participating projection. An empty list admits nothing
 /// (`Proxiima.Search.vectorSchemaEligible`).
 pub(crate) async fn local_nearest(
-    context: &mut Transaction<'static, Postgres>,
+    connection: &mut PgConnection,
     owners: &[OwnerId],
     query: &SpaceVector,
     window: u32,
@@ -78,7 +78,7 @@ pub(crate) async fn local_nearest(
         ))
         .bind(schema_ids)
         .bind(kind)
-        .fetch_all(context.as_mut())
+        .fetch_all(connection)
         .await
         .map_err(map_err)?;
     // A short nonempty page claims no exhaustion, though one is returned only

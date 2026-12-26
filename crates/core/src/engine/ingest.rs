@@ -459,83 +459,54 @@ impl Engine {
     where
         A: EngineAuthority + ?Sized,
     {
+        // A repeated declaration names the same endpoint, which is judged once.
         let mut out: Vec<EdgeEndpoint> = Vec::with_capacity(targets.len());
-        // Kind comparison is deferred out of the admission loop and grouped
-        // under the permit owner that admitted each target: one kind load per
-        // owner, not one per target. A Vec and not a map because the order a
-        // caller met the owners is the order their mismatches surface.
-        let mut deferred_kinds: Vec<(OwnerId, Vec<(MemoryId, EntityKind)>)> = Vec::new();
         for target in targets {
-            // A repeated declaration names the same endpoint, and the first
-            // occurrence already admitted it. Skipping here and not at the
-            // push below keeps a duplicate out of admission: each distinct
-            // target is checked once.
-            if out.contains(target) {
-                continue;
+            if !out.contains(target) {
+                out.push(*target);
             }
-            match target.entity() {
+        }
+        // A reference the write declares is a source: refused by name.
+        let committed: Vec<MemoryId> = out
+            .iter()
+            .filter_map(|target| target.memory_id())
+            .filter(|id| !session_visible.contains(id))
+            .collect();
+        let permits = self.authorize_source_reads(authority, &committed).await?;
+        let mut stored = committed.into_iter().zip(permits);
+        for target in &out {
+            let actual = match target.entity() {
                 crate::EntityRef::Memory(memory_id) if session_visible.contains(&memory_id) => {
-                    let actual = session_visible_kinds
+                    session_visible_kinds
                         .iter()
                         .find_map(|(id, kind)| (*id == memory_id).then_some(*kind))
                         .ok_or_else(|| {
                             ProtocolError::internal(
                                 "session-visible Fact reference is missing its stored kind",
                             )
-                        })?;
-                    if actual != target.kind() {
-                        return Err(ProtocolError::invalid_argument(
-                            field,
-                            format!(
-                                "declared target kind {} does not match stored kind {}",
-                                target.kind().as_str(),
-                                actual.as_str()
-                            ),
-                        ));
-                    }
+                        })?
                 }
-                crate::EntityRef::Memory(memory_id) => {
-                    // A reference the write declares is a source: refused by name.
-                    let permit = self
-                        .authorize_source_reads(authority, &[memory_id])
-                        .await?
-                        .remove(0);
-                    let owner = *permit.owner();
-                    match deferred_kinds
-                        .iter_mut()
-                        .find(|(admitted, _)| *admitted == owner)
-                    {
-                        Some((_, declared)) => declared.push((memory_id, target.kind())),
-                        None => deferred_kinds.push((owner, vec![(memory_id, target.kind())])),
-                    }
+                crate::EntityRef::Memory(_) => {
+                    let (id, permit) = stored
+                        .next()
+                        .ok_or_else(|| ProtocolError::internal("a source was not judged"))?;
+                    permit.live_kind(id)?
                 }
                 crate::EntityRef::Goal(goal_id) => {
                     self.authorize_entry_read(authority, crate::EntityId::Goal(goal_id))
                         .await?;
+                    continue;
                 }
-            }
-            out.push(*target);
-        }
-        for (owner, declared) in &deferred_kinds {
-            let memory_ids: Vec<MemoryId> = declared.iter().map(|(id, _)| *id).collect();
-            let stored = self
-                .load_required_memory_kinds(
-                    self.operation_authority(authority)?.authz().owner_scope(),
-                    owner,
-                    &memory_ids,
-                )
-                .await?;
-            for ((_, target_kind), actual) in declared.iter().zip(stored) {
-                if actual != *target_kind {
-                    return Err(ProtocolError::invalid_argument(
-                        field,
-                        format!(
-                            "declared target kind {} does not match stored kind {}",
-                            target_kind.as_str(),
-                            actual.as_str()
-                        ),
-                    ));
-                }
+            };
+            if actual != target.kind() {
+                return Err(ProtocolError::invalid_argument(
+                    field,
+                    format!(
+                        "declared target kind {} does not match stored kind {}",
+                        target.kind().as_str(),
+                        actual.as_str()
+                    ),
+                ));
             }
         }
         Ok(out)

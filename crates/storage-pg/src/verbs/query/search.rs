@@ -27,8 +27,8 @@
 //!    all. See [`admit_side_restriction`]. A semantic search skips this
 //!    step: its one leg's last round already admitted every hit with this
 //!    statement narrowed further, so the page takes those rows.
-//! 4. **snippets** — one primary-key lookup per distinct sidecar present in
-//!    the PAGE, after admission and paging have run. The text lives in
+//! 4. **snippets** — one statement, a primary-key lookup per distinct sidecar
+//!    present in the PAGE, after admission and paging have run. The text lives in
 //!    exactly one place and is fetched for at most `limit` rows
 //!    instead of for the whole candidate window.
 //! 5. **pins** — engine neighbor load, only if the caller asked
@@ -47,7 +47,6 @@ use std::num::NonZeroU16;
 
 use crate::error::map_err;
 use crate::pg_enums::PgMemoryKind;
-use crate::pgvector::set_hnsw_search_sql;
 use crate::projection::{projection_key_ident, sidecar_text_sql};
 use crate::tuning::PgTuning;
 use proxiima_core::spiice::{
@@ -58,16 +57,16 @@ use proxiima_core::storage_ports::{
 };
 use proxiima_core::verbs::query::{
     ConversationFrom, ConversationListing, EntityKind, MemorySearchPage, MemorySearchRequest,
-    MemorySearchResult, SearchCursor, SearchMode, SearchOrder, SearchTimeBasis, SupersessionStatus,
-    TagMatch, like_pattern, search_page_limit,
+    MemorySearchResult, MemorySearchScope, SearchCursor, SearchMode, SearchOrder, SearchTimeBasis,
+    SupersessionStatus, TagMatch, like_pattern, search_page_limit,
 };
 use proxiima_core::verbs::schema::{MemorySearchProjection, PayloadKind, RenderBands};
 use proxiima_core::{MemoryId, MemoryKind, OwnerId, SchemaId, StorageError};
 use proxiima_core::{PgIdent, SqlText};
-use sqlx::{PgConnection, Postgres, Transaction};
+use sqlx::{PgConnection, Postgres};
 
 use super::embedding_candidates::{SEMANTIC_SCAN_CAP, next_candidate_window};
-use super::lineage::load_one_schema_snippets_on_connection;
+use super::lineage::load_snippets_on_connection;
 use super::memories::{TagSpec, tag_predicate};
 
 mod hybrid;
@@ -150,13 +149,81 @@ struct SemanticAdmitRow {
     similar: bool,
 }
 
-/// Request search on a caller-owned transaction connection. All candidate,
-/// admission, and snippet statements are serialized on that connection.
-pub(crate) async fn search_memories_on_connection(
-    connection: &mut Transaction<'static, Postgres>,
+/// Search as `scope`, in one read: every candidate, admission and snippet
+/// statement runs on it, one after the other.
+pub(crate) async fn search_memories(
+    pool: &sqlx::PgPool,
+    scope: &proxiima_core::OwnerScope,
     req: &MemorySearchRequest,
     projections: &[MemorySearchProjection],
     tuning: &PgTuning,
+    vectors: &crate::vector_index::StoreVectors,
+) -> Result<MemorySearchPage, StorageError> {
+    let mut settings = SqlText::new("");
+    let shown_by_goals = match req.scope {
+        // An owner search reads as its owners alone: no Goal adds one in any
+        // statement of this read.
+        MemorySearchScope::Owner(_) | MemorySearchScope::Owners(_) => {
+            settings.push("; SELECT set_config('app.goal_subject', '', true)");
+            false
+        }
+        MemorySearchScope::Readable => scope.goal_principal().is_some(),
+    };
+    match (req.mode, vectors) {
+        // Only the store's own index walks HNSW in this read.
+        (SearchMode::Semantic | SearchMode::Hybrid, crate::vector_index::StoreVectors::Local) => {
+            settings
+                .push("; ")
+                .push_text(&crate::pgvector::set_hnsw_search_sql(tuning));
+        }
+        (SearchMode::Lexical, _) | (_, crate::vector_index::StoreVectors::Remote(_)) => {}
+    }
+    let mut read = crate::owner_scope::begin_owner_read_with(pool, scope, &settings).await?;
+    // Requested owners narrow the authenticated routes; they never add
+    // authority. Goal candidates include exact admitted publications.
+    let authenticated: Vec<uuid::Uuid> = if shown_by_goals {
+        sqlx::query_scalar(SEARCH_OWNERS_SQL)
+            .fetch_one(&mut *read)
+            .await
+            .map_err(map_err)?
+    } else {
+        crate::owner_scope::search_owners(scope)
+    };
+    let mut req = req.clone();
+    req.kind = req
+        .time_basis
+        .search_kind(req.kind)
+        .map_err(|why| StorageError::ConstraintViolation(why.into()))?;
+    if req.time_basis == SearchTimeBasis::Observed {
+        align_observation_bounds(&mut req)?;
+    }
+    req.read_owners
+        .retain(|owner| authenticated.contains(&owner.into_inner()));
+    search_memories_on_connection(&mut read, &req, projections, vectors).await
+}
+
+fn align_observation_bounds(req: &mut MemorySearchRequest) -> Result<(), StorageError> {
+    const TICK_NS: u32 = proxiima_core::ledger!(Proxiima.Memory.occurrenceQuantumNanoseconds);
+    if let Some(since) = &mut req.since {
+        let ns = since.nanosecond();
+        let advance = ns.next_multiple_of(TICK_NS) - ns;
+        *since = since
+            .checked_add(time::Duration::nanoseconds(i64::from(advance)))
+            .ok_or_else(|| {
+                StorageError::ConstraintViolation("since exceeds the last observation tick".into())
+            })?;
+    }
+    if let Some(until) = &mut req.until {
+        let remainder = until.nanosecond() % TICK_NS;
+        *until -= time::Duration::nanoseconds(i64::from(remainder));
+    }
+    Ok(())
+}
+
+async fn search_memories_on_connection(
+    connection: &mut PgConnection,
+    req: &MemorySearchRequest,
+    projections: &[MemorySearchProjection],
     vectors: &crate::vector_index::StoreVectors,
 ) -> Result<MemorySearchPage, StorageError> {
     if matches!(req.kind, Some(EntityKind::Goal)) || req.limit == 0 {
@@ -180,8 +247,8 @@ pub(crate) async fn search_memories_on_connection(
     let limit = search_page_limit(req.limit, req.query.as_deref());
     let spiices = core_search_spiices(req, projections);
     if req.query.is_none() {
-        let mut page = listing_on_connection(connection.as_mut(), req, &spiices, limit).await?;
-        hydrate_snippets_on_connection(connection.as_mut(), projections, &mut page.results).await?;
+        let mut page = listing_on_connection(&mut *connection, req, &spiices, limit).await?;
+        hydrate_snippets_on_connection(&mut *connection, projections, &mut page.results).await?;
         return Ok(page);
     }
     let mut hits = SearchHits {
@@ -196,16 +263,15 @@ pub(crate) async fn search_memories_on_connection(
         SearchMode::Lexical => {
             merge_hits(
                 &mut hits,
-                scan_spiices_on_connection(connection.as_mut(), req, &spiices, limit, true).await?,
+                scan_spiices_on_connection(&mut *connection, req, &spiices, limit, true).await?,
             );
-            admit_hits_on_connection(connection.as_mut(), req, &hits.rows).await?
+            admit_hits_on_connection(&mut *connection, req, &hits.rows).await?
         }
         SearchMode::Semantic => {
             let semantic = scan_embeddings_on_connection(
                 connection,
                 req,
                 &spiices,
-                tuning,
                 candidate_overfetch(req, limit, SEMANTIC_SCAN_CAP),
                 vectors,
                 &HitBatch::empty(),
@@ -217,8 +283,7 @@ pub(crate) async fn search_memories_on_connection(
         }
         SearchMode::Hybrid => {
             let (lexical, semantic) =
-                scan_hybrid_legs_on_connection(connection, req, &spiices, tuning, limit, vectors)
-                    .await?;
+                scan_hybrid_legs_on_connection(connection, req, &spiices, limit, vectors).await?;
             merge_hits(&mut hits, lexical);
             match semantic {
                 Some(semantic) => {
@@ -226,7 +291,7 @@ pub(crate) async fn search_memories_on_connection(
                     purge_epochs = semantic.purge_epochs;
                     admitted_results(req, &hits.rows, semantic.admitted)
                 }
-                None => admit_hits_on_connection(connection.as_mut(), req, &hits.rows).await?,
+                None => admit_hits_on_connection(&mut *connection, req, &hits.rows).await?,
             }
         }
     };
@@ -238,7 +303,7 @@ pub(crate) async fn search_memories_on_connection(
     // `Proxiima.Search.candidateStages`.
     let mut page = page_hits(req, limit, admitted, hits.bound, hits.recency_resume_before);
     page.purge_epochs = purge_epochs;
-    hydrate_snippets_on_connection(connection.as_mut(), projections, &mut page.results).await?;
+    hydrate_snippets_on_connection(&mut *connection, projections, &mut page.results).await?;
     Ok(page)
 }
 
@@ -2510,35 +2575,17 @@ fn admit_side_restriction(
     Ok(sql)
 }
 
-/// Load snippets by sidecar key for the rows that made the page, using the
-/// lineage loader. A row without a loaded snippet keeps an empty snippet.
+/// Load snippets by sidecar key for the rows that made the page. A row without a loaded snippet keeps an empty snippet.
 /// Admission checks declared sidecar presence independently of hydration.
 async fn hydrate_snippets_on_connection(
     connection: &mut PgConnection,
     projections: &[MemorySearchProjection],
     results: &mut [MemorySearchResult],
 ) -> Result<(), StorageError> {
-    if results.is_empty() {
-        return Ok(());
-    }
-    let mut by_schema = BTreeMap::<String, Vec<uuid::Uuid>>::new();
-    for result in results.iter() {
-        by_schema
-            .entry(result.schema_id.as_str().to_owned())
-            .or_default()
-            .push(result.memory_id.into_inner());
-    }
-    let mut snippets = HashMap::<uuid::Uuid, String>::new();
-    for (schema_id, ts) in by_schema {
-        let Some(projection) = projections
-            .iter()
-            .find(|p| p.schema_id.as_str() == schema_id)
-        else {
-            continue;
-        };
-        let rows = load_one_schema_snippets_on_connection(connection, projection, ts).await?;
-        snippets.extend(rows);
-    }
+    let keys = results
+        .iter()
+        .map(|result| (result.memory_id.into_inner(), result.schema_id.as_str()));
+    let snippets = load_snippets_on_connection(connection, projections, keys).await?;
     for result in results {
         if let Some(snippet) = snippets.get(&result.memory_id.into_inner()) {
             result.snippet.clone_from(snippet);
@@ -2905,7 +2952,7 @@ fn goal_visible_memories_sql(supersession: SupersessionStatus) -> &'static str {
 
 /// The owners an owner search may name: the scope's own, and with a Goal
 /// subject those whose memories a Goal shows the caller.
-pub(crate) const SEARCH_OWNERS_SQL: &str = "SELECT proxiima_core.search_owner_ids() || ARRAY(
+const SEARCH_OWNERS_SQL: &str = "SELECT proxiima_core.search_owner_ids() || ARRAY(
     SELECT DISTINCT owner_id FROM proxiima_core.goal_visible_memory_ids()
      WHERE NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL)";
 
@@ -2973,10 +3020,9 @@ async fn remote_nearest(
 /// A hybrid search's lexical leg and, given an embedding, its semantic leg.
 /// The lexical error comes first, as when the legs ran in turn.
 async fn scan_hybrid_legs_on_connection(
-    connection: &mut Transaction<'static, Postgres>,
+    connection: &mut PgConnection,
     req: &MemorySearchRequest,
     spiices: &[SpiiceScan<'_>],
-    tuning: &PgTuning,
     limit: u32,
     vectors: &crate::vector_index::StoreVectors,
 ) -> Result<(HitBatch, Option<SemanticHits>), StorageError> {
@@ -2989,11 +3035,11 @@ async fn scan_hybrid_legs_on_connection(
         // the legs run in turn.
         _ => {
             let lexical =
-                scan_spiices_on_connection(connection.as_mut(), req, spiices, limit, true).await?;
+                scan_spiices_on_connection(&mut *connection, req, spiices, limit, true).await?;
             let semantic = match req.semantic {
                 Some(_) => Some(
                     scan_embeddings_on_connection(
-                        connection, req, spiices, tuning, overfetch, vectors, &lexical,
+                        connection, req, spiices, overfetch, vectors, &lexical,
                     )
                     .await?,
                 ),
@@ -3006,9 +3052,9 @@ async fn scan_hybrid_legs_on_connection(
     // round while the lexical statements run, on the one connection the
     // search holds. What that round needs from the store is read first; its
     // error, like the round's, waits for the lexical statements.
-    let setup = host_round_setup(connection.as_mut(), req, spiices).await;
+    let setup = host_round_setup(&mut *connection, req, spiices).await;
     let (lexical, (admission, routes, first_round)) = beside_lexical(
-        scan_spiices_on_connection(connection.as_mut(), req, spiices, limit, true),
+        scan_spiices_on_connection(&mut *connection, req, spiices, limit, true),
         async {
             let (admission, routes) = setup?;
             let first_round = remote_nearest(index, &routes, query, overfetch).await?;
@@ -3077,15 +3123,14 @@ async fn beside_lexical<T>(
 }
 
 async fn scan_embeddings_on_connection(
-    connection: &mut Transaction<'static, Postgres>,
+    connection: &mut PgConnection,
     req: &MemorySearchRequest,
     spiices: &[SpiiceScan<'_>],
-    tuning: &PgTuning,
     overfetch: u32,
     vectors: &crate::vector_index::StoreVectors,
     lexical: &HitBatch,
 ) -> Result<SemanticHits, StorageError> {
-    match SemanticLeg::open(connection, req, spiices, tuning, overfetch, vectors).await? {
+    match SemanticLeg::open(connection, req, spiices, overfetch, vectors).await? {
         Some(leg) => leg.scan(connection, req, lexical).await,
         None => Ok(SemanticHits::empty()),
     }
@@ -3108,10 +3153,9 @@ struct SemanticLeg<'a> {
 impl<'a> SemanticLeg<'a> {
     /// `None` when no spiice participates.
     async fn open(
-        connection: &mut Transaction<'static, Postgres>,
+        connection: &mut PgConnection,
         req: &'a MemorySearchRequest,
         spiices: &[SpiiceScan<'a>],
-        tuning: &PgTuning,
         overfetch: u32,
         vectors: &'a crate::vector_index::StoreVectors,
     ) -> Result<Option<Self>, StorageError> {
@@ -3129,19 +3173,12 @@ impl<'a> SemanticLeg<'a> {
             matches!(vectors, crate::vector_index::StoreVectors::Remote(_)),
         )?;
         let candidates = match vectors {
-            crate::vector_index::StoreVectors::Local => {
-                // Only the store's own index walks HNSW in this transaction.
-                sqlx::raw_sql(set_hnsw_search_sql(tuning))
-                    .execute(connection.as_mut())
-                    .await
-                    .map_err(map_err)?;
-                SemanticCandidates::Local {
-                    schema_ids: vector_schemas(spiices).map(SchemaId::as_str).collect(),
-                }
-            }
+            crate::vector_index::StoreVectors::Local => SemanticCandidates::Local {
+                schema_ids: vector_schemas(spiices).map(SchemaId::as_str).collect(),
+            },
             crate::vector_index::StoreVectors::Remote(index) => SemanticCandidates::Remote {
                 index: index.as_ref(),
-                routes: remote_candidate_routes(connection.as_mut(), req, spiices).await?,
+                routes: remote_candidate_routes(&mut *connection, req, spiices).await?,
             },
         };
         Ok(Some(Self::new(
@@ -3173,7 +3210,7 @@ impl<'a> SemanticLeg<'a> {
     /// `lexical` hits with them.
     async fn scan(
         mut self,
-        connection: &mut Transaction<'static, Postgres>,
+        connection: &mut PgConnection,
         req: &MemorySearchRequest,
         lexical: &HitBatch,
     ) -> Result<SemanticHits, StorageError> {
@@ -3234,7 +3271,7 @@ impl<'a> SemanticLeg<'a> {
             let remote_generations = require_committed_generation
                 .then_some((candidate_generations.as_slice(), self.query));
             let admitted = admit_semantic_candidates_on_connection(
-                connection.as_mut(),
+                &mut *connection,
                 &self.admission,
                 req,
                 &self.owner_ids,
@@ -3294,7 +3331,7 @@ impl<'a> SemanticLeg<'a> {
 /// admits and a fenced Owner refuses: a caller cannot skip the check by
 /// leaving an Owner out.
 async fn admit_search_route(
-    connection: &mut Transaction<'static, Postgres>,
+    connection: &mut PgConnection,
     req: &MemorySearchRequest,
     purge_epochs: &mut Option<Vec<(OwnerId, u64)>>,
 ) -> Result<(), StorageError> {
@@ -3312,7 +3349,7 @@ async fn admit_search_route(
             })
             .collect();
         *purge_epochs = Some(
-            crate::verbs::fact_embeddings::admit_read_routes_tx(connection.as_mut(), &revisions)
+            crate::verbs::fact_embeddings::admit_read_routes_tx(&mut *connection, &revisions)
                 .await?,
         );
     }

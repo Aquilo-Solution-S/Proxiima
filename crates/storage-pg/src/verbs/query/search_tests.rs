@@ -1071,3 +1071,14 @@ async fn a_memory_forgotten_during_its_payload_read_is_read_whole() {
         .unwrap();
     assert!(after.is_empty(), "it was forgotten: {after:?}");
 }
+
+#[test]
+fn lower_bound_past_the_last_whole_tick_is_refused() {
+    let mut req = MemorySearchRequest::listing(super::MemorySearchScope::Readable, 1);
+    req.time_basis = super::SearchTimeBasis::Observed;
+    req.since = Some(time::PrimitiveDateTime::MAX.assume_utc());
+    assert!(matches!(
+        super::align_observation_bounds(&mut req),
+        Err(proxiima_core::StorageError::ConstraintViolation(_))
+    ));
+}

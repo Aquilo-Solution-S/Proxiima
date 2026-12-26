@@ -13,19 +13,22 @@ use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use proxiima_core::storage_ports::OwnerWritePermit;
-use proxiima_core::verbs::decision::{Proven, Question, Quotation, Quoting, StoredTurn};
+use proxiima_core::verbs::decision::{
+    Proven, Question, Quotation, Quoting, StoredTurn, TurnsWanted,
+};
 use proxiima_core::verbs::fact_ingest::FactIngestOutcome;
 use proxiima_core::{
     ConversationTool, DecisionV1, MemoryId, MemoryKind, NewSentence, OCCURRED_AT_FUTURE_BOUND,
     OwnerId, OwnerScope, SentenceProof, SentenceSpeaker, SidecarPayload, StorageError, UtteranceV1,
     WriterAttribution,
 };
-use sqlx::{Acquire, Postgres, Transaction};
+use sqlx::{Acquire, PgConnection, Postgres, Transaction};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::query::conversation_turns_on_connection;
 use crate::error::map_err;
+use crate::lifecycle_scope::PgLifecycleScope;
 
 /// The conversations one transaction added a turn or a noted sentence to.
 #[derive(Debug, Default)]
@@ -302,8 +305,7 @@ async fn look_up(
                     {
                         Entry::Occupied(read) => read.into_mut(),
                         Entry::Vacant(unread) => unread.insert(
-                            conversation_turns_on_connection(tx, owner, &read_owners, by, wanted)
-                                .await?,
+                            turns_amid_live_reads(tx, owner, &read_owners, by, wanted).await?,
                         ),
                     };
                     quotation
@@ -311,9 +313,7 @@ async fn look_up(
                         .and_then(|standing| standing.proven)
                 }
                 (Some(wanted), _) => {
-                    let next =
-                        conversation_turns_on_connection(tx, owner, &read_owners, by, wanted)
-                            .await?;
+                    let next = turns_amid_live_reads(tx, owner, &read_owners, by, wanted).await?;
                     quotation
                         .stands_in(&next, quoting)
                         .and_then(|standing| standing.proven)
@@ -397,6 +397,22 @@ async fn store(
         .map_err(map_err)?;
     }
     Ok(())
+}
+
+/// [`conversation_turns_on_connection`] in a transaction whose other
+/// statements see live memories alone.
+async fn turns_amid_live_reads(
+    tx: &mut PgConnection,
+    owner: OwnerId,
+    read_owners: &[OwnerId],
+    writer: Uuid,
+    wanted: TurnsWanted<'_>,
+) -> Result<Vec<StoredTurn>, StorageError> {
+    let lifecycle = PgLifecycleScope::enter(&mut *tx).await?;
+    let turns =
+        conversation_turns_on_connection(&mut *tx, &lifecycle, owner, read_owners, writer, wanted)
+            .await;
+    lifecycle.finish(tx, turns).await
 }
 
 #[cfg(test)]

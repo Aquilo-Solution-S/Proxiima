@@ -10,8 +10,8 @@ use crate::error::ProtocolError;
 use crate::goal_collaboration::GoalEditPermit;
 use crate::publication::PublicationStamp;
 use crate::storage::StorageError;
-use crate::storage_ports::GoalCommandStoragePorts;
 use crate::storage_ports::OwnerWritePermit;
+use crate::storage_ports::{EntryReadRoute, GoalCommandStoragePorts};
 use crate::verbs::goal_write::{
     AchieveGoalAtomicRequest, ChildGoalDraft, ChildGoalDrafts, CreateGoalAtomicRequest,
     DecomposeGoalAtomicRequest, DecomposeGoalOutcome, GoalAtomicContext, GoalAuthorship,
@@ -751,21 +751,16 @@ impl Engine {
         goal_owner: &crate::OwnerId,
         memory_id: MemoryId,
     ) -> Result<MemoryId, ProtocolError> {
-        let home_owner = self
-            .storage()
-            .goal_command
-            .owner_access_read
-            .home_owner(authz.owner_scope(), EntityId::Memory(memory_id))
-            .await
-            .map_err(|err| ProtocolError::internal(format!("home_owner: {err}")))?
-            // A same-owner rule, not readability: another owner's Perspective is answered as one
-            // the caller cannot read, which discloses nothing either.
-            .filter(|home_owner| home_owner == goal_owner)
+        // A same-owner rule, not readability: another owner's Perspective is answered as one
+        // the caller cannot read, which discloses nothing either.
+        let (home_owner, kind) = self
+            .live_home(authz, memory_id)
+            .await?
+            .filter(|(home_owner, _)| home_owner == goal_owner)
             .ok_or_else(|| ProtocolError::source_not_found(memory_id))?;
         self.authorize_owner_read(authz, &home_owner, MemoryKind::Perspective)
             .await?;
-        self.require_perspective_kind(authz, &home_owner, memory_id, "motivated_by")
-            .await?;
+        require_perspective_kind(kind, "motivated_by")?;
         Ok(memory_id)
     }
 
@@ -780,18 +775,13 @@ impl Engine {
         let Some(memory_id) = memory_id else {
             return Ok(());
         };
-        let home_owner = self
-            .storage()
-            .goal_command
-            .owner_access_read
-            .home_owner(authz.owner_scope(), EntityId::Memory(memory_id))
-            .await
-            .map_err(|err| ProtocolError::internal(format!("home_owner: {err}")))?
+        let (home_owner, kind) = self
+            .live_home(authz, memory_id)
+            .await?
             .ok_or_else(|| ProtocolError::forbidden("entry not found"))?;
         self.authorize_owner_read(authz, &home_owner, MemoryKind::Perspective)
             .await?;
-        self.require_perspective_kind(authz, &home_owner, memory_id, "author_self_perspective_id")
-            .await?;
+        require_perspective_kind(kind, "author_self_perspective_id")?;
         Ok(())
     }
 
@@ -814,23 +804,36 @@ impl Engine {
         Ok(())
     }
 
-    async fn require_perspective_kind(
+    /// The owner and kind of `memory_id` if the caller reads its owner and it
+    /// is not forgotten.
+    async fn live_home(
         &self,
         authz: &AuthzContext,
-        owner: &crate::OwnerId,
         memory_id: MemoryId,
-        field: &'static str,
-    ) -> Result<(), ProtocolError> {
-        let kind = self
-            .load_required_memory_kind(authz.owner_scope(), owner, memory_id)
-            .await?;
-        if kind != EntityKind::Perspective {
-            return Err(ProtocolError::invalid_argument(
-                field,
-                "target must be a Perspective",
-            ));
-        }
+    ) -> Result<Option<(crate::OwnerId, EntityKind)>, ProtocolError> {
+        let read = authz.readable_owners(MemoryKind::Fact);
+        let entry = self
+            .storage()
+            .goal_command
+            .owner_access_read
+            .visible_entries(authz.owner_scope(), &[EntityId::Memory(memory_id)], &read)
+            .await
+            .map_err(|err| ProtocolError::internal(format!("visible_entries: {err}")))?
+            .remove(0);
+        Ok(entry
+            .filter(|entry| entry.route == EntryReadRoute::Owner && !entry.forgotten)
+            .map(|entry| (entry.owner, entry.kind)))
+    }
+}
+
+fn require_perspective_kind(kind: EntityKind, field: &'static str) -> Result<(), ProtocolError> {
+    if kind == EntityKind::Perspective {
         Ok(())
+    } else {
+        Err(ProtocolError::invalid_argument(
+            field,
+            "target must be a Perspective",
+        ))
     }
 }
 

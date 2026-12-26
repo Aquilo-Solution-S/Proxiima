@@ -942,7 +942,7 @@ async fn transfer_moves_a_fully_forgotten_series() {
 
 /// The public Engine must see a forgotten memory for authorization too. A
 /// direct storage transfer can prove the move, but an Engine call first asks
-/// `visible_home_owner`; hiding forgotten rows there turns a valid Memory
+/// `visible_entries`; hiding forgotten rows there turns a valid Memory
 /// into a false public NotFound.
 #[tokio::test]
 async fn engine_transfer_accepts_a_forgotten_memory() {
@@ -2505,7 +2505,7 @@ async fn transfer_is_unchanged_when_the_head_owner_is_already_lost() {
 /// answer per entry: a readable memory and goal, an absent id, a memory of an
 /// owner outside the read set, and the same memory twice.
 #[tokio::test]
-async fn visible_home_owners_answer_each_entity_in_order() {
+async fn visible_entries_answer_each_entity_in_order() {
     use proxiima_core::storage_ports::OwnerAccessReadPort;
     let (db_name, pg) = fresh_pg().await;
     let result: Result<(), Box<dyn std::error::Error>> = async {
@@ -2563,9 +2563,12 @@ async fn visible_home_owners_answer_each_entity_in_order() {
             EntityId::Memory(held.memory_id),
         ];
         let scope = owner_scope_for_tests(&[reader, other]);
-        let homes =
-            OwnerAccessReadPort::visible_home_owners(&pg, Some(&scope), &entities, &[reader])
-                .await?;
+        let homes: Vec<_> =
+            OwnerAccessReadPort::visible_entries(&pg, Some(&scope), &entities, &[reader])
+                .await?
+                .into_iter()
+                .map(|entry| entry.map(|entry| (entry.owner, entry.kind, entry.schema)))
+                .collect();
         let note = Some(draft().schema_id);
         assert_eq!(
             homes,
@@ -2577,14 +2580,6 @@ async fn visible_home_owners_answer_each_entity_in_order() {
                 Some((reader, proxiima_core::EntityKind::Fact, note)),
             ]
         );
-        for (entity, home) in entities.iter().zip(&homes) {
-            assert_eq!(
-                &OwnerAccessReadPort::visible_home_owner(&pg, Some(&scope), *entity, &[reader])
-                    .await?,
-                home,
-                "the single lookup answers as the batch does"
-            );
-        }
         Ok(())
     }
     .await;

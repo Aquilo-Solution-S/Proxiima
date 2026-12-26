@@ -7,7 +7,7 @@
 //! rules, `PgLifecycleScope` forgotten probe, and `erased_pin_target` witness
 //! check.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use proxiima_core::read_models::{
     DerivedMemoryKind, GroundingProvenance, GroundingSchemaSpec, MemorySchemaSpec,
@@ -28,14 +28,13 @@ use crate::pin_fields;
 use crate::sidecars::{PgSidecarKey, PgSidecarReadCtx, PgSidecarRegistryFrozen};
 
 use super::lineage::{
-    external_edges_on_connection, load_one_schema_snippets_on_connection,
-    unread_targets_on_connection,
+    external_edges_on_connection, load_snippets_on_connection, unread_targets_amid_live_reads,
 };
 
 /// Upper bound on the caller-visible retracted target set (`forgotten` plus
 /// `erased`) passed directly into the in-SQL array overlap filter. Above this
 /// cap the listing fetches newest-first derived-head batches and inspects their
-/// grounds in one batched `unread_targets_on_connection` lookup per batch.
+/// grounds in one batched `unread_targets_amid_live_reads` lookup per batch.
 const REVERSE_RETRACTED_TARGET_CAP: usize = 4096;
 
 /// Derived-head window scanned per SQL round-trip when filtering against a
@@ -939,7 +938,7 @@ async fn inspect_rows_on_connection(
     }
 
     let unread =
-        unread_targets_on_connection(connection, &all_local_grounds, ctx.all_read_owners).await?;
+        unread_targets_amid_live_reads(connection, &all_local_grounds, ctx.all_read_owners).await?;
     let forgotten_set: HashSet<MemoryId> = unread
         .forgotten
         .into_iter()
@@ -1153,23 +1152,10 @@ async fn hydrate_entries_on_connection(
     payloads
         .extend(load_typed_payloads_on_connection(connection, sidecars, schemas, &unloaded).await?);
 
-    let mut by_schema: BTreeMap<&str, Vec<Uuid>> = BTreeMap::new();
-    for (row, _) in &verified {
-        by_schema
-            .entry(row.schema_id.as_str())
-            .or_default()
-            .push(row.t);
-    }
-    let mut snippets: HashMap<Uuid, String> = HashMap::new();
-    for (schema_id, ts) in by_schema {
-        if let Some(projection) = projections
-            .iter()
-            .find(|p| p.schema_id.as_str() == schema_id)
-        {
-            snippets
-                .extend(load_one_schema_snippets_on_connection(connection, projection, ts).await?);
-        }
-    }
+    let keys = verified
+        .iter()
+        .map(|(row, _)| (row.t, row.schema_id.as_str()));
+    let mut snippets = load_snippets_on_connection(connection, projections, keys).await?;
 
     let mut entries = Vec::with_capacity(verified.len());
     for (row, summary) in verified {

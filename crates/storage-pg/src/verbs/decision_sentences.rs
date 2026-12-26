@@ -401,19 +401,17 @@ pub(crate) async fn put_in_order(
         .map(|row| row.slot)
         .collect();
     let line = if shown.len() > 1 {
-        let mut tx = platform.begin().await?;
-        let line: Vec<Uuid> = sqlx::query_scalar(concat!(
+        let mut read = platform.begin_read().await?;
+        sqlx::query_scalar(concat!(
             with_places!("s.slot = ANY($1::uuid[])"),
             "SELECT slot FROM placed ",
             by_place!()
         ))
         .bind(&shown)
         .bind(Vec::<Uuid>::new())
-        .fetch_all(&mut *tx)
+        .fetch_all(&mut *read)
         .await
-        .map_err(map_err)?;
-        tx.rollback().await.map_err(map_err)?;
-        line
+        .map_err(map_err)?
     } else {
         shown
     };
@@ -881,7 +879,7 @@ pub(crate) async fn share_facts(
     decision: MemoryId,
     to_owner: Option<OwnerId>,
 ) -> Result<ShareFacts, StorageError> {
-    let mut tx = platform.begin().await?;
+    let mut read = platform.begin_read().await?;
     let earlier: Vec<Option<String>> = sqlx::query_scalar(
         "SELECT CASE WHEN e.forgotten_at IS NULL THEN d.statement END
            FROM proxiima_core.memory_including_forgotten m
@@ -891,7 +889,7 @@ pub(crate) async fn share_facts(
           WHERE m.t = $1 ORDER BY e.t DESC",
     )
     .bind(decision.into_inner())
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut *read)
     .await
     .map_err(map_err)?;
     // `Proxiima.HolderCaps.holderCapRefuses`: the check at the commit decides;
@@ -903,22 +901,20 @@ pub(crate) async fn share_facts(
               WHERE c.space_id = $1 AND COALESCE(held.memories, 0) >= c.memories)",
     )
     .bind(to_owner.map(OwnerId::into_inner))
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut *read)
     .await
     .map_err(map_err)?;
-    let facts = ShareFacts {
+    Ok(ShareFacts {
         earlier,
-        goal_rests_on_it: goal_rests_on(&mut tx, decision).await?,
+        goal_rests_on_it: goal_rests_on(&mut read, decision).await?,
         space_full,
-    };
-    tx.rollback().await.map_err(map_err)?;
-    Ok(facts)
+    })
 }
 
 /// Whether a Goal as it stands has a version of the series of `decision` in
 /// its evidence.
 async fn goal_rests_on(
-    tx: &mut Transaction<'_, Postgres>,
+    connection: &mut PgConnection,
     decision: MemoryId,
 ) -> Result<bool, StorageError> {
     sqlx::query_scalar(
@@ -938,7 +934,7 @@ async fn goal_rests_on(
                  ON e.memory_t = ANY(versions.ts))",
     )
     .bind(decision.into_inner())
-    .fetch_one(&mut **tx)
+    .fetch_one(&mut *connection)
     .await
     .map_err(map_err)
 }

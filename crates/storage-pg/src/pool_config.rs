@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use proxiima_core::{Setting, StorageError};
+use sqlx::Connection as _;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 
 use crate::PgSessionAdmission;
@@ -35,6 +36,13 @@ const MIN_POOL_CONNECTIONS: u32 =
 const OMIT_STATEMENT_TIMEOUT: Duration = Duration::from_millis(proxiima_core::ledger!(
     Proxiima.DatabaseAuthority.omitStatementTimeoutMs
 ));
+
+/// How long a connection rests in the pool before its next borrower asks it
+/// whether it still lives. A statement on one that died sooner fails as it
+/// would have had the server gone away during the statement. The pool's sweep
+/// for idle connections, once in `idle_timeout` or `max_lifetime`, starts the
+/// rest of each one it keeps anew.
+const ASK_AFTER_IDLE: Duration = Duration::from_secs(1);
 
 /// Postgres pool and per-connection timeout policy.
 ///
@@ -208,7 +216,19 @@ impl PgPoolConfig {
     }
 
     pub(crate) fn pool_options(self) -> PgPoolOptions {
+        // SQLx asks a connection whether it still lives before it lends it,
+        // one round trip in front of every transaction. It asked when the
+        // connection came back, so only one that rested since is asked again.
         PgPoolOptions::new()
+            .test_before_acquire(false)
+            .before_acquire(|connection, meta| {
+                Box::pin(async move {
+                    if meta.idle_for >= ASK_AFTER_IDLE {
+                        connection.ping().await?;
+                    }
+                    Ok(true)
+                })
+            })
             .max_connections(self.max_connections)
             .acquire_timeout(self.acquire_timeout)
             .idle_timeout(self.idle_timeout)
@@ -253,6 +273,32 @@ fn env_int_with_presence<T: std::str::FromStr>(
 mod tests {
     use super::*;
     use proxiima_core::env_from_pairs as env;
+
+    #[tokio::test]
+    async fn a_connection_that_died_at_rest_is_replaced() {
+        let (_pg, database) = crate::test_fixtures::fresh_pg("proxiima_dead_connection").await;
+        let pool = PgPoolConfig {
+            max_connections: 1,
+            ..PgPoolConfig::default()
+        }
+        .pool_options()
+        .connect(&proxiima_pg_testkit::db_url(&database))
+        .await
+        .expect("one-connection pool");
+        let pid = "SELECT pg_backend_pid()";
+        let first: i32 = sqlx::query_scalar(pid).fetch_one(&pool).await.expect("pid");
+        let admin = sqlx::PgPool::connect(&proxiima_pg_testkit::db_url(&database))
+            .await
+            .expect("second session");
+        sqlx::query("SELECT pg_terminate_backend($1)")
+            .bind(first)
+            .execute(&admin)
+            .await
+            .expect("terminate");
+        tokio::time::sleep(ASK_AFTER_IDLE).await;
+        let second: i32 = sqlx::query_scalar(pid).fetch_one(&pool).await.expect("pid");
+        assert_ne!(second, first);
+    }
 
     #[test]
     fn defaults_are_the_finite_pool_policy() {

@@ -2,6 +2,7 @@
 
 use crate::PinTargetKind;
 use crate::catalog::ToolEffect;
+use crate::engine::row_reader::RowReader;
 use std::collections::HashMap;
 
 use futures::future::BoxFuture;
@@ -189,16 +190,17 @@ async fn recall(ctx: ToolCtx, args: RecallArgs) -> Result<RecallOutput, ToolErro
         subjects.push(ctx.resolve_memory(raw)?);
     }
 
+    let reader = engine.row_reader(ctx.authz()).await?;
     let mut packet = Packet::new();
     let mut degraded_to_lexical = false;
     let mut conversations = None;
     // `Causa.situatedSelf`.
-    collect_subjects(&ctx, engine, space.owner, &subjects, &mut packet).await?;
-    collect_cue_touch(&ctx, engine, space.owner, &subjects, &mut packet).await?;
+    collect_subjects(&ctx, &reader, space.owner, &subjects, &mut packet).await?;
+    collect_cue_touch(&ctx, &reader, space.owner, &subjects, &mut packet).await?;
     if let Some(query) = question {
         (conversations, degraded_to_lexical) = collect_question(
             &ctx,
-            engine,
+            &reader,
             space.owner,
             query,
             args.kind,
@@ -207,11 +209,11 @@ async fn recall(ctx: ToolCtx, args: RecallArgs) -> Result<RecallOutput, ToolErro
         )
         .await?;
     }
-    mark_perspective_heads(engine, &ctx, &mut packet).await?;
+    mark_perspective_heads(&reader, &mut packet).await?;
     if includes_goals(args.kind) {
         let slot = packet.goal_slot(args.kind, limit);
         let perspectives = packet.head_perspective_ids(space.owner, slot);
-        collect_assigned_goals(&ctx, engine, perspectives, limit, &mut packet).await?;
+        collect_assigned_goals(&ctx, &reader, perspectives, limit, &mut packet).await?;
         if slot == GoalSlot::Available {
             collect_unassigned_goals(&ctx, engine, space.owner, limit, &mut packet).await?;
         }
@@ -227,7 +229,7 @@ async fn recall(ctx: ToolCtx, args: RecallArgs) -> Result<RecallOutput, ToolErro
 
 async fn collect_subjects(
     ctx: &ToolCtx,
-    engine: &crate::Engine,
+    reader: &RowReader<'_>,
     owner: crate::OwnerId,
     subjects: &[MemoryId],
     packet: &mut Packet,
@@ -235,7 +237,7 @@ async fn collect_subjects(
     if subjects.is_empty() {
         return Ok(());
     }
-    let sketches = load_sketches_in_order(engine, ctx.authz(), subjects).await?;
+    let sketches = load_sketches_in_order(reader, subjects).await?;
     for sketch in sketches {
         if sketch.kind == EntityKind::Perspective && sketch.owner != owner {
             continue;
@@ -243,22 +245,18 @@ async fn collect_subjects(
         packet.insert(ctx, &sketch, RecallReason::Subject);
         packet.set_head(sketch.id, sketch.kind != EntityKind::Perspective);
     }
-    name_turns(ctx, engine, packet).await
+    name_turns(reader, packet).await
 }
 
 /// A sketch keeps no payload, so the Facts among the subjects are read to
 /// name the ones that are conversation turns.
-async fn name_turns(
-    ctx: &ToolCtx,
-    engine: &crate::Engine,
-    packet: &mut Packet,
-) -> Result<(), ToolError> {
+async fn name_turns(reader: &RowReader<'_>, packet: &mut Packet) -> Result<(), ToolError> {
     let memory_ids = packet.fact_ids();
     if memory_ids.is_empty() {
         return Ok(());
     }
-    let read = engine
-        .get_memories(ctx.authz(), &GetMemoriesReadRequest { memory_ids })
+    let read = reader
+        .get_memories(&GetMemoriesReadRequest { memory_ids })
         .await?;
     for memory in read.memories {
         let words = memory
@@ -275,7 +273,7 @@ async fn name_turns(
 
 async fn collect_cue_touch(
     ctx: &ToolCtx,
-    engine: &crate::Engine,
+    reader: &RowReader<'_>,
     owner: crate::OwnerId,
     subjects: &[MemoryId],
     packet: &mut Packet,
@@ -283,20 +281,17 @@ async fn collect_cue_touch(
     if subjects.is_empty() {
         return Ok(());
     }
-    let inbound = engine
-        .inbound_pin_nodes(
-            ctx.authz(),
-            crate::InboundPinQuery {
-                targets: subjects,
-                target_kind: PinTargetKind::Memory,
-                kind: crate::InboundPinFilter::Scope(crate::EdgeScope::All),
-                owner: Some(owner),
-                memory_kind: Some(crate::MemoryKind::Perspective),
-                supersession: SupersessionStatus::HeadsOnly,
-                after: None,
-                limit: MAX_LIMIT,
-            },
-        )
+    let inbound = reader
+        .inbound_pin_nodes(crate::InboundPinQuery {
+            targets: subjects,
+            target_kind: PinTargetKind::Memory,
+            kind: crate::InboundPinFilter::Scope(crate::EdgeScope::All),
+            owner: Some(owner),
+            memory_kind: Some(crate::MemoryKind::Perspective),
+            supersession: SupersessionStatus::HeadsOnly,
+            after: None,
+            limit: MAX_LIMIT,
+        })
         .await?;
     let touch_ids: Vec<MemoryId> = inbound
         .into_iter()
@@ -306,7 +301,7 @@ async fn collect_cue_touch(
     if touch_ids.is_empty() {
         return Ok(());
     }
-    let sketches = load_sketches_in_order(engine, ctx.authz(), &touch_ids).await?;
+    let sketches = load_sketches_in_order(reader, &touch_ids).await?;
     for sketch in sketches {
         packet.insert(ctx, &sketch, RecallReason::CueTouch);
         packet.set_head(sketch.id, true);
@@ -318,13 +313,14 @@ async fn collect_cue_touch(
 /// among them apart. The second value says whether either read ran lexical-only.
 async fn collect_question(
     ctx: &ToolCtx,
-    engine: &crate::Engine,
+    reader: &RowReader<'_>,
     owner: crate::OwnerId,
     query: &str,
     kind: Option<EntityKind>,
     limit: u32,
     packet: &mut Packet,
 ) -> Result<(Option<RecallConversations>, bool), ToolError> {
+    let engine = ctx.engine();
     let query = crate::validate_search_query(query)?;
     let admits_turns = kind.is_none_or(|kind| kind == EntityKind::Fact);
     let kind = kind.filter(|kind| *kind != EntityKind::Goal);
@@ -382,7 +378,7 @@ async fn collect_question(
         None => None,
     };
     let ids: Vec<MemoryId> = page.memories.iter().map(|row| row.memory_id).collect();
-    let sketches = load_sketches_in_order(engine, ctx.authz(), &ids).await?;
+    let sketches = load_sketches_in_order(reader, &ids).await?;
     for sketch in sketches {
         packet.insert(ctx, &sketch, RecallReason::Question);
         packet.set_head(sketch.id, true);
@@ -508,8 +504,7 @@ fn recalled_turns(
 }
 
 async fn mark_perspective_heads(
-    engine: &crate::Engine,
-    ctx: &ToolCtx,
+    reader: &RowReader<'_>,
     packet: &mut Packet,
 ) -> Result<(), ToolError> {
     let candidates = packet.unverified_perspective_ids();
@@ -521,7 +516,7 @@ async fn mark_perspective_heads(
     req.memory_ids.clone_from(&candidates);
     req.include_payloads = false;
     req.limit = u32::try_from(candidates.len()).unwrap_or(u32::MAX).max(1);
-    let page = engine.query(ctx.authz(), &req).await?;
+    let page = reader.query(&req).await?;
     let heads: std::collections::HashSet<Uuid> = page
         .memories
         .into_iter()
@@ -534,7 +529,7 @@ async fn mark_perspective_heads(
 /// Collect Goals assigned to the packet’s head Perspectives in one query and one sketch load.
 async fn collect_assigned_goals(
     ctx: &ToolCtx,
-    engine: &crate::Engine,
+    reader: &RowReader<'_>,
     perspectives: Vec<MemoryId>,
     limit: u32,
     packet: &mut Packet,
@@ -550,13 +545,13 @@ async fn collect_assigned_goals(
     req.motivated_by = GoalMotivationFilter::MotivatedBy(perspectives);
     req.include_payloads = false;
     req.limit = limit;
-    let page = engine.query(ctx.authz(), &req).await?;
+    let page = reader.query(&req).await?;
     let goal_ids: Vec<MemoryId> = page
         .goals
         .iter()
         .map(|goal| MemoryId::new(goal.id.into_inner()))
         .collect();
-    let sketches = load_sketches_in_order(engine, ctx.authz(), &goal_ids).await?;
+    let sketches = load_sketches_in_order(reader, &goal_ids).await?;
     for sketch in sketches {
         packet.insert_goal(ctx, &sketch, RecallReason::AssignedGoal);
     }
@@ -583,16 +578,17 @@ async fn collect_unassigned_goals(
     req.motivated_by = GoalMotivationFilter::Unmotivated;
     req.include_payloads = false;
     req.limit = limit;
+    let reader = engine.row_reader(&authz).await?;
     let mut collected = 0;
     loop {
-        let page = engine.query(&authz, &req).await?;
+        let page = reader.query(&req).await?;
         let goal_ids: Vec<MemoryId> = page
             .goals
             .into_iter()
             .map(|goal| MemoryId::new(goal.id.into_inner()))
             .filter(|id| !packet.contains(*id))
             .collect();
-        let sketches = load_sketches_in_order(engine, &authz, &goal_ids).await?;
+        let sketches = load_sketches_in_order(&reader, &goal_ids).await?;
         collected += sketches.len();
         for sketch in sketches {
             packet.insert_goal(ctx, &sketch, RecallReason::UnassignedGoal);
@@ -614,11 +610,10 @@ async fn collect_unassigned_goals(
 /// order for subjects, newest-first for cue-touch and goals, and search
 /// relevance order for question hits).
 async fn load_sketches_in_order(
-    engine: &crate::Engine,
-    authz: &crate::AuthzContext,
+    reader: &RowReader<'_>,
     ids: &[MemoryId],
 ) -> Result<Vec<crate::read_models::MemorySketch>, ToolError> {
-    let sketches = engine.load_sketches(authz, ids).await?;
+    let sketches = reader.load_sketches(ids).await?;
     Ok(ordered_sketches(ids, sketches))
 }
 

@@ -11,81 +11,34 @@ pub enum EntryReadRoute {
     Goal,
 }
 
-/// One exact entry visible in the authenticated transaction.
+/// Where one entry is stored, as the authenticated transaction reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VisibleEntry {
     pub owner: OwnerId,
     pub kind: crate::EntityKind,
     pub schema: Option<crate::SchemaId>,
     pub route: EntryReadRoute,
+    /// A forgotten memory keeps its home; what reads its content refuses it.
+    pub forgotten: bool,
 }
 
 #[async_trait::async_trait]
 pub trait OwnerAccessReadPort: Send + Sync {
-    /// Exact-entry visibility, including separately authorised Goal routes.
-    /// The default retains the owner-only contract for existing backends.
+    /// Where each of `entities` is stored, in order: one in `read_owners`, or
+    /// one a Goal of the scope's Goal principal shows them. Absent and foreign
+    /// are both `None`.
     async fn visible_entries(
         &self,
         owner_scope: Option<&crate::OwnerScope>,
         entities: &[EntityId],
-        owner_candidates: &[OwnerId],
-    ) -> Result<Vec<Option<VisibleEntry>>, StorageError> {
-        Ok(self
-            .visible_home_owners(owner_scope, entities, owner_candidates)
-            .await?
-            .into_iter()
-            .map(|entry| {
-                entry.map(|(owner, kind, schema)| VisibleEntry {
-                    owner,
-                    kind,
-                    schema,
-                    route: EntryReadRoute::Owner,
-                })
-            })
-            .collect())
-    }
+        read_owners: &[OwnerId],
+    ) -> Result<Vec<Option<VisibleEntry>>, StorageError>;
 
     async fn resolve_membership(
         &self,
         _owner_scope: Option<&crate::OwnerScope>,
         member: &OwnerId,
     ) -> Result<Vec<MembershipRow>, StorageError>;
-
-    /// Home owner, kind and schema of `entity` when its owner is in
-    /// `read_owners`. Absent and foreign are both `None`. The schema is the
-    /// memory row's own `schema_id`; a goal has none.
-    async fn visible_home_owner(
-        &self,
-        _owner_scope: Option<&crate::OwnerScope>,
-        entity: EntityId,
-        read_owners: &[OwnerId],
-    ) -> Result<Option<(OwnerId, crate::EntityKind, Option<crate::SchemaId>)>, StorageError>;
-
-    /// [`Self::visible_home_owner`] of every entity in `entities`, in order.
-    /// A store that can answer them together overrides this: the default asks
-    /// one at a time.
-    async fn visible_home_owners(
-        &self,
-        owner_scope: Option<&crate::OwnerScope>,
-        entities: &[EntityId],
-        read_owners: &[OwnerId],
-    ) -> Result<Vec<Option<(OwnerId, crate::EntityKind, Option<crate::SchemaId>)>>, StorageError>
-    {
-        let mut homes = Vec::with_capacity(entities.len());
-        for entity in entities {
-            homes.push(
-                self.visible_home_owner(owner_scope, *entity, read_owners)
-                    .await?,
-            );
-        }
-        Ok(homes)
-    }
-
-    async fn home_owner(
-        &self,
-        _owner_scope: Option<&crate::OwnerScope>,
-        entity: EntityId,
-    ) -> Result<Option<OwnerId>, StorageError>;
 }
 
 /// What a group move moved into its caller's personal space, and what it

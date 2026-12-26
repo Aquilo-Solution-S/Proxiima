@@ -342,19 +342,7 @@ impl Engine {
         authz: &AuthzContext,
         req: &GetMemoryReadRequest,
     ) -> Result<GetMemoryReadResponse, ProtocolError> {
-        // Home, visibility, and the row are one owner-scoped inspect.
-        // Absent and invisible are both "not returned" — do not probe
-        // `home_owner` / `visible_to_any` first.
-        let read_owners = self.authorize_row_read(authz).await?;
-        let schemas = self.memory_schema_specs();
-        get_memory_authorized(
-            &self.storage.read_verb,
-            authz.owner_scope(),
-            &read_owners,
-            &schemas,
-            req,
-        )
-        .await
+        self.row_reader(authz).await?.get_memory(req).await
     }
 
     /// Batch single-memory read: snapshots for the subset of
@@ -371,21 +359,7 @@ impl Engine {
         authz: &AuthzContext,
         req: &GetMemoriesReadRequest,
     ) -> Result<GetMemoriesReadResponse, ProtocolError> {
-        let read_owners = self.authorize_row_read(authz).await?;
-        if read_owners.is_empty() {
-            return Ok(GetMemoriesReadResponse {
-                memories: Vec::new(),
-            });
-        }
-        let schemas = self.memory_schema_specs();
-        let memories = self
-            .storage
-            .read_verb
-            .memory_inspect
-            .load_memories_by_ids(authz.owner_scope(), &read_owners, &req.memory_ids, &schemas)
-            .await
-            .map_err(|err| storage_error("load_memories_by_ids", &err))?;
-        Ok(GetMemoriesReadResponse { memories })
+        self.row_reader(authz).await?.get_memories(req).await
     }
 
     /// Owner-scoped persisted one-liners. Missing/unreadable ids are absent.
@@ -398,16 +372,10 @@ impl Engine {
         authz: &AuthzContext,
         memory_ids: &[MemoryId],
     ) -> Result<Vec<crate::read_models::MemorySketch>, ProtocolError> {
-        let read_owners = self.authorize_row_read(authz).await?;
-        if read_owners.is_empty() || memory_ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        self.storage
-            .read_verb
-            .memory_read
-            .load_sketches(authz.owner_scope(), &read_owners, memory_ids)
+        self.row_reader(authz)
+            .await?
+            .load_sketches(memory_ids)
             .await
-            .map_err(|err| storage_error("load_sketches", &err))
     }
 
     /// How many current memories the caller can read, by kind: one per
@@ -474,24 +442,10 @@ impl Engine {
         authz: &AuthzContext,
         memory_ids: &[MemoryId],
     ) -> Result<std::collections::HashMap<MemoryId, RetractedGroundsSummary>, ProtocolError> {
-        let read_owners = self.authorize_row_read(authz).await?;
-        if read_owners.is_empty() || memory_ids.is_empty() {
-            return Ok(std::collections::HashMap::new());
-        }
-        let grounding = self.grounding_schema_specs();
-        let schemas = self.memory_schema_specs();
-        self.storage
-            .read_verb
-            .memory_read
-            .retracted_grounds_for(
-                authz.owner_scope(),
-                &read_owners,
-                memory_ids,
-                &grounding,
-                &schemas,
-            )
+        self.row_reader(authz)
+            .await?
+            .retracted_grounds_for(memory_ids)
             .await
-            .map_err(|err| storage_error("retracted_grounds_for", &err))
     }
 
     /// Owner-scoped pin carriers for the given `t`s. Missing/unreadable
@@ -505,16 +459,7 @@ impl Engine {
         authz: &AuthzContext,
         memory_ids: &[MemoryId],
     ) -> Result<Vec<crate::PinNode>, ProtocolError> {
-        let read_owners = self.authorize_row_read(authz).await?;
-        if read_owners.is_empty() {
-            return Ok(Vec::new());
-        }
-        self.storage
-            .read_verb
-            .memory_read
-            .load_pin_nodes(authz.owner_scope(), &read_owners, memory_ids)
-            .await
-            .map_err(|err| storage_error("load_pin_nodes", &err))
+        self.row_reader(authz).await?.pin_nodes(memory_ids).await
     }
 
     /// Newest-first inbound pin page.
@@ -527,16 +472,7 @@ impl Engine {
         authz: &AuthzContext,
         query: crate::storage_ports::InboundPinQuery<'_>,
     ) -> Result<Vec<crate::PinNode>, ProtocolError> {
-        let read_owners = self.authorize_row_read(authz).await?;
-        if read_owners.is_empty() {
-            return Ok(Vec::new());
-        }
-        self.storage
-            .read_verb
-            .memory_read
-            .load_inbound_pin_nodes(authz.owner_scope(), &read_owners, query)
-            .await
-            .map_err(|err| storage_error("load_inbound_pin_nodes", &err))
+        self.row_reader(authz).await?.inbound_pin_nodes(query).await
     }
 
     /// Owner-scoped graph overview domain read.

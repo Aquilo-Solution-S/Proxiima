@@ -18,6 +18,7 @@ use crate::catalog::{
     ActionArgSpec, CoreActionMeta, OmittedSpace, OwnerNeed, Replay, ToolAnswer, ToolAudience,
     ToolEffect,
 };
+use crate::engine::row_reader::RowReader;
 use crate::engine::{CorrectionShared, Look, NewVersion, OpenGroup, ShareAct, ShareHeld, Sharer};
 use crate::error::{ErrorCode, ProtocolError};
 use crate::protocol::{action as protocol_action, tool as protocol_tool};
@@ -719,11 +720,11 @@ fn stated(snapshot: &MemorySnapshot) -> String {
 
 /// The memory, or none when this caller cannot read it.
 async fn readable(
-    ctx: &ToolCtx,
+    reader: &RowReader<'_>,
     memory: MemoryId,
     at: ReadAt,
 ) -> Result<Option<MemorySnapshot>, ToolError> {
-    match snapshot(ctx, memory, at).await {
+    match snapshot(reader, memory, at).await {
         Ok(snapshot) => Ok(Some(snapshot)),
         Err(error) if error.kind() == crate::catalog::ToolErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
@@ -731,8 +732,8 @@ async fn readable(
 }
 
 /// The newest version of the series of `memory`.
-async fn newest(ctx: &ToolCtx, memory: MemoryId) -> Result<Option<Statement>, ToolError> {
-    Ok(readable(ctx, memory, ReadAt::SeriesHead)
+async fn newest(reader: &RowReader<'_>, memory: MemoryId) -> Result<Option<Statement>, ToolError> {
+    Ok(readable(reader, memory, ReadAt::SeriesHead)
         .await?
         .map(|head| Statement {
             handle: head.memory_id.into_inner(),
@@ -747,13 +748,14 @@ async fn find(Desk { ctx, by }: &Desk, memory: MemoryId) -> Result<Found, Stop> 
     if crate::memory_store_number(memory.into_inner()) != engine.store_number() {
         return Err(ShareRefusalCode::NotYours.into());
     }
-    let Some(snapshot) = readable(ctx, memory, ReadAt::Version).await? else {
-        return Err(ShareRefusalCode::NotYours.into());
-    };
-    let why = engine
-        .why_rows(ctx.authz(), memory)
+    let reader = engine
+        .row_reader(ctx.authz())
         .await
         .map_err(ToolError::from)?;
+    let Some(snapshot) = readable(&reader, memory, ReadAt::Version).await? else {
+        return Err(ShareRefusalCode::NotYours.into());
+    };
+    let why = reader.why_rows(memory).await.map_err(ToolError::from)?;
     let Some(space) = why.space else {
         return Err(ShareRefusalCode::NotYours.into());
     };
@@ -763,7 +765,7 @@ async fn find(Desk { ctx, by }: &Desk, memory: MemoryId) -> Result<Found, Stop> 
     let place = match space {
         SpaceKind::Personal if snapshot.owner == by.own() => match rows.corrects {
             None => Place::Own,
-            Some(named) => corrected(ctx, by.own(), named).await?,
+            Some(named) => corrected(&reader, by.own(), named).await?,
         },
         SpaceKind::Group
             if snapshot.writer.by == ctx.authz().writer().by
@@ -775,7 +777,7 @@ async fn find(Desk { ctx, by }: &Desk, memory: MemoryId) -> Result<Found, Stop> 
             return Err(ShareRefusalCode::NotYours.into());
         }
     };
-    let newer = newest(ctx, memory)
+    let newer = newest(&reader, memory)
         .await?
         .filter(|newest| newest.handle != memory.into_inner());
     Ok(Found {
@@ -787,15 +789,19 @@ async fn find(Desk { ctx, by }: &Desk, memory: MemoryId) -> Result<Found, Stop> 
     })
 }
 
-async fn corrected(ctx: &ToolCtx, own: OwnerId, named: MemoryId) -> Result<Place, ToolError> {
-    let Some(version) = readable(ctx, named, ReadAt::Version).await? else {
+async fn corrected(
+    reader: &RowReader<'_>,
+    own: OwnerId,
+    named: MemoryId,
+) -> Result<Place, ToolError> {
+    let Some(version) = readable(reader, named, ReadAt::Version).await? else {
         return Ok(Place::CorrectedGone);
     };
     // An admin may have moved it into this person's own space.
     if version.owner == own {
         return Ok(Place::CorrectedGone);
     }
-    Ok(match newest(ctx, named).await? {
+    Ok(match newest(reader, named).await? {
         Some(newest) => Place::Correction(Corrected {
             group: version.owner,
             series: version.series.into_inner(),

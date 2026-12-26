@@ -55,11 +55,11 @@ pub use retracted_grounds::{
 pub(crate) use retracted_grounds::{
     list_retracted_grounds_on_connection, retracted_grounds_for_ids_on_connection,
 };
+pub(crate) use search::search_memories;
 pub(crate) use search::{
     LexicalCandidates, RankedCandidates, StagedCandidates, SubstringCandidates, probe_limit_sql,
     projection_ranked_candidates, projection_substring_candidates,
 };
-pub(crate) use search::{SEARCH_OWNERS_SQL, search_memories_on_connection};
 #[cfg(any(test, feature = "testkit"))]
 pub use search::{
     conversation_listing_sql_for_tests, goal_visible_memories_sql_for_tests,

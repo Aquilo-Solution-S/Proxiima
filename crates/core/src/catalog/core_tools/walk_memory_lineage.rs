@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use super::ancestry::{AncestorEdge, AncestorTarget, RemoteLeaves};
 use crate::catalog::cursor as wire_cursor;
+use crate::engine::row_reader::RowReader;
 use crate::storage_ports::other_stores::{NodeStatus, RemoteEdgeTarget, UnavailableReason};
 use crate::verbs::query::{MemoryLineageCursor, MemoryLineageDirection, MemoryLineageRequest};
 use crate::{EdgeScope, MemoryId, MemoryKind};
@@ -212,8 +213,9 @@ pub async fn walk_memory_lineage(
         .as_deref()
         .map(|raw| LINEAGE_CURSOR.decode(&fingerprint, raw))
         .transpose()?;
+    let reader = engine.row_reader(ctx.authz()).await?;
     if matches!(direction, MemoryLineageDirection::Ancestors) {
-        let page = walk_ancestors(&ctx, engine, start, edges, depth, limit, after).await?;
+        let page = walk_ancestors(&ctx, &reader, start, edges, depth, limit, after).await?;
         let Some(page) = page else {
             return Err(ToolError::memory_not_found(&args.memory));
         };
@@ -230,19 +232,16 @@ pub async fn walk_memory_lineage(
             next_cursor,
         });
     }
-    let response = engine
-        .walk_memory_lineage(
-            ctx.authz(),
-            &MemoryLineageRequest {
-                owner: ctx.owner(),
-                start_memory_id: start,
-                direction,
-                edges,
-                depth,
-                limit,
-                after,
-            },
-        )
+    let response = reader
+        .walk_memory_lineage(&MemoryLineageRequest {
+            owner: ctx.owner(),
+            start_memory_id: start,
+            direction,
+            edges,
+            depth,
+            limit,
+            after,
+        })
         .await?;
 
     // A visible start memory always projects itself as a distance-0 node,
@@ -254,7 +253,7 @@ pub async fn walk_memory_lineage(
     }
 
     let node_ids: Vec<MemoryId> = response.nodes.iter().map(|node| node.memory_id).collect();
-    let mut spaces = super::memory_spaces::local_space_keys(&ctx, engine, &node_ids).await?;
+    let mut spaces = super::memory_spaces::local_space_keys(&ctx, &reader, &node_ids).await?;
     let nodes = response
         .nodes
         .into_iter()
@@ -442,7 +441,7 @@ fn resume_point(after: Option<MemoryLineageCursor>) -> (u8, Option<(uuid::Uuid, 
 /// is unchanged.
 async fn walk_ancestors(
     ctx: &ToolCtx,
-    engine: &crate::Engine,
+    reader: &RowReader<'_>,
     start: MemoryId,
     edges: EdgeScope,
     depth: u8,
@@ -450,11 +449,7 @@ async fn walk_ancestors(
     after: Option<MemoryLineageCursor>,
 ) -> Result<Option<AncestorPage>, ToolError> {
     let page_len = usize::try_from(limit).unwrap_or(usize::MAX);
-    if engine
-        .lineage_nodes(ctx.authz(), &[start])
-        .await?
-        .is_empty()
-    {
+    if reader.lineage_nodes(&[start]).await?.is_empty() {
         return Ok(None);
     }
     let resume = resume_point(after);
@@ -464,8 +459,8 @@ async fn walk_ancestors(
     // Each other-store leaf is read once per page, however often it widens.
     let mut leaves = RemoteLeaves::new();
     loop {
-        let walk = collect_ancestor_hops(ctx, engine, start, edges, depth, resume, bound).await?;
-        let seen = AncestorSeen::read(ctx, engine, start, &walk.hops, leaves).await?;
+        let walk = collect_ancestor_hops(ctx, reader, start, edges, depth, resume, bound).await?;
+        let seen = AncestorSeen::read(ctx, reader, start, &walk.hops, leaves).await?;
         let capped = walk.hops.iter().position(
             |hop| matches!(hop.edge.target, AncestorTarget::Remote(id) if seen.remote.capped(id)),
         );
@@ -491,7 +486,7 @@ async fn walk_ancestors(
             }
         });
         let (nodes, edges) =
-            render_ancestor_page(ctx, engine, start, &hops, &reached, seen).await?;
+            render_ancestor_page(ctx, reader, start, &hops, &reached, seen).await?;
         return Ok(Some(AncestorPage {
             nodes,
             edges,
@@ -513,7 +508,7 @@ struct AncestorWalk {
 /// `bound`.
 async fn collect_ancestor_hops(
     ctx: &ToolCtx,
-    engine: &crate::Engine,
+    reader: &RowReader<'_>,
     start: MemoryId,
     edges: EdgeScope,
     depth: u8,
@@ -528,7 +523,7 @@ async fn collect_ancestor_hops(
         if frontier.is_empty() {
             break;
         }
-        let level = super::ancestry::ancestor_edges(engine, ctx, &frontier, edges).await?;
+        let level = super::ancestry::ancestor_edges(reader, ctx, &frontier, edges).await?;
         let mut next: Vec<MemoryId> = Vec::new();
         for edge in &level {
             if let AncestorTarget::Local(id) = edge.target
@@ -596,13 +591,13 @@ struct AncestorSeen {
 impl AncestorSeen {
     async fn read(
         ctx: &ToolCtx,
-        engine: &crate::Engine,
+        reader: &RowReader<'_>,
         start: MemoryId,
         hops: &[AncestorHop],
         mut remote: RemoteLeaves,
     ) -> Result<Self, ToolError> {
         let ids = local_ids(start, hops);
-        let readable = engine.lineage_nodes(ctx.authz(), &ids).await?;
+        let readable = reader.lineage_nodes(&ids).await?;
         let live: HashMap<MemoryId, MemoryKind> = readable
             .iter()
             .map(|node| (node.memory_id, node.kind))
@@ -615,7 +610,7 @@ impl AncestorSeen {
         let unread = if unseen.is_empty() {
             crate::verbs::query::UnreadTargets::default()
         } else {
-            engine.unread_targets(ctx.authz(), &unseen).await?
+            reader.unread_targets(&unseen).await?
         };
         // Distinct, in walk order, of readable sources only.
         let mut remote_ids = Vec::new();
@@ -657,7 +652,7 @@ impl AncestorSeen {
 /// distance.
 async fn render_ancestor_page(
     ctx: &ToolCtx,
-    engine: &crate::Engine,
+    reader: &RowReader<'_>,
     start: MemoryId,
     hops: &[AncestorHop],
     reached: &HashMap<MemoryId, u8>,
@@ -678,7 +673,7 @@ async fn render_ancestor_page(
         .forgotten
         .retain(|node| on_page.contains(&node.memory_id));
     let readable_ids: Vec<MemoryId> = readable.iter().map(|node| node.memory_id).collect();
-    let mut spaces = super::memory_spaces::local_space_keys(ctx, engine, &readable_ids).await?;
+    let mut spaces = super::memory_spaces::local_space_keys(ctx, reader, &readable_ids).await?;
     let mut nodes: Vec<LineageNodeOutput> = readable
         .into_iter()
         .map(|node| LineageNodeOutput {

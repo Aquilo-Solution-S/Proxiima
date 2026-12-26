@@ -1,16 +1,15 @@
 use proxiima_core::storage_ports::{
-    EntryReadRoute, MembershipEndpointAuthority, MembershipMemberAuthority, MembershipWritePermit,
+    MembershipEndpointAuthority, MembershipMemberAuthority, MembershipWritePermit,
     OwnerAccessReadPort, OwnerMembershipAdminPort, OwnerTransferPort, OwnerWritePermit,
     RetentionPort, SourceCursorPort, VisibleEntry,
 };
 
 use proxiima_core::{
-    Cursor, EntityId, GroupId, KeepDays, MembershipRow, OwnerId, Relation, Retention, StorageError,
-    UserId,
+    Cursor, EntityId, GroupId, KeepDays, MembershipRow, OwnerId, Relation, Retention, SchemaId,
+    StorageError, UserId,
 };
 
 use super::validate_permit_owner;
-use proxiima_core::SchemaId;
 
 fn validate_membership_permit(
     permit: &MembershipWritePermit<'_>,
@@ -67,33 +66,11 @@ impl OwnerAccessReadPort for PgStorage {
         read_owners: &[OwnerId],
     ) -> Result<Vec<Option<VisibleEntry>>, StorageError> {
         let scope = crate::owner_scope::require_owner_scope(owner_scope)?;
-        let mut tx = crate::owner_scope::begin_owner_transaction(&self.pool, scope).await?;
-        let result = async {
-            let lifecycle = crate::lifecycle_scope::PgLifecycleScope::enter(tx.as_mut()).await?;
-            let rows =
-                access::owner_columns::visible_home_owners(tx.as_mut(), entities, read_owners)
-                    .await;
-            let visible = lifecycle.finish(tx.as_mut(), rows).await?;
-            Ok(visible
-                .into_iter()
-                .map(|row| {
-                    row.map(|(owner, kind, schema)| VisibleEntry {
-                        owner,
-                        kind,
-                        schema,
-                        route: if scope.may_read_entry(&owner, kind)
-                            || scope.goal_principal().is_none()
-                        {
-                            EntryReadRoute::Owner
-                        } else {
-                            EntryReadRoute::Goal
-                        },
-                    })
-                })
-                .collect())
-        }
-        .await;
-        crate::owner_scope::finish_transaction(tx, result).await
+        let mut read =
+            crate::lifecycle_scope::LifecycleRead::begin(&self.pool, owner_scope).await?;
+        let (connection, lifecycle) = read.parts();
+        access::owner_columns::visible_entries(connection, lifecycle, scope, entities, read_owners)
+            .await
     }
 
     async fn resolve_membership(
@@ -113,77 +90,8 @@ impl OwnerAccessReadPort for PgStorage {
                 "owner scope required".into(),
             ));
         }
-        let mut tx = self.platform_transaction().await?;
-        let result = access::owner_columns::resolve_membership(tx.as_mut(), member).await;
-        crate::owner_scope::finish_transaction(tx, result).await
-    }
-
-    async fn visible_home_owner(
-        &self,
-        owner_scope: Option<&proxiima_core::OwnerScope>,
-        entity: EntityId,
-        read_owners: &[OwnerId],
-    ) -> Result<
-        Option<(
-            OwnerId,
-            proxiima_core::EntityKind,
-            Option<proxiima_core::SchemaId>,
-        )>,
-        StorageError,
-    > {
-        let mut homes = self
-            .visible_home_owners(owner_scope, &[entity], read_owners)
-            .await?;
-        Ok(homes.remove(0))
-    }
-
-    async fn visible_home_owners(
-        &self,
-        owner_scope: Option<&proxiima_core::OwnerScope>,
-        entities: &[EntityId],
-        read_owners: &[OwnerId],
-    ) -> Result<
-        Vec<
-            Option<(
-                OwnerId,
-                proxiima_core::EntityKind,
-                Option<proxiima_core::SchemaId>,
-            )>,
-        >,
-        StorageError,
-    > {
-        let mut tx = crate::owner_scope::begin_owner_transaction(
-            &self.pool,
-            crate::owner_scope::require_owner_scope(owner_scope)?,
-        )
-        .await?;
-        // A forgotten memory still has a home: transfer moves it and an entry
-        // read must answer for it as before #488, when its stub row was
-        // owner-visible. Owner RLS hides forgotten rows unless the lifecycle
-        // scope is on, so the lookup runs inside it and leaves before commit.
-        let result = async {
-            let lifecycle = crate::lifecycle_scope::PgLifecycleScope::enter(tx.as_mut()).await?;
-            let found =
-                access::owner_columns::visible_home_owners(tx.as_mut(), entities, read_owners)
-                    .await;
-            lifecycle.finish(tx.as_mut(), found).await
-        }
-        .await;
-        crate::owner_scope::finish_transaction(tx, result).await
-    }
-
-    async fn home_owner(
-        &self,
-        owner_scope: Option<&proxiima_core::OwnerScope>,
-        entity: EntityId,
-    ) -> Result<Option<OwnerId>, StorageError> {
-        let mut tx = crate::owner_scope::begin_owner_transaction(
-            &self.pool,
-            crate::owner_scope::require_owner_scope(owner_scope)?,
-        )
-        .await?;
-        let result = access::owner_columns::home_owner(tx.as_mut(), entity).await;
-        crate::owner_scope::finish_transaction(tx, result).await
+        let mut read = self.platform_scope.begin_read().await?;
+        access::owner_columns::resolve_membership(&mut read, member).await
     }
 }
 
@@ -293,13 +201,8 @@ impl OwnerMembershipAdminPort for PgStorage {
         owner_scope: Option<&proxiima_core::OwnerScope>,
         group_id: GroupId,
     ) -> Result<Vec<(OwnerId, Relation)>, StorageError> {
-        let mut tx = crate::owner_scope::begin_owner_transaction(
-            &self.pool,
-            crate::owner_scope::require_owner_scope(owner_scope)?,
-        )
-        .await?;
-        let result = access::owner_columns::list_group_members(tx.as_mut(), group_id).await;
-        crate::owner_scope::finish_transaction(tx, result).await
+        let mut read = crate::owner_scope::begin_owner_read(&self.pool, owner_scope).await?;
+        access::owner_columns::list_group_members(&mut read, group_id).await
     }
 
     async fn list_group_members_page(
@@ -309,15 +212,8 @@ impl OwnerMembershipAdminPort for PgStorage {
         after: Option<(OwnerId, Relation)>,
         limit: i64,
     ) -> Result<Vec<(OwnerId, Relation)>, StorageError> {
-        let mut tx = crate::owner_scope::begin_owner_transaction(
-            &self.pool,
-            crate::owner_scope::require_owner_scope(owner_scope)?,
-        )
-        .await?;
-        let result =
-            access::owner_columns::list_group_members_page(tx.as_mut(), group_id, after, limit)
-                .await;
-        crate::owner_scope::finish_transaction(tx, result).await
+        let mut read = crate::owner_scope::begin_owner_read(&self.pool, owner_scope).await?;
+        access::owner_columns::list_group_members_page(&mut read, group_id, after, limit).await
     }
 }
 
@@ -430,13 +326,8 @@ impl SourceCursorPort for PgStorage {
         owner: &OwnerId,
         source: &str,
     ) -> Result<Option<Cursor>, StorageError> {
-        let mut tx = crate::owner_scope::begin_owner_transaction(
-            &self.pool,
-            crate::owner_scope::require_owner_scope(owner_scope)?,
-        )
-        .await?;
-        let result = verbs::source_cursors::load_source_cursor(tx.as_mut(), owner, source).await;
-        crate::owner_scope::finish_transaction(tx, result).await
+        let mut read = crate::owner_scope::begin_owner_read(&self.pool, owner_scope).await?;
+        verbs::source_cursors::load_source_cursor(&mut *read, owner, source).await
     }
 
     async fn store_source_cursor(
@@ -467,13 +358,8 @@ impl SourceCursorPort for PgStorage {
         owner: &OwnerId,
         source: &str,
     ) -> Result<Option<std::time::Duration>, StorageError> {
-        let mut tx = crate::owner_scope::begin_owner_transaction(
-            &self.pool,
-            crate::owner_scope::require_owner_scope(owner_scope)?,
-        )
-        .await?;
-        let result = verbs::source_cursors::source_cursor_age(tx.as_mut(), owner, source).await;
-        crate::owner_scope::finish_transaction(tx, result).await
+        let mut read = crate::owner_scope::begin_owner_read(&self.pool, owner_scope).await?;
+        verbs::source_cursors::source_cursor_age(&mut *read, owner, source).await
     }
 }
 
@@ -506,18 +392,12 @@ impl RetentionPort for PgStorage {
         owner_scope: Option<&proxiima_core::OwnerScope>,
         owners: &[OwnerId],
     ) -> Result<Vec<Retention>, StorageError> {
-        let mut tx = crate::owner_scope::begin_owner_transaction(
-            &self.pool,
-            crate::owner_scope::require_owner_scope(owner_scope)?,
-        )
-        .await?;
-        let result = verbs::retention::read_retention(tx.as_mut(), Some(owners)).await;
-        crate::owner_scope::finish_transaction(tx, result).await
+        let mut read = crate::owner_scope::begin_owner_read(&self.pool, owner_scope).await?;
+        verbs::retention::read_retention(&mut *read, Some(owners)).await
     }
 
     async fn all_retention(&self) -> Result<Vec<Retention>, StorageError> {
-        let mut tx = self.platform_transaction().await?;
-        let result = verbs::retention::read_retention(tx.as_mut(), None).await;
-        crate::owner_scope::finish_transaction(tx, result).await
+        let mut read = self.platform_scope.begin_read().await?;
+        verbs::retention::read_retention(&mut *read, None).await
     }
 }

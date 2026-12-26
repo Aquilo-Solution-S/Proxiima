@@ -12,124 +12,6 @@ use crate::verbs::schema::{SchemaRequest, SchemaResponse};
 use crate::{OwnerId, OwnerScope, SchemaId};
 
 impl Engine {
-    /// Read declared pins both ways around one star under the ordinary
-    /// row-read authority. Targets remain unadmitted internal selectors.
-    ///
-    /// # Errors
-    /// Returns authorization or storage failures. The catalog read supplies
-    /// its already-resolved page limit.
-    pub(crate) async fn surrounding_pins(
-        &self,
-        authz: &AuthzContext,
-        star: crate::verbs::query::PinStar,
-        offset: u32,
-        limit: u32,
-    ) -> Result<Vec<crate::verbs::query::SurroundingPin>, ProtocolError> {
-        let owners = self.authorize_row_read(authz).await?;
-        if owners.is_empty() {
-            return Ok(Vec::new());
-        }
-        self.storage
-            .query
-            .memory_read
-            .surrounding_pins(authz.owner_scope(), &owners, star, offset, limit)
-            .await
-            .map_err(|error| super::errors::internal_storage_error("surrounding_pins", &error))
-    }
-
-    /// Read the children, bound work and dependents of one Goal series.
-    /// Storage names the candidate series; each is kept only if the caller's
-    /// ordinary Goal or memory read returns it, with the head that read
-    /// returned, so a forgotten, erased or unreadable series is absent.
-    /// The caller has already read the Goal itself.
-    ///
-    /// # Errors
-    /// Returns authorization or storage failures.
-    pub(crate) async fn goal_links(
-        &self,
-        authz: &AuthzContext,
-        goal: uuid::Uuid,
-    ) -> Result<crate::verbs::query::GoalLinks, ProtocolError> {
-        let rows = self
-            .storage
-            .query
-            .memory_read
-            .goal_link_rows(authz.owner_scope(), goal)
-            .await
-            .map_err(|error| super::errors::internal_storage_error("goal_link_rows", &error))?;
-        // Each link holds at the head the read returns: a head written after
-        // storage named its series may no longer name this Goal.
-        let named = crate::GoalHandle::new(goal);
-        let mut links = crate::verbs::query::GoalLinks {
-            children: self
-                .readable_goal_links(authz, rows.children, |row| row.parent_handle == Some(goal))
-                .await?,
-            dependents: self
-                .readable_goal_links(authz, rows.dependents, |row| {
-                    row.prerequisites.contains(&named)
-                })
-                .await?,
-            // `Proxiima.Goals.relationShown`: a follow-up whose series the
-            // caller cannot read is not named.
-            follow_ups: self
-                .readable_goal_links(authz, rows.follow_ups, |row| row.follows == Some(named))
-                .await?,
-            ..crate::verbs::query::GoalLinks::default()
-        };
-        if !rows.work.is_empty() {
-            let mut req = QueryRequest::readable();
-            req.limit = u32::try_from(rows.work.len()).unwrap_or(u32::MAX);
-            req.memory_handles = rows.work;
-            req.include_payloads = false;
-            links.work = self
-                .query(authz, &req)
-                .await?
-                .memories
-                .into_iter()
-                .map(|row| crate::verbs::query::GoalLink {
-                    handle: row.handle,
-                    head: row.id.into_inner(),
-                })
-                .collect();
-        }
-        links.children.sort_unstable();
-        links.dependents.sort_unstable();
-        links.follow_ups.sort_unstable();
-        links.work.sort_unstable();
-        links.work.dedup();
-        Ok(links)
-    }
-
-    /// The Goal series among `handles` the caller's ordinary Goal read
-    /// returns, each with the head it returned, where that head still
-    /// `links`.
-    async fn readable_goal_links(
-        &self,
-        authz: &AuthzContext,
-        handles: Vec<uuid::Uuid>,
-        links: impl Fn(&crate::verbs::query::GoalRow) -> bool,
-    ) -> Result<Vec<crate::verbs::query::GoalLink>, ProtocolError> {
-        if handles.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut req = QueryRequest::readable();
-        req.entity_kind = Some(crate::EntityKind::Goal);
-        req.limit = u32::try_from(handles.len()).unwrap_or(u32::MAX);
-        req.goal_handles = handles;
-        req.include_payloads = false;
-        Ok(self
-            .query(authz, &req)
-            .await?
-            .goals
-            .into_iter()
-            .filter(|row| links(row))
-            .map(|row| crate::verbs::query::GoalLink {
-                handle: row.handle,
-                head: row.id.into_inner(),
-            })
-            .collect())
-    }
-
     /// docs/protocol.md
     /// default. Owner is not consulted.
     #[must_use]
@@ -161,50 +43,7 @@ impl Engine {
         authz: &AuthzContext,
         req: &QueryRequest,
     ) -> Result<QueryResponse, ProtocolError> {
-        let read_owners = self.authorize_row_read(authz).await?;
-        let schemas = self.memory_schema_specs();
-        let mut response = query_authorized(
-            &self.storage.query,
-            authz.owner_scope(),
-            &schemas,
-            &read_owners,
-            req,
-        )
-        .await?;
-        self.decide_goal_completion(authz, &mut response.goals)
-            .await?;
-        Ok(response)
-    }
-
-    /// Like [`Self::query`], restricted to rows owned by `owner` within the
-    /// caller's authorized read set. Keeps `authz`'s full scope (including any
-    /// Goal audience principal) intact so filtering by space selects rows
-    /// without hiding guest-granted goals or published motivations belonging
-    /// to `owner`.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::query`].
-    pub(crate) async fn query_for_owner(
-        &self,
-        authz: &AuthzContext,
-        owner: OwnerId,
-        req: &QueryRequest,
-    ) -> Result<QueryResponse, ProtocolError> {
-        let mut read_owners = self.authorize_row_read(authz).await?;
-        read_owners.retain(|candidate| *candidate == owner);
-        let schemas = self.memory_schema_specs();
-        let mut response = query_authorized(
-            &self.storage.query,
-            authz.owner_scope(),
-            &schemas,
-            &read_owners,
-            req,
-        )
-        .await?;
-        self.decide_goal_completion(authz, &mut response.goals)
-            .await?;
-        Ok(response)
+        self.row_reader(authz).await?.query(req).await
     }
 
     /// Settle each Goal row's completion for the reader `authz`
@@ -222,7 +61,7 @@ impl Engine {
     /// # Errors
     ///
     /// `Internal` when the membership read fails.
-    async fn decide_goal_completion(
+    pub(in crate::engine) async fn decide_goal_completion(
         &self,
         authz: &AuthzContext,
         rows: &mut [crate::verbs::query::GoalRow],
@@ -374,35 +213,7 @@ impl Engine {
         authz: &AuthzContext,
         req: &MemoryLineageRequest,
     ) -> Result<MemoryLineageResponse, ProtocolError> {
-        let read_owners = self.authorize_row_read(authz).await?;
-        walk_memory_lineage_authorized(&self.storage.query, authz.owner_scope(), &read_owners, req)
-            .await
-    }
-
-    /// Other-store edges recorded for `memory_ids` (#480), read under the
-    /// same auth shape as `Query`. A row names a memory its store may refuse
-    /// the caller: the ancestor walk renders each only as that store answers
-    /// the caller.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Forbidden` when the context authorizes no reads, or
-    /// `Internal` when storage fails. An all-vetoed read set reads nothing.
-    pub(crate) async fn external_edges(
-        &self,
-        authz: &AuthzContext,
-        memory_ids: &[crate::MemoryId],
-    ) -> Result<Vec<(crate::MemoryId, uuid::Uuid, crate::EdgeKind)>, ProtocolError> {
-        let read_owners = self.authorize_row_read(authz).await?;
-        if read_owners.is_empty() || memory_ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        self.storage
-            .query
-            .memory_read
-            .external_edges(authz.owner_scope(), &read_owners, memory_ids)
-            .await
-            .map_err(|e| ProtocolError::internal(e.to_string()))
+        self.row_reader(authz).await?.walk_memory_lineage(req).await
     }
 
     /// The turns of one conversation the context's writer recorded in
@@ -451,12 +262,13 @@ impl Engine {
         // A Goal the memory is published to opens the memory, not its space
         // (`Proxiima.Decisions.Reader`).
         let read_owners = self.authorize_read(authz).await?;
-        self.storage
-            .query
-            .memory_read
-            .why_rows(authz.owner_scope(), &read_owners, memory_id)
-            .await
-            .map_err(|err| super::errors::internal_storage_error("why_rows", &err))
+        why_rows_authorized(
+            &self.storage.query,
+            authz.owner_scope(),
+            &read_owners,
+            memory_id,
+        )
+        .await
     }
 
     /// Lineage nodes (kind, schema, snippet; distance 0) of the readable
@@ -471,41 +283,10 @@ impl Engine {
         authz: &AuthzContext,
         memory_ids: &[crate::MemoryId],
     ) -> Result<Vec<crate::verbs::query::MemoryLineageNode>, ProtocolError> {
-        let read_owners = self.authorize_row_read(authz).await?;
-        if read_owners.is_empty() || memory_ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        self.storage
-            .query
-            .memory_read
-            .lineage_nodes(authz.owner_scope(), &read_owners, memory_ids)
+        self.row_reader(authz)
+            .await?
+            .lineage_nodes(memory_ids)
             .await
-            .map_err(|e| ProtocolError::internal(e.to_string()))
-    }
-
-    /// What the context may know of the `memory_ids` it cannot read live
-    /// (see [`crate::storage_ports::MemoryReadPort::unread_targets`]). Same
-    /// auth shape as [`Self::lineage_nodes`].
-    ///
-    /// # Errors
-    ///
-    /// Returns `Forbidden` when the context authorizes no reads, or
-    /// `Internal` when storage fails.
-    pub(crate) async fn unread_targets(
-        &self,
-        authz: &AuthzContext,
-        memory_ids: &[crate::MemoryId],
-    ) -> Result<crate::verbs::query::UnreadTargets, ProtocolError> {
-        let read_owners = self.authorize_row_read(authz).await?;
-        if read_owners.is_empty() || memory_ids.is_empty() {
-            return Ok(crate::verbs::query::UnreadTargets::default());
-        }
-        self.storage
-            .query
-            .memory_read
-            .unread_targets(authz.owner_scope(), &read_owners, memory_ids)
-            .await
-            .map_err(|e| ProtocolError::internal(e.to_string()))
     }
 
     /// Current owned series handle whose sidecar matches `columns`.
@@ -680,6 +461,21 @@ pub(in crate::engine) async fn edge_exists_authorized(
         return Ok(EdgeExistsResponse { exists: false });
     }
     super::pin_read::edge_exists_from_nodes(&ports.memory_read, owner_scope, read_owners, req).await
+}
+
+/// [`Engine::why_rows`] of the spaces `read_owners`, none of them read
+/// through a Goal alone.
+pub(in crate::engine) async fn why_rows_authorized(
+    ports: &QueryStoragePorts,
+    owner_scope: Option<&OwnerScope>,
+    read_owners: &[OwnerId],
+    memory_id: crate::MemoryId,
+) -> Result<crate::verbs::decision::WhyRows, ProtocolError> {
+    ports
+        .memory_read
+        .why_rows(owner_scope, read_owners, memory_id)
+        .await
+        .map_err(|err| super::errors::internal_storage_error("why_rows", &err))
 }
 
 pub(in crate::engine) async fn walk_memory_lineage_authorized(

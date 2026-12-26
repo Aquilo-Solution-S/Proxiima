@@ -133,21 +133,13 @@ impl GoalReadPort for PgStorage {
         self_perspective_memory_id: MemoryId,
         limit: usize,
     ) -> Result<Vec<ActiveGoalSummary>, StorageError> {
-        let mut tx = crate::owner_scope::begin_owner_transaction(
-            &self.pool,
-            crate::owner_scope::require_owner_scope(owner_scope)?,
+        let mut read = crate::owner_scope::begin_owner_read(&self.pool, owner_scope).await?;
+        verbs::active_goals::list_active_goals_on_connection(
+            &mut read,
+            read_owners,
+            self_perspective_memory_id,
+            limit,
         )
-        .await?;
-        let result = async {
-            verbs::active_goals::list_active_goals_on_connection(
-                &mut tx,
-                read_owners,
-                self_perspective_memory_id,
-                limit,
-            )
-            .await
-        }
-        .await;
-        crate::owner_scope::finish_transaction(tx, result).await
+        .await
     }
 }

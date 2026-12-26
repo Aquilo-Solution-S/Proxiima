@@ -76,19 +76,15 @@ pub async fn get_memories(
         }
     }
     let engine = ctx.engine();
-    let response = engine
-        .get_memories(
-            ctx.authz(),
-            &GetMemoriesReadRequest {
-                memory_ids: requested
-                    .iter()
-                    .map(|(id, _)| *id)
-                    .filter(|id| {
-                        crate::memory_store_number(id.into_inner()) == engine.store_number()
-                    })
-                    .collect(),
-            },
-        )
+    let reader = engine.row_reader(ctx.authz()).await?;
+    let response = reader
+        .get_memories(&GetMemoriesReadRequest {
+            memory_ids: requested
+                .iter()
+                .map(|(id, _)| *id)
+                .filter(|id| crate::memory_store_number(id.into_inner()) == engine.store_number())
+                .collect(),
+        })
         .await?;
     let mut by_id: HashMap<MemoryId, MemorySnapshot> = response
         .memories
@@ -103,9 +99,7 @@ pub async fn get_memories(
     let retracted = if derived_ids.is_empty() {
         HashMap::new()
     } else {
-        engine
-            .retracted_grounds_for(ctx.authz(), &derived_ids)
-            .await?
+        reader.retracted_grounds_for(&derived_ids).await?
     };
     let mut remote = read_remote_memories(&ctx, &requested, engine.store_number()).await;
 

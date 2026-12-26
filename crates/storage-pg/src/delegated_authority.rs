@@ -84,7 +84,7 @@ impl DelegationStorePort for PgDelegationStore {
         expected_owner: OwnerId,
     ) -> Result<Option<DelegationGrant>, StorageError> {
         let owner_id = expected_owner.into_inner();
-        let mut tx = self.platform.begin().await?;
+        let mut read = self.platform.begin_read().await?;
         let row = sqlx::query(
             "SELECT delegation_id, subject_user_id, owner_id,
                     tool_name, action_name, read_ceiling, write_ceiling,
@@ -97,15 +97,12 @@ impl DelegationStorePort for PgDelegationStore {
         )
         .bind(delegation_id.into_uuid())
         .bind(owner_id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut *read)
         .await
         .map_err(map_err)?;
-        let result = row
-            .as_ref()
+        row.as_ref()
             .map(|row| decode_grant(permit, row))
-            .transpose();
-        tx.commit().await.map_err(map_err)?;
-        result
+            .transpose()
     }
 
     async fn revoke(

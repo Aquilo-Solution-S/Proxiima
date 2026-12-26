@@ -1,4 +1,5 @@
 use crate::catalog::ToolEffect;
+use crate::engine::row_reader::RowReader;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -209,14 +210,14 @@ pub fn space_key_for_owner(ctx: &ToolCtx, owner: OwnerId) -> String {
 /// Returns storage failures of the sketch read.
 pub(super) async fn local_space_keys(
     ctx: &ToolCtx,
-    engine: &crate::Engine,
+    reader: &RowReader<'_>,
     ids: &[crate::MemoryId],
 ) -> Result<std::collections::HashMap<crate::MemoryId, String>, ToolError> {
     if ids.is_empty() {
         return Ok(std::collections::HashMap::new());
     }
-    Ok(engine
-        .load_sketches(ctx.authz(), ids)
+    Ok(reader
+        .load_sketches(ids)
         .await?
         .into_iter()
         .map(|sketch| (sketch.id, space_key_for_owner(ctx, sketch.owner)))

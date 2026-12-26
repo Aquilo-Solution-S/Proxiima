@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use proxiima_core::{SearchContinuationPlan, SearchContinuationPort, SqlText, StorageError};
+use proxiima_core::{SearchContinuationPlan, SearchContinuationPort, StorageError};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
@@ -54,58 +54,17 @@ async fn store(
     plan: &SearchContinuationPlan,
     bounds: PlanBounds,
 ) -> Result<(), StorageError> {
-    // Stores take turns, so concurrent stores on any replica cannot both
-    // count a plan the other evicts. One message, since every other search
-    // that stores a plan waits while this transaction makes round trips.
-    let mut lock = SqlText::new(
-        "LOCK TABLE proxiima_core.search_continuation_plans IN SHARE ROW EXCLUSIVE MODE; ",
-    );
-    lock.push(DELETE_EXPIRED_SQL);
-    sqlx::raw_sql(lock)
-        .execute(&mut *conn)
+    sqlx::query("SELECT proxiima_core.keep_search_plan($1, $2, $3, $4, $5, $6, $7)")
+        .bind(plan_id)
+        .bind(&plan.base_fingerprint)
+        .bind(&plan.fingerprint)
+        .bind(&plan.body)
+        .bind(bounds.ttl.as_secs_f64())
+        .bind(bounds.max_entries)
+        .bind(bounds.max_bytes)
+        .execute(conn)
         .await
         .map_err(map_err)?;
-    let plan_bytes: i32 = sqlx::query_scalar(
-        "INSERT INTO proxiima_core.search_continuation_plans
-             (plan_id, base_fingerprint, fingerprint, body, expires_at)
-         VALUES ($1, $2, $3, $4, clock_timestamp() + make_interval(secs => $5))
-         RETURNING plan_bytes",
-    )
-    .bind(plan_id)
-    .bind(&plan.base_fingerprint)
-    .bind(&plan.fingerprint)
-    .bind(&plan.body)
-    .bind(bounds.ttl.as_secs_f64())
-    .fetch_one(&mut *conn)
-    .await
-    .map_err(map_err)?;
-    if i64::from(plan_bytes) > bounds.max_bytes {
-        return Err(StorageError::Internal(format!(
-            "a search continuation plan of {plan_bytes} bytes exceeds the store's bound of {} bytes",
-            bounds.max_bytes
-        )));
-    }
-    // A continuation moves a plan's expiry on by the same time to live, so
-    // the latest expiry is the most recently used plan.
-    sqlx::query(
-        "DELETE FROM proxiima_core.search_continuation_plans AS plan
-          USING (SELECT plan_id,
-                        row_number() OVER newest AS place,
-                        sum(plan_bytes) OVER newest AS bytes
-                   FROM proxiima_core.search_continuation_plans
-                  WHERE plan_id <> $1
-                 WINDOW newest AS (ORDER BY expires_at DESC, plan_id DESC
-                                   ROWS UNBOUNDED PRECEDING)) AS kept
-          WHERE plan.plan_id = kept.plan_id
-            AND (kept.place >= $2 OR kept.bytes + $3 > $4)",
-    )
-    .bind(plan_id)
-    .bind(bounds.max_entries)
-    .bind(i64::from(plan_bytes))
-    .bind(bounds.max_bytes)
-    .execute(&mut *conn)
-    .await
-    .map_err(map_err)?;
     Ok(())
 }
 

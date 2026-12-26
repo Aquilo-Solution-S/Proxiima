@@ -95,11 +95,9 @@ mod pg_tests {
 
     /// The operator read of a store that keeps its vectors in pgvector.
     async fn local_observability(
-        pool: &sqlx::PgPool,
         platform: &crate::PgPlatformScope,
     ) -> Result<proxiima_core::EmbeddingAnnObservability, proxiima_core::StorageError> {
-        embedding_ann_observability(pool, platform, stale_claim_seconds(), VectorStorage::Local)
-            .await
+        embedding_ann_observability(platform, stale_claim_seconds(), VectorStorage::Local).await
     }
 
     fn padded_embedding(prefix: [f32; 3]) -> Vec<f32> {
@@ -376,7 +374,7 @@ mod pg_tests {
                     .enqueued,
                 0
             );
-            let observability = local_observability(pool, &platform).await?;
+            let observability = local_observability(&platform).await?;
             assert_eq!(
                 (
                     observability.embedding_rows,
@@ -1884,7 +1882,7 @@ mod pg_tests {
             fail_embedding_job(pool, &claims[1], "transient").await?;
 
             let backlog = pg.embedding_job_backlog().await?;
-            assert_eq!(backlog, local_observability(pool, &platform).await?.backlog);
+            assert_eq!(backlog, local_observability(&platform).await?.backlog);
             assert!(
                 backlog.pending > 0 && backlog.processing > 0 && backlog.failed > 0,
                 "every status holds a job: {backlog:?}"
@@ -2251,9 +2249,7 @@ mod pg_tests {
                 "heartbeat must retain the fencing token"
             );
             assert_eq!(
-                local_observability(pool, &platform)
-                    .await?
-                    .stale_processing_jobs,
+                local_observability(&platform).await?.stale_processing_jobs,
                 0
             );
             assert_eq!(

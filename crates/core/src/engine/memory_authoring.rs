@@ -644,7 +644,8 @@ impl Engine {
             .collect())
     }
 
-    /// Resolve actual kinds after entry-read authorization; one kind read per home owner.
+    /// The pin of each distinct memory of `ids`, in order: of the kind this
+    /// unit wrote it with, or the one its entry-read authorization found.
     pub(in crate::engine) async fn resolve_memory_targets<A>(
         &self,
         authority: &A,
@@ -654,49 +655,40 @@ impl Engine {
     where
         A: EngineAuthority + ?Sized,
     {
-        let mut resolved = std::collections::HashMap::new();
-        let mut groups: Vec<(OwnerId, Vec<MemoryId>)> = Vec::new();
-        let mut unique = Vec::new();
-        let mut unwritten = Vec::new();
+        // A UoW holds one immutable authority. Successful writes imply reads
+        // of their actual kind (Role enforces write ceiling <= read ceiling).
+        let written = |id: MemoryId| {
+            session_kinds
+                .iter()
+                .find_map(|(seen, kind)| (*seen == id).then_some(*kind))
+        };
+        let mut unique: Vec<MemoryId> = Vec::new();
         for id in ids {
-            if unique.contains(id) {
-                continue;
-            }
-            unique.push(*id);
-            // A UoW holds one immutable authority. Successful writes imply reads
-            // of their actual kind (Role enforces write ceiling <= read ceiling).
-            if let Some((_, kind)) = session_kinds.iter().find(|(seen, _)| seen == id) {
-                resolved.insert(*id, *kind);
-            } else {
-                unwritten.push(*id);
+            if !unique.contains(id) {
+                unique.push(*id);
             }
         }
+        let unwritten: Vec<MemoryId> = unique
+            .iter()
+            .copied()
+            .filter(|id| written(*id).is_none())
+            .collect();
         let permits = self.authorize_source_reads(authority, &unwritten).await?;
-        for (id, permit) in unwritten.into_iter().zip(permits) {
-            if let Some((_, group)) = groups.iter_mut().find(|(owner, _)| owner == permit.owner()) {
-                group.push(id);
-            } else {
-                groups.push((*permit.owner(), vec![id]));
-            }
-        }
-        for (owner, group) in groups {
-            let scope = self.operation_authority(authority)?.authz().owner_scope();
-            let kinds = self
-                .load_required_memory_kinds(scope, &owner, &group)
-                .await?;
-            resolved.extend(group.into_iter().zip(kinds));
-        }
+        let mut stored = unwritten.into_iter().zip(permits);
         unique
             .into_iter()
             .map(|id| {
-                resolved
-                    .get(&id)
-                    .copied()
-                    .and_then(crate::MemoryKind::of)
+                let kind = if let Some(kind) = written(id) {
+                    kind
+                } else {
+                    let (id, permit) = stored
+                        .next()
+                        .ok_or_else(|| ProtocolError::internal("a source was not judged"))?;
+                    permit.live_kind(id)?
+                };
+                crate::MemoryKind::of(kind)
                     .map(|kind| EdgeEndpoint::memory(kind, id))
-                    .ok_or_else(|| {
-                        ProtocolError::internal("authorized memory kind was not resolved")
-                    })
+                    .ok_or_else(|| ProtocolError::internal("a named source is no memory"))
             })
             .collect()
     }
@@ -824,13 +816,14 @@ impl Engine {
         }
         let absent = || ProtocolError::not_found("memory not found");
         let write = authz.writable_owners(MemoryKind::Fact);
-        let (owner, kind, _) = self
+        let crate::storage_ports::VisibleEntry { owner, kind, .. } = self
             .storage()
             .access_admin
             .owner_access_read
-            .visible_home_owner(authz.owner_scope(), EntityId::Memory(memory_id), &write)
+            .visible_entries(authz.owner_scope(), &[EntityId::Memory(memory_id)], &write)
             .await
-            .map_err(|err| super::errors::internal_storage_error("visible_home_owner", &err))?
+            .map_err(|err| super::errors::internal_storage_error("visible_entries", &err))?
+            .remove(0)
             .ok_or_else(absent)?;
         if !MemoryKind::of(kind).is_some_and(|kind| authz.may_write(&owner, kind)) {
             return Err(absent());
@@ -1263,12 +1256,7 @@ impl Engine {
                     "revision target must belong to the destination owner",
                 ));
             }
-            self.load_required_memory_kind(
-                self.operation_authority(authority)?.authz().owner_scope(),
-                permit.owner(),
-                prior,
-            )
-            .await?
+            permit.live_kind(prior)?
         };
         if prior_kind != kind {
             return Err(ProtocolError::invalid_argument(
@@ -1328,53 +1316,6 @@ impl Engine {
                 crate::storage_ports::OperatorWriteProof::new(),
             )
             .await
-    }
-
-    pub(in crate::engine) async fn load_required_memory_kind(
-        &self,
-        scope: Option<&crate::OwnerScope>,
-        owner: &OwnerId,
-        memory_id: MemoryId,
-    ) -> Result<EntityKind, ProtocolError> {
-        let mut kinds = self
-            .load_required_memory_kinds(scope, owner, &[memory_id])
-            .await?;
-        Ok(kinds.remove(0))
-    }
-
-    pub(in crate::engine) async fn load_required_memory_kinds(
-        &self,
-        scope: Option<&crate::OwnerScope>,
-        owner: &OwnerId,
-        memory_ids: &[MemoryId],
-    ) -> Result<Vec<EntityKind>, ProtocolError> {
-        if memory_ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let rows = self
-            .storage()
-            .memory_authoring
-            .memory_authoring
-            .load_memory_kinds(scope, owner, memory_ids)
-            .await
-            .map_err(|err| ProtocolError::internal(err.to_string()))?;
-        let by_id = rows
-            .into_iter()
-            .map(|row| (row.memory_id, row.kind))
-            .collect::<std::collections::HashMap<_, _>>();
-        memory_ids
-            .iter()
-            .map(|memory_id| {
-                // `Proxiima.Edges.pinAdmissionWitness`, of which a source the caller names is the
-                // fresh case (`Proxiima.Edges.a_named_source_is_kept_on_the_fresh_witness`): a
-                // forgotten id is refused as an absent one
-                // (`Proxiima.Edges.refusal_discloses_no_existence`).
-                by_id
-                    .get(memory_id)
-                    .copied()
-                    .ok_or_else(|| ProtocolError::source_not_found(*memory_id))
-            })
-            .collect()
     }
 }
 

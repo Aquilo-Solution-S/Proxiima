@@ -1756,10 +1756,7 @@ async fn a_restore_through_an_alias_routes_the_resolved_owner() {
     use std::sync::{Arc, Mutex};
 
     use crate::storage_ports::{MemoryAuthoringPort, OperatorWriteProof, OwnerWritePermit};
-    use crate::{
-        AuthorDerivedOutcome, AuthorDerivedRequest, MemoryId, MemoryKindRow, OwnerScope,
-        StorageError, WriteSpaces,
-    };
+    use crate::{AuthorDerivedOutcome, AuthorDerivedRequest, MemoryId, StorageError, WriteSpaces};
 
     #[derive(Debug, Default)]
     struct RecordingRestore(Mutex<Vec<(crate::OwnerId, WriteSpaces)>>);
@@ -1772,14 +1769,6 @@ async fn a_restore_through_an_alias_routes_the_resolved_owner() {
             _permit: &OwnerWritePermit,
             _proof: OperatorWriteProof,
         ) -> Result<AuthorDerivedOutcome, StorageError> {
-            Err(StorageError::Internal("restore only".into()))
-        }
-        async fn load_memory_kinds(
-            &self,
-            _owner_scope: Option<&OwnerScope>,
-            _owner: &crate::OwnerId,
-            _memory_ids: &[MemoryId],
-        ) -> Result<Vec<MemoryKindRow>, StorageError> {
             Err(StorageError::Internal("restore only".into()))
         }
         async fn forget_memory(

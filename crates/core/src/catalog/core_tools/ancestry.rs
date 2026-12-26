@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use uuid::Uuid;
 
+use crate::engine::row_reader::RowReader;
 use crate::spiice::Provenance;
 use crate::storage_ports::other_stores::{
     DEFAULT_REMOTE_BATCH_DEADLINE, MAX_LINEAGE_REMOTE_ORIGINS, NodeStatus, OtherStoresError,
@@ -45,7 +46,7 @@ pub(crate) struct AncestorEdge {
 ///
 /// Storage failures of the pin, payload, or external-edge reads.
 pub(crate) async fn ancestor_edges(
-    engine: &crate::Engine,
+    reader: &RowReader<'_>,
     ctx: &ToolCtx,
     frontier: &[MemoryId],
     scope: EdgeScope,
@@ -53,12 +54,12 @@ pub(crate) async fn ancestor_edges(
     if frontier.is_empty() {
         return Ok(Vec::new());
     }
-    let pins = engine.pin_nodes(ctx.authz(), frontier).await?;
-    let mut edges = declared_grounds(ctx, &pins).await?;
+    let pins = reader.pin_nodes(frontier).await?;
+    let mut edges = declared_grounds(ctx, reader, &pins).await?;
     let visible: Vec<_> = pins.iter().map(|node| node.id).collect();
     edges.extend(
-        engine
-            .external_edges(ctx.authz(), &visible)
+        reader
+            .external_edges(&visible)
             .await?
             .into_iter()
             .filter(|(_, _, kind)| scope.includes(*kind))
@@ -87,6 +88,7 @@ pub(crate) async fn ancestor_edges(
 /// memories rest on it. A reference in an unrelated field is not a subject.
 pub(super) async fn declared_grounds(
     ctx: &ToolCtx,
+    reader: &RowReader<'_>,
     pins: &[crate::PinNode],
 ) -> Result<Vec<AncestorEdge>, ToolError> {
     let mut edges = Vec::new();
@@ -110,7 +112,7 @@ pub(super) async fn declared_grounds(
             Some(Provenance::None) => {}
         }
     }
-    edges.extend(payload_subjects(ctx.engine(), ctx, &grounded).await?);
+    edges.extend(payload_subjects(reader, &grounded).await?);
     Ok(edges)
 }
 
@@ -121,20 +123,16 @@ pub(super) async fn declared_grounds(
 /// so a subject the caller may not see is not returned and the walk simply
 /// does not reach it — the ordinary shape of an absent node, not a redaction.
 async fn payload_subjects(
-    engine: &crate::Engine,
-    ctx: &ToolCtx,
+    reader: &RowReader<'_>,
     grounded: &[(MemoryId, &'static [&'static str])],
 ) -> Result<Vec<AncestorEdge>, ToolError> {
     if grounded.is_empty() {
         return Ok(Vec::new());
     }
-    let response = engine
-        .get_memories(
-            ctx.authz(),
-            &GetMemoriesReadRequest {
-                memory_ids: grounded.iter().map(|(id, _)| *id).collect(),
-            },
-        )
+    let response = reader
+        .get_memories(&GetMemoriesReadRequest {
+            memory_ids: grounded.iter().map(|(id, _)| *id).collect(),
+        })
         .await?;
     let declared: HashMap<MemoryId, &'static [&'static str]> = grounded.iter().copied().collect();
     let mut subjects = Vec::new();
