@@ -183,7 +183,7 @@ Filters: `kind` (omit for all kinds), `schema_id` (ids at `proxiima://schemas`),
 
 `neighbor_edges` adds one-hop pins (source, target, kind) touching the exact result versions: `none` (default), `structural` (`origin` and `reference` pins), or `all` (structural first, then session `read` pins). `include_body` adds each body, cut at `body_max_chars` (default 8000, larger values clamped): a cut body sets `body_truncated=true`, and `proxiima://memories?ids=…` returns the full text.
 
-`spaces` takes keys from `core_memory_spaces`; empty or omitted searches the current owner. `all_spaces: true` searches every space you may read, with `spaces` left empty. `cursor` is the previous response's `next_cursor` and returns the page after it: the query, mode, filters, order, spaces, score arguments and `skip` must stay unchanged, while `limit`, `include_body` and `neighbor_edges` may vary.
+`spaces` takes keys from `core_memory_spaces`; empty or omitted, the host chooses: to search one space, name it (`current` is this session's space). `all_spaces: true`, `spaces` empty, searches all you may read. `cursor`, a response's `next_cursor`, pages on: keep query, mode, filters, order, spaces, score arguments and `skip`; `limit`, `include_body` and `neighbor_edges` may vary.
 
 ## Forgetting a subject
 

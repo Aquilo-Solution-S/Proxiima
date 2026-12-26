@@ -60,7 +60,7 @@ pub struct RecallArgs {
     )]
     pub limit: u32,
     #[serde(default)]
-    #[schemars(description = "Memory space key from core_memory_spaces. Omit for current owner.")]
+    #[schemars(description = "Memory space key from core_memory_spaces. Defaults to `current`.")]
     pub space: Option<String>,
 }
 

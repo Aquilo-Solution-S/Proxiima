@@ -180,7 +180,7 @@ pub struct SearchMemoriesArgs {
     #[serde(default)]
     #[schemars(
         length(max = MAX_SEARCH_SPACES),
-        description = "Defaults to current owner."
+        description = "If none, the host chooses."
     )]
     pub spaces: Vec<String>,
     #[serde(default)]
