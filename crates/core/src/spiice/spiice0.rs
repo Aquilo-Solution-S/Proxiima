@@ -1414,6 +1414,40 @@ const KERNEL_SURFACES: &[Surface] = &[
         completeness: None,
     },
     Surface {
+        table: "proxiima_core.erased_conversation",
+        key: KeyShape::Custom(&["owner_id", "conversation_id"]),
+        owner_column: Some("owner_id"),
+        transfer: TransferRule::StaysOnKey,
+        erase: EraseRule::ByOwner,
+        export: ExportRule::Rows,
+        import: ImportRule::Taken,
+        forget: ForgetRule::Keep {
+            why: "an erase bound belongs to the space's conversation, not to any one memory",
+        },
+        lexical_language_column: None,
+        counter: CounterRule::Uncounted {
+            why: "erasure write guard removed with the whole space, not an owned memory entity a receipt reports",
+        },
+        completeness: None,
+    },
+    Surface {
+        table: "proxiima_core.erased_utterance_key",
+        key: KeyShape::Custom(&["owner_id", "source_id", "key_digest"]),
+        owner_column: Some("owner_id"),
+        transfer: TransferRule::StaysOnKey,
+        erase: EraseRule::ByOwner,
+        export: ExportRule::Rows,
+        import: ImportRule::Taken,
+        forget: ForgetRule::Keep {
+            why: "erased key digests outlive erased turns until the whole space is erased",
+        },
+        lexical_language_column: None,
+        counter: CounterRule::Uncounted {
+            why: "erasure write guard removed with the whole space, not an owned memory entity a receipt reports",
+        },
+        completeness: None,
+    },
+    Surface {
         table: "proxiima_core.delegated_authority_grants",
         key: KeyShape::Custom(&["delegation_id"]),
         owner_column: Some("owner_id"),

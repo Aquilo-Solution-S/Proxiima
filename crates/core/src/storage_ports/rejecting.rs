@@ -24,7 +24,7 @@ use crate::read_models::{ActiveGoalSummary, MemorySchemaSpec, MemorySnapshot};
 use crate::storage::{AuthorDerivedOutcome, AuthorDerivedRequest, EmbeddingJobClaim, StorageError};
 
 use crate::verbs::fact_ingest::{
-    AuthorizedFactWrite, AuthorizedTurns, FactIngestOutcome, TurnConflict,
+    AuthorizedFactWrite, AuthorizedTurns, FactIngestOutcome, TurnConflict, TurnOutcome,
 };
 use crate::verbs::goal_write::{
     AchieveGoalAtomicRequest, CreateGoalAtomicRequest, DecomposeGoalAtomicRequest,
@@ -133,7 +133,7 @@ impl FactIngestPort for RejectingStorage {
         &self,
         _turns: &AuthorizedTurns,
         _embedding_spaces: &crate::WriteSpaces,
-    ) -> Result<Result<Vec<FactIngestOutcome>, TurnConflict>, StorageError> {
+    ) -> Result<Result<Vec<TurnOutcome>, TurnConflict>, StorageError> {
         Err(StorageError::Internal(
             "RejectingStorage rejects writes".into(),
         ))

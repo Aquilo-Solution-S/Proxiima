@@ -163,7 +163,8 @@ pub async fn stage_previous_head(
                     proxiima_core.group_account, proxiima_core.holder_count,
                     proxiima_core.holder_space_count, proxiima_core.holder_series,
                     proxiima_core.holder_blob, proxiima_core.removed_owners,
-                    proxiima_core.space_cap, proxiima_core.memory_owner_move_count",
+                    proxiima_core.space_cap, proxiima_core.memory_owner_move_count,
+                    proxiima_core.erased_conversation, proxiima_core.erased_utterance_key",
     )
     .execute(&mut *transaction)
     .await?;
@@ -171,11 +172,11 @@ pub async fn stage_previous_head(
         "WITH installed AS (
              DELETE FROM proxiima_core.owner_rls_installed
               WHERE schema_name = 'proxiima_core'
-                AND table_name IN ('vector_index_unsent_intents', 'embedding_route_revisions', 'search_continuation_plans', 'embedding_catch_ups', 'holder_cap', 'group_account', 'holder_count', 'holder_space_count', 'holder_series', 'holder_blob', 'removed_owners', 'space_cap', 'memory_owner_move_count')
+                AND table_name IN ('vector_index_unsent_intents', 'embedding_route_revisions', 'search_continuation_plans', 'embedding_catch_ups', 'holder_cap', 'group_account', 'holder_count', 'holder_space_count', 'holder_series', 'holder_blob', 'removed_owners', 'space_cap', 'memory_owner_move_count', 'erased_conversation', 'erased_utterance_key')
          )
          DELETE FROM proxiima_core.owner_rls_table
           WHERE schema_name = 'proxiima_core'
-            AND table_name IN ('vector_index_unsent_intents', 'embedding_route_revisions', 'search_continuation_plans', 'embedding_catch_ups', 'holder_cap', 'group_account', 'holder_count', 'holder_space_count', 'holder_series', 'holder_blob', 'removed_owners', 'space_cap', 'memory_owner_move_count')",
+            AND table_name IN ('vector_index_unsent_intents', 'embedding_route_revisions', 'search_continuation_plans', 'embedding_catch_ups', 'holder_cap', 'group_account', 'holder_count', 'holder_space_count', 'holder_series', 'holder_blob', 'removed_owners', 'space_cap', 'memory_owner_move_count', 'erased_conversation', 'erased_utterance_key')",
     )
     .execute(&mut *transaction)
     .await?;

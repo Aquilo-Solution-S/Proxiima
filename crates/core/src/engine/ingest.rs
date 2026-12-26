@@ -11,7 +11,7 @@ use crate::storage_ports::OwnerWritePermit;
 use crate::verbs::fact_ingest::{
     AuthorizedCitation, AuthorizedFactCore, AuthorizedFactWrite, AuthorizedInlineCitedObject,
     AuthorizedNodeLinks, AuthorizedTurns, FactIngestOutcome, FactWriteCommand,
-    InlineCitedObjectDraft, Turn, TurnConflict, check_occurred_at,
+    InlineCitedObjectDraft, Turn, TurnConflict, TurnOutcome, check_occurred_at,
 };
 use crate::verbs::idempotency::KeySpace;
 use crate::verbs::schema::{PayloadKind, ProtocolPayload, SchemaInfo};
@@ -676,7 +676,8 @@ impl Engine {
     }
 
     /// Store conversation `turns` of `owner` in one transaction: one outcome
-    /// per turn in their order, or nothing stored.
+    /// per turn in their order, or nothing stored. A turn its person erased
+    /// stays away and the others are stored (`Proxiima.Erased.answers`).
     ///
     /// # Errors
     ///
@@ -688,7 +689,7 @@ impl Engine {
         authority: &A,
         owner: OwnerId,
         turns: Vec<Turn>,
-    ) -> Result<Vec<FactIngestOutcome>, TurnsRefused>
+    ) -> Result<Vec<TurnOutcome>, TurnsRefused>
     where
         A: EngineAuthority + ?Sized,
     {

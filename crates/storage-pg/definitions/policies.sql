@@ -710,6 +710,16 @@ SELECT proxiima_core.owner_rls_apply_class(
 -- the platform scope drains it.
 SELECT proxiima_core.owner_rls_apply_class('policies.sql', 'class owner_id', 'proxiima_core', 'vector_index_debt', 'owner_id', 'owner_id');
 
+-- erased_conversation and erased_utterance_key: written and deleted in
+-- platform scope by the host's conversation erase and whole-owner erase;
+-- owner-scoped utterance writes read only their own space's rows under the
+-- shared owner fence (`Proxiima.Erased.answers`).
+SELECT proxiima_core.owner_rls_apply_class('policies.sql', 'class owner_id', 'proxiima_core', 'erased_conversation', 'owner_id', 'owner_id');
+ALTER POLICY proxiima_owner_write ON proxiima_core.erased_conversation USING (false) WITH CHECK (false);
+
+SELECT proxiima_core.owner_rls_apply_class('policies.sql', 'class owner_id', 'proxiima_core', 'erased_utterance_key', 'owner_id', 'owner_id');
+ALTER POLICY proxiima_owner_write ON proxiima_core.erased_utterance_key USING (false) WITH CHECK (false);
+
 -- Add exact Goal routes after the owner predicates, asked only with a Goal
 -- subject. A head remains owner-only: publishing an old version never reveals
 -- its private global successor.

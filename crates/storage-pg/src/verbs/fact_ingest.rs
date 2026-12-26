@@ -121,6 +121,7 @@ pub(crate) struct FactAdmissionInput<'a> {
     ///
     /// [`PublicationConfig`]: proxiima_core::publication::PublicationConfig
     pub(crate) publication: Option<&'a proxiima_core::publication::PublicationPlan>,
+    pub(crate) uuid_generator: &'a proxiima_core::MemoryUuidGenerator,
 }
 
 pub(crate) fn fact_natural_key(
@@ -186,7 +187,7 @@ pub(crate) fn fact_natural_key(
 }
 
 /// Authorization-bearing inputs shared by every Fact persistence route.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct AuthorizedFactInput<'a> {
     owner: &'a OwnerId,
     writer: proxiima_core::WriterAttribution,
@@ -196,12 +197,31 @@ struct AuthorizedFactInput<'a> {
     reads: &'a proxiima_core::BoundReadSet,
     /// The version that must still be the head of the draft's series.
     required_head: Option<MemoryId>,
+    /// Conversation id when the typed payload is `UtteranceV1`.
+    utterance_conversation_id: Option<&'a str>,
+    /// Conversation ids named by new sentences of `DecisionV1`, for the
+    /// erased-conversation id floor.
+    decision_conversation_ids: Vec<&'a str>,
 }
 
 impl<'a> AuthorizedFactInput<'a> {
     fn new(authorized: &'a AuthorizedFactWrite) -> Result<Self, StorageError> {
         let permit = authorized.owner_write_permit();
         let scope = crate::owner_scope::require_owner_scope(permit.owner_scope())?;
+        let utterance_conversation_id = authorized
+            .sidecar_payloads()
+            .iter()
+            .find_map(|payload| payload.downcast_ref::<proxiima_core::UtteranceV1>())
+            .map(|utterance| utterance.conversation_id.as_str());
+        let mut decision_conversation_ids: Vec<&'a str> = authorized
+            .sidecar_payloads()
+            .iter()
+            .filter_map(|payload| payload.downcast_ref::<proxiima_core::DecisionV1>())
+            .flat_map(|decision| decision.basis.new.iter())
+            .filter_map(|sentence| sentence.conversation_id.as_deref())
+            .collect();
+        decision_conversation_ids.sort_unstable();
+        decision_conversation_ids.dedup();
         Ok(Self {
             owner: permit.owner(),
             writer: scope.writer(),
@@ -210,6 +230,8 @@ impl<'a> AuthorizedFactInput<'a> {
             links: authorized.links(),
             reads: permit.reads(),
             required_head: authorized.required_head(),
+            utterance_conversation_id,
+            decision_conversation_ids,
         })
     }
 }
@@ -309,6 +331,7 @@ pub(crate) async fn ingest_fact_command_in_tx(
             // scope off and no sidecar row for a scope erase to sweep.
             scopes: &[],
             publication: None,
+            uuid_generator: &super::memory_timeseries::PROCESS_GLOBAL_UUID_GENERATOR,
         },
         ContentResolution {
             content_id: None,
@@ -622,7 +645,7 @@ where
     let (mut outcome, occurred_at, blob_id) = loop {
         let mut attempt = tx.begin().await.map_err(map_err)?;
         let held = fences.held(authorized.owner, authorized.draft);
-        match admit_fact(&mut attempt, authorized, options, input, content, held).await {
+        match admit_fact(&mut attempt, &authorized, options, input, content, held).await {
             Ok(outcome) => {
                 attempt.commit().await.map_err(map_err)?;
                 // Only now are the savepoint's fences the transaction's.
@@ -636,6 +659,15 @@ where
                 retried_collision = true;
             }
             Err(StorageError::MemoryIdCollision) => return Err(crate::error::collision_exhausted()),
+            Err(
+                error @ StorageError::Refused {
+                    rule: proxiima_core::StorageRule::UtteranceErased,
+                    ..
+                },
+            ) => {
+                attempt.rollback().await.map_err(map_err)?;
+                return Err(error);
+            }
             Err(error) => return Err(error),
         }
     };
@@ -680,7 +712,7 @@ where
 /// Admit all identity-dependent rows before invoking the once-only sidecar.
 async fn admit_fact(
     tx: &mut Transaction<'_, Postgres>,
-    authorized: AuthorizedFactInput<'_>,
+    authorized: &AuthorizedFactInput<'_>,
     options: IngestCoreOptions<'_>,
     input: FactAdmissionInput<'_>,
     content: ContentResolution<'_>,
@@ -701,14 +733,16 @@ async fn admit_fact(
         links,
         reads,
         required_head,
+        utterance_conversation_id,
+        decision_conversation_ids,
     } = authorized;
-    let prepared = super::memory_timeseries::prepare_memory_admission(
+    let prepared = super::memory_timeseries::prepare_fact_memory_admission(
         tx,
         super::memory_timeseries::MemoryAdmissionDraft {
             store_number: input.store_number,
             natural_key: input.natural_key,
             owner,
-            writer,
+            writer: *writer,
             draft,
             origins: links.origins(),
             references: links.references(),
@@ -717,8 +751,11 @@ async fn admit_fact(
             payloads,
             reads,
         },
-        required_head,
+        *required_head,
         held,
+        *utterance_conversation_id,
+        decision_conversation_ids,
+        input.uuid_generator,
     )
     .await?;
     let locked = super::memory_timeseries::lock_prepared_memory_admission(tx, prepared).await?;
@@ -728,7 +765,7 @@ async fn admit_fact(
     }
 
     let occurred_at = locked.occurred_at();
-    let mut write = draft.clone();
+    let mut write = (*draft).clone();
     if write.blob_id.is_none() {
         write.blob_id = persist_citation_timeseries(tx, owner, draft, options.citation).await?;
     }

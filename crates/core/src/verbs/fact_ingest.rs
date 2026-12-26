@@ -641,6 +641,7 @@ pub(crate) struct Turn {
 #[derive(Debug)]
 pub struct AuthorizedTurn {
     draft: FactWriteCommand,
+    conversation_id: String,
     payload: SidecarPayload,
 }
 
@@ -677,6 +678,7 @@ impl AuthorizedTurns {
                 admit(&mut draft).map_err(|refusal| (index, refusal))?;
                 Ok(AuthorizedTurn {
                     draft: draft.in_key_space(permit.key_space()),
+                    conversation_id: turn.payload.conversation_id.clone(),
                     payload: SidecarPayload::fact(turn.payload),
                 })
             })
@@ -702,9 +704,24 @@ impl AuthorizedTurn {
     }
 
     #[must_use]
+    pub fn conversation_id(&self) -> &str {
+        &self.conversation_id
+    }
+
+    #[must_use]
     pub const fn payload(&self) -> &SidecarPayload {
         &self.payload
     }
+}
+
+/// What became of one turn of an [`AuthorizedTurns`]
+/// (`Proxiima.Erased.Answered`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TurnOutcome {
+    /// It is stored, by this write or by the earlier one it repeats.
+    Stored(FactIngestOutcome),
+    /// Its person erased it or its conversation, so it was not stored.
+    Erased,
 }
 
 /// The turn whose idempotency key already names other content. Nothing of its

@@ -1973,7 +1973,8 @@ impl UnitOfWork<'_> {
             SeriesSelection::Ids(_)
             | SeriesSelection::AdmittedBefore { .. }
             | SeriesSelection::OccurredBefore { .. }
-            | SeriesSelection::ConversationTurnsBefore { .. } => None,
+            | SeriesSelection::ConversationTurnsBefore { .. }
+            | SeriesSelection::ConversationTurnsUntil { .. } => None,
             SeriesSelection::SidecarEquals { predicates, .. } if predicates.is_empty() => {
                 return Err(ProtocolError::invalid_argument(
                     "selection",
@@ -2049,6 +2050,17 @@ pub(super) fn admit_turn_selection(
 ) -> Result<(Vec<String>, Option<&'static str>), SeriesEraseError> {
     if !selection.names_conversation_turns() {
         return Err(ProtocolError::forbidden(CORE_CLOSED).into());
+    }
+    if let SeriesSelection::ConversationTurnsUntil {
+        conversation_id, ..
+    } = selection
+        && conversation_id.trim().is_empty()
+    {
+        return Err(ProtocolError::invalid_argument(
+            "selection",
+            "conversation_id must be non-empty",
+        )
+        .into());
     }
     admit_id_count(selection)?;
     let sidecar_table = match selection {
@@ -2564,7 +2576,16 @@ pub(crate) mod tests {
             let (route, selection) = input;
             let selections = match selection {
                 ErasedTurns::Ids => vec![ids()],
-                ErasedTurns::OneConversation => vec![equals(turn, "conversation_id")],
+                ErasedTurns::OneConversation => vec![
+                    equals(turn, "conversation_id"),
+                    SeriesSelection::ConversationTurnsUntil {
+                        conversation_id: "conversation_id".into(),
+                        erasure: crate::ConversationErasure {
+                            until: crate::MemoryId::new(uuid::Uuid::now_v7()),
+                            said_until: time::OffsetDateTime::UNIX_EPOCH,
+                        },
+                    },
+                ],
                 ErasedTurns::AgeKeepingConversations => {
                     vec![SeriesSelection::ConversationTurnsBefore {
                         cutoff: time::OffsetDateTime::now_utc(),

@@ -1,7 +1,7 @@
 use proxiima_core::StorageError;
 use proxiima_core::storage_ports::FactIngestPort;
 use proxiima_core::verbs::fact_ingest::{
-    AuthorizedFactWrite, AuthorizedTurns, FactIngestOutcome, TurnConflict,
+    AuthorizedFactWrite, AuthorizedTurns, FactIngestOutcome, TurnConflict, TurnOutcome,
 };
 
 use crate::error::with_bounded_retry;
@@ -75,6 +75,7 @@ impl FactIngestPort for PgStorage {
                         sidecar_tables: &tables,
                         scopes: &scopes,
                         publication: authorized.publication(),
+                        uuid_generator: self.uuid_generator(),
                     },
                     move |tx, outcome| {
                         Box::pin(async move {
@@ -100,7 +101,7 @@ impl FactIngestPort for PgStorage {
         &self,
         turns: &AuthorizedTurns,
         embedding_spaces: &proxiima_core::WriteSpaces,
-    ) -> Result<Result<Vec<FactIngestOutcome>, TurnConflict>, StorageError> {
+    ) -> Result<Result<Vec<TurnOutcome>, TurnConflict>, StorageError> {
         with_bounded_retry(move || async move {
             let permit = turns.owner_write_permit();
             let mut tx =
@@ -114,7 +115,9 @@ impl FactIngestPort for PgStorage {
             };
             let mut conversations = TouchedConversations::default();
             for (turn, outcome) in turns.turns().iter().zip(&outcomes) {
-                conversations.note(permit, turn.payload(), turn.draft().occurred_at, outcome);
+                if let TurnOutcome::Stored(stored) = outcome {
+                    conversations.note(permit, turn.payload(), turn.draft().occurred_at, stored);
+                }
             }
             conversations.prove(&mut tx).await?;
             tx.commit().await?;

@@ -139,6 +139,8 @@ in that output.
 "The sign-in is no longer valid" or "ran out" means `connect` again. "May keep no more
 memories" or "may hold no more memories" means the server takes no memory there, a turn or any
 other, until some are gone or the server gives more room. Fewer days in `keep` make room at the
-next run of the server's retention, where its host runs one. "Names no stored turn (held)"
+next run of the server's retention, where its host runs one. "A full plan" is the same
+where the server has plans: the line says how many memories it holds and the plan's name, where
+the server gives one, and what waits goes with a later run once there is room. "Names no stored turn (held)"
 means the server holds the write until the user allows it on its pages; the stream waits at
 that turn. In Codex, a plugin's hooks run only after the user trusted them in `/hooks`.

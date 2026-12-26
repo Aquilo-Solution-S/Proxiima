@@ -5,6 +5,7 @@ mod access_admin;
 mod builder;
 mod decision_share;
 mod embeddings;
+mod erased_conversations;
 pub(crate) mod errors;
 mod given_words;
 mod goal_collaboration;

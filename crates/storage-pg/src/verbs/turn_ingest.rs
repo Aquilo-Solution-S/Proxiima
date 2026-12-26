@@ -3,16 +3,17 @@
 //! any other Fact is admitted in (`Proxiima.Admission.memoryWriteOrder`).
 
 use proxiima_core::verbs::fact_ingest::{
-    AuthorizedTurn, AuthorizedTurns, FactIngestOutcome, TurnConflict,
+    AuthorizedTurn, AuthorizedTurns, FactIngestOutcome, TurnConflict, TurnOutcome,
 };
 use proxiima_core::verbs::idempotency::{KeyVerdict, RequestKey};
-use proxiima_core::{MemoryId, StorageError, WriteSpaces, new_memory_uuid};
+use proxiima_core::{MemoryId, StorageError, WriteSpaces};
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
+use super::erased_conversations::{Arrival, ArrivingTurn, judge_arrivals};
 use super::memory_timeseries::{
     IngestReceipt, NewVersion, SharedColumns, claim_receipt, fact_occurrence, insert_versions,
-    request_source, start_series, take_write_fences, validate_read_set,
+    mint_admission_t, request_source, start_series, take_write_fences, validate_read_set,
 };
 use super::request_keys::{Judged, claim_requests, judge_requests};
 use crate::PgStorage;
@@ -54,6 +55,30 @@ impl NewTurn<'_> {
     }
 }
 
+/// A turn under the fences of its write.
+enum Arrived<'a> {
+    New(NewTurn<'a>),
+    /// Its person erased it: it takes no id, and answers so unless it is
+    /// stored all the same (`Proxiima.Erased.Arrives.storedAlready`).
+    Erased(&'a AuthorizedTurn),
+}
+
+impl<'a> Arrived<'a> {
+    const fn admitted(&self) -> Option<&NewTurn<'a>> {
+        match self {
+            Self::New(turn) => Some(turn),
+            Self::Erased(_) => None,
+        }
+    }
+
+    fn outcome(&self) -> TurnOutcome {
+        match self {
+            Self::New(turn) => TurnOutcome::Stored(turn.outcome()),
+            Self::Erased(_) => TurnOutcome::Erased,
+        }
+    }
+}
+
 /// Store `turns` in the caller's transaction: one outcome per turn, in their
 /// order.
 pub(crate) async fn ingest_turns_in_tx(
@@ -61,13 +86,13 @@ pub(crate) async fn ingest_turns_in_tx(
     storage: &PgStorage,
     turns: &AuthorizedTurns,
     embedding_spaces: &WriteSpaces,
-) -> Result<Vec<FactIngestOutcome>, Stop> {
+) -> Result<Vec<TurnOutcome>, Stop> {
     let owner = turns.owner_write_permit().owner();
     // The route revision lock comes before every other lock of the owner.
     let route =
         super::fact_embeddings::admit_route_revision_tx(tx, owner, embedding_spaces).await?;
     let outcomes = match replay_turns(tx, turns).await? {
-        Some(replayed) => replayed,
+        Some(replayed) => replayed.into_iter().map(TurnOutcome::Stored).collect(),
         None => admit_turns(tx, storage, turns, embedding_spaces).await?,
     };
     route.persist(tx).await?;
@@ -91,13 +116,14 @@ async fn admit_turns(
     storage: &PgStorage,
     turns: &AuthorizedTurns,
     embedding_spaces: &WriteSpaces,
-) -> Result<Vec<FactIngestOutcome>, Stop> {
-    let minted = fence_turns(tx, storage, turns).await?;
-    let replays = claim_turns(tx, turns, &minted).await?;
-    let new: Vec<&NewTurn<'_>> = minted
+) -> Result<Vec<TurnOutcome>, Stop> {
+    let arrived = fence_turns(tx, storage, turns).await?;
+    let replays = claim_turns(tx, turns, &arrived).await?;
+    let new: Vec<&NewTurn<'_>> = arrived
         .iter()
         .zip(&replays)
-        .filter_map(|(turn, replay)| replay.is_none().then_some(turn))
+        .filter(|(_, replay)| replay.is_none())
+        .filter_map(|(turn, _)| turn.admitted())
         .collect();
     if !new.is_empty() {
         write_turns(tx, storage, turns, &new).await?;
@@ -108,8 +134,8 @@ async fn admit_turns(
     }
     Ok(replays
         .into_iter()
-        .zip(&minted)
-        .map(|(replay, turn)| replay.unwrap_or_else(|| turn.outcome()))
+        .zip(&arrived)
+        .map(|(replay, turn)| replay.map_or_else(|| turn.outcome(), TurnOutcome::Stored))
         .collect())
 }
 
@@ -136,15 +162,16 @@ fn replays(
     Ok(replays)
 }
 
-/// Take the fences of the turns and mint their ids, then lock what the
-/// caller's session read. The ids come after the fences, so an erase that
-/// held them decided before the turns were admitted; they need no lock of
-/// their own (`lock_prepared_memory_targets`).
+/// Take the fences of the turns, judge them against what their person erased
+/// and mint the ids of the others, then lock what the caller's session read.
+/// The verdicts and the ids come after the fences, so an erase that held them
+/// decided before the turns were admitted; the ids need no lock of their own
+/// (`lock_prepared_memory_targets`).
 async fn fence_turns<'a>(
     tx: &mut Transaction<'_, Postgres>,
     storage: &PgStorage,
     turns: &'a AuthorizedTurns,
-) -> Result<Vec<NewTurn<'a>>, StorageError> {
+) -> Result<Vec<Arrived<'a>>, StorageError> {
     let (permit, turns) = (turns.owner_write_permit(), turns.turns());
     let scopes = turns.iter().filter_map(|turn| turn.payload().scope());
     let scopes = storage.scopes.targets(scopes)?;
@@ -160,14 +187,28 @@ async fn fence_turns<'a>(
         })
         .collect();
     take_write_fences(tx, permit.owner(), false, sources, &scopes).await?;
-    let minted: Vec<NewTurn<'a>> = turns
+    let arriving: Vec<ArrivingTurn<'_>> = turns
         .iter()
-        .map(|turn| NewTurn {
-            turn,
-            handle: new_memory_uuid(storage.store_number),
-            t: new_memory_uuid(storage.store_number),
+        .map(|turn| ArrivingTurn {
+            request: request(turn),
+            conversation_id: Some(turn.conversation_id()),
+            said_at: turn.draft().occurred_at,
         })
         .collect();
+    let arrivals = judge_arrivals(tx, permit.owner().into_inner(), &arriving).await?;
+    let (store, ids) = (storage.store_number, storage.uuid_generator());
+    let arrived = turns
+        .iter()
+        .zip(arrivals)
+        .map(|(turn, arrival)| match arrival {
+            Arrival::Admitted { floor } => Ok(Arrived::New(NewTurn {
+                turn,
+                handle: ids.new_uuid(store),
+                t: mint_admission_t(store, None, floor, ids)?,
+            })),
+            Arrival::Erased(_) => Ok(Arrived::Erased(turn)),
+        })
+        .collect::<Result<Vec<_>, StorageError>>()?;
     let mut targets: Vec<Uuid> = permit
         .reads()
         .reads()
@@ -175,29 +216,48 @@ async fn fence_turns<'a>(
         .map(|(id, _)| id.into_inner())
         .collect();
     if !targets.is_empty() {
-        targets.extend(minted.iter().map(|turn| turn.t));
+        targets.extend(
+            arrived
+                .iter()
+                .filter_map(Arrived::admitted)
+                .map(|turn| turn.t),
+        );
         super::forget::lock_lifecycle_targets_tx(tx, &targets).await?;
     }
-    Ok(minted)
+    Ok(arrived)
 }
 
-/// Claim each turn's ledger rows, and answer the turns whose rows an earlier
-/// admission holds.
+/// Claim the ledger rows of each new turn, and answer the turns whose rows an
+/// earlier admission holds. An erased turn claims nothing.
 async fn claim_turns(
     tx: &mut Transaction<'_, Postgres>,
     turns: &AuthorizedTurns,
-    minted: &[NewTurn<'_>],
+    arrived: &[Arrived<'_>],
 ) -> Result<Vec<Option<FactIngestOutcome>>, Stop> {
     let owner = turns.owner_write_permit().owner();
-    let claims: Vec<(&RequestKey, Uuid)> = minted
-        .iter()
-        .filter_map(|turn| Some((request(turn.turn)?, turn.t)))
+    let mut claims: Vec<(&RequestKey, Uuid)> = Vec::new();
+    let mut erased: Vec<&RequestKey> = Vec::new();
+    for turn in arrived {
+        match turn {
+            Arrived::New(new) => claims.extend(request(new.turn).map(|key| (key, new.t))),
+            Arrived::Erased(turn) => erased.extend(request(turn)),
+        }
+    }
+    let mut claimed = claim_requests(tx, owner, &claims).await?.into_iter();
+    let mut erased = judge_requests(tx, owner, &erased).await?.into_iter();
+    let keyed = turns.turns().iter().zip(arrived);
+    let judged = keyed
+        .filter(|(turn, _)| request(turn).is_some())
+        .filter_map(|(_, arrived)| match arrived {
+            Arrived::New(_) => claimed.next(),
+            Arrived::Erased(_) => erased.next(),
+        })
         .collect();
-    let judged = claim_requests(tx, owner, &claims).await?;
     let mut replays = replays(turns.turns(), judged)?;
     // A turn without a key claims its receipt, under a source of its own.
-    let keyless = minted.iter().zip(&mut replays);
-    for (turn, replay) in keyless.filter(|(turn, _)| request(turn.turn).is_none()) {
+    let new = arrived.iter().zip(&mut replays);
+    let new = new.filter_map(|(turn, replay)| Some((turn.admitted()?, replay)));
+    for (turn, replay) in new.filter(|(turn, _)| request(turn.turn).is_none()) {
         let draft = turn.turn.draft();
         if let (Some(source_id), Some(key)) = (&draft.source_id, &draft.ingest_key) {
             let receipt = IngestReceipt {

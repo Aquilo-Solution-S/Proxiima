@@ -4,7 +4,7 @@ use crate::storage_ports::OwnerWritePermit;
 #[cfg(any(test, feature = "testkit"))]
 use crate::verbs::fact_ingest::FactWriteCommand;
 use crate::verbs::fact_ingest::{
-    AuthorizedFactWrite, AuthorizedTurns, FactIngestOutcome, TurnConflict,
+    AuthorizedFactWrite, AuthorizedTurns, FactIngestOutcome, TurnConflict, TurnOutcome,
 };
 
 #[async_trait::async_trait]
@@ -103,7 +103,9 @@ pub trait FactIngestPort: Send + Sync {
 
     /// Persist `turns` in one transaction, each with its sidecar row, and
     /// answer one outcome per turn in their order. The number of statements
-    /// does not grow with the number of turns.
+    /// does not grow with the number of turns. A turn that is not stored yet
+    /// and that its person erased answers [`TurnOutcome::Erased`]
+    /// (`Proxiima.Erased.answers`); the others are stored.
     ///
     /// # Errors
     ///
@@ -113,5 +115,5 @@ pub trait FactIngestPort: Send + Sync {
         &self,
         turns: &AuthorizedTurns,
         embedding_spaces: &crate::WriteSpaces,
-    ) -> Result<Result<Vec<FactIngestOutcome>, TurnConflict>, StorageError>;
+    ) -> Result<Result<Vec<TurnOutcome>, TurnConflict>, StorageError>;
 }

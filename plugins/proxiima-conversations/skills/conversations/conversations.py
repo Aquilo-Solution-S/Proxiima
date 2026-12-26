@@ -1783,6 +1783,10 @@ class TryLater(Exception):
     """A call got no answer to go by; what it was for stays undone and is tried again."""
 
 
+class Full(TryLater):
+    """A home's plan has no room for a turn, which goes once there is. Its words are all a run says of it."""
+
+
 class Declined(Exception):
     """The server refused what a call asked for, in its words; asking again changes nothing."""
 
@@ -1815,6 +1819,28 @@ def _later(said: str) -> TryLater:
     return TryLater(_words(said))
 
 
+def _full_plan(data: dict) -> Full | None:
+    """A home's refusal of a write past a plan's memories, read from `error.data`: the `code`
+    `planMemories` with the `plan`'s name and its number of `memories`, or `planSpace`, a full
+    team space, with the number alone. None for anything else. The words end in the `FULL` word of
+    the store's cap that was met, which is how a caller of this file knows a full store."""
+    code, memories, plan = data.get("code"), data.get("memories"), data.get("plan")
+    if not _whole(memories):
+        return None
+    most = f"{memories:,} {'memory' if memories == 1 else 'memories'}"
+    if code == "planMemories":
+        named = isinstance(plan, str) and plan != "" and plan.isprintable()
+        holder = f"the {plan} plan" if named else "a plan the server does not name"
+        holds, word = f"{holder} holds no more than {most}", "holder_cap_memories"
+    elif code == "planSpace":
+        holds = f"a team space holds no more than {most}, under a plan the server does not name"
+        word = "space_cap_memories"
+    else:
+        return None
+    here = "this Mac" if sys.platform == "darwin" else "this machine"
+    return Full(f"a full plan: {holds}, so new conversations wait on {here} ({word})")
+
+
 # Where a result marked `isError` holds what `error.data` holds on a JSON-RPC error.
 ERROR_META = "dev.proxiima/error"
 # How a result marked `isError` begins when it refuses what was asked.
@@ -1835,6 +1861,9 @@ def answer_of(reply: dict) -> dict:
             raise Conflict(_words(error.get("message")))
         if error.get("code") == -32602:
             raise Declined(_words(error.get("message")))
+        full = _full_plan(data)
+        if full:
+            raise full
         if _words(data.get("code")):
             raise _later(data["code"])
         raise TryLater(f"error {_words(str(error.get('code')))}: {_words(error.get('message'))}")
@@ -3227,6 +3256,8 @@ def run(since: float | None, server: Server, limit: int | None, rate: float, fil
         stopped = f"its limit after {counted(outbox.new, 'write')}; run again to go on"
     except SettingsChanged:
         stopped = "a change in settings.json; run again to go on with the new settings"
+    except Full as why:
+        failure = str(why)
     except TryLater as why:
         failure = f"a turn the server did not take ({why}); it is sent again by the next run"
     finally:

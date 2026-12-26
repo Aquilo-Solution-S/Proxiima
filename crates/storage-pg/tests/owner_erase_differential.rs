@@ -719,6 +719,11 @@ pub const DROPPED_TABLES: &[&str] = &[
     // Added after the baseline by 0090: the store's count of owner moves,
     // about no owner. `owner_transfer.rs` pins it.
     "memory_owner_move_count",
+    // Added after the baseline by 0104: erased conversation bounds and erased
+    // utterance key digests, declared `EraseRule::ByOwner`; dedicated tests
+    // pin their write-guard behavior and whole-space erase.
+    "erased_conversation",
+    "erased_utterance_key",
     // Added after the baseline by 0062: an owner's retention per schema.
     // `tests/integration/retention.rs` pins its export and erase.
     "retention",

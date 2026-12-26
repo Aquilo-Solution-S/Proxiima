@@ -149,7 +149,7 @@ impl RecordUtteranceBatchArgs {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct RecordUtteranceBatchOutput {
     /// One result per input turn, in the same order, after the whole batch commits.
-    results: Vec<RecordUtteranceOutput>,
+    pub(super) results: Vec<RecordUtteranceOutput>,
 }
 
 #[derive(Debug)]

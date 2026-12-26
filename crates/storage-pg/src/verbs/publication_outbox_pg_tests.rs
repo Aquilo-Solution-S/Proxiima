@@ -547,6 +547,7 @@ async fn a_failing_sidecar_rolls_back_the_fact_and_its_capture() {
             sidecar_tables: &[],
             scopes: &[],
             publication: authorized.publication(),
+            uuid_generator: pg.uuid_generator(),
         },
         |_tx, _outcome| {
             Box::pin(async { Err(StorageError::ConstraintViolation("sidecar said no".into())) })
@@ -606,6 +607,7 @@ async fn a_failure_after_the_capture_takes_the_captured_record_with_it() {
             sidecar_tables: &[],
             scopes: &[],
             publication: authorized.publication(),
+            uuid_generator: pg.uuid_generator(),
         },
         |_tx, _outcome| Box::pin(async { Ok(()) }),
     )

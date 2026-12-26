@@ -5462,6 +5462,160 @@ stateDiagram-v2
 
 `∀ (pass : Proxiima.Embeddings.CatchUpPass), Proxiima.Embeddings.catchUpOwed pass true = true`
 
+## Erased conversations
+
+**Own clock**: A process's own clock against the id it has to pass. Each process makes its ids from its own clock, and one process follows another in a home.
+
+- ahead
+- atOrBehind
+
+**Stands**: Where a message's id stands against the id made at the yes. An erase takes exactly the messages below, also when it is repeated after a restore.
+
+- above: The message stays.
+- below: The message goes.
+
+**Made from**: What an id is made from.
+
+- itsClockAlone: The clock of the process that makes it, and nothing else.
+- theStoreAsItsFloor: That clock, and at least one above an id read from the store under the owner's fence.
+
+**Id against clock**: Where the time inside `until_t` stands against the database clock at the yes. Another process whose clock ran fast can put the store's highest id ahead of real time, pulling `until_t` ahead with it.
+
+- atOrBehind: `until_t`'s embedded time is at or behind the database clock.
+- ahead: `until_t`'s embedded time ran ahead of the database clock because an earlier writer's clock was fast.
+
+**Yes clock**: Which clock judges whether a new message in an erased conversation was said before the yes (`said_at < said_until`).
+
+- timeInTheId: The time embedded inside `until_t`.
+- theStoresClock: The database's `clock_timestamp()` recorded beside `until_t` in `said_until`.
+
+**Arrives**: What a store knows of a message that arrives.
+
+- newInAConversationNeverErased: No conversation of this id was erased in this space, and its key is new.
+- storedAlready: Its key stands beside a stored message.
+- underAnErasedMessagesKey: Its key is one of an erased message, whatever conversation it now names: a copy that a fork carries has the key of its original.
+- saidBeforeTheYes: Its key is new, its conversation was erased, and it was said before the yes: older days sent later, a batch that came too late, or the same words under another key.
+- saidAfterTheYes: Its key is new, its conversation was erased, and it was said after the yes.
+- withNoTimeInAnErasedConversation: Its key is new, its conversation was erased, and its tool gives no time.
+
+**Answered**: What the store does with a message that arrives.
+
+- stored
+- asStoredBefore
+- erased: A word of its own for this one message (`{"erased": true}` without a handle); the rest of its batch is stored.
+
+**Kept**: What the store keeps of an erase for as long as the space exists.
+
+- itsKeysAndTheYes: The digest of each erased message's request key, and one row for the conversation with the id and store clock time made at the yes. No words, no title.
+- itsKeysAlone: Its keys alone: a message that had not arrived has none, so older days sent later would bring the conversation back.
+- thatItIsClosed: That the conversation is closed: its person could never take it up again.
+- nothing
+
+**Bound side**: Where an id stands against the erase bound of one conversation (`until`).
+
+- belowBound
+- fromBoundOn
+
+**Turn against bound**: Where the stored turn of a sentence carrying this conversation's id stands against the erase bound, if a turn is recorded on the original row.
+
+- noTurn: No turn is recorded yet; only `noted_in` exists.
+- belowBound: The turn's id is below the bound.
+- fromBoundOn: The turn's id is at or above the bound.
+
+**id of the yes** = theStoreAsItsFloor: The id made at the yes stands above the highest one the store holds. The owner's fence is taken exclusively first, so no write is under way.
+
+**id of a later message** = theStoreAsItsFloor: A later message of an erased conversation gets an id above the one of its yes, which the write reads with the conversation's row after taking the owner's fence.
+
+**before the yes is judged by** = theStoresClock: "Said before the yes" is judged against the database clock recorded in `said_until`, never against the time inside `until_t`.
+
+| made from | own clock | stands against the earlier |
+| --- | --- | --- |
+| itsClockAlone | ahead | above |
+| itsClockAlone | atOrBehind | below |
+| theStoreAsItsFloor | ahead | above |
+| theStoreAsItsFloor | atOrBehind | above |
+
+- stands against the earlier: Where an id made after another stands against that one.
+
+| arrives | answers |
+| --- | --- |
+| newInAConversationNeverErased | stored |
+| storedAlready | asStoredBefore |
+| underAnErasedMessagesKey | erased |
+| saidBeforeTheYes | erased |
+| saidAfterTheYes | stored |
+| withNoTimeInAnErasedConversation | stored |
+
+- answers: An erased message is never stored again, and a conversation its person goes on with is stored from there. A message without a time is stored: refusing it would close such a conversation for good.
+
+| yes clock | id against clock | after yes judged by |
+| --- | --- | --- |
+| timeInTheId | atOrBehind | stored |
+| timeInTheId | ahead | erased |
+| theStoresClock | atOrBehind | stored |
+| theStoresClock | ahead | stored |
+
+- after yes judged by: Whether a new message genuinely said right after the yes is stored or wrongly refused as pre-yes.
+
+| erase cause | kept of an erase |
+| --- | --- |
+| aged | nothing |
+| personDeleted (leave) | itsKeysAndTheYes |
+| personDeleted (takeBack) | itsKeysAndTheYes |
+
+- kept of an erase: Aged turns leave no trace: their person may choose a longer time and send them again, and one sent again before that goes with the next sweep.
+
+| turn against bound | bound side | earlier against bound |
+| --- | --- | --- |
+| noTurn | belowBound | belowBound |
+| noTurn | fromBoundOn | fromBoundOn |
+| belowBound | belowBound | belowBound |
+| belowBound | fromBoundOn | belowBound |
+| fromBoundOn | belowBound | belowBound |
+| fromBoundOn | fromBoundOn | fromBoundOn |
+
+- earlier against bound: For "one conversation, below this id", a sentence carrying this conversation's id is judged by the id with which its words first belonged to the conversation: the earlier of its stored turn's id and the memory id in which it was first noted with that conversation's id (`LEAST(turn, noted_in)`), or `noted_in` alone while `turn` is empty. A correction leaves `noted_in` unchanged, and a later proof sets only `turn` without changing `noted_in`.
+
+✓ **what is stored after the yes stays**: A message stored after the yes stays, however slow the clock of the process that stored it.
+
+`∀ (clock : Proxiima.Erased.OwnClock), Proxiima.Erased.standsAgainstTheEarlier Proxiima.Erased.idOfALaterMessage clock = Proxiima.Erased.Stands.above`
+
+✓ **the yes passes what was stored before**: The id of the yes passes every message stored before it, however slow the clock of the process that makes it, so each of them goes.
+
+`∀ (clock : Proxiima.Erased.OwnClock), Proxiima.Erased.standsAgainstTheEarlier Proxiima.Erased.idOfTheYes clock = Proxiima.Erased.Stands.above`
+
+✓ **what was said before the yes stays away**: Nothing that was said and dated before the yes comes back, whether or not it had arrived by then.
+
+`Proxiima.Erased.answers Proxiima.Erased.Arrives.underAnErasedMessagesKey = Proxiima.Erased.Answered.erased ∧ Proxiima.Erased.answers Proxiima.Erased.Arrives.saidBeforeTheYes = Proxiima.Erased.Answered.erased`
+
+✓ **an erased conversation can go on**: An erased conversation is not closed.
+
+`Proxiima.Erased.answers Proxiima.Erased.Arrives.saidAfterTheYes = Proxiima.Erased.Answered.stored ∧ Proxiima.Erased.answers Proxiima.Erased.Arrives.withNoTimeInAnErasedConversation = Proxiima.Erased.Answered.stored`
+
+✓ **no other conversation loses a message**: Only what an erase reached is refused.
+
+`Proxiima.Erased.answers Proxiima.Erased.Arrives.newInAConversationNeverErased = Proxiima.Erased.Answered.stored ∧ Proxiima.Erased.answers Proxiima.Erased.Arrives.storedAlready = Proxiima.Erased.Answered.asStoredBefore`
+
+✓ **a message after the yes is not refused by a fast id**: A message genuinely said right after the yes is stored even when `until_t` ran ahead of the database clock.
+
+`∀ (idClock : Proxiima.Erased.IdAgainstClock), Proxiima.Erased.afterYesJudgedBy Proxiima.Erased.beforeTheYesIsJudgedBy idClock = Proxiima.Erased.Answered.stored`
+
+✓ **only a persons erase is remembered**: What a person erased is remembered whole, and what aged is not remembered.
+
+`∀ (cause : Proxiima.ErasureExport.EraseCause), (Proxiima.Erased.keptOfAnErase cause = Proxiima.Erased.Kept.itsKeysAndTheYes ↔ cause ≠ Proxiima.ErasureExport.EraseCause.aged) ∧ (Proxiima.Erased.keptOfAnErase cause = Proxiima.Erased.Kept.nothing ↔ cause = Proxiima.ErasureExport.EraseCause.aged)`
+
+✓ **late proof moves no sentence**: Being proven later moves no sentence into or out of a deletion: a turn stored after the sentence was noted stands at or after `notedIn`.
+
+`∀ (notedIn : Proxiima.Erased.BoundSide) (laterTurn : Proxiima.Erased.TurnAgainstBound), laterTurn ≠ Proxiima.Erased.TurnAgainstBound.noTurn → (notedIn = Proxiima.Erased.BoundSide.fromBoundOn → laterTurn = Proxiima.Erased.TurnAgainstBound.fromBoundOn) → Proxiima.Erased.earlierAgainstBound laterTurn notedIn = Proxiima.Erased.earlierAgainstBound Proxiima.Erased.TurnAgainstBound.noTurn notedIn`
+
+✓ **no sentence outlives its erased turn**: No sentence outlives its erased turn.
+
+`∀ (notedIn : Proxiima.Erased.BoundSide), Proxiima.Erased.earlierAgainstBound Proxiima.Erased.TurnAgainstBound.belowBound notedIn = Proxiima.Erased.BoundSide.belowBound`
+
+✓ **a sentence from the bound on stays**: A sentence whose turn and first noting are both from the bound on stays.
+
+`∀ (turn : Proxiima.Erased.TurnAgainstBound), turn ≠ Proxiima.Erased.TurnAgainstBound.belowBound → Proxiima.Erased.earlierAgainstBound turn Proxiima.Erased.BoundSide.fromBoundOn = Proxiima.Erased.BoundSide.fromBoundOn`
+
 ## Erasure and export
 
 **Owner erase evidence**: The evidence that a target owner may be erased.

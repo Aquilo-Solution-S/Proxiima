@@ -91,7 +91,9 @@ pub use futures_util::TryStreamExt;
 pub use goal::{SimpleTextGoalV1, TaskGoalV1, TaskPriority};
 pub use ids::*;
 pub use memory::*;
-pub use memory_uuid::{memory_store_number, new_memory_uuid, new_memory_uuid_after};
+pub use memory_uuid::{
+    MemoryUuidGenerator, memory_store_number, new_memory_uuid, new_memory_uuid_after,
+};
 pub use models::*;
 pub use net::*;
 pub use operator_proofs::*;
@@ -146,9 +148,10 @@ pub use verbs::idempotency::{
     ContentFingerprint, KeyConflict, KeyScope, KeyVerdict, RequestKey, judge,
 };
 pub use verbs::own_erase::{
-    EraseCause, EraseMode, GIVEN_WORDS_PAGE, GivenWords, GivenWordsPage, GivenWordsTaken,
-    MAX_ERASE_SERIES_PER_CALL, MAX_ERASE_VERSIONS_PER_CALL, SeriesEraseError, SeriesEraseReceipt,
-    SeriesEraseRefusal, SeriesEraseRefusalKind, SeriesSelection, SharedDecision,
+    ConversationErasure, EraseCause, EraseMode, GIVEN_WORDS_PAGE, GivenWords, GivenWordsPage,
+    GivenWordsTaken, MAX_ERASE_SERIES_PER_CALL, MAX_ERASE_VERSIONS_PER_CALL, SeriesEraseError,
+    SeriesEraseReceipt, SeriesEraseRefusal, SeriesEraseRefusalKind, SeriesSelection,
+    SharedDecision,
 };
 pub use verbs::*;
 

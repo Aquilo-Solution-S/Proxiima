@@ -156,6 +156,9 @@ mod conversation_read;
 #[path = "core_mcp_pg/conversations_apart.rs"]
 mod conversations_apart;
 
+#[path = "core_mcp_pg/erased_conversations.rs"]
+mod erased_conversations;
+
 mod embedding_failure_regressions {
     use super::*;
     use proxiima::host::{EmbedCaps, OpenAiCompatConfig, OpenAiCompatEmbeddingClient};
