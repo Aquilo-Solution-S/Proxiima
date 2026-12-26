@@ -838,6 +838,58 @@ async fn batch_of_three_with_one_erased_stores_two_in_request_order() -> TestRes
     Ok(())
 }
 
+/// Until its erase takes it, a stored turn of an erased conversation answers
+/// as stored before, also beside turns that are new or erased, and changed
+/// words under its key still refuse the batch. Afterwards it is erased
+/// (`Proxiima.Erased.Arrives.storedAlready`).
+#[tokio::test]
+async fn a_batch_answers_a_stored_turn_as_stored_until_its_erase_takes_it() -> TestResult {
+    let home = ErasedHome::new("proxiima_erased_batch_stored").await?;
+    let old = format_ts(time::OffsetDateTime::now_utc() - time::Duration::minutes(5))?;
+    let stored = |text: &str| turn_args("stored-key", CONVERSATION, text, Some(&old));
+    let kept = handle_str(&home.call(SINGLE, stored("said and stored")).await?)?;
+    let erasure = home.begin_erase(home.person, CONVERSATION).await?;
+    let batch = |new: &str, text: &str| {
+        json!({"turns": [
+            turn_args(new, "codex/other", new, None),
+            stored(text),
+            turn_args("late-key", CONVERSATION, "said and never sent", Some(&old)),
+        ]})
+    };
+
+    let refused = home
+        .call(BATCH, batch("new-1", "other words"))
+        .await
+        .expect_err("changed words under a stored key");
+    assert!(refused.to_string().contains("turns[1]"), "{refused}");
+
+    let before = home.call(BATCH, batch("new-1", "said and stored")).await?;
+    let before = before["results"].as_array().ok_or("missing results")?;
+    assert_eq!(
+        before[0]["idempotent_replay"], false,
+        "the refused batch stored nothing"
+    );
+    assert_eq!(
+        before[1],
+        json!({"handle": kept, "idempotent_replay": true})
+    );
+    assert_erased_reply(&before[2]);
+
+    let selection = until_selection(CONVERSATION, erasure);
+    assert_eq!(
+        home.erase_all_pages(home.person, &selection, LEAVE).await?,
+        1
+    );
+    let after = home.call(BATCH, batch("new-2", "other words")).await?;
+    let after = after["results"].as_array().ok_or("missing results")?;
+    assert_eq!(after[0]["idempotent_replay"], false);
+    assert_erased_reply(&after[1]);
+    assert_erased_reply(&after[2]);
+
+    home.shutdown().await;
+    Ok(())
+}
+
 async fn assert_waiting_writes_judged_by_row(
     home: &ErasedHome,
     admin: &sqlx::PgPool,

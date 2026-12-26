@@ -76,6 +76,31 @@ pub(crate) async fn judge_requests(
         return Ok(Vec::new());
     }
     let owner_id = owner.into_inner();
+    // A memory can go between the two reads of `stored_requests`: an erase
+    // frees its key in the same transaction, and a schema evolution gives the
+    // key to another memory. The ledger read once more tells which.
+    let mut found = match stored_requests(tx, owner_id, requests).await? {
+        Some(found) => found,
+        None => stored_requests(tx, owner_id, requests)
+            .await?
+            .ok_or_else(|| {
+                StorageError::Retryable("the memories of request keys keep moving".into())
+            })?,
+    };
+    Ok((1..)
+        .zip(requests)
+        .map(|(n, request)| judge(found.remove(&n), request.key()))
+        .collect())
+}
+
+/// What the ledger retains for `requests`, by their place from 1: the
+/// admission a claimed one names, and whether its fingerprint is the same.
+/// None when a memory it names is gone.
+async fn stored_requests(
+    tx: &mut Transaction<'_, Postgres>,
+    owner_id: Uuid,
+    requests: &[&RequestKey],
+) -> Result<Option<BTreeMap<i64, (RequestReplay, bool)>>, StorageError> {
     let sources: Vec<String> = requests.iter().map(|r| r.scope().ledger_source()).collect();
     let request_rows: Vec<String> = requests.iter().map(|r| r.request_row_key()).collect();
     let fingerprint_rows: Vec<String> = requests.iter().map(|r| r.fingerprint_row_key()).collect();
@@ -97,22 +122,17 @@ pub(crate) async fn judge_requests(
     .fetch_all(tx.as_mut())
     .await
     .map_err(map_err)?;
-
-    let mut found: BTreeMap<i64, (RequestReplay, bool)> = BTreeMap::new();
-    if !claimed.is_empty() {
-        let replays = request_replays(tx, owner_id, claimed.iter().map(|row| row.1)).await?;
-        for (n, t, fingerprint_matches) in claimed {
-            // An erase deletes both rows in one transaction, so it committed
-            // after the ledger was read.
-            let replay = replays.get(&t).cloned().ok_or_else(|| {
-                StorageError::Retryable(format!("the memory {t} of a request key was erased"))
-            })?;
-            found.insert(n, (replay, fingerprint_matches));
-        }
+    if claimed.is_empty() {
+        return Ok(Some(BTreeMap::new()));
     }
-    Ok((1..)
-        .zip(requests)
-        .map(|(n, request)| judge(found.remove(&n), request.key()))
+    #[cfg(test)]
+    crate::pause_point::reach(crate::pause_point::AFTER_LEDGER_READ, owner_id).await;
+    let replays = request_replays(tx, owner_id, claimed.iter().map(|row| row.1)).await?;
+    Ok(claimed
+        .into_iter()
+        .map(|(n, t, fingerprint_matches)| {
+            Some((n, (replays.get(&t).cloned()?, fingerprint_matches)))
+        })
         .collect())
 }
 
@@ -225,8 +245,13 @@ pub(crate) async fn claim_requests(
             if claimed.contains(t) {
                 return Ok(Ok(KeyVerdict::Fresh));
             }
-            lost.next()
-                .ok_or_else(|| internal("a lost request has no verdict".to_owned()))
+            match lost.next() {
+                Some(Ok(KeyVerdict::Fresh)) => Err(StorageError::Retryable(
+                    "the key a request lost was freed again".into(),
+                )),
+                Some(verdict) => Ok(verdict),
+                None => Err(internal("a lost request has no verdict".to_owned())),
+            }
         })
         .collect()
 }

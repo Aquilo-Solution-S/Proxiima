@@ -438,9 +438,9 @@ pub(crate) async fn conversation_turns_until_seeds(
 
 #[cfg(test)]
 mod tests {
-    use proxiima_core::verbs::fact_ingest::FactWriteCommand;
+    use proxiima_core::verbs::fact_ingest::{AuthorizedFactWrite, FactWriteCommand};
     use proxiima_core::verbs::idempotency::{
-        ContentFingerprint, IdempotencyKey, KeyScope, RequestKey,
+        ContentFingerprint, IdempotencyKey, KeyScope, KeyVerdict, RequestKey,
     };
     use proxiima_core::verbs::own_erase::{
         EraseCause, EraseMode, GivenWords, SeriesEraseOutcome, SeriesEraseRequest,
@@ -455,7 +455,9 @@ mod tests {
 
     use super::{begin_conversation_erase, check_utterance_admission};
     use crate::test_fixtures::{create_user, fresh_pg};
-    use proxiima_core::storage_ports::{FactIngestPort as _, OwnerWritePermit};
+    use proxiima_core::storage_ports::{
+        FactIngestPort as _, OwnerWritePermit, WriteSessionFactory,
+    };
 
     fn utterance_request(key: &str, conversation: &str, text: &str) -> RequestKey {
         let key = IdempotencyKey::new(key).expect("valid key");
@@ -501,22 +503,7 @@ mod tests {
         conversation: &str,
         text: &str,
     ) -> MemoryId {
-        let payload = UtteranceV1 {
-            speaker: Speaker::User,
-            conversation_id: conversation.into(),
-            text: text.into(),
-        };
-        let draft = FactWriteCommand::from_payload("core/conversation/1", &payload)
-            .with_lexical_language(Some("english".into()))
-            .request_key(utterance_request(key, conversation, text));
-        let write = proxiima_core::verbs::fact_ingest::AuthorizedFactWrite::new_for_tests(
-            OwnerWritePermit::new_for_tests(owner, proxiima_core::MemoryKind::Fact),
-            draft,
-            UtteranceV1::sidecar_table().map(str::to_owned),
-            Vec::new(),
-        )
-        .with_sidecar_payloads_for_tests(vec![SidecarPayload::fact(payload)]);
-        pg.ingest_authorized_fact(&write, &WriteSpaces::declined())
+        try_store_utterance(pg, owner, key, conversation, text, None)
             .await
             .expect("store turn")
             .memory_id
@@ -647,6 +634,18 @@ mod tests {
         text: &str,
         occurred_at: Option<time::OffsetDateTime>,
     ) -> Result<proxiima_core::FactIngestOutcome, StorageError> {
+        let write = utterance_write(owner, key, conversation, text, occurred_at);
+        pg.ingest_authorized_fact(&write, &WriteSpaces::declined())
+            .await
+    }
+
+    fn utterance_write(
+        owner: OwnerId,
+        key: &str,
+        conversation: &str,
+        text: &str,
+        occurred_at: Option<time::OffsetDateTime>,
+    ) -> AuthorizedFactWrite {
         let payload = UtteranceV1 {
             speaker: Speaker::User,
             conversation_id: conversation.into(),
@@ -658,15 +657,13 @@ mod tests {
         if let Some(at) = occurred_at {
             draft = draft.occurred_at(at);
         }
-        let write = proxiima_core::verbs::fact_ingest::AuthorizedFactWrite::new_for_tests(
+        AuthorizedFactWrite::new_for_tests(
             OwnerWritePermit::new_for_tests(owner, proxiima_core::MemoryKind::Fact),
             draft,
             UtteranceV1::sidecar_table().map(str::to_owned),
             Vec::new(),
         )
-        .with_sidecar_payloads_for_tests(vec![SidecarPayload::fact(payload)]);
-        pg.ingest_authorized_fact(&write, &WriteSpaces::declined())
-            .await
+        .with_sidecar_payloads_for_tests(vec![SidecarPayload::fact(payload)])
     }
 
     async fn run_erase_once(
@@ -708,6 +705,115 @@ mod tests {
             }
         ));
         tx.commit().await.expect("commit erase");
+    }
+
+    /// A unit repeats a stored turn, and the erase takes it between the unit's
+    /// read of the key and its read of the memory. The unit gets the refusal
+    /// of an erased turn, not a failure to run again.
+    #[tokio::test]
+    async fn a_turn_erased_while_its_key_is_read_is_refused_as_erased() {
+        let (pg, _database) =
+            fresh_pg_isolated_clock("erased_mid_judgement", time::Duration::ZERO).await;
+        let user = UserId::new(Uuid::now_v7());
+        let owner = OwnerId::from(user);
+        create_user(pg.pool_for_tests(), user)
+            .await
+            .expect("register user");
+        store_utterance_for_test(&pg, owner, "k-1", "codex/mid", "Words.").await;
+        let erasure = begin_conversation_erase(
+            &pg.platform_scope_for_host(),
+            pg.store_number(),
+            pg.uuid_generator(),
+            owner,
+            "codex/mid",
+        )
+        .await
+        .expect("begin erase");
+
+        let write = utterance_write(owner, "k-1", "codex/mid", "Words.", None);
+        let mut unit = WriteSessionFactory::begin(&pg, write.owner_write_permit().owner_scope())
+            .await
+            .expect("begin unit");
+        let gate =
+            crate::pause_point::arm(crate::pause_point::AFTER_LEDGER_READ, owner.into_inner());
+        let declined = WriteSpaces::declined();
+        let erase = async {
+            gate.reached().await;
+            run_erase_once(
+                &pg,
+                owner,
+                &SeriesSelection::ConversationTurnsUntil {
+                    conversation_id: "codex/mid".into(),
+                    erasure,
+                },
+                EraseCause::PersonDeleted {
+                    given: GivenWords::Leave,
+                },
+            )
+            .await;
+            gate.resume().await;
+        };
+        let (repeated, ()) = tokio::join!(unit.ingest_authorized_fact(&write, &declined), erase);
+        assert!(
+            matches!(
+                repeated,
+                Err(StorageError::Refused {
+                    rule: StorageRule::UtteranceErased,
+                    ..
+                })
+            ),
+            "{repeated:?}"
+        );
+    }
+
+    /// A schema evolution gives the key of a memory to its successor and
+    /// deletes the memory, between a read of the key and the read of the
+    /// memory. The key was claimed all the while, so it answers the successor.
+    #[tokio::test]
+    async fn a_key_that_moves_to_another_memory_while_it_is_read_answers_that_one() {
+        let (pg, _database) =
+            fresh_pg_isolated_clock("moved_mid_judgement", time::Duration::ZERO).await;
+        let user = UserId::new(Uuid::now_v7());
+        let owner = OwnerId::from(user);
+        create_user(pg.pool_for_tests(), user)
+            .await
+            .expect("register user");
+        let first = store_utterance_for_test(&pg, owner, "k-1", "codex/mid", "Words.").await;
+        let successor = store_utterance_for_test(&pg, owner, "k-2", "codex/mid", "Words.").await;
+
+        let request = utterance_request("k-1", "codex/mid", "Words.");
+        let gate =
+            crate::pause_point::arm(crate::pause_point::AFTER_LEDGER_READ, owner.into_inner());
+        let mut tx = pg.platform_transaction().await.expect("platform tx");
+        let evolve = async {
+            gate.reached().await;
+            let mut evolution = pg.pool_for_tests().begin().await.expect("begin evolution");
+            sqlx::query("SET LOCAL session_replication_role = replica")
+                .execute(evolution.as_mut())
+                .await
+                .expect("move without the guards");
+            for change in [
+                "UPDATE proxiima_core.ingest_keys SET t = $2 WHERE t = $1",
+                "DELETE FROM proxiima_core.memory WHERE t = $1 AND t <> $2",
+            ] {
+                sqlx::query(change)
+                    .bind(first.into_inner())
+                    .bind(successor.into_inner())
+                    .execute(evolution.as_mut())
+                    .await
+                    .expect("move the key");
+            }
+            evolution.commit().await.expect("commit evolution");
+            gate.resume().await;
+        };
+        let (judged, ()) = tokio::join!(
+            crate::verbs::request_keys::judge_request(&mut tx, &owner, &request),
+            evolve
+        );
+        let KeyVerdict::Replay(replay) = judged.expect("judged") else {
+            panic!("the key is claimed");
+        };
+        assert_eq!(replay.memory_id, successor.into_inner());
     }
 
     /// Replays `Proxiima.Erased.keptOfAnErase` against real PostgreSQL erases

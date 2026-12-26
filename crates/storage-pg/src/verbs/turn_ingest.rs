@@ -95,7 +95,13 @@ pub(crate) async fn ingest_turns_in_tx(
         Some(replayed) => replayed.into_iter().map(TurnOutcome::Stored).collect(),
         None => admit_turns(tx, storage, turns, embedding_spaces).await?,
     };
-    route.persist(tx).await?;
+    // Erased turns alone leave their owner's route as it was.
+    if outcomes
+        .iter()
+        .any(|outcome| matches!(outcome, TurnOutcome::Stored(_)))
+    {
+        route.persist(tx).await?;
+    }
     Ok(outcomes)
 }
 
