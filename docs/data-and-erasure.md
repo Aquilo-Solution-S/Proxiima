@@ -245,7 +245,9 @@ owner's exclusive fence, the store mints a `MemoryId` (`until`) strictly above
 every id it holds, reads the database's `clock_timestamp()` (`said_until`) in
 the same transaction, and stores one row
 `(owner_id, conversation_id, until_t, said_until)`, returning
-`ConversationErasure { until, said_until }`. The host passes that value whole
+`ConversationErasure { until, said_until }`. Calling `begin_conversation_erase`
+again counts as a new, later yes, so the host saves the returned value at once
+and passes that value when it repeats. The host passes that value whole
 in `SeriesSelection::ConversationTurnsUntil { conversation_id, erasure }` to
 `Engine::given_words_of`, `Engine::take_back_given_words`, and
 `UnitOfWork::erase_conversation_turns` with `EraseCause::PersonDeleted`. Use
@@ -265,11 +267,15 @@ write of a turn under an erased request key (including under another
 conversation id or with changed text) or of a new key in that conversation
 said before `said_until` is not stored and answers `{"erased": true}` without a
 `handle`, both in `core_record_utterance` and at its position in
-`core_record_utterance_batch`. Nothing reads a wall-clock time out of `until`,
-so a fast writer cannot push `said_until` ahead of the database clock. A new
-message in that conversation said at or after `said_until`, or without a time,
-is stored with an id strictly above `until`, even when the writing process's
-clock runs behind.
+`core_record_utterance_batch`. A host that writes through
+`UnitOfWork::ingest_fact` gets an invalid-argument error for an erased turn,
+not the typed `erased` answer, and nothing is stored. Nothing reads a
+wall-clock time out of `until`, so a fast writer cannot push `said_until` ahead
+of the database clock. A sender's time is compared as given, so a message
+stamped in whole seconds can fall before `said_until` even if it was said just
+after the yes. A new message in that conversation said at or after
+`said_until`, or without a time, is stored with an id strictly above `until`,
+even when the writing process's clock runs behind.
 
 After a backup restore, the host must repeat every recorded erase with the same
 `ConversationErasure` before admitting new writes: a message written between

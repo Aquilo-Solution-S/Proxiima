@@ -2065,3 +2065,292 @@ async fn assert_share_late_proof_erase(
     );
     Ok(())
 }
+
+/// Repeating an earlier `ConversationErasure` after a later yes on the same
+/// conversation never moves either `until_t` or `said_until` backward, and a
+/// turn said between the two yeses is still answered as erased.
+#[tokio::test]
+async fn erased_conversation_never_moves_back_on_repeated_earlier_yes() -> TestResult {
+    let home = ErasedHome::new("proxiima_erased_never_back").await?;
+    let _ = Box::pin(home.call(
+        SINGLE,
+        turn_args("nb-1", CONVERSATION, "First message before yes 1.", None),
+    ))
+    .await?;
+    let yes1 = home.begin_erase(home.person, CONVERSATION).await?;
+    assert_eq!(
+        Box::pin(home.erase_all_pages(home.person, &until_selection(CONVERSATION, yes1), LEAVE))
+            .await?,
+        1
+    );
+
+    // Store a post-yes-1 turn before yes 2 so yes 2's id and database
+    // `clock_timestamp()` both stand strictly after yes 1's.
+    let _ = Box::pin(home.call(
+        SINGLE,
+        turn_args(
+            "nb-2",
+            CONVERSATION,
+            "Message between yes 1 and yes 2.",
+            None,
+        ),
+    ))
+    .await?;
+    let yes2 = home.begin_erase(home.person, CONVERSATION).await?;
+    assert!(yes2.until.into_inner() > yes1.until.into_inner());
+    let gap_us = (yes2.said_until - yes1.said_until).whole_microseconds();
+    assert!(
+        gap_us >= 2,
+        "yes 2 must follow yes 1 on the database clock (gap_us={gap_us})"
+    );
+    let between = yes1.said_until + time::Duration::microseconds(i64::try_from(gap_us / 2)?);
+    assert!(between > yes1.said_until && between < yes2.said_until);
+    assert_eq!(
+        Box::pin(home.erase_all_pages(home.person, &until_selection(CONVERSATION, yes2), LEAVE))
+            .await?,
+        1
+    );
+
+    // Repeat yes 1 with the exact value yes 1 returned (as a host does after a
+    // restore). Both stored columns must keep yes 2's values.
+    assert_eq!(
+        Box::pin(home.erase_all_pages(home.person, &until_selection(CONVERSATION, yes1), LEAVE))
+            .await?,
+        0
+    );
+
+    let admin = home.admin().await?;
+    let (stored_until, stored_said_until): (Uuid, time::OffsetDateTime) = sqlx::query_as(
+        "SELECT until_t, said_until FROM proxiima_core.erased_conversation
+          WHERE owner_id = $1 AND conversation_id = $2",
+    )
+    .bind(home.person.into_inner())
+    .bind(CONVERSATION)
+    .fetch_one(&admin)
+    .await?;
+    admin.close().await;
+
+    assert_eq!(
+        stored_until,
+        yes2.until.into_inner(),
+        "until_t must never move back to yes 1"
+    );
+    assert_eq!(
+        stored_said_until, yes2.said_until,
+        "said_until must never move back to yes 1"
+    );
+
+    let between_ts = format_ts(between)?;
+    assert_erased_reply(
+        &Box::pin(home.call(
+            SINGLE,
+            turn_args(
+                "nb-between",
+                CONVERSATION,
+                "Late arrival said between yes 1 and yes 2.",
+                Some(&between_ts),
+            ),
+        ))
+        .await?,
+    );
+
+    home.shutdown().await;
+    Ok(())
+}
+
+async fn rls_visible_erased_counts(
+    runtime: &sqlx::PgPool,
+    owner: OwnerId,
+) -> TestResult<(i64, i64)> {
+    let mut tx = runtime.begin().await?;
+    sqlx::query(
+        "SELECT set_config('app.proxiima_scope', 'owner', true),
+                set_config('app.owner', $1, true)",
+    )
+    .bind(format!("{{{}}}", owner.into_inner()))
+    .execute(tx.as_mut())
+    .await?;
+    let convs: i64 = sqlx::query_scalar("SELECT count(*) FROM proxiima_core.erased_conversation")
+        .fetch_one(tx.as_mut())
+        .await?;
+    let keys: i64 = sqlx::query_scalar("SELECT count(*) FROM proxiima_core.erased_utterance_key")
+        .fetch_one(tx.as_mut())
+        .await?;
+    Ok((convs, keys))
+}
+
+fn assert_rls_violation(result: Result<sqlx::postgres::PgQueryResult, sqlx::Error>, label: &str) {
+    match result {
+        Err(sqlx::Error::Database(db_err)) => {
+            assert_eq!(
+                db_err.code().as_deref(),
+                Some("42501"),
+                "{label}: expected RLS SQLSTATE 42501, got {db_err}"
+            );
+        }
+        Err(other) => panic!("{label}: expected database RLS error 42501, got {other}"),
+        Ok(done) => panic!(
+            "{label}: owner-scoped write must be refused by RLS, affected {} row(s)",
+            done.rows_affected()
+        ),
+    }
+}
+
+const SET_OWNER_WRITE_SCOPE: &str = "SELECT set_config('app.proxiima_scope', 'owner', true),
+                                            set_config('app.owner', $1, true),
+                                            set_config('app.write_owner', $1, true)";
+
+async fn assert_owner_rls_inserts_refused(
+    runtime: &sqlx::PgPool,
+    owner: OwnerId,
+    erasure: ConversationErasure,
+) -> TestResult {
+    let owner_array = format!("{{{}}}", owner.into_inner());
+
+    let mut tx = runtime.begin().await?;
+    sqlx::query(SET_OWNER_WRITE_SCOPE)
+        .bind(&owner_array)
+        .execute(tx.as_mut())
+        .await?;
+    let insert_conv = sqlx::query(
+        "INSERT INTO proxiima_core.erased_conversation
+             (owner_id, conversation_id, until_t, said_until)
+         VALUES ($1, 'codex/forged', $2, $3)",
+    )
+    .bind(owner.into_inner())
+    .bind(erasure.until.into_inner())
+    .bind(erasure.said_until)
+    .execute(tx.as_mut())
+    .await;
+    assert_rls_violation(insert_conv, "INSERT into erased_conversation");
+    tx.rollback().await?;
+
+    let mut tx = runtime.begin().await?;
+    sqlx::query(SET_OWNER_WRITE_SCOPE)
+        .bind(&owner_array)
+        .execute(tx.as_mut())
+        .await?;
+    let insert_key = sqlx::query(
+        "INSERT INTO proxiima_core.erased_utterance_key (owner_id, source_id, key_digest)
+         VALUES ($1, 'core/utterance', 'r:forged')",
+    )
+    .bind(owner.into_inner())
+    .execute(tx.as_mut())
+    .await;
+    assert_rls_violation(insert_key, "INSERT into erased_utterance_key");
+    tx.rollback().await?;
+    Ok(())
+}
+
+async fn assert_owner_rls_updates_refused(
+    runtime: &sqlx::PgPool,
+    owner: OwnerId,
+    erasure: ConversationErasure,
+) -> TestResult {
+    let owner_array = format!("{{{}}}", owner.into_inner());
+
+    let mut tx = runtime.begin().await?;
+    sqlx::query(SET_OWNER_WRITE_SCOPE)
+        .bind(&owner_array)
+        .execute(tx.as_mut())
+        .await?;
+    let update_conv = sqlx::query("UPDATE proxiima_core.erased_conversation SET until_t = $1")
+        .bind(Uuid::nil())
+        .execute(tx.as_mut())
+        .await;
+    match update_conv {
+        Ok(done) => assert_eq!(
+            done.rows_affected(),
+            0,
+            "owner-scoped UPDATE on erased_conversation must affect 0 rows"
+        ),
+        Err(err) => assert_rls_violation(Err(err), "UPDATE on erased_conversation"),
+    }
+    let update_key =
+        sqlx::query("UPDATE proxiima_core.erased_utterance_key SET key_digest = 'r:tampered'")
+            .execute(tx.as_mut())
+            .await;
+    match update_key {
+        Ok(done) => assert_eq!(
+            done.rows_affected(),
+            0,
+            "owner-scoped UPDATE on erased_utterance_key must affect 0 rows"
+        ),
+        Err(err) => assert_rls_violation(Err(err), "UPDATE on erased_utterance_key"),
+    }
+    tx.commit().await?;
+
+    // Positive verification: original row values remain intact.
+    let mut tx = runtime.begin().await?;
+    sqlx::query(
+        "SELECT set_config('app.proxiima_scope', 'owner', true),
+                set_config('app.owner', $1, true)",
+    )
+    .bind(&owner_array)
+    .execute(tx.as_mut())
+    .await?;
+    let stored_until: Uuid =
+        sqlx::query_scalar("SELECT until_t FROM proxiima_core.erased_conversation")
+            .fetch_one(tx.as_mut())
+            .await?;
+    let stored_digest: String =
+        sqlx::query_scalar("SELECT key_digest FROM proxiima_core.erased_utterance_key")
+            .fetch_one(tx.as_mut())
+            .await?;
+    assert_eq!(stored_until, erasure.until.into_inner());
+    assert_ne!(stored_digest, "r:tampered");
+    Ok(())
+}
+
+/// Row-level security policies on `erased_conversation` and
+/// `erased_utterance_key` isolate owners on unfiltered `SELECT` under the
+/// runtime role (with a positive control for the space's own reader) and
+/// refuse direct owner-scoped `INSERT` and `UPDATE`.
+#[tokio::test]
+async fn erased_conversation_and_key_row_policies_isolate_owners_and_refuse_owner_writes()
+-> TestResult {
+    let home = ErasedHome::new("proxiima_erased_rls_policies").await?;
+    let _ = Box::pin(home.call(
+        SINGLE,
+        turn_args("rls-1", CONVERSATION, "Turn erased for RLS test.", None),
+    ))
+    .await?;
+    let erasure = home.begin_erase(home.person, CONVERSATION).await?;
+    assert_eq!(
+        Box::pin(home.erase_all_pages(home.person, &until_selection(CONVERSATION, erasure), LEAVE))
+            .await?,
+        1
+    );
+
+    let runtime = sqlx::PgPool::connect(home.split_db.runtime_url()).await?;
+
+    // Positive control: the space's own reader sees both rows without an owner filter.
+    assert_eq!(
+        rls_visible_erased_counts(&runtime, home.person).await?,
+        (1, 1),
+        "reader of the erased space must see its own rows"
+    );
+    // Isolation: another owner's unfiltered SELECT sees nothing in either table.
+    assert_eq!(
+        rls_visible_erased_counts(&runtime, home.other).await?,
+        (0, 0),
+        "another owner must see no rows in erased_conversation or erased_utterance_key"
+    );
+
+    Box::pin(assert_owner_rls_inserts_refused(
+        &runtime,
+        home.person,
+        erasure,
+    ))
+    .await?;
+    Box::pin(assert_owner_rls_updates_refused(
+        &runtime,
+        home.person,
+        erasure,
+    ))
+    .await?;
+
+    runtime.close().await;
+    home.shutdown().await;
+    Ok(())
+}
