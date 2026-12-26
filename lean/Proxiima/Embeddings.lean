@@ -325,6 +325,12 @@ def settleClaim : ClaimEvent → Option JobState
   | .permanentFailure => some .failedPermanent
   | .release | .defer | .expire => some .pending
 
+/-- Changing a job's Owner ends its claim in the same transaction, clearing its token and claim time without changing its queue position or error. -/
+def transferJob : JobState → JobState
+  | .pending | .processing => .pending
+  | .failed => .failed
+  | .failedPermanent => .failedPermanent
+
 /-- Whether a reconcile target already has a job. -/
 inductive ReconcileJob where
   | absent | pending | processing | failed | failedPermanent

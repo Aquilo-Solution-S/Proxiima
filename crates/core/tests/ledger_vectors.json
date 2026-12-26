@@ -2653,6 +2653,11 @@
   {"out": {"owe": ["delete"]}, "in": [false, false, {"settled": ["delete"]}]},
   {"out": {"owe": ["owner"]}, "in": [false, false, {"settled": ["owner"]}]},
   {"out": {"owe": ["head"]}, "in": [false, false, {"settled": ["head"]}]}],
+ "Proxiima.Embeddings.transferJob":
+ [{"out": "pending", "in": ["pending"]},
+  {"out": "pending", "in": ["processing"]},
+  {"out": "failed", "in": ["failed"]},
+  {"out": "failedPermanent", "in": ["failedPermanent"]}],
  "Proxiima.Embeddings.storedWithoutRoute":
  [{"out": "storedWithoutJobs", "in": ["namesNothing"]},
   {"out": "storedWithJobs", "in": ["meetsMinimum"]},
