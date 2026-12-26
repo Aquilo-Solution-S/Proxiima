@@ -66,16 +66,20 @@ this skill before turns grow that old.
    it is revised with `supersedes`, never written twice.
 
 5. **Record each decision** with `core_decide`, when it is advertised,
-   without asking first. `statement` says the decision in one sentence as it
-   holds from now on. `rests_on` names the sentences that carry it, the reason
-   and the choice, each by the `memory` id of its turn as `turn` and a few
+   without asking first. A new rule or a change of the user's own that holds
+   from now on or from a date is a decision too, even if they never said
+   "decide". `statement` says the decision in one sentence as it holds.
+   `rests_on` names the sentences with the choice and its reason, which often
+   stands in an earlier turn, each by the `memory` id of its turn as `turn` and a few
    words that stand in it once as `anchor`: the whole sentence around them is
    kept. Put an agent's question before the user's "yes" and give the "yes"
    `answers`, the question's position in the list, counted from 0. A decision
-   that replaces a stored one names it in `supersedes`. Read the turns whole
-   first: a refusal names the sentence whose words do not fit. An open
-   question, an idea, a preference about style, something already recorded and
-   a task that was only being done are no decisions.
+   that replaces a stored one names it in `supersedes`; one the user took back
+   is replaced too, by what holds now. Read the turns whole first: a refusal
+   names the sentence whose words do not fit. An idea, a wish, an open
+   question, a supposition, an exception for one time, a task that was only
+   being done, what somebody else decided, a preference about style and
+   something already recorded are no decisions.
 
    **Write each other note** with `core_derive`: `kind: "Abstraction"`,
    `source_handles` = the `memory` ids of the turns it rests on,

@@ -14,6 +14,8 @@ use proxiima_core::{
 };
 use serde_json::{Value, json};
 
+#[path = "decision_arrival.rs"]
+mod arrival;
 pub(super) mod erase_cause;
 
 pub(super) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -24,6 +26,19 @@ pub(super) const FIFTEEN: &str = "Make it 15.";
 pub(super) const SLOTS: &str = "Pickup slots are 15 minutes";
 pub(super) const CONVERSATION: &str = "codex/7f3a";
 pub(super) const ORIGINALS: &str = "SELECT count(*) FROM proxiima_core.decision_sentence_original";
+
+/// The mark of a deleted sentence, in both rows of the slot $1.
+const EMPTIED: [&str; 2] = [
+    "UPDATE proxiima_core.decision_sentence
+        SET words = NULL, speaker = NULL, proof = NULL, said_at = NULL, tool = NULL,
+            answers = NULL, recorded_apart = NULL, \"position\" = NULL
+      WHERE slot = $1",
+    "UPDATE proxiima_core.decision_sentence_original
+        SET words = NULL, speaker = NULL, proof = NULL, said_at = NULL, tool = NULL,
+            answers = NULL, recorded_apart = NULL, place = NULL,
+            turn = NULL, conversation_id = NULL, noted_by = NULL, noted_via = NULL
+      WHERE slot = $1",
+];
 
 /// A person with a space of their own, a group they run and a colleague.
 pub(super) struct Shop {
@@ -46,7 +61,10 @@ impl Shop {
 
     /// A shop whose person and colleague hold these roles in the group.
     pub(super) async fn with_roles(prefix: &str, mine: Role, others: Role) -> TestResult<Self> {
-        let env = Env::erasable(prefix).await?;
+        Self::in_env(Env::erasable(prefix).await?, mine, others).await
+    }
+
+    pub(super) async fn in_env(env: Env, mine: Role, others: Role) -> TestResult<Self> {
         let (person, colleague) = (env.owner, someone());
         let group = OwnerId::from(GroupId::new(Uuid::now_v7()));
         let me = env.stored_in(person, group, mine).await?;
@@ -240,17 +258,7 @@ impl Shop {
     /// Leave the mark of a deleted sentence in both rows of `slot`.
     pub(super) async fn delete_sentence(&self, slot: &str) -> TestResult {
         let admin = self.env.admin().await?;
-        for statement in [
-            "UPDATE proxiima_core.decision_sentence
-                SET words = NULL, speaker = NULL, proof = NULL, said_at = NULL, tool = NULL,
-                    answers = NULL, recorded_apart = NULL, \"position\" = NULL
-              WHERE slot = $1",
-            "UPDATE proxiima_core.decision_sentence_original
-                SET words = NULL, speaker = NULL, proof = NULL, said_at = NULL, tool = NULL,
-                    answers = NULL, recorded_apart = NULL, place = NULL,
-                    turn = NULL, conversation_id = NULL
-              WHERE slot = $1",
-        ] {
+        for statement in EMPTIED {
             let done = sqlx::query(statement)
                 .bind(Uuid::parse_str(slot)?)
                 .execute(&admin)
@@ -390,6 +398,23 @@ impl Shop {
             .call(DECIDE, json!({"statement": SLOTS, "rests_on": [sentence]}))
             .await?;
         Ok(made["sentences"][0]["proof"].clone())
+    }
+
+    /// The person in a session a host attests as `via`.
+    fn session(&self, via: u128) -> ResolvedAuthz {
+        let context = AuthzContext::for_subject_with_role(
+            self.person.as_user(),
+            [(self.group, Role::admin())],
+            AuthPath::HostBearer,
+        );
+        verified(
+            context
+                .with_attested_writer(WriterAttribution {
+                    by: self.person.into_inner(),
+                    via: Some(Uuid::from_u128(via)),
+                })
+                .expect("a context no authentication sealed"),
+        )
     }
 
     pub(super) async fn count(&self, sql: &'static str) -> TestResult<i64> {
@@ -932,22 +957,7 @@ async fn decision_refusals_name_the_item_and_write_nothing() -> TestResult {
 #[tokio::test]
 async fn decision_session_proves_nothing_with_its_own_turns() -> TestResult {
     let shop = Shop::new("proxiima_decision_session").await?;
-    let session = |via| {
-        let context = AuthzContext::for_subject_with_role(
-            shop.person.as_user(),
-            [(shop.group, Role::admin())],
-            AuthPath::HostBearer,
-        );
-        verified(
-            context
-                .with_attested_writer(WriterAttribution {
-                    by: shop.person.into_inner(),
-                    via: Some(Uuid::from_u128(via)),
-                })
-                .expect("a context no authentication sealed"),
-        )
-    };
-    let (agent, capture) = (session(10), session(11));
+    let (agent, capture) = (shop.session(10), shop.session(11));
     let own = shop.turn_as(&agent, "user", 1, FIFTEEN).await?;
     let captured = shop.turn_as(&capture, "user", 2, QUEUE).await?;
     let made = shop

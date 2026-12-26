@@ -36,7 +36,8 @@ use proxiima_storage_pg::verbs::query::{
     substring_sql_for_tests,
 };
 use proxiima_storage_pg::verbs::{
-    fresh_backlog_estimate_sql_for_tests, prune_published_sql_for_tests,
+    fresh_backlog_estimate_sql_for_tests, noted_sentences_sql_for_tests,
+    prune_published_sql_for_tests,
 };
 use proxiima_storage_pg::{PgStorage, begin_owner_transaction};
 use sqlx::Connection;
@@ -869,6 +870,14 @@ async fn candidate_head_checks_read_the_owners_heads() {
             .iter()
             .map(|projection| projection.schema_id.as_str())
             .collect();
+        // What the exact scores and admission check: a few hundred hits.
+        let batch: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT t FROM proxiima_core.memory WHERE owner_id = $1 ORDER BY t LIMIT $2",
+        )
+        .bind(reader)
+        .bind(ADMIT_BATCH)
+        .fetch_all(pool)
+        .await?;
         let mut tx = pool.begin().await?;
         sqlx::query("SET LOCAL ROLE proxiima_search")
             .execute(&mut *tx)
@@ -892,9 +901,7 @@ async fn candidate_head_checks_read_the_owners_heads() {
             ),
             (
                 "exact vector scores",
-                proxiima_storage_pg::vector_index::best_chunk_scores_sql_for_tests(
-                    EmbeddingDim::D384,
-                ),
+                proxiima_storage_pg::vector_index::exact_scores_sql_for_tests(EmbeddingDim::D384),
             ),
         ] {
             let plan: serde_json::Value = sqlx::query_scalar(explain_json(statement))
@@ -905,6 +912,7 @@ async fn candidate_head_checks_read_the_owners_heads() {
                 .bind(true)
                 .bind(&schema_ids)
                 .bind(Some("fact"))
+                .bind(&batch)
                 .fetch_one(&mut *tx)
                 .await?;
             plans.push((label, plan));
@@ -965,15 +973,7 @@ async fn candidate_head_checks_read_the_owners_heads() {
         }
         tx.rollback().await?;
 
-        // Admission runs on the runtime role under the reader's owner scope,
-        // over a batch of a few hundred hits.
-        let batch: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT t FROM proxiima_core.memory WHERE owner_id = $1 ORDER BY t LIMIT $2",
-        )
-        .bind(reader)
-        .bind(ADMIT_BATCH)
-        .fetch_all(pool)
-        .await?;
+        // Admission runs on the runtime role under the reader's owner scope.
         let runtime = pg.clone_pool_for_backend();
         let mut tx = begin_owner_transaction(
             &runtime,
@@ -2800,4 +2800,92 @@ async fn a_conversation_page_reads_the_conversation_index() {
     .await;
     let _ = drop_db(&db_name).await;
     result.expect("conversation plan check failed");
+}
+
+/// A turn write asks for the noted sentences of its conversation through the
+/// index on the conversation, and a conversation without any reads no
+/// sentence, however many others hold.
+#[tokio::test]
+async fn decision_arrival_reads_the_conversation_index() {
+    let db_name = format!("proxiima_test_{}", Uuid::now_v7().simple());
+    if let Err(e) = create_core_db(&db_name).await {
+        panic!("PG required for tests but admin connect failed: {e}");
+    }
+    let url = db_url(&db_name);
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let pg = PgStorage::connect_for_tests(url.clone()).await?;
+        let pool = pg.pool_for_tests();
+        let person = Uuid::now_v7();
+        create_user(pool, UserId::new(person)).await?;
+        // Raw INSERT on purpose: bulk volume. The rows stand for decisions
+        // this test does not need, so their references are not checked.
+        let mut seeded = pool.begin().await?;
+        sqlx::query("SET LOCAL session_replication_role = replica")
+            .execute(&mut *seeded)
+            .await?;
+        sqlx::query(
+            "INSERT INTO proxiima_core.decision_sentence_original
+                 (t, slot, owner_id, noted_in, noted_by, words, speaker, proof, recorded_apart,
+                  place, conversation_id)
+             SELECT v.t, uuidv7(), $1, v.t, $1, 'said', 'person', 'noted', false,
+                    '\\x00'::bytea, 'conversation ' || n % 200
+               FROM (SELECT uuidv7() AS t, n FROM generate_series(1, $2) AS n) v",
+        )
+        .bind(person)
+        .bind(CORPUS_ROWS)
+        .execute(&mut *seeded)
+        .await?;
+        seeded.commit().await?;
+        sqlx::raw_sql("VACUUM (ANALYZE) proxiima_core.decision_sentence_original")
+            .execute(pool)
+            .await?;
+
+        let (runtime_url, _) = split_role_urls(&db_name).await?;
+        let mut session = sqlx::PgConnection::connect(&runtime_url).await?;
+        let mut tx = session.begin().await?;
+        bind_reader_scope(&mut tx, person, None).await?;
+        for (conversation, read) in [("conversation 7", 20), ("another conversation", 0)] {
+            let mut explain = SqlText::new("EXPLAIN (ANALYZE, FORMAT JSON) ");
+            explain.push(noted_sentences_sql_for_tests());
+            let plan: serde_json::Value = sqlx::query_scalar(explain)
+                .bind(vec![person])
+                .bind(vec![conversation])
+                .bind(vec![time::OffsetDateTime::UNIX_EPOCH])
+                .bind(300.0_f64)
+                .fetch_one(&mut *tx)
+                .await?;
+            let mut scans = Vec::new();
+            sentence_scans(&plan[0]["Plan"], &mut scans);
+            assert!(
+                scans.iter().all(|(node, _)| !node.contains("Seq Scan")),
+                "{plan:#}"
+            );
+            assert!(
+                plan.to_string()
+                    .contains("decision_sentence_original_conversation_idx"),
+                "{plan:#}"
+            );
+            let sentences: f64 = scans.iter().map(|(_, rows)| rows).sum();
+            assert!((sentences - f64::from(read)).abs() < 0.5, "{plan:#}");
+        }
+        tx.rollback().await?;
+        Ok(())
+    }
+    .await;
+    let _ = drop_db(&db_name).await;
+    result.expect("noted sentence plan check failed");
+}
+
+/// The scans of the original sentences in `plan`, with the rows each read.
+fn sentence_scans(plan: &serde_json::Value, scans: &mut Vec<(String, f64)>) {
+    if plan["Relation Name"] == "decision_sentence_original" {
+        let number = |key: &str| plan[key].as_f64().unwrap_or_default();
+        scans.push((
+            plan["Node Type"].as_str().unwrap_or_default().to_owned(),
+            (number("Actual Rows") + number("Rows Removed by Filter")) * number("Actual Loops"),
+        ));
+    }
+    for child in plan["Plans"].as_array().into_iter().flatten() {
+        sentence_scans(child, scans);
+    }
 }

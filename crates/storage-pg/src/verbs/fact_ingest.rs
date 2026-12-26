@@ -51,6 +51,9 @@ pub type FactIngestSidecarFuture<'t> =
 pub(crate) struct SessionWriteCache {
     fences: HeldOwnerFences,
     routes: std::collections::BTreeMap<OwnerId, proxiima_core::WriteSpaces>,
+    /// Looked up before the transaction commits
+    /// ([`TouchedConversations::prove`](super::decision_proof::TouchedConversations::prove)).
+    pub(crate) conversations: super::decision_proof::TouchedConversations,
 }
 
 impl SessionWriteCache {
@@ -581,6 +584,7 @@ where
         sidecar,
     )
     .await?;
+    cache.conversations.note(authorized, &outcome);
     // `Proxiima.Citations.uploadPublicationOrder`.
     if let Some(settlement) = upload {
         let cited_object_id = outcome.cited_object_id.ok_or_else(|| {

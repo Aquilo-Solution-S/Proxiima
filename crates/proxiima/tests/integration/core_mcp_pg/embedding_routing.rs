@@ -373,6 +373,88 @@ async fn memory_search_embeds_its_query_in_the_default_instruction() {
     result.unwrap_or_else(|err| panic!("query instruction end to end failed: {err}"));
 }
 
+/// No sentence of a decision reaches the embedder, given or withheld: a share,
+/// a take back, a correction that joined and a rebuild embed the statement
+/// alone. A sentence in a vector would steer a colleague's search after it was
+/// taken back.
+// `Proxiima.Decisions.foundByWords`.
+#[tokio::test]
+async fn decision_vectors_hold_no_sentence() -> Result<(), Box<dyn std::error::Error>> {
+    use super::decisions::{DECIDE, FIFTEEN, QUEUE, SLOTS, Shop, slot};
+    use super::goal_evidence_kinds::{Env, handle_of};
+
+    const MINE: &str = "Open a second counter";
+    let recorder = RecordingRouteEmbedding::new(
+        "decision-embed",
+        proxiima_core::embedding::EmbeddingDim::D1024,
+    );
+    let env = Env::embedding("proxiima_decision_vectors", recorder.clone()).await?;
+    let shop = Shop::in_env(env, Role::admin(), Role::admin()).await?;
+    let engine = shop.env.engine();
+    // The embedder has been handed the text of every job.
+    let embedded = async || -> Result<(), Box<dyn std::error::Error>> {
+        let jobs = "SELECT count(*) FROM proxiima_core.embedding_jobs";
+        for _ in 0..200 {
+            engine.drain_embedding_jobs(100).await?;
+            if shop.count(jobs).await? == 0 {
+                return Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        Err("jobs are left".into())
+    };
+    let said = |words: &str| serde_json::json!({"said": words, "speaker": "person"});
+    let share = async |args: serde_json::Value| shop.call("core_share", args).await;
+    let group = shop.group.into_inner();
+
+    let made = shop
+        .call(
+            DECIDE,
+            serde_json::json!({"statement": SLOTS, "rests_on": [said(QUEUE), said(FIFTEEN)]}),
+        )
+        .await?;
+    let (decision, given) = (handle_of(&made)?, slot(&made, 1));
+    embedded().await?;
+    share(
+        serde_json::json!({"action": "share", "decision": decision, "give": [given],
+                             "to": group}),
+    )
+    .await?;
+    embedded().await?;
+    for action in ["take_back", "give"] {
+        share(serde_json::json!({"action": action, "decision": decision, "sentence": given}))
+            .await?;
+        embedded().await?;
+    }
+    let ours = shop
+        .call(
+            DECIDE,
+            serde_json::json!({"statement": MINE, "supersedes": decision,
+                               "rests_on": [said("It rained.")]}),
+        )
+        .await?;
+    embedded().await?;
+    let joined = share(
+        serde_json::json!({"action": "share", "decision": handle_of(&ours)?,
+                                          "give": [given], "to": group}),
+    )
+    .await?;
+    embedded().await?;
+    let before = recorder.texts().len();
+    engine
+        .reconcile_embeddings(proxiima_core::EmbeddingReconcileScope::IncludeStale, None)
+        .await?;
+    embedded().await?;
+    let joined = MemoryId::new(Uuid::parse_str(&handle_of(&joined)?)?);
+    engine.ensure_fact_embedding(&shop.group, joined).await?;
+    let texts = recorder.texts();
+    assert!(texts.len() > before, "the rebuild embeds");
+    let known: std::collections::BTreeSet<_> = texts.iter().map(String::as_str).collect();
+    assert_eq!(known, [MINE, SLOTS].into());
+    shop.env.shutdown().await;
+    Ok(())
+}
+
 /// A caller with a personal space and a group space, each its own data
 /// owner, served by one runtime whose router the test rewires.
 struct TwoOwnerFixture {

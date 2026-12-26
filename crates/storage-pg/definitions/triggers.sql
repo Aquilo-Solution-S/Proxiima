@@ -91,6 +91,13 @@ CREATE OR REPLACE TRIGGER decision_v1_declared_by_memory_on_update
 -- (`Proxiima.Decisions.afterMove`); nothing else of a decision changes.
 CREATE OR REPLACE TRIGGER decision_v1_append_only BEFORE UPDATE OF t, statement ON proxiima_core.decision_v1 FOR EACH ROW EXECUTE FUNCTION proxiima_core.enforce_row_append_only();
 
+-- decision_sentence_original
+CREATE OR REPLACE TRIGGER decision_sentence_original_proven
+    AFTER UPDATE OF proof ON proxiima_core.decision_sentence_original
+    FOR EACH ROW
+    WHEN (OLD.proof = 'noted' AND NEW.proof = 'proven')
+    EXECUTE FUNCTION proxiima_core.tell_the_proof();
+
 -- decision_statement
 CREATE OR REPLACE TRIGGER decision_statement_append_only BEFORE UPDATE ON proxiima_core.decision_statement FOR EACH ROW EXECUTE FUNCTION proxiima_core.enforce_row_append_only();
 

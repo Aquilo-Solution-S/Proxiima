@@ -240,7 +240,7 @@ pub(crate) async fn insert_embeddings(
             ordinals.push(i32::try_from(ordinal).map_err(|_| {
                 StorageError::ConstraintViolation("embedding has too many chunks".into())
             })?);
-            vectors.push(crate::pgvector::vector(vector.values()));
+            vectors.push(crate::pgvector::vector(vector.values())?);
         }
     }
     if !vectors.is_empty() {

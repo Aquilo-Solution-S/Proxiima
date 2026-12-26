@@ -62,11 +62,6 @@ def errorBodyPrefixBytes : Nat := 512
 /-- Minimum pgvector version accepted by the PostgreSQL vector lane. -/
 def pgvectorMinimum : List Nat := [0, 8, 0]
 
-/-- The widths the store indexes. -/
-inductive Width where
-  | d384 | d768 | d1024 | d1536 | d2048 | d3072
-  deriving DecidableEq
-
 /-- Component count for the 384-wide lane. -/
 def width384 : Nat := 384
 /-- Component count for the 768-wide lane. -/
@@ -82,17 +77,6 @@ def width3072 : Nat := 3072
 
 /-- Widths by component count, in ascending order. -/
 def indexedWidths : List Nat := [width384, width768, width1024, width1536, width2048, width3072]
-
-/-- Types of the HNSW expression over the stored vector. -/
-inductive IndexEncoding where
-  | vector
-  | halfvec
-  deriving DecidableEq
-
-/-- Wider lanes use half precision for the index, keeping full precision in storage. -/
-def indexEncoding : Width → IndexEncoding
-  | .d384 | .d768 | .d1024 | .d1536 => .vector
-  | .d2048 | .d3072 => .halfvec
 
 /-- Parts of the selected vector storage lane. -/
 inductive VectorStoragePart where

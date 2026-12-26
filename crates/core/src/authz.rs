@@ -681,6 +681,10 @@ pub struct AuthzContext {
     /// identity: never re-presented through revalidation and never taken
     /// from a tool argument.
     read_set: BoundReadSet,
+    /// The scope this context was first narrowed from
+    /// ([`Self::narrowed_to_owner`]). It admits nothing: a write counts the
+    /// caller's own conversation turns in it, as `core_decide` reads them.
+    narrowed_from: Option<Box<OwnerScope>>,
     /// Uninterpreted verified payload for this request, outside the identity
     /// carried into stream revalidation.
     verified_claims: Option<VerifiedClaims>,
@@ -1142,6 +1146,16 @@ impl AuthzContext {
         bound
     }
 
+    /// What the caller reads, also where this context was narrowed to one
+    /// owner for a write, with this context's current deadline.
+    pub(crate) fn read_scope(&self) -> Option<OwnerScope> {
+        self.narrowed_from
+            .as_deref()
+            .cloned()
+            .map(|scope| scope.clamped_to(self.expires_at()))
+            .or_else(|| self.owner_scope().cloned())
+    }
+
     /// The other-store reads of the read set not yet read through the port.
     pub(crate) fn unread_other_store_reads(&self) -> Vec<uuid::Uuid> {
         let read = &self.read_set.other_store;
@@ -1372,6 +1386,7 @@ impl AuthzContext {
             forwarded: None,
             publication_extensions: PublicationExtensions::new(),
             read_set: BoundReadSet::default(),
+            narrowed_from: None,
             verified_claims: None,
             default_owner: None,
             invoking_tool: None,
@@ -1711,7 +1726,9 @@ impl AuthzContext {
     /// names no default.
     #[must_use]
     pub fn narrowed_to_owner(mut self, owner: OwnerId) -> Option<Self> {
+        let before = self.owner_scope().cloned();
         self.owner_scope = self.owner_scope.narrowed(owner)?;
+        self.narrowed_from = self.narrowed_from.or_else(|| before.map(Box::new));
         self.default_owner = None;
         Some(self)
     }

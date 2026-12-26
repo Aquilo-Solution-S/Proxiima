@@ -57,10 +57,11 @@ impl FactIngestPort for PgStorage {
                 .await?;
                 let tables = self.sidecars.tables_for_payloads(&payloads)?;
                 let scopes = self.scopes.targets_for_payloads(&payloads)?;
+                let mut cache = crate::verbs::fact_ingest::SessionWriteCache::default();
                 // `Proxiima.Admission.typedFactCommit`.
                 let outcome = verbs::fact_ingest::ingest_authorized_fact_in_tx(
                     &mut tx,
-                    &mut crate::verbs::fact_ingest::SessionWriteCache::default(),
+                    &mut cache,
                     &self.sidecars,
                     authorized,
                     embedding_spaces,
@@ -84,6 +85,7 @@ impl FactIngestPort for PgStorage {
                     },
                 )
                 .await?;
+                cache.conversations.prove(&mut tx).await?;
                 tx.commit().await?;
                 Ok(outcome)
             }

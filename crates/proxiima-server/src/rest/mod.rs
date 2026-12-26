@@ -29,12 +29,12 @@ use axum::routing::{any, get};
 use proxiima_core::SpiiceServices;
 use proxiima_core::catalog::{ToolDescriptor, ToolOrigin, all_core_resources, tool_name_matches};
 use proxiima_core::spiice::ResourceContract;
-use proxiima_core::{ToolCaller, ToolCtx};
+use proxiima_core::{SpiiceRegistryFrozen, ToolCaller, ToolCtx};
 
 use crate::mcp::handler::{
     Caller, action_allowed_for_auth, advertised_resource_scope_keys, advertised_tool_ids,
-    annotations_for_auth, how_to_allowed_for_auth, project_dispatcher_actions_for_auth,
-    resource_allowed_for_auth, tool_allowed_for_auth,
+    annotations_for_auth, description_for_auth, how_to_allowed_for_auth,
+    project_dispatcher_actions_for_auth, resource_allowed_for_auth, tool_allowed_for_auth,
 };
 use crate::problem::{NO_STORE, Problem, ProblemStatus};
 use crate::rest::context::{
@@ -127,7 +127,7 @@ async fn list_tools(
         .list_mcp_tools()
         .iter()
         .filter(|descriptor| tool_allowed_for_auth(caller, descriptor))
-        .map(|descriptor| tool_json(descriptor, caller))
+        .map(|descriptor| tool_json(state.host.registry(), descriptor, caller))
         .collect();
     json_ok(&serde_json::json!({ "tools": tools }))
 }
@@ -139,7 +139,7 @@ async fn list_tools(
 /// the tool exists and is owed the reason.
 fn tool_descriptor(state: &RestState, caller: Caller<'_>, tool: &str) -> Response {
     match find_descriptor(state, tool).filter(|d| tool_allowed_for_auth(caller, d)) {
-        Some(descriptor) => json_ok(&tool_json(descriptor, caller)),
+        Some(descriptor) => json_ok(&tool_json(state.host.registry(), descriptor, caller)),
         None => Problem::not_found(format!("tool {tool} not found"), &tool_instance(tool))
             .into_response(),
     }
@@ -594,10 +594,14 @@ fn inject_action(
     Ok(args)
 }
 
-fn tool_json(descriptor: &ToolDescriptor, caller: Caller<'_>) -> serde_json::Value {
+fn tool_json(
+    registry: &SpiiceRegistryFrozen,
+    descriptor: &ToolDescriptor,
+    caller: Caller<'_>,
+) -> serde_json::Value {
     serde_json::json!({
         "id": descriptor.name,
-        "description": descriptor.description,
+        "description": description_for_auth(registry, caller, descriptor),
         "origin": match &descriptor.origin {
             ToolOrigin::Substrate => serde_json::json!("substrate"),
             ToolOrigin::Spiice(spiice) => serde_json::json!({ "spiice": spiice }),

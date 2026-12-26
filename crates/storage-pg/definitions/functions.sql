@@ -886,6 +886,29 @@ $function$;
 REVOKE ALL ON FUNCTION proxiima_core.assert_owner_rls_census(target_schema text) FROM PUBLIC;
 COMMENT ON FUNCTION proxiima_core.assert_owner_rls_census(target_schema text) IS 'Raises on the first base table of the schema without ENABLE/FORCE RLS, the closed policy set and the owner-role platform policy.';
 
+-- A proven original tells its proof, time and tool to the row that follows the
+-- decision, in whatever space that row is. A row without words stays blank,
+-- so its readers learn nothing (`Proxiima.Decisions.others_learn_only_a_count`).
+CREATE OR REPLACE FUNCTION proxiima_core.tell_the_proof()
+ RETURNS trigger
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'pg_catalog', 'proxiima_core', 'pg_temp'
+AS $function$
+DECLARE
+    previous_scope text := current_setting('app.proxiima_scope', true);
+BEGIN
+    PERFORM set_config('app.proxiima_scope', 'platform', true);
+    UPDATE proxiima_core.decision_sentence s
+       SET proof = NEW.proof, said_at = NEW.said_at, tool = NEW.tool,
+           recorded_apart = NEW.recorded_apart
+     WHERE s.t = NEW.t AND s.slot = NEW.slot AND s.words IS NOT NULL;
+    PERFORM set_config('app.proxiima_scope', COALESCE(previous_scope, ''), true);
+    RETURN NULL;
+END;
+$function$;
+REVOKE ALL ON FUNCTION proxiima_core.tell_the_proof() FROM PUBLIC;
+
 CREATE OR REPLACE FUNCTION proxiima_core.assert_row_not_still_declared() RETURNS trigger
     LANGUAGE plpgsql
     AS $$

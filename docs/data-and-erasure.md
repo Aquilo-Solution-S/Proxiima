@@ -40,6 +40,9 @@ stands. A person's erase deletes their originals, also those of a decision a
 group holds, and the decision itself stays with the group. The words the group
 had stay in the order it read them in, by the numbers of their rows. The erase
 of a group deletes the decisions it holds together with their originals.
+A turn stored after the decision proves the noted sentences it holds, also
+when the decision was shared in between. The
+rows of a group learn of it only where the group has the words.
 Forgetting a conversation turn changes no decision: the words it quotes from
 the turn stay in its sentences. Erasing one takes them out only when the person
 [deleted it](#a-deleted-conversation-and-its-sentences). See

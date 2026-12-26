@@ -2520,7 +2520,7 @@ async fn guidance_of(
 
 /// Generated guidance names only tools the caller sees. A behavior that
 /// hides `core_remember` removes it from every text, the memory-spaces
-/// sentence included, while `core_derive` and `core_memory_spaces` stay;
+/// sentence of the how-to included, while `core_derive` and `core_memory_spaces` stay;
 /// the default server still names it in each, so the absence means
 /// something.
 #[tokio::test]
@@ -2539,7 +2539,9 @@ async fn generated_guidance_never_names_a_tool_a_behavior_hides() {
     assert_eq!(plain.len(), routes, "{plain:?}");
     for (what, text) in &plain {
         assert!(text.contains(REMEMBER), "{what} names it by default");
-        assert!(text.contains(SPACES), "{what}: {text}");
+        if what.ends_with("how-to") {
+            assert!(text.contains(SPACES), "{what}: {text}");
+        }
     }
 
     let hiding = stub_host_behaving(Hiding {
@@ -2554,7 +2556,9 @@ async fn generated_guidance_never_names_a_tool_a_behavior_hides() {
             !text.contains(REMEMBER),
             "{what} names a hidden tool: {text}"
         );
-        assert!(text.contains(SPACES_WITHOUT_REMEMBER), "{what}: {text}");
+        if what.ends_with("how-to") {
+            assert!(text.contains(SPACES_WITHOUT_REMEMBER), "{what}: {text}");
+        }
         assert!(text.contains("`core_memory_spaces`"), "{what}");
         assert!(text.contains("`core_derive`"), "{what}");
     }

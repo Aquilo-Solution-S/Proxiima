@@ -1,6 +1,7 @@
 //! Core long-term memory payloads.
 
 pub mod payloads;
+pub(crate) mod proof;
 pub(crate) mod quote;
 
 pub use payloads::{

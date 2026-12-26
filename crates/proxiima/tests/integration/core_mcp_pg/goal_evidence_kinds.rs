@@ -34,8 +34,19 @@ impl Env {
             owner,
             owner,
             Some(std::sync::Arc::new(EveryDropProven)),
+            None,
         )
         .await
+    }
+
+    /// An env that embeds through `client`.
+    #[cfg(feature = "openai-compat-embed")]
+    pub(super) async fn embedding(
+        prefix: &str,
+        client: std::sync::Arc<dyn proxiima_core::embedding::EmbeddingClient>,
+    ) -> TestResult<Self> {
+        let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
+        Self::built(prefix, owner, owner, None, Some(client)).await
     }
 
     pub(super) async fn in_owner(
@@ -43,7 +54,7 @@ impl Env {
         owner: OwnerId,
         subject: OwnerId,
     ) -> TestResult<Self> {
-        Self::built(prefix, owner, subject, None).await
+        Self::built(prefix, owner, subject, None, None).await
     }
 
     async fn built(
@@ -51,6 +62,7 @@ impl Env {
         owner: OwnerId,
         subject: OwnerId,
         drop_proof: Option<std::sync::Arc<dyn proxiima::OwnerDropProofPort>>,
+        embed_client: Option<std::sync::Arc<dyn proxiima_core::embedding::EmbeddingClient>>,
     ) -> TestResult<Self> {
         let split_db = clone_split_core_db(prefix).await?;
         let built = Proxiima::<AgentMemoryApp>::app()
@@ -61,8 +73,12 @@ impl Env {
                     .platform_database_url(split_db.platform_url().to_owned())
                     .owner(owner)
                     .served_surface(proxiima_core::ServedSurface::All);
-                match drop_proof {
+                let b = match drop_proof {
                     Some(proof) => b.owner_drop_proof(proof),
+                    None => b,
+                };
+                match embed_client {
+                    Some(client) => b.embed_client(client),
                     None => b,
                 }
             })

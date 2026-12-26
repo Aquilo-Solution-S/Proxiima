@@ -257,7 +257,15 @@ fn overfetch(limit: u32, overfetch_k: u32, after: Option<SearchCursor>) -> u32 {
         Some(SearchCursor::Relevance { seen, .. }) => seen.saturating_add(limit).saturating_add(1),
         _ => base,
     };
-    base.max(needed).min(overfetch_k)
+    // The window grows by doubling, not with every page: a wider approximate
+    // scan can find rows that rank above the cursor, and no later page shows
+    // them (docs/operate.md), so the fewer windows a search goes through the
+    // fewer rows it loses.
+    let steps = needed
+        .div_ceil(base.max(1))
+        .checked_next_power_of_two()
+        .unwrap_or(u32::MAX);
+    base.saturating_mul(steps).min(overfetch_k)
 }
 
 /// Hybrid retains one fixed window regardless of page size, cursor depth,
@@ -2917,6 +2925,26 @@ pub(crate) const SEARCH_OWNERS_SQL: &str = "SELECT proxiima_core.search_owner_id
     SELECT DISTINCT owner_id FROM proxiima_core.goal_visible_memory_ids()
      WHERE NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL)";
 
+/// The candidates one round read, and how far down they reach.
+struct CandidateRound {
+    page: VectorCandidatePage,
+    /// No candidate the round left out scores higher: the lowest score of a
+    /// route that filled its window, the highest of them when several did.
+    left_out: f32,
+}
+
+impl CandidateRound {
+    fn left_out_of(candidates: &[VectorCandidate], window: u32) -> f32 {
+        if candidates.len() < usize::try_from(window).unwrap_or(usize::MAX) {
+            return f32::NEG_INFINITY;
+        }
+        candidates
+            .iter()
+            .map(|candidate| candidate.similarity_score)
+            .fold(f32::INFINITY, f32::min)
+    }
+}
+
 // Owner roles can stop below Perspective. Their index stream may therefore
 // contain higher-kind rows that RLS will reject. Give exact Goal publications
 // their own candidate budget so those rows cannot consume that route's window.
@@ -2925,12 +2953,14 @@ async fn remote_nearest(
     routes: &[VectorCandidateFilter],
     query: &proxiima_core::SpaceVector,
     window: u32,
-) -> Result<VectorCandidatePage, StorageError> {
+) -> Result<CandidateRound, StorageError> {
     let mut candidates = BTreeMap::<uuid::Uuid, VectorCandidate>::new();
     let mut bound = CandidateBound::Complete;
+    let mut left_out = f32::NEG_INFINITY;
     for route in routes {
         let page = index.nearest(route, query, window).await?;
         bound = bound.combine(page.bound);
+        left_out = left_out.max(CandidateRound::left_out_of(&page.candidates, window));
         for candidate in page.candidates {
             if !proxiima_core::verbs::query::valid_search_score(candidate.similarity_score) {
                 return Err(StorageError::Unavailable(
@@ -2950,10 +2980,10 @@ async fn remote_nearest(
                 .or_insert(candidate);
         }
     }
-    Ok(VectorCandidatePage::new(
-        candidates.into_values().collect(),
-        bound,
-    ))
+    Ok(CandidateRound {
+        page: VectorCandidatePage::new(candidates.into_values().collect(), bound),
+        left_out,
+    })
 }
 
 /// A hybrid search's lexical leg and, given an embedding, its semantic leg.
@@ -3086,7 +3116,7 @@ struct SemanticLeg<'a> {
     overfetch: u32,
     /// A host index's answer to the first round, read while the lexical leg
     /// ran.
-    host_round: Option<VectorCandidatePage>,
+    host_round: Option<CandidateRound>,
 }
 
 impl<'a> SemanticLeg<'a> {
@@ -3140,7 +3170,7 @@ impl<'a> SemanticLeg<'a> {
         candidates: SemanticCandidates<'a>,
         admission: SqlText,
         overfetch: u32,
-        host_round: Option<VectorCandidatePage>,
+        host_round: Option<CandidateRound>,
     ) -> Self {
         Self {
             query,
@@ -3172,10 +3202,10 @@ impl<'a> SemanticLeg<'a> {
             // in this store, and after the remote index answered, so a purge
             // that committed before either fails the read, and one that comes
             // later waits on the shared route revision lock until it ends.
-            let candidates = match &self.candidates {
+            let CandidateRound { page, left_out } = match &self.candidates {
                 SemanticCandidates::Local { schema_ids } => {
                     admit_search_route(connection, req, &mut purge_epochs).await?;
-                    crate::vector_index::local_nearest(
+                    let page = crate::vector_index::local_nearest(
                         connection,
                         &req.read_owners,
                         self.query,
@@ -3184,20 +3214,22 @@ impl<'a> SemanticLeg<'a> {
                         schema_ids,
                         kind_literal(req.kind),
                     )
-                    .await?
+                    .await?;
+                    let left_out = CandidateRound::left_out_of(&page.candidates, window);
+                    CandidateRound { page, left_out }
                 }
                 SemanticCandidates::Remote { index, routes } => {
                     // The read-ahead answered round one, at `self.overfetch`.
-                    let candidates = match self.host_round.take() {
-                        Some(page) => page,
+                    let round = match self.host_round.take() {
+                        Some(round) => round,
                         None => remote_nearest(*index, routes, self.query, window).await?,
                     };
                     admit_search_route(connection, req, &mut purge_epochs).await?;
-                    candidates
+                    round
                 }
             };
-            let bound = candidates.bound;
-            let candidates = candidates.candidates;
+            let bound = page.bound;
+            let candidates = page.candidates;
             let fetched = candidates.len();
             discovered.extend(candidates.into_iter().map(|candidate| {
                 (
@@ -3225,8 +3257,31 @@ impl<'a> SemanticLeg<'a> {
             // The statement reads discovered `t`s only, so each row has its hit.
             let hits =
                 semantic_hits_for_admitted(&discovered, &admitted, require_committed_generation);
-            let Some(next) = next_candidate_window(window, fetched, hits.len(), self.overfetch)
-            else {
+            let (usable, wanted) = if uses_hybrid_fusion(req) {
+                (hits.len(), self.overfetch)
+            } else {
+                // Only a row past the cursor fills this page or says that
+                // another follows, since a wider window may have found some
+                // before it, and only one no left-out candidate can precede:
+                // the next page's cursor passes that candidate for good.
+                let past_cursor = |ranked| match req.after {
+                    Some(SearchCursor::Relevance {
+                        score_bits,
+                        memory_id,
+                        ..
+                    }) => relevance_ranks_after(ranked, score_bits, memory_id),
+                    _ => true,
+                };
+                let settled = hits.values().filter(|hit| {
+                    let score = hit.similarity_score.unwrap_or_default();
+                    score > left_out && past_cursor((score, hit.t))
+                });
+                (
+                    settled.count(),
+                    search_page_limit(req.limit, req.query.as_deref()).saturating_add(1),
+                )
+            };
+            let Some(next) = next_candidate_window(window, fetched, usable, wanted) else {
                 break (hits, admitted, bound);
             };
             window = next;
@@ -3551,16 +3606,15 @@ fn ranks_after_cursor(
     time_basis: SearchTimeBasis,
 ) -> bool {
     match after {
-        // `Proxiima.Search.relevanceCursorKeys`.
         SearchCursor::Relevance {
             score_bits,
             memory_id,
             ..
-        } => match result.score.total_cmp(&f32::from_bits(score_bits)) {
-            std::cmp::Ordering::Less => true,
-            std::cmp::Ordering::Equal => result.memory_id.into_inner() < memory_id.into_inner(),
-            std::cmp::Ordering::Greater => false,
-        },
+        } => relevance_ranks_after(
+            (result.score, result.memory_id.into_inner()),
+            score_bits,
+            memory_id,
+        ),
         SearchCursor::Recency {
             recency_at,
             memory_id,
@@ -3570,6 +3624,19 @@ fn ranks_after_cursor(
                 < (Some(recency_at), memory_id.into_inner())
         }
     }
+}
+
+/// Whether a row of this score and id follows the relevance cursor's row.
+/// `Proxiima.Search.relevanceCursorKeys`.
+fn relevance_ranks_after(
+    (score, t): (f32, uuid::Uuid),
+    score_bits: u32,
+    memory_id: MemoryId,
+) -> bool {
+    score
+        .total_cmp(&f32::from_bits(score_bits))
+        .then_with(|| t.cmp(&memory_id.into_inner()))
+        .is_lt()
 }
 
 /// The ranked arm, for the plan pins.
