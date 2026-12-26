@@ -24,7 +24,8 @@ use proxiima_storage_pg::test_fixtures::{
     enqueue_embedding_job, insert_goal_grant,
 };
 use proxiima_storage_pg::verbs::fact_embeddings::{
-    claim_embedding_jobs_sql_for_tests, reclaim_stale_embedding_jobs_sql_for_tests,
+    claim_embedding_jobs_sql_for_tests, embedding_coverage_sql_for_tests,
+    reclaim_stale_embedding_jobs_sql_for_tests,
 };
 use proxiima_storage_pg::verbs::query::{
     ancestor_hop_sql_for_tests, conversation_listing_sql_for_tests, descendant_hop_sql_for_tests,
@@ -2889,4 +2890,244 @@ fn sentence_scans(plan: &serde_json::Value, scans: &mut Vec<(String, f64)>) {
     for child in plan["Plans"].as_array().into_iter().flatten() {
         sentence_scans(child, scans);
     }
+}
+
+/// `owners` other Owners, each with 100 embedding heads and index debt on
+/// every one of them.
+// Raw INSERT on purpose: bulk volume for a plan test.
+async fn seed_owing_neighbours(pool: &sqlx::PgPool, owners: i32) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    // A test server commits asynchronously, and VACUUM marks a page
+    // all-visible only once its rows' commit record is flushed.
+    sqlx::query("SET LOCAL synchronous_commit = on")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "WITH neighbours AS (
+             INSERT INTO proxiima_core.owners (owner_id, kind)
+             SELECT uuidv7(), 'personal' FROM generate_series(1, $1)
+             RETURNING owner_id
+         ), heads AS (
+             INSERT INTO proxiima_core.embedding_heads
+                 (entity_id, model_id, embedding_version, owner_id, dim)
+             SELECT uuidv7(), 'plan-a', 1, owner_id, 384
+               FROM neighbours, generate_series(1, 100)
+             RETURNING entity_id, model_id, dim, owner_id
+         )
+         INSERT INTO proxiima_core.vector_index_debt (entity_id, model_id, dim, owner_id, op)
+         SELECT entity_id, model_id, dim, owner_id, 'head' FROM heads",
+    )
+    .bind(owners)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    for table in [
+        "owners",
+        "memory",
+        "memory_head",
+        "embedding_heads",
+        "vector_index_debt",
+    ] {
+        let mut vacuum = SqlText::new("VACUUM (ANALYZE) proxiima_core.");
+        vacuum.push(table);
+        sqlx::raw_sql(vacuum).execute(pool).await?;
+    }
+    Ok(())
+}
+
+/// The rows the plan's scans of `relation` read: returned or filtered out.
+fn relation_rows_read(plan: &serde_json::Value, relation: &str) -> f64 {
+    let number = |key: &str| plan[key].as_f64().unwrap_or_default();
+    let here = if plan["Relation Name"] == relation {
+        (number("Actual Rows") + number("Rows Removed by Filter")) * number("Actual Loops")
+    } else {
+        0.0
+    };
+    here + plan["Plans"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|child| relation_rows_read(child, relation))
+        .sum::<f64>()
+}
+
+/// What one run of the coverage statement read.
+#[derive(Debug)]
+struct CoverageRead {
+    series_head_rows: f64,
+    debt_rows: f64,
+    head_rows: f64,
+    buffers: i64,
+}
+
+/// `owner`'s coverage as the platform login runs it, under each plan mode, on
+/// a host index and on pgvector.
+async fn read_coverage_plans(
+    pg: &PgStorage,
+    owner: Uuid,
+) -> Result<Vec<(&'static str, bool, CoverageRead)>, Box<dyn std::error::Error>> {
+    let platform = pg.platform_scope_for_host();
+    let mut reads = Vec::new();
+    for (mode, set_mode) in [
+        ("custom", "SET LOCAL plan_cache_mode = force_custom_plan"),
+        ("generic", "SET LOCAL plan_cache_mode = force_generic_plan"),
+    ] {
+        for host_index in [true, false] {
+            let mut tx = platform.begin().await?;
+            sqlx::raw_sql(set_mode).execute(&mut *tx).await?;
+            let mut prepare =
+                SqlText::new("PREPARE coverage(uuid, text[], text[], smallint[], boolean) AS ");
+            prepare.push(embedding_coverage_sql_for_tests());
+            sqlx::raw_sql(prepare).execute(&mut *tx).await?;
+            let mut explain =
+                SqlText::new("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE coverage('");
+            explain
+                .push_uuid(owner)
+                .push("', '{}', '{}', '{}', ")
+                .push(if host_index { "true)" } else { "false)" });
+            let row = sqlx::raw_sql(explain).fetch_one(&mut *tx).await?;
+            let plan: serde_json::Value = sqlx::Row::try_get(&row, 0)?;
+            sqlx::raw_sql("DEALLOCATE coverage")
+                .execute(&mut *tx)
+                .await?;
+            tx.rollback().await?;
+            let top = &plan[0]["Plan"];
+            reads.push((
+                mode,
+                host_index,
+                CoverageRead {
+                    series_head_rows: relation_rows_read(top, "memory_head"),
+                    debt_rows: relation_rows_read(top, "vector_index_debt"),
+                    head_rows: relation_rows_read(top, "embedding_heads"),
+                    buffers: top["Shared Hit Blocks"].as_i64().unwrap_or_default()
+                        + top["Shared Read Blocks"].as_i64().unwrap_or_default(),
+                },
+            ));
+        }
+    }
+    Ok(reads)
+}
+
+/// One Owner's embedding coverage reads that Owner's heads and index debt:
+/// three times as many heads and debt rows of other Owners leave it reading
+/// the same rows.
+#[tokio::test]
+async fn an_owners_embedding_coverage_reads_that_owners_rows() {
+    let db_name = format!("proxiima_test_{}", Uuid::now_v7().simple());
+    if let Err(e) = create_core_db(&db_name).await {
+        panic!("PG required for tests but admin connect failed: {e}");
+    }
+    let url = db_url(&db_name);
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let pg = PgStorage::connect_for_tests(url.clone()).await?;
+        let pool = pg.pool_for_tests();
+        let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
+        create_user(pool, owner.as_user()).await?;
+        let mut notes = Vec::new();
+        for _ in 0..20 {
+            let note = TestNote::new("Coverage", "a memory with a head")
+                .create(&pg, owner)
+                .await?;
+            notes.push(note.memory_id.into_inner());
+        }
+        // A head in one space each, five in a second; debt that names the
+        // Owner with and without a head, and debt that names another on a
+        // head the Owner holds.
+        sqlx::query(
+            "INSERT INTO proxiima_core.embedding_heads
+                 (entity_id, model_id, embedding_version, owner_id, dim)
+             SELECT entity, 'plan-a', 1, $1, 384 FROM unnest($2::uuid[]) AS entity
+             UNION ALL
+             SELECT entity, 'plan-b', 1, $1, 768 FROM unnest($2[1:5]::uuid[]) AS entity",
+        )
+        .bind(owner.into_inner())
+        .bind(&notes)
+        .execute(pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO proxiima_core.vector_index_debt (entity_id, model_id, dim, owner_id, op)
+             SELECT entity, 'plan-a', 384, $1, 'head' FROM unnest($2[1:4]::uuid[]) AS entity
+             UNION ALL
+             SELECT uuidv7(), 'plan-a', 384, $1, 'delete' FROM generate_series(1, 4)
+             UNION ALL
+             SELECT entity, 'plan-a', 384, uuidv7(), 'owner' FROM unnest($2[5:8]::uuid[]) AS entity",
+        )
+        .bind(owner.into_inner())
+        .bind(&notes)
+        .execute(pool)
+        .await?;
+
+        seed_owing_neighbours(pool, 40).await?;
+        let before = read_coverage_plans(&pg, owner.into_inner()).await?;
+        seed_owing_neighbours(pool, 80).await?;
+        let after = read_coverage_plans(&pg, owner.into_inner()).await?;
+
+        for ((mode, host_index, before), (_, _, after)) in before.iter().zip(&after) {
+            let label = format!("{mode} plan, host index {host_index}: {before:?} then {after:?}");
+            assert_eq!(*host_index, before.debt_rows > 0.0, "{label}");
+            assert!(before.head_rows > 0.0, "{label}");
+            assert!(
+                (after.debt_rows - before.debt_rows).abs() < 0.5,
+                "other Owners' index debt is read: {label}"
+            );
+            assert!(
+                (after.head_rows - before.head_rows).abs() < 0.5,
+                "other Owners' heads are read: {label}"
+            );
+            assert!(
+                after.buffers <= before.buffers + before.buffers / 4,
+                "the read grew with other Owners' rows: {label}"
+            );
+        }
+        Ok(())
+    }
+    .await;
+    let _ = drop_db(&db_name).await;
+    result.expect("embedding coverage plan check failed");
+}
+
+/// The reader's memories, and the neighbours that hold nearly every row of a
+/// store with uneven owners.
+const COVERAGE_READER_NOTES: i32 = 20;
+const COVERAGE_NEIGHBOURS: usize = 11;
+const COVERAGE_NEIGHBOUR_NOTES: i32 = 2_000;
+
+/// One Owner's embedding coverage reads no other Owner's series heads, even
+/// where the average Owner holds so much that a plan made for any Owner would
+/// walk them all.
+#[tokio::test]
+async fn an_owners_embedding_coverage_walks_its_own_series_heads() {
+    let db_name = format!("proxiima_test_{}", Uuid::now_v7().simple());
+    if let Err(e) = create_core_db(&db_name).await {
+        panic!("PG required for tests but admin connect failed: {e}");
+    }
+    let url = db_url(&db_name);
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let pg = PgStorage::connect_for_tests(url.clone()).await?;
+        let pool = pg.pool_for_tests();
+        let reader = Uuid::now_v7();
+        let mut owners = vec![(reader, COVERAGE_READER_NOTES)];
+        owners.extend(
+            (0..COVERAGE_NEIGHBOURS).map(|_| (Uuid::now_v7(), COVERAGE_NEIGHBOUR_NOTES)),
+        );
+        seed_owners_corpus(pool, &owners, reader, i64::from(COVERAGE_READER_NOTES)).await?;
+        sqlx::raw_sql(
+            "VACUUM (ANALYZE) proxiima_core.owners, proxiima_core.memory,
+                 proxiima_core.memory_head, proxiima_core.embedding_heads,
+                 proxiima_core.embeddings",
+        )
+        .execute(pool)
+        .await?;
+        let own = f64::from(COVERAGE_READER_NOTES);
+        for (mode, host_index, read) in read_coverage_plans(&pg, reader).await? {
+            assert!(
+                (read.series_head_rows - own).abs() < 0.5,
+                "other Owners' series heads are read: {mode} plan, host index {host_index}: {read:?}"
+            );
+        }
+        Ok(())
+    }
+    .await;
+    let _ = drop_db(&db_name).await;
+    result.expect("embedding coverage series head check failed");
 }
