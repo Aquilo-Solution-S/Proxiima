@@ -13,7 +13,9 @@ use crate::PgStorage;
 use crate::owner_scope::begin_owner_transaction;
 use crate::test_fixtures::create_core_db;
 use crate::verbs::forget::{MemoryColdStore, lock_lifecycle_targets_tx};
-use proxiima_core::storage_ports::{FactIngestPort, GoalWritePort, OwnerWritePermit};
+use proxiima_core::storage_ports::{
+    FactIngestPort, GoalWritePort, OwnerWritePermit, WriteSessionFactory,
+};
 use proxiima_core::test_fixtures::owner_scope_for_tests;
 use proxiima_core::verbs::fact_ingest::FactWriteCommand;
 use proxiima_core::verbs::goal_write::{
@@ -407,4 +409,58 @@ async fn an_overlapping_decompose_retry_replays_its_committed_write() {
     }
     .await;
     f.finish(result, "an overlapping decompose retry").await;
+}
+
+/// A set in a unit of work and a set of its own send one request as the
+/// first write of their owner. The unit waits for the owner's row before it
+/// holds the request's key, so the other set takes the key and the unit
+/// replays it.
+#[tokio::test]
+async fn a_unit_waits_for_its_owners_first_write_before_it_takes_the_key() {
+    let f = Fixture::new().await.expect("fixture");
+    let result = async {
+        let nothing = Grounds {
+            fact: MemoryId::new(Uuid::nil()),
+            perspective: MemoryId::new(Uuid::nil()),
+        };
+        let mut request = f.set_request("first-write", nothing, &[]);
+        request.draft.topology = GoalTopologyWrite::new(Vec::new(), Vec::new(), Vec::new())?;
+        let named = super::super::authority::GoalWorkSources {
+            goals: Vec::new(),
+            evidence: &[],
+            memories: Vec::new(),
+        };
+        let mut first = super::super::authority::begin_goal_work(&f.pg, &f.permit, &named).await?;
+        let first_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *first)
+            .await?;
+        let mut unit = WriteSessionFactory::begin(&f.pg, f.permit.owner_scope()).await?;
+        let in_unit = unit.create_goal(&request, &f.permit);
+        tokio::pin!(in_unit);
+        tokio::select! {
+            biased;
+            done = &mut in_unit => panic!("the unit did not wait: {done:?}"),
+            waiter = waiter_of(f.pg.pool_for_tests(), first_pid) => { waiter?; }
+        }
+        let (stored, _) = super::super::commands::create_goal_in_tx(
+            &mut first,
+            &f.pg.sidecars,
+            &f.pg.goal_heads(),
+            &request,
+            super::super::CreatePermit {
+                permit: &f.permit,
+                role_read: true,
+            },
+            f.pg.store_number,
+        )
+        .await?;
+        first.commit().await?;
+        let replayed = in_unit.await?;
+        assert!(replayed.idempotent_replay, "{replayed:?}");
+        assert_eq!(replayed.goal_id, stored.goal_id);
+        Ok(())
+    }
+    .await;
+    f.finish(result, "a unit beside its owner's first write")
+        .await;
 }

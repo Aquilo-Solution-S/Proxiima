@@ -1797,10 +1797,6 @@
   {"out": true, "in": [{"state": ["Achieved"]}]},
   {"out": false, "in": [{"state": ["Abandoned"]}]},
   {"out": false, "in": ["unreadable"]}],
- "Proxiima.Goals.predecessorArbitration":
- [{"out": "proceed", "in": ["unchanged"]},
-  {"out": "conflict", "in": ["namedStale"]},
-  {"out": "retry", "in": ["unnamedDrift"]}],
  "Proxiima.Goals.parentRevision":
  [{"out": "replace", "in": ["set"]},
   {"out": "replace", "in": ["decompose"]},

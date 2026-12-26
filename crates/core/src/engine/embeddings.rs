@@ -1000,12 +1000,38 @@ impl Engine {
             return Ok(None);
         }
         let guard = self.embedding_control.admit_write(*owner);
-        let route = self.embedding_route(owner).await;
-        let route = refused_write(owner, route.map_err(FloorRouteError::Route))?;
+        let route = self.held_route(owner).await?;
         if route.spaces().is_empty() {
             return Ok(None);
         }
         Ok(Some((self.routed(route.write_spaces(*owner)), guard)))
+    }
+
+    /// Run `write`, one storage transaction that puts a stored memory under
+    /// `owner`, with the spaces of `owner`'s route ([`Self::write_route`]).
+    pub(in crate::engine) async fn in_write_route<T, F>(
+        &self,
+        owner: &OwnerId,
+        write: impl Fn(crate::WriteSpaces) -> F,
+    ) -> Result<Result<T, StorageError>, ProtocolError>
+    where
+        F: Future<Output = Result<T, StorageError>>,
+    {
+        let guard = self.embedding_control.admit_write(*owner);
+        let spaces = self.held_route(owner).await?.write_spaces(*owner);
+        routed_write(
+            Some((self.routed(spaces), guard)),
+            self.write_route(owner),
+            write,
+        )
+        .await
+    }
+
+    /// The route this process holds for a write of `owner`, whatever its
+    /// durable minimum revision.
+    async fn held_route(&self, owner: &OwnerId) -> Result<EmbeddingRoute, ProtocolError> {
+        let route = self.embedding_route(owner).await;
+        refused_write(owner, route.map_err(FloorRouteError::Route))
     }
 
     /// `spaces` as this engine routes them: without a router, a write owes
@@ -2829,6 +2855,30 @@ impl Engine {
             Some(actual) => Ok((actual == revision).then_some(route)),
         }
     }
+}
+
+/// Run `write` through the `held` route, then once more through the one
+/// `at_floor` answers if the held one lags its Owner's minimum revision.
+///
+/// The write's own transaction checks that minimum under its lock, so a held
+/// route needs no read of the minimum first. One below it is refused with
+/// nothing written. Each guard is held until its write answered.
+pub(in crate::engine) async fn routed_write<T, F>(
+    held: Option<(crate::WriteSpaces, WriteRouteGuard)>,
+    at_floor: impl Future<Output = Result<(crate::WriteSpaces, WriteRouteGuard), ProtocolError>>,
+    write: impl Fn(crate::WriteSpaces) -> F,
+) -> Result<Result<T, StorageError>, ProtocolError>
+where
+    F: Future<Output = Result<T, StorageError>>,
+{
+    if let Some((spaces, _write_guard)) = held {
+        match write(spaces).await {
+            Err(StorageError::RouteRevisionStale(_)) => {}
+            outcome => return Ok(outcome),
+        }
+    }
+    let (spaces, _write_guard) = at_floor.await?;
+    Ok(write(spaces).await)
 }
 
 /// The route a write is admitted through, or the refusal it answers. The

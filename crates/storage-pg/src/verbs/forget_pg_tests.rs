@@ -780,6 +780,61 @@ async fn series_append_wins_hot_handle_and_stale_append_retries_then_survives() 
     result.expect("hot append-before-append linearization failed");
 }
 
+/// A revision that requires the head was prepared while the version it names
+/// was live. Forgotten before the revision locks its series, that version is
+/// no head to revise, though the series still names it.
+#[tokio::test]
+async fn a_series_forgotten_before_a_required_revision_locks_it_takes_no_version() {
+    use crate::verbs::memory_timeseries::{
+        FencesHeld, MemoryAdmissionDraft, lock_prepared_memory_admission,
+        prepare_fact_memory_admission,
+    };
+    let (_pg, database) = crate::test_fixtures::fresh_pg("proxiima_forgotten_head").await;
+    let pg = PgStorage::connect_for_tests(db_url(&database))
+        .await
+        .expect("storage");
+    let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
+    let permit = OwnerWritePermit::new_for_tests(owner, MemoryKind::Fact);
+    let only = pg
+        .ingest_fact_atomic(&permit, &draft(None), None)
+        .await
+        .expect("the series' only version");
+    let mut revision = draft(None);
+    revision.handle = Some(only.handle);
+    let mut tx = pg.pool_for_tests().begin().await.expect("revision");
+    let prepared = prepare_fact_memory_admission(
+        &mut tx,
+        MemoryAdmissionDraft {
+            store_number: 1,
+            natural_key: None,
+            owner: &owner,
+            writer: crate::test_fixtures::writer(),
+            draft: &revision,
+            origins: &[],
+            references: &[],
+            sidecar_tables: &[],
+            scopes: &[],
+            payloads: &[],
+            reads: &proxiima_core::BoundReadSet::default(),
+        },
+        Some(only.memory_id),
+        FencesHeld::default(),
+        None,
+        &[],
+        pg.uuid_generator(),
+    )
+    .await
+    .expect("the head is live");
+    forget_one(pg.pool_for_tests(), &owner, only.memory_id.into_inner())
+        .await
+        .expect("forget");
+    let refused = lock_prepared_memory_admission(&mut tx, prepared).await;
+    assert!(
+        matches!(refused, Err(StorageError::NotFound)),
+        "{refused:?}"
+    );
+}
+
 /// A hard erase takes a memory's other-store origins (0029) with it: no
 /// foreign key and no declared surface reaches them, so the erase names
 /// them, and none outlives the memory it described.

@@ -11,10 +11,10 @@ pub(crate) use reconcile::{
 mod route_revision;
 pub use route_revision::publish_embedding_route_revisions;
 pub(crate) use route_revision::{
-    RouteAdmission, RouteWrite, admit_read_routes_tx, admit_route_revision_tx,
+    RouteAdmission, RouteWrite, admit_held_route_tx, admit_read_routes_tx, admit_route_revision_tx,
     admit_write_routes_tx, advance_embedding_route_revision, embedding_catch_ups,
-    embedding_route_min_revisions, hold_route_revision_tx, route_min_revision_tx, route_write,
-    settle_embedding_catch_up, settle_route_without_waiting_tx, try_hold_route_revision_tx,
+    embedding_route_min_revisions, hold_route_revision_tx, route_min_revision_tx,
+    settle_embedding_catch_up, try_hold_route_revision_tx,
 };
 mod spaces;
 pub(crate) use spaces::{

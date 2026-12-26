@@ -22,7 +22,7 @@ use proxiima_core::verbs::fact_ingest::{
 };
 use proxiima_core::verbs::schema::PayloadKind;
 use proxiima_core::{AuthorizedFactWrite, MemoryId, OwnerId, SidecarPayload, StorageError};
-use sqlx::{Acquire, PgPool, Postgres, Transaction};
+use sqlx::{PgPool, Postgres, Transaction};
 
 pub(crate) use super::memory_timeseries::ContentResolution;
 use super::memory_timeseries::HeldOwnerFences;
@@ -38,9 +38,9 @@ pub type FactIngestSidecarFuture<'t> =
 /// fences and `owners` rows its new admissions committed, and the latest
 /// route each Owner's writes were admitted and persisted under.
 ///
-/// Every entry is held until the transaction ends: an admission records its
-/// fences only once its savepoint was released into the transaction, and a
-/// route only once its admission was persisted. A route entry stands for the
+/// Every entry is held until the transaction ends: a write that fails drops
+/// the fences with its savepoint ([`Self::forget_fences`]), and a route is
+/// recorded only once its admission was persisted. A route entry stands for the
 /// route revision lock and the floor-write lock the admission holds, and for
 /// the floor raise, retired-space drop and catch-up it already wrote, so an
 /// identical route admits nothing new. Only the latest route of an Owner is
@@ -80,18 +80,24 @@ impl SessionWriteCache {
         self.routes.remove(owner);
     }
 
+    /// Record that `owner`'s write of `spaces` was admitted and persisted. A
+    /// declined write admits no route.
+    pub(crate) fn route_persisted(&mut self, owner: OwnerId, spaces: &proxiima_core::WriteSpaces) {
+        if !spaces.is_declined() {
+            self.routes.insert(owner, spaces.clone());
+        }
+    }
+
+    /// Drop every fence, after a write whose savepoint rolled back: it
+    /// released the fences the write took.
+    pub(crate) fn forget_fences(&mut self) {
+        self.fences = HeldOwnerFences::default();
+    }
+
     /// Drop every route, after a write that settles route rows of its own.
     pub(crate) fn forget_routes(&mut self) {
         self.routes.clear();
     }
-}
-
-/// How [`ingest_core`] settles the write's side effects: which embedding
-/// spaces to enqueue and how the write's citation resolves to a `blob_id`.
-#[derive(Debug, Clone, Copy)]
-struct IngestCoreOptions<'a> {
-    embedding_spaces: &'a proxiima_core::WriteSpaces,
-    citation: &'a AuthorizedCitation,
 }
 
 /// What this Fact admission declares about its own rows: the sidecar tables
@@ -102,6 +108,8 @@ struct IngestCoreOptions<'a> {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct FactAdmissionInput<'a> {
     pub(crate) store_number: u16,
+    /// Where the Fact is embedded, as its route admission admitted it.
+    pub(crate) embedding_spaces: &'a proxiima_core::WriteSpaces,
     pub(crate) natural_key: Option<&'a super::memory_timeseries::MemoryNaturalKey>,
     pub(crate) sidecar_tables: &'a [String],
     /// The declared scopes to fence, already sorted and deduplicated. Empty
@@ -312,17 +320,14 @@ pub(crate) async fn ingest_fact_command_in_tx(
         embedding_spaces,
     )
     .await?;
-    let options = IngestCoreOptions {
-        embedding_spaces,
-        citation: authorized.citation(),
-    };
     let outcome = ingest_core(
         tx,
         &mut HeldOwnerFences::default(),
         AuthorizedFactInput::new(authorized)?,
-        options,
+        authorized.citation(),
         FactAdmissionInput {
             store_number,
+            embedding_spaces,
             natural_key: None,
             sidecar_tables: &[],
             // The untyped Fact write: this route carries no `SidecarPayload`
@@ -388,7 +393,7 @@ async fn upsert_blob(
     schema_id: &str,
     content_hash: &[u8; 32],
 ) -> Result<uuid::Uuid, StorageError> {
-    let owner_id = crate::access::owner_registry::ensure_owner_row(tx.as_mut(), owner).await?;
+    let owner_id = owner.into_inner();
     if schema_id == proxiima_core::UPLOADED_BLOB_SCHEMA_ID {
         require_staged_upload(tx, owner_id, content_hash).await?;
     }
@@ -508,6 +513,10 @@ async fn verify_cited_object_ref_in_tx(
 /// fences the owner and the upload's object key before admission, and
 /// completes the upload row after it.
 ///
+/// `_route` is the write's admitted embedding route: its route revision lock
+/// comes before every other lock of the owner, and the caller persists the
+/// admission once this succeeded.
+///
 /// # Errors
 ///
 /// `ConstraintViolation` when a cited Fact stamps an unregistered table or
@@ -517,9 +526,9 @@ async fn verify_cited_object_ref_in_tx(
 pub(crate) async fn ingest_authorized_fact_in_tx<F>(
     tx: &mut Transaction<'_, Postgres>,
     cache: &mut SessionWriteCache,
+    _route: &crate::verbs::fact_embeddings::RouteAdmission,
     sidecars: &PgSidecarRegistryFrozen,
     authorized: &AuthorizedFactWrite,
-    embedding_spaces: &proxiima_core::WriteSpaces,
     input: FactAdmissionInput<'_>,
     sidecar: F,
 ) -> Result<FactIngestOutcome, StorageError>
@@ -530,18 +539,6 @@ where
     ) -> FactIngestSidecarFuture<'t>,
 {
     let owner = authorized.owner_write_permit().owner();
-    // The route revision lock comes before every other lock of the owner. An
-    // identical route an earlier write of this transaction admitted and
-    // persisted holds it, and its floor-write lock, until commit.
-    let route = if cache.route_admitted(owner, embedding_spaces) {
-        None
-    } else {
-        cache.forget_route(owner);
-        Some(
-            crate::verbs::fact_embeddings::admit_route_revision_tx(tx, owner, embedding_spaces)
-                .await?,
-        )
-    };
     let (content, upload) = match authorized.citation() {
         AuthorizedCitation::None => (
             ContentResolution {
@@ -575,15 +572,11 @@ where
             (CITED_CONTENT, None)
         }
     };
-    let options = IngestCoreOptions {
-        embedding_spaces,
-        citation: authorized.citation(),
-    };
     let outcome = ingest_core(
         tx,
         &mut cache.fences,
         AuthorizedFactInput::new(authorized)?,
-        options,
+        authorized.citation(),
         input,
         content,
         sidecar,
@@ -611,12 +604,6 @@ where
         )
         .await?;
     }
-    if let Some(route) = route {
-        route.persist(tx).await?;
-        if !embedding_spaces.is_declined() {
-            cache.routes.insert(*owner, embedding_spaces.clone());
-        }
-    }
     Ok(outcome)
 }
 
@@ -630,7 +617,7 @@ async fn ingest_core<F>(
     tx: &mut Transaction<'_, Postgres>,
     fences: &mut HeldOwnerFences,
     authorized: AuthorizedFactInput<'_>,
-    options: IngestCoreOptions<'_>,
+    citation: &AuthorizedCitation,
     input: FactAdmissionInput<'_>,
     content: ContentResolution<'_>,
     sidecar: F,
@@ -641,37 +628,13 @@ where
         &'t FactIngestOutcome,
     ) -> FactIngestSidecarFuture<'t>,
 {
-    let mut retried_collision = false;
-    let (mut outcome, occurred_at, blob_id) = loop {
-        let mut attempt = tx.begin().await.map_err(map_err)?;
-        let held = fences.held(authorized.owner, authorized.draft);
-        match admit_fact(&mut attempt, &authorized, options, input, content, held).await {
-            Ok(outcome) => {
-                attempt.commit().await.map_err(map_err)?;
-                // Only now are the savepoint's fences the transaction's.
-                if !outcome.0.idempotent_replay {
-                    fences.record(*authorized.owner, authorized.draft);
-                }
-                break outcome;
-            }
-            Err(StorageError::MemoryIdCollision) if !retried_collision => {
-                attempt.rollback().await.map_err(map_err)?;
-                retried_collision = true;
-            }
-            Err(StorageError::MemoryIdCollision) => return Err(crate::error::collision_exhausted()),
-            Err(
-                error @ StorageError::Refused {
-                    rule: proxiima_core::StorageRule::UtteranceErased,
-                    ..
-                },
-            ) => {
-                attempt.rollback().await.map_err(map_err)?;
-                return Err(error);
-            }
-            Err(error) => return Err(error),
-        }
-    };
+    let held = fences.held(authorized.owner, authorized.draft);
+    let (mut outcome, occurred_at, blob_id) =
+        admit_fact(tx, &authorized, citation, input, content, held).await?;
     let owner = authorized.owner;
+    if !outcome.idempotent_replay {
+        fences.record(*owner, authorized.draft);
+    }
     // Replay reuses the original `(handle, t)`. The sidecar row is already
     // there; inserting again trips `<table>_pkey` on `t`.
     if !outcome.idempotent_replay {
@@ -702,7 +665,7 @@ where
             tx,
             owner.into_inner(),
             &[outcome.memory_id.into_inner()],
-            options.embedding_spaces.spaces(),
+            input.embedding_spaces.spaces(),
         )
         .await?;
     }
@@ -713,7 +676,7 @@ where
 async fn admit_fact(
     tx: &mut Transaction<'_, Postgres>,
     authorized: &AuthorizedFactInput<'_>,
-    options: IngestCoreOptions<'_>,
+    citation: &AuthorizedCitation,
     input: FactAdmissionInput<'_>,
     content: ContentResolution<'_>,
     held: super::memory_timeseries::FencesHeld,
@@ -767,7 +730,7 @@ async fn admit_fact(
     let occurred_at = locked.occurred_at();
     let mut write = (*draft).clone();
     if write.blob_id.is_none() {
-        write.blob_id = persist_citation_timeseries(tx, owner, draft, options.citation).await?;
+        write.blob_id = persist_citation_timeseries(tx, owner, draft, citation).await?;
     }
     let content_id = match (content.content_id, content.payloads) {
         (Some(content_id), _) => Some(content_id),

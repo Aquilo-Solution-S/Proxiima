@@ -163,27 +163,38 @@ async fn lock_owner_fences(
     Ok(())
 }
 
-/// Source admission fences, taken in the order given.  The owner portion is
-/// deliberately repeated in the key, so a source label shared by two owners
-/// never serializes them.
-pub(crate) async fn lock_source_fences_shared_tx(
-    tx: &mut Transaction<'_, Postgres>,
+/// What [`take_write_fences_tx`] takes beside the source fences.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OwnerStep {
+    /// The owner's shared fence, and the owner's row after the source fences.
+    FenceAndRegister,
+    /// The owner's shared fence; the caller registers the owner later.
+    Fence,
+    /// Nothing: this transaction holds the fence and ensured the row.
+    Held,
+}
+
+/// The fences a write takes before it claims a key or writes a row, in one
+/// round trip: the owner's, then those of `sources` in the order given. The
+/// owner portion is deliberately repeated in a source's key, so a source label
+/// shared by two owners never serializes them.
+pub(crate) async fn take_write_fences_tx(
+    tx: &mut PgConnection,
     owner: &OwnerId,
+    step: OwnerStep,
     sources: &[String],
 ) -> Result<(), StorageError> {
-    if sources.is_empty() {
+    if step == OwnerStep::Held && sources.is_empty() {
         return Ok(());
     }
-    sqlx::query(
-        "SELECT pg_advisory_xact_lock_shared(
-                    hashtextextended('proxiima-source-fence:' || $1::text || ':' || source, 0))
-           FROM unnest($2::text[]) AS source",
-    )
-    .bind(owner.into_inner())
-    .bind(sources)
-    .execute(&mut **tx)
-    .await
-    .map_err(map_err)?;
+    sqlx::query("SELECT proxiima_core.take_write_fences($1, $2, $3, $4)")
+        .bind(owner.into_inner())
+        .bind(step == OwnerStep::Held)
+        .bind(sources)
+        .bind(step == OwnerStep::FenceAndRegister)
+        .execute(tx)
+        .await
+        .map_err(map_err)?;
     Ok(())
 }
 

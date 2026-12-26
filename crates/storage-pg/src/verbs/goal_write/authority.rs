@@ -9,11 +9,13 @@ use proxiima_core::{
 };
 use sqlx::{Postgres, Transaction};
 
+use crate::access::fences::{OwnerStep, take_write_fences_tx};
 use crate::ports::goal_collaboration::source_reads::SourceReads;
 use crate::ports::goal_collaboration::{
     current_goal_role, current_role, fenced_roles, membership_roles,
 };
-use crate::{PgStorage, error::map_err, pg_enums::PgMemoryKind};
+use crate::verbs::goal_timeseries::live_memory_kinds;
+use crate::{PgStorage, error::map_err};
 
 pub(crate) struct GoalEditFence<'a> {
     command: &'a GoalCommandPermit,
@@ -67,23 +69,21 @@ impl GoalEditFence<'_> {
     }
 }
 
-/// `Proxiima.Goals.admissionOrder`'s first step: hold `owner`'s fence, then
-/// read again, on the owner transaction `tx`, the stored Group role `unread`
-/// was admitted on, holding the membership fences through commit
-/// (`Proxiima.OwnerAuthority.recheckedAtCommit`). It comes before a write
-/// reads a Goal it names, so a caller whose stored role no longer admits
-/// the write is refused before it learns whether a named Goal exists or how
-/// it stands, and writes nothing. `unread` is `None` where the transaction
-/// already read the caller's membership under these fences
-/// ([`begin_goal_work`]); personal, forwarded and system authority are held
-/// through no stored role and are not read again.
+/// `Proxiima.Goals.admissionOrder`'s first step: take `owner`'s fence and
+/// ensure its `owners` row, then read again, on the owner transaction `tx`,
+/// the stored Group role `unread` was admitted on, holding the membership
+/// fences through commit (`Proxiima.OwnerAuthority.recheckedAtCommit`). It
+/// comes before a write reads a Goal it names, so a caller whose stored role
+/// no longer admits the write is refused before it learns whether a named
+/// Goal exists or how it stands, and writes nothing. Personal, forwarded and
+/// system authority are held through no stored role and are not read again.
 pub(super) async fn fence_owner(
     tx: &mut Transaction<'_, Postgres>,
     owner: &OwnerId,
-    unread: Option<&OwnerWritePermit>,
+    unread: &OwnerWritePermit,
 ) -> Result<(), StorageError> {
-    crate::access::fences::lock_owner_fence_shared_tx(tx.as_mut(), owner).await?;
-    match unread.and_then(crate::platform_scope::MembershipRole::for_owner_write) {
+    take_write_fences_tx(tx, owner, OwnerStep::FenceAndRegister, &[]).await?;
+    match crate::platform_scope::MembershipRole::for_owner_write(unread) {
         Some(role) => role.admit(tx).await,
         None => Ok(()),
     }
@@ -122,7 +122,7 @@ pub(crate) async fn begin_goal_work(
         || (scope.administers(&owner) && scope.may_write(&owner, MemoryKind::Fact))
     {
         let mut tx = crate::owner_scope::begin_owner_transaction(&storage.pool, scope).await?;
-        fence_owner(&mut tx, &owner, Some(permit)).await?;
+        fence_owner(&mut tx, &owner, permit).await?;
         return Ok(tx);
     }
     let mut tx = storage.platform_transaction().await?;
@@ -141,6 +141,7 @@ pub(crate) async fn begin_goal_work(
     sources
         .revalidate(storage, &mut tx, scope, &roles, &endpoints)
         .await?;
+    crate::access::owner_registry::ensure_owner_row(&mut tx, &owner).await?;
     Ok(tx)
 }
 
@@ -157,24 +158,17 @@ async fn memory_endpoints(
         .map(|item| item.memory_id().into_inner())
         .chain(memories.iter().map(|memory| memory.into_inner()))
         .collect();
-    let rows: Vec<(uuid::Uuid, PgMemoryKind)> = sqlx::query_as(
-        "SELECT t,kind FROM proxiima_core.live_memory
-         WHERE t=ANY($1::uuid[])",
-    )
-    .bind(&local)
-    .fetch_all(&mut **tx)
-    .await
-    .map_err(map_err)?;
-    if local
-        .iter()
-        .any(|id| !rows.iter().any(|(found, _)| found == id))
-    {
-        return Err(StorageError::NotFound);
+    if local.is_empty() {
+        return Ok(Vec::new());
     }
-    Ok(rows
+    let kinds = live_memory_kinds(tx, &local).await?;
+    local
         .into_iter()
-        .map(|(id, kind)| EdgeEndpoint::memory(kind.into(), MemoryId::new(id)))
-        .collect())
+        .map(|id| {
+            let kind = *kinds.get(&id).ok_or(StorageError::NotFound)?;
+            Ok(EdgeEndpoint::memory(kind.into(), MemoryId::new(id)))
+        })
+        .collect()
 }
 
 /// Select the existing owner transaction or fence a single Goal route. New
@@ -201,29 +195,7 @@ pub(crate) async fn begin_goal_edit<'a>(
     };
     let mut tx = storage.platform_transaction().await?;
     crate::owner_scope::bind_owner_scope(&mut tx, command.scope()).await?;
-    let local: Vec<_> = evidence
-        .iter()
-        .filter(|item| item.remote_origin().is_none())
-        .map(|item| item.memory_id().into_inner())
-        .collect();
-    let rows: Vec<(uuid::Uuid, PgMemoryKind)> = sqlx::query_as(
-        "SELECT t,kind FROM proxiima_core.live_memory
-         WHERE t=ANY($1::uuid[])",
-    )
-    .bind(&local)
-    .fetch_all(&mut *tx)
-    .await
-    .map_err(map_err)?;
-    if local
-        .iter()
-        .any(|id| !rows.iter().any(|(found, _)| found == id))
-    {
-        return Err(StorageError::NotFound);
-    }
-    let mut endpoints: Vec<_> = rows
-        .into_iter()
-        .map(|(id, kind)| EdgeEndpoint::memory(kind.into(), MemoryId::new(id)))
-        .collect();
+    let mut endpoints = memory_endpoints(&mut tx, evidence, &[]).await?;
     endpoints.push(EdgeEndpoint::goal(prior));
     if let Some(id) = author_self {
         endpoints.push(EdgeEndpoint::memory(

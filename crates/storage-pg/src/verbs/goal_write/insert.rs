@@ -1,15 +1,13 @@
 use super::prerequisites::prerequisite_head_state;
+use super::replay::FreshGoalRequest;
 use super::{
-    GoalAtomicContext, GoalDraft, GoalId, GoalRequestKey, GoalState, GoalWritePreparation,
-    InsertedGoal, PayloadKind, PgSidecarKey, PgSidecarRegistryFrozen, Postgres, RowColumns,
-    StorageError, Transaction, lock_prepared_goal_write, persist_prepared_goal_write,
-    prepare_goal_write,
+    GoalAtomicContext, GoalDraft, GoalId, GoalState, GoalWriteOutcome, PayloadKind, PgSidecarKey,
+    PgSidecarRegistryFrozen, Postgres, RowColumns, StorageError, StoredGoal, Transaction,
 };
 use crate::ports::goal_heads::PgGoalHeadRegistration;
 use crate::verbs::goal_timeseries::{
-    GoalChangeFact, GoalWriteCommand, attach_goal_change_fact_reservation,
-    attach_goal_close_fact_reservation, attach_goal_revision_record, load_goal_by_request_id,
-    persist_goal_change_fact, reserve_fact_identity,
+    GoalChangeFact, GoalWriteCommand, LockedGoalWrite, PreparedGoalWrite, lock_prepared_goal_write,
+    persist_goal_change_fact, persist_locked_goal_write, prepare_goal_write, reserve_fact_identity,
 };
 use proxiima_core::goal_collaboration::GoalHandle;
 use proxiima_core::publication::PublicationStamp;
@@ -80,15 +78,26 @@ impl RevisionWrite {
         &self.change
     }
 }
-use sqlx::Acquire;
 
-pub(super) struct PreparedGoalInsert<'a> {
-    pub(super) draft: GoalDraft,
-    pub(super) context: GoalAtomicContext<'a>,
-    pub(super) expected_prior: Option<GoalId>,
-    pub(super) preparation: GoalWritePreparation,
-    /// The change Fact for a fresh write whose registry makes it listenable.
-    pub(super) change_fact: Option<GoalChangeFact<'a>>,
+/// The series a version joins (`Proxiima.Goals.parentRevision`,
+/// `Proxiima.Goals.followRevision`).
+#[derive(Debug, Clone, Copy)]
+pub(super) enum SeriesStep<'a> {
+    /// It starts one, which `parent` was decomposed into.
+    Start { parent: Option<uuid::Uuid> },
+    /// It replaces this version, and carries its parent and follow-up.
+    Revise(&'a StoredGoal),
+}
+
+/// A fresh Goal version beside its row: its request, its payload, the version
+/// it revises and the change Fact it publishes.
+pub(super) struct GoalInsert<'a> {
+    draft: &'a GoalDraft,
+    context: GoalAtomicContext<'a>,
+    request: FreshGoalRequest,
+    revises: Option<&'a StoredGoal>,
+    /// The change Fact, when the registry makes it listenable.
+    change_fact: Option<GoalChangeFact<'a>>,
 }
 
 /// A check that must see the database as it is once the write holds its
@@ -108,167 +117,38 @@ pub(super) enum PostLockGuard {
     },
 }
 
+/// Write one fresh Goal version, and answer its request with it.
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn insert_or_replay_goal(
+pub(super) async fn insert_goal(
     tx: &mut Transaction<'_, Postgres>,
     sidecars: &PgSidecarRegistryFrozen,
     heads: &PgGoalHeadRegistration,
     draft: &GoalDraft,
-    key: &GoalRequestKey,
-    expected_prior: Option<GoalId>,
+    request: FreshGoalRequest,
+    series: SeriesStep<'_>,
     change: RevisionWrite,
     context: GoalAtomicContext<'_>,
     columns: RowColumns<'_>,
     guard: PostLockGuard,
-) -> Result<InsertedGoal, StorageError> {
-    let mut attempt = tx.begin().await.map_err(crate::error::map_err)?;
-    let prepared = prepare_goal_insert(
-        &mut attempt,
-        draft,
-        key,
-        expected_prior,
-        change,
-        context,
-        columns,
-    )
-    .await?;
-    if let GoalWritePreparation::New(prepared_write) = &prepared.preparation {
-        lock_prepared_goal_write(&mut attempt, prepared_write).await?;
-        // A replay bypasses the guard on the current children.
-        match guard {
-            PostLockGuard::None => {}
-            PostLockGuard::NoOpenChildren => {
-                super::ensure_goal_children_closed(
-                    &mut attempt,
-                    &draft.owner(),
-                    prepared_write.handle(),
-                )
-                .await?;
-            }
-            PostLockGuard::PrerequisitesReady { reader } => {
-                super::prerequisites::ensure_ready(
-                    &mut attempt,
-                    &draft.owner(),
-                    draft.topology.prerequisites(),
-                    reader,
-                )
-                .await?;
-            }
+) -> Result<(GoalWriteOutcome, Option<GoalHeadMove>), StorageError> {
+    let (insert, prepared) = prepare_goal_insert(draft, request, series, change, context, columns)?;
+    let locked = lock_prepared_goal_write(tx, prepared).await?;
+    match guard {
+        PostLockGuard::None => {}
+        PostLockGuard::NoOpenChildren => {
+            super::ensure_goal_children_closed(tx, &draft.owner(), locked.handle()).await?;
+        }
+        PostLockGuard::PrerequisitesReady { reader } => {
+            super::prerequisites::ensure_ready(
+                tx,
+                &draft.owner(),
+                draft.topology.prerequisites(),
+                reader,
+            )
+            .await?;
         }
     }
-    let outcome = persist_prepared_goal_insert(&mut attempt, sidecars, heads, &prepared).await?;
-    attempt.commit().await.map_err(crate::error::map_err)?;
-    Ok(outcome)
-}
-
-/// Serialize on the request keys of a write before its first replay probe,
-/// so a retry that overlaps its first write waits for it and replays what it
-/// committed; nothing a commit in between changes (a prerequisite's head, an
-/// evidence target) can refuse it first. Keys are taken in one order, so two
-/// decompositions that share children wait rather than deadlock.
-pub(super) async fn lock_goal_requests<'k>(
-    tx: &mut Transaction<'_, Postgres>,
-    owner: &proxiima_core::OwnerId,
-    keys: impl IntoIterator<Item = &'k GoalRequestKey>,
-) -> Result<(), StorageError> {
-    let mut keys = keys.into_iter().collect::<Vec<_>>();
-    keys.sort_by(|left, right| {
-        (
-            left.edit_request(),
-            left.series(),
-            left.caller_key().as_str(),
-        )
-            .cmp(&(
-                right.edit_request(),
-                right.series(),
-                right.caller_key().as_str(),
-            ))
-    });
-    keys.dedup();
-    for key in keys {
-        lock_goal_request(tx, owner, key).await?;
-    }
-    Ok(())
-}
-
-/// Serialize goal writes that carry the same owner and request key for the
-/// rest of the transaction. The `proxiima-goal-request:` prefix keeps the key
-/// apart from the owner fence, series handles and lifecycle keys; the key is
-/// hashed in the server and neither id is logged.
-async fn lock_goal_request(
-    tx: &mut Transaction<'_, Postgres>,
-    owner: &proxiima_core::OwnerId,
-    request_id: &GoalRequestKey,
-) -> Result<(), StorageError> {
-    sqlx::query(
-        "SELECT pg_advisory_xact_lock(hashtextextended(
-                    'proxiima-goal-request:' || $1::text || ':' || $2::text || ':'
-                    || COALESCE($3::text, '') || ':' || $4, 0))",
-    )
-    .bind(owner.into_inner())
-    .bind(request_id.edit_request())
-    .bind(request_id.series())
-    .bind(request_id.caller_key().as_str())
-    .execute(&mut **tx)
-    .await
-    .map_err(crate::error::map_err)?;
-    Ok(())
-}
-
-/// Where a version stands among Goal series: its own series (none for a new
-/// one), the series it was decomposed from and the series it follows up.
-struct SeriesEdge {
-    handle: Option<uuid::Uuid>,
-    parent_handle: Option<uuid::Uuid>,
-    follows_handle: Option<uuid::Uuid>,
-}
-
-// `Proxiima.Goals.parentRevision` and `Proxiima.Goals.followRevision`: a
-// later version carries both from its predecessor; a set names what it
-// follows up and a decomposed child follows up none.
-async fn resolve_series_edge(
-    tx: &mut Transaction<'_, Postgres>,
-    owner: &proxiima_core::OwnerId,
-    expected_prior: Option<GoalId>,
-    change: &RevisionWrite,
-) -> Result<SeriesEdge, StorageError> {
-    if let Some(prior) = expected_prior {
-        let row: Option<(uuid::Uuid, Option<uuid::Uuid>, Option<uuid::Uuid>)> = sqlx::query_as(
-            "SELECT handle, parent_handle, follows_handle FROM proxiima_core.goal
-              WHERE t = $1 AND owner_id = $2",
-        )
-        .bind(prior.into_inner())
-        .bind(owner.into_inner())
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(crate::error::map_err)?;
-        let (handle, parent_handle, follows_handle) = row.ok_or(StorageError::NotFound)?;
-        Ok(SeriesEdge {
-            handle: Some(handle),
-            parent_handle,
-            follows_handle,
-        })
-    } else if let GoalChange::DecomposeChild { parent } = change.change {
-        let parent_handle: Option<uuid::Uuid> = sqlx::query_scalar(
-            "SELECT handle FROM proxiima_core.goal WHERE t = $1 AND owner_id = $2",
-        )
-        .bind(parent.into_inner())
-        .bind(owner.into_inner())
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(crate::error::map_err)?;
-        Ok(SeriesEdge {
-            handle: None,
-            parent_handle: Some(parent_handle.ok_or(StorageError::NotFound)?),
-            follows_handle: None,
-        })
-    } else {
-        Ok(SeriesEdge {
-            handle: None,
-            parent_handle: None,
-            follows_handle: change.follows.map(|AdmittedFollow(followed)| followed),
-        })
-    }
+    persist_goal_insert(tx, sidecars, heads, insert, &locked).await
 }
 
 /// Admit the series a set follows up against `owner`'s current heads, under
@@ -332,64 +212,42 @@ pub(crate) async fn owner_follows_refusal(
         .then_some(proxiima_core::verbs::goal_write::FOLLOWS_NOT_DECLARABLE))
 }
 
-pub(super) async fn prepare_goal_insert<'a>(
-    tx: &mut Transaction<'_, Postgres>,
-    draft: &GoalDraft,
-    key: &GoalRequestKey,
-    expected_prior: Option<GoalId>,
+/// Prepare a version for a transaction that holds the owner's fence and row.
+pub(super) fn prepare_goal_insert<'a>(
+    draft: &'a GoalDraft,
+    request: FreshGoalRequest,
+    series: SeriesStep<'a>,
     change: RevisionWrite,
     context: GoalAtomicContext<'a>,
     columns: RowColumns<'_>,
-) -> Result<PreparedGoalInsert<'a>, StorageError> {
-    let store_number = columns.store_number;
-    let owner = draft.owner();
-
-    // Serialize on the request key so a concurrent retry sees the first write's
-    // replay record before it looks up mutable targets.
-    lock_goal_request(tx, &owner, key).await?;
-    if let Some(existing) = load_goal_by_request_id(tx, &owner, key).await? {
-        return Ok(PreparedGoalInsert {
-            draft: draft.clone(),
-            context,
-            expected_prior,
-            preparation: GoalWritePreparation::Replay(
-                crate::verbs::goal_timeseries::GoalWriteOutcome {
-                    handle: existing.handle,
-                    t: existing.t,
-                    write_act_t: existing.write_act_t,
-                    replay: true,
-                },
-            ),
-            change_fact: None,
-        });
-    }
-    // Fence the owner immediately after replay detection.  The lower-level
-    // preparation repeats this re-entrantly, which keeps this decomposition
-    // entry point safe when its prior/head preparation spans a bulk
-    // owner erase.
-    crate::access::fences::lock_owner_fence_shared_tx(tx, &owner).await?;
-    crate::access::owner_registry::ensure_owner_row(tx.as_mut(), &owner).await?;
+) -> Result<(GoalInsert<'a>, PreparedGoalWrite), StorageError> {
     validate_goal_schema(context, draft)?;
-
-    let edge = resolve_series_edge(tx, &owner, expected_prior, &change).await?;
-
+    let RevisionWrite {
+        change,
+        record,
+        follows,
+    } = change;
+    let (revises, parent_handle, follows_handle) = match series {
+        SeriesStep::Start { parent } => {
+            (None, parent, follows.map(|AdmittedFollow(series)| series))
+        }
+        SeriesStep::Revise(prior) => (Some(prior), prior.parent_handle, prior.follows_handle),
+    };
+    let topology = &draft.topology;
     let command = GoalWriteCommand {
-        handle: edge.handle,
+        handle: revises.map(|prior| prior.handle),
         schema_id: draft.schema_id.as_str().to_string(),
         title: draft.title.clone(),
         text: columns.text.map(str::to_owned),
         state: draft.state,
-        request_id: key.clone(),
+        request_id: request.key().clone(),
         close_fact_t: None,
-
-        motivated_by: draft
-            .topology
+        motivated_by: topology
             .motivated_by()
             .iter()
             .map(|target| target.perspective_id().into_inner())
             .collect(),
-        dependency_t: draft
-            .topology
+        dependency_t: topology
             .dependencies()
             .iter()
             .map(|dependency| dependency.goal_id().into_inner())
@@ -403,52 +261,41 @@ pub(super) async fn prepare_goal_insert<'a>(
         evidence_cleared: columns.evidence.cleared(),
         mint_write_act: false,
         write_act_t: columns.write_act_t,
-        parent_handle: edge.parent_handle,
-        prerequisite_handles: draft
-            .topology
+        parent_handle,
+        prerequisite_handles: topology
             .prerequisites()
             .handles()
             .iter()
             .map(|handle| handle.into_inner())
             .collect(),
     };
-    let preparation = prepare_goal_write(
-        tx,
-        &owner,
+    let read_elsewhere = columns
+        .evidence
+        .list()
+        .iter()
+        .filter(|target| target.read_elsewhere)
+        .map(|target| target.memory_id.into_inner())
+        .collect();
+    let prepared = prepare_goal_write(
+        &draft.owner(),
         columns.writer,
-        &command,
-        expected_prior.map(GoalId::into_inner),
-        store_number,
-    )
-    .await?;
-    // `Proxiima.Goals.GoalState.terminal`.
-    let close_fact = match &preparation {
-        GoalWritePreparation::New(_)
-            if matches!(draft.state, GoalState::Achieved | GoalState::Abandoned) =>
-        {
-            Some(reserve_fact_identity(store_number))
-        }
-        GoalWritePreparation::Replay(_) | GoalWritePreparation::New(_) => None,
-    };
-    let preparation = attach_goal_close_fact_reservation(preparation, close_fact);
-    let RevisionWrite { change, record, .. } = change;
-    let preparation = attach_goal_revision_record(preparation, record, edge.follows_handle);
-    let change_fact = match (&preparation, goal_change_stamp(context)?) {
-        (GoalWritePreparation::New(_), Some(stamp)) => Some(GoalChangeFact::new(
-            reserve_fact_identity(store_number),
-            change,
-            stamp,
-        )),
-        (GoalWritePreparation::Replay(_) | GoalWritePreparation::New(_), _) => None,
-    };
-    let preparation = attach_goal_change_fact_reservation(preparation, change_fact.as_ref());
-    Ok(PreparedGoalInsert {
-        draft: draft.clone(),
+        command,
+        revises.map(|prior| prior.goal_id.into_inner()),
+        read_elsewhere,
+        columns.store_number,
+    )?
+    .recording(record, follows_handle);
+    let change_fact = goal_change_stamp(context)?.map(|stamp| {
+        GoalChangeFact::new(reserve_fact_identity(columns.store_number), change, stamp)
+    });
+    let insert = GoalInsert {
+        draft,
         context,
-        expected_prior,
-        preparation,
+        request,
+        revises,
         change_fact,
-    })
+    };
+    Ok((insert, prepared))
 }
 
 // `Proxiima.Goals.publishChangeFact`.
@@ -473,90 +320,60 @@ fn goal_change_stamp(
     }
 }
 
-pub(super) async fn persist_prepared_goal_insert(
+/// Write a locked version with its payload and its change Fact, answer its
+/// request, and tell the head move it made, if a goal-head port is registered.
+/// The command reports the move once its last guard passed, right before its
+/// commit.
+pub(super) async fn persist_goal_insert(
     tx: &mut Transaction<'_, Postgres>,
     sidecars: &PgSidecarRegistryFrozen,
     heads: &PgGoalHeadRegistration,
-    prepared: &PreparedGoalInsert<'_>,
-) -> Result<InsertedGoal, StorageError> {
-    let out = match &prepared.preparation {
-        GoalWritePreparation::Replay(outcome) => outcome.clone(),
-        GoalWritePreparation::New(prepared) => persist_prepared_goal_write(tx, prepared).await?,
-    };
-    if !out.replay {
-        insert_goal_sidecar(
-            tx,
-            sidecars,
-            prepared.context,
-            &prepared.draft,
-            GoalId::new(out.t),
-            prepared.expected_prior,
-        )
-        .await?;
-        // Append the change Fact after the Goal in the same transaction.
-        if let (GoalWritePreparation::New(write), Some(fact)) =
-            (&prepared.preparation, &prepared.change_fact)
-        {
-            persist_goal_change_fact(tx, sidecars, write, fact).await?;
-        }
+    insert: GoalInsert<'_>,
+    locked: &LockedGoalWrite,
+) -> Result<(GoalWriteOutcome, Option<GoalHeadMove>), StorageError> {
+    persist_locked_goal_write(tx, locked).await?;
+    insert_goal_sidecar(tx, sidecars, &insert, GoalId::new(locked.t())).await?;
+    // Append the change Fact after the Goal in the same transaction.
+    if let Some(fact) = &insert.change_fact {
+        persist_goal_change_fact(tx, sidecars, locked, fact).await?;
     }
-    let head = match &prepared.preparation {
-        GoalWritePreparation::New(write) if !out.replay => {
-            head_move(tx, heads, prepared, write).await?
-        }
-        GoalWritePreparation::New(_) | GoalWritePreparation::Replay(_) => None,
+    let head = heads
+        .is_registered()
+        .then(|| head_move(&insert, locked))
+        .transpose()?;
+    let outcome = GoalWriteOutcome {
+        goal_id: GoalId::new(locked.t()),
+        goal_handle: GoalHandle::new(locked.handle()),
+        edge_count: locked.pin_count(),
+        idempotent_replay: false,
     };
-
-    Ok(InsertedGoal {
-        goal_id: GoalId::new(out.t),
-        handle: out.handle,
-        idempotent_replay: out.replay,
-        head,
-    })
+    insert.request.answer(tx, &outcome).await?;
+    Ok((outcome, head))
 }
 
-/// The move this fresh write made, once its head, version and change Fact
-/// are written; none when no goal-head port is registered. The prior is the
-/// head the write locked and compared, so the move chains.
-async fn head_move(
-    tx: &mut Transaction<'_, Postgres>,
-    heads: &PgGoalHeadRegistration,
-    prepared: &PreparedGoalInsert<'_>,
-    write: &crate::verbs::goal_timeseries::PreparedGoalWrite,
-) -> Result<Option<GoalHeadMove>, StorageError> {
-    if !heads.is_registered() {
-        return Ok(None);
-    }
-    let prior = match write.expected_head_t() {
-        Some(prior_t) => {
-            let state: GoalState =
-                sqlx::query_scalar("SELECT state FROM proxiima_core.goal WHERE t = $1")
-                    .bind(prior_t)
-                    .fetch_one(&mut **tx)
-                    .await
-                    .map_err(crate::error::map_err)?;
-            Some(GoalHeadVersion {
-                goal: GoalId::new(prior_t),
-                state,
-            })
-        }
-        None => None,
-    };
-    let head = GoalHeadMove::new(
-        prepared.draft.owner(),
-        GoalHandle::new(write.handle()),
-        prior,
+/// The move this fresh write made. The prior is the head the write locked and
+/// compared, so the move chains.
+fn head_move(
+    insert: &GoalInsert<'_>,
+    locked: &LockedGoalWrite,
+) -> Result<GoalHeadMove, StorageError> {
+    GoalHeadMove::new(
+        insert.draft.owner(),
+        GoalHandle::new(locked.handle()),
+        insert.revises.map(|prior| GoalHeadVersion {
+            goal: prior.goal_id,
+            state: prior.state,
+        }),
         Some(GoalHeadVersion {
-            goal: GoalId::new(write.t()),
-            state: prepared.draft.state,
+            goal: GoalId::new(locked.t()),
+            state: insert.draft.state,
         }),
         GoalHeadCause::Write(
-            GoalHeadChange::from_recorded(write.record())
+            GoalHeadChange::from_recorded(locked.record())
                 .ok_or_else(|| StorageError::Internal("a Goal write records no change".into()))?,
         ),
     )
-    .map_err(|error| StorageError::Internal(error.to_string()))?;
-    Ok(Some(head))
+    .map_err(|error| StorageError::Internal(error.to_string()))
 }
 
 fn validate_goal_schema(
@@ -579,10 +396,13 @@ fn validate_goal_schema(
 async fn insert_goal_sidecar(
     tx: &mut Transaction<'_, Postgres>,
     sidecars: &PgSidecarRegistryFrozen,
-    context: GoalAtomicContext<'_>,
-    draft: &GoalDraft,
+    GoalInsert {
+        draft,
+        context,
+        revises,
+        ..
+    }: &GoalInsert<'_>,
     goal_id: GoalId,
-    source_goal_id: Option<GoalId>,
 ) -> Result<(), StorageError> {
     let Some(sidecar_table) = context
         .registry
@@ -606,14 +426,14 @@ async fn insert_goal_sidecar(
         return Ok(());
     }
 
-    if let Some(source_goal_id) = source_goal_id {
+    if let Some(prior) = revises {
         let key = PgSidecarKey::new(
             PayloadKind::Goal,
             draft.schema_id.clone(),
             draft.schema_version,
         );
         sidecars
-            .copy_goal_sidecar(tx, key, goal_id, source_goal_id)
+            .copy_goal_sidecar(tx, key, goal_id, prior.goal_id)
             .await?;
         return Ok(());
     }

@@ -652,7 +652,7 @@ impl Engine {
 
     /// Run `write`, one storage transaction of a new `schema_id` memory of
     /// `owner`, with the spaces its memories are queued for.
-    async fn in_write_spaces<T, F>(
+    pub(in crate::engine) async fn in_write_spaces<T, F>(
         &self,
         owner: &OwnerId,
         schema_id: &str,
@@ -661,18 +661,12 @@ impl Engine {
     where
         F: Future<Output = Result<T, StorageError>>,
     {
-        // The write's own transaction checks the Owner's minimum revision
-        // under its lock, so the route this process holds needs no read of
-        // that minimum first. One below it is refused with nothing written,
-        // and the write runs again as any other route does.
-        if let Some((spaces, _write_guard)) = self.held_write_spaces(owner, schema_id).await? {
-            match write(spaces).await {
-                Err(StorageError::RouteRevisionStale(_)) => {}
-                outcome => return Ok(outcome),
-            }
-        }
-        let (spaces, _write_guard) = self.embedding_spaces_for_write(owner, schema_id).await?;
-        Ok(write(spaces).await)
+        super::embeddings::routed_write(
+            self.held_write_spaces(owner, schema_id).await?,
+            self.embedding_spaces_for_write(owner, schema_id),
+            write,
+        )
+        .await
     }
 
     /// Store conversation `turns` of `owner` in one transaction: one outcome

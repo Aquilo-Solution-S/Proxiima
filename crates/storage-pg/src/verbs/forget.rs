@@ -707,7 +707,13 @@ async fn clear_cold_purge_pending(
     Ok(deleted.rows_affected() == 1)
 }
 
-/// Take a sorted, deduplicated advisory-lock set in one round-trip.
+/// Acquire the one advisory lock vocabulary used by Memory series handles.
+///
+/// Handle locks are deliberately a different namespace from the `t` locks
+/// below: a caller-supplied handle may equal a caller-supplied `t`, and
+/// conflating those identities would make an unrelated series and admission
+/// serialize. Memory admission, per-entity lifecycle, and series erase acquire
+/// their complete handle set in sorted order before any lifecycle `t` lock.
 ///
 /// The ordering guarantee — the whole point of these locks — comes from two
 /// facts, not from an `ORDER BY`. `unnest` over an array plans as a bare
@@ -722,41 +728,25 @@ async fn clear_cold_purge_pending(
 /// A per-id statement would be the same locks in the same order; it would
 /// just pay a network round-trip for each one, and these sets are as large as
 /// an admission's pin count or a series erase's version count.
-async fn lock_advisory_ids_tx(
+pub(crate) async fn lock_memory_handles_tx(
     tx: &mut PgConnection,
-    namespace: &str,
-    ids: &[Uuid],
+    handles: &[Uuid],
 ) -> Result<(), StorageError> {
-    if ids.is_empty() {
+    if handles.is_empty() {
         return Ok(());
     }
-    let mut sorted = ids.to_vec();
+    let mut sorted = handles.to_vec();
     sorted.sort_unstable();
     sorted.dedup();
     sqlx::query(
-        "SELECT pg_advisory_xact_lock(hashtextextended($1::text || id::text, 0))
-           FROM unnest($2::uuid[]) AS id",
+        "SELECT pg_advisory_xact_lock(proxiima_core.memory_handle_lock_key(id))
+           FROM unnest($1::uuid[]) AS id",
     )
-    .bind(namespace)
     .bind(&sorted)
     .execute(&mut *tx)
     .await
     .map_err(map_err)?;
     Ok(())
-}
-
-/// Acquire the one advisory lock vocabulary used by Memory series handles.
-///
-/// Handle locks are deliberately a different namespace from the `t` locks
-/// below: a caller-supplied handle may equal a caller-supplied `t`, and
-/// conflating those identities would make an unrelated series and admission
-/// serialize. Memory admission, per-entity lifecycle, and series erase acquire
-/// their complete handle set in sorted order before any lifecycle `t` lock.
-pub(crate) async fn lock_memory_handles_tx(
-    tx: &mut PgConnection,
-    handles: &[Uuid],
-) -> Result<(), StorageError> {
-    lock_advisory_ids_tx(tx, "proxiima-memory-handle:", handles).await
 }
 
 /// Acquire the one lifecycle lock vocabulary used by admission, hydration,

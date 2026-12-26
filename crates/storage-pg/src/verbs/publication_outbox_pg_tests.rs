@@ -538,10 +538,11 @@ async fn a_failing_sidecar_rolls_back_the_fact_and_its_capture() {
     let err = crate::verbs::fact_ingest::ingest_authorized_fact_in_tx(
         &mut tx,
         &mut crate::verbs::fact_ingest::SessionWriteCache::default(),
+        &crate::verbs::fact_embeddings::RouteAdmission::default(),
         pg.sidecars(),
         &authorized,
-        &proxiima_core::WriteSpaces::declined(),
         crate::verbs::fact_ingest::FactAdmissionInput {
+            embedding_spaces: &proxiima_core::WriteSpaces::declined(),
             store_number: 1,
             natural_key: None,
             sidecar_tables: &[],
@@ -598,10 +599,11 @@ async fn a_failure_after_the_capture_takes_the_captured_record_with_it() {
     let outcome = crate::verbs::fact_ingest::ingest_authorized_fact_in_tx(
         &mut tx,
         &mut crate::verbs::fact_ingest::SessionWriteCache::default(),
+        &crate::verbs::fact_embeddings::RouteAdmission::default(),
         pg.sidecars(),
         &authorized,
-        &proxiima_core::WriteSpaces::declined(),
         crate::verbs::fact_ingest::FactAdmissionInput {
+            embedding_spaces: &proxiima_core::WriteSpaces::declined(),
             store_number: 1,
             natural_key: None,
             sidecar_tables: &[],

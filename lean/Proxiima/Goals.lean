@@ -454,32 +454,11 @@ def replayIdentity : ReplayField → Bool
   | .command | .expectedHead | .authorCategory => true
   | .sessionSelf | .writeAct => false
 
-/-- The outcomes of comparing the predecessor under the locked Goal head. -/
-inductive HeadComparison where
-  | unchanged
-  | namedStale
-  | unnamedDrift
-  deriving DecidableEq
-
-/-- The commit decision after comparing the predecessor. -/
-inductive CommitDecision where
-  | proceed
-  | conflict
-  | retry
-  deriving DecidableEq
-
-/-- A stale named predecessor conflicts and unnamed prediction drift retries the complete transaction. -/
-def predecessorArbitration : HeadComparison → CommitDecision
-  | .unchanged => .proceed
-  | .namedStale => .conflict
-  | .unnamedDrift => .retry
-
 /-- The steps of Goal revision persistence, from owner fencing to target revalidation. The owner fence comes before a set, modify or decomposition admits the series it names as prerequisites, so a whole-owner erase either commits before the admission reads the heads or waits for the write's commit and erases what it wrote. -/
 inductive AdmissionStep where
   | fenceOwners
   | admitRelations
   | reserveFactIdentity
-  | lockMemoryHandles
   | lockLifecycleUnion
   | lockGoalHeads
   | revalidateTargets
@@ -487,8 +466,8 @@ inductive AdmissionStep where
 
 /-- Goal revision persistence steps, in order. -/
 def admissionOrder : List AdmissionStep :=
-  [.fenceOwners, .admitRelations, .reserveFactIdentity, .lockMemoryHandles, .lockLifecycleUnion,
-   .lockGoalHeads, .revalidateTargets]
+  [.fenceOwners, .admitRelations, .reserveFactIdentity, .lockLifecycleUnion, .lockGoalHeads,
+   .revalidateTargets]
 
 /-- The publication admission for a fresh Goal revision. -/
 inductive ChangeFactAdmission where

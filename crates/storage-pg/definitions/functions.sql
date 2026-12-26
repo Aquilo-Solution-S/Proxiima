@@ -2994,6 +2994,185 @@ BEGIN
 END;
 $function$;
 
+-- Binds platform scope to the open transaction: every owner setting is
+-- cleared, so nothing an owner transaction bound is left. It refuses a
+-- connection whose database or role is not the one the boot validated, or
+-- whose role came to pass row security, before anything is bound.
+CREATE OR REPLACE FUNCTION proxiima_core.bind_platform_scope(
+    validated_database bigint, validated_role bigint)
+ RETURNS void
+ LANGUAGE plpgsql
+ SET search_path TO 'pg_catalog', 'pg_temp'
+AS $function$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1
+          FROM pg_catalog.pg_database d CROSS JOIN pg_catalog.pg_roles r
+         WHERE d.datname = current_database() AND r.rolname = current_user
+           AND d.oid::bigint = validated_database AND r.oid::bigint = validated_role
+           AND NOT r.rolsuper AND NOT r.rolbypassrls)
+    THEN
+        RAISE EXCEPTION 'platform database identity changed after boot'
+            USING ERRCODE = 'PX002';
+    END IF;
+    PERFORM set_config('app.proxiima_scope', 'platform', true),
+            set_config('app.owner', '{}', true),
+            set_config('app.read_abstraction', '{}', true),
+            set_config('app.read_perspective', '{}', true),
+            set_config('app.read_goal', '{}', true),
+            set_config('app.write_owner', '{}', true),
+            set_config('app.write_abstraction', '{}', true),
+            set_config('app.write_perspective', '{}', true),
+            set_config('app.work_goal', '{}', true),
+            set_config('app.manage_owner', '{}', true),
+            set_config('app.goal_subject', '', true);
+END;
+$function$;
+
+-- Registers an owner on first sight as a personal one; a registered owner
+-- keeps its row. No conflict target is intentional: `(owner_id)` and
+-- `(owner_id, kind)` are both unique, and either must settle the same first
+-- sighting.
+CREATE OR REPLACE FUNCTION proxiima_core.ensure_owner_row(seen_owner uuid)
+ RETURNS void
+ LANGUAGE sql
+ SET search_path TO 'pg_catalog', 'proxiima_core', 'pg_temp'
+AS $function$
+    INSERT INTO proxiima_core.owners (owner_id, kind)
+    VALUES (seen_owner, 'personal')
+    ON CONFLICT DO NOTHING
+$function$;
+
+-- What a write takes before it claims a key or writes a row, in one round
+-- trip: its owner's shared fence, the shared fences of the sources it writes
+-- from in the order given, then the owner's row. A write whose transaction
+-- holds the owner's fence and row already passes `owner_held`; one with scope
+-- fences to take in between registers the owner after them.
+CREATE OR REPLACE FUNCTION proxiima_core.take_write_fences(
+    write_owner uuid, owner_held boolean, sources text[], registers boolean)
+ RETURNS void
+ LANGUAGE plpgsql
+ SET search_path TO 'pg_catalog', 'proxiima_core', 'pg_temp'
+AS $function$
+BEGIN
+    IF NOT owner_held THEN
+        PERFORM proxiima_core.lock_owner_fences(ARRAY[write_owner], false);
+    END IF;
+    PERFORM pg_advisory_xact_lock_shared(
+                hashtextextended('proxiima-source-fence:' || write_owner::text || ':' || u.source, 0)
+            )
+       FROM unnest(sources) WITH ORDINALITY AS u(source, ord)
+      ORDER BY u.ord;
+    IF registers THEN
+        PERFORM proxiima_core.ensure_owner_row(write_owner);
+    END IF;
+END;
+$function$;
+
+-- The two advisory keys of an owner's embedding route: the route revision
+-- lock, which orders every embedding write of the owner against a raise of
+-- its minimum revision, and the floor-write lock, which orders two writes
+-- that settle that minimum. The order they are taken in is documented in
+-- src/verbs/fact_embeddings/route_revision.rs.
+CREATE OR REPLACE FUNCTION proxiima_core.route_revision_lock_key(route_owner uuid)
+ RETURNS bigint
+ LANGUAGE sql
+ IMMUTABLE
+ SET search_path TO 'pg_catalog'
+AS $function$
+    SELECT hashtextextended('proxiima-embedding-route-rev:' || route_owner::text, 0)
+$function$;
+
+CREATE OR REPLACE FUNCTION proxiima_core.route_floor_lock_key(route_owner uuid)
+ RETURNS bigint
+ LANGUAGE sql
+ IMMUTABLE
+ SET search_path TO 'pg_catalog'
+AS $function$
+    SELECT hashtextextended('proxiima-embedding-route-floor:' || route_owner::text, 0)
+$function$;
+
+-- Refuses to read an embedding route row under a snapshot isolation: after a
+-- wait for its lock, the row read could predate the raise the lock waited for.
+CREATE OR REPLACE FUNCTION proxiima_core.require_route_read_committed()
+ RETURNS void
+ LANGUAGE plpgsql
+ SET search_path TO 'pg_catalog'
+AS $function$
+BEGIN
+    IF current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION 'embedding route revision floors are read only under READ COMMITTED'
+            USING ERRCODE = 'PX002';
+    END IF;
+END;
+$function$;
+
+-- The embedding route rows of `owners`, read under their route revision
+-- locks, and with `floors` under their floor-write locks too, all shared:
+-- every owner's route revision lock in ascending order, then every owner's
+-- floor-write lock. Each statement of a volatile function reads what was
+-- committed when it began, so the rows are never older than the locks.
+CREATE OR REPLACE FUNCTION proxiima_core.lock_route_rows(owners uuid[], floors boolean)
+ RETURNS TABLE(owner_id uuid, min_revision bigint, purge_epoch bigint,
+               retired_model_ids text[], retired_dims smallint[])
+ LANGUAGE plpgsql
+ SET search_path TO 'pg_catalog', 'proxiima_core', 'pg_temp'
+AS $function$
+DECLARE
+    ordered uuid[] := ARRAY(SELECT DISTINCT id FROM unnest(owners) AS o(id) ORDER BY id);
+    route_owner uuid;
+BEGIN
+    PERFORM proxiima_core.require_route_read_committed();
+    FOREACH route_owner IN ARRAY ordered LOOP
+        PERFORM pg_advisory_xact_lock_shared(proxiima_core.route_revision_lock_key(route_owner));
+    END LOOP;
+    IF floors THEN
+        FOREACH route_owner IN ARRAY ordered LOOP
+            PERFORM pg_advisory_xact_lock_shared(proxiima_core.route_floor_lock_key(route_owner));
+        END LOOP;
+    END IF;
+    RETURN QUERY
+        SELECT r.owner_id, r.min_revision, r.purge_epoch, r.retired_model_ids, r.retired_dims
+          FROM proxiima_core.embedding_route_revisions r
+         WHERE r.owner_id = ANY (ordered);
+END;
+$function$;
+
+-- The embedding route row of `route_owner`, read under its floor-write lock,
+-- which this takes `exclusive` or shared. Without `waits`, a lock another
+-- transaction holds in a conflicting mode answers `taken` false and no row.
+-- `taken` with a NULL owner means the owner has no row.
+CREATE OR REPLACE FUNCTION proxiima_core.lock_route_floor(
+    route_owner uuid, exclusive boolean, waits boolean,
+    OUT taken boolean, OUT owner_id uuid, OUT min_revision bigint, OUT purge_epoch bigint,
+    OUT retired_model_ids text[], OUT retired_dims smallint[])
+ RETURNS record
+ LANGUAGE plpgsql
+ SET search_path TO 'pg_catalog', 'proxiima_core', 'pg_temp'
+AS $function$
+DECLARE
+    lock_key bigint := proxiima_core.route_floor_lock_key(route_owner);
+BEGIN
+    PERFORM proxiima_core.require_route_read_committed();
+    taken := true;
+    IF waits AND exclusive THEN
+        PERFORM pg_advisory_xact_lock(lock_key);
+    ELSIF waits THEN
+        PERFORM pg_advisory_xact_lock_shared(lock_key);
+    ELSIF exclusive THEN
+        taken := pg_try_advisory_xact_lock(lock_key);
+    ELSE
+        taken := pg_try_advisory_xact_lock_shared(lock_key);
+    END IF;
+    IF taken THEN
+        SELECT r.owner_id, r.min_revision, r.purge_epoch, r.retired_model_ids, r.retired_dims
+          INTO owner_id, min_revision, purge_epoch, retired_model_ids, retired_dims
+          FROM proxiima_core.embedding_route_revisions r
+         WHERE r.owner_id = route_owner;
+    END IF;
+END;
+$function$;
+
 -- The erase's own exclusive acquisition of its owner's fence: the one
 -- acquisition that does not refuse a removed owner, so an erase of an owner
 -- it already removed finishes. It records the hint as lock_owner_fences does.
@@ -3106,6 +3285,40 @@ BEGIN
             held := held || new_owners;
         END IF;
     END LOOP;
+END;
+$function$;
+
+-- The advisory key of a Memory series' handle: a namespace apart from the
+-- version locks, since a handle and a `t` may be the same id.
+CREATE OR REPLACE FUNCTION proxiima_core.memory_handle_lock_key(series uuid)
+ RETURNS bigint
+ LANGUAGE sql
+ IMMUTABLE
+ SET search_path TO 'pg_catalog'
+AS $function$
+    SELECT hashtextextended('proxiima-memory-handle:' || series::text, 0)
+$function$;
+
+-- What a new version of a series another transaction can name waits for, in
+-- one round trip: the lock of its handle, the version locks of `targets`,
+-- then the row of its head, which stays locked. `head` is the version that
+-- row names, NULL for a series with no version; `stands` is whether that
+-- version is still one of `series_owner` and not forgotten.
+CREATE OR REPLACE FUNCTION proxiima_core.lock_memory_series(
+    series uuid, series_owner uuid, targets uuid[], OUT head uuid, OUT stands boolean)
+ RETURNS record
+ LANGUAGE plpgsql
+ SET search_path TO 'pg_catalog', 'proxiima_core', 'pg_temp'
+AS $function$
+BEGIN
+    PERFORM pg_advisory_xact_lock(proxiima_core.memory_handle_lock_key(series));
+    PERFORM proxiima_core.lock_pin_targets(targets);
+    SELECT h.t, m.t IS NOT NULL INTO head, stands
+      FROM proxiima_core.memory_head h
+      LEFT JOIN proxiima_core.memory_including_forgotten m
+        ON m.t = h.t AND m.owner_id = series_owner AND m.forgotten_at IS NULL
+     WHERE h.handle = series
+       FOR UPDATE OF h;
 END;
 $function$;
 

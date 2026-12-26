@@ -2036,13 +2036,11 @@ async fn read_live_head_if_clear(
 
 /// Non-blocking level-2 series-handle lock matching `forget::lock_memory_handles_tx`.
 async fn try_lock_memory_handle(tx: &mut PgConnection, handle: Uuid) -> Result<bool, StorageError> {
-    sqlx::query_scalar(
-        "SELECT pg_try_advisory_xact_lock(hashtextextended('proxiima-memory-handle:' || $1::text, 0))",
-    )
-    .bind(handle)
-    .fetch_one(tx)
-    .await
-    .map_err(map_err)
+    sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(proxiima_core.memory_handle_lock_key($1))")
+        .bind(handle)
+        .fetch_one(tx)
+        .await
+        .map_err(map_err)
 }
 
 /// Non-blocking level-3 lifecycle target lock matching `proxiima_core.lock_pin_targets`.

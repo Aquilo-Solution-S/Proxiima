@@ -245,19 +245,15 @@ impl Engine {
         group: OpenGroup,
     ) -> Result<ShareOutcome, ProtocolError> {
         let permit = self.share_permit(by, act.permit, &group)?;
-        let (embedding_spaces, _write_guard) = self.write_route(&group.0).await?;
-        self.storage()
-            .access_admin
-            .owner_transfer
-            .share_decision(
-                &permit,
-                act.decision,
-                &act.give,
-                &self.owner_surfaces(),
-                &embedding_spaces,
-            )
-            .await
-            .map_err(|err| share_error("share_decision", err))
+        let transfer = &self.storage().access_admin.owner_transfer;
+        let (permit, give, surfaces) = (&permit, &act.give, &self.owner_surfaces());
+        self.in_write_route(&group.0, |spaces| async move {
+            transfer
+                .share_decision(permit, act.decision, give, surfaces, &spaces)
+                .await
+        })
+        .await?
+        .map_err(|err| share_error("share_decision", err))
     }
 
     /// Give the group that holds the decision of `act` its sentences, and

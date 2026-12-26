@@ -2,8 +2,8 @@ use super::{
     AchieveGoalAtomicRequest, ChildGoalDraft, CreateGoalAtomicRequest, DecomposeGoalAtomicRequest,
     DecomposeGoalOutcome, DecomposedGoalOutcome, GoalAuthorship, GoalDraft, GoalEditKey, GoalId,
     GoalPayloadWrite, GoalReplayOutcome, GoalReplayRequest, GoalRequestKey, GoalWriteOutcome,
-    ModifyGoalAtomicRequest, OwnerId, PgConnection, StorageError, SystemOrigin,
-    TransitionGoalAtomicRequest, internal, map_err,
+    ModifyGoalAtomicRequest, OwnerId, PgConnection, Postgres, StorageError, SystemOrigin,
+    Transaction, TransitionGoalAtomicRequest, internal, map_err,
 };
 use crate::verbs::goal_timeseries::goal_request_join;
 use proxiima_core::goal_collaboration::{GoalEditPermit, GoalHandle};
@@ -842,7 +842,7 @@ fn decompose_child_replay_declaration(
 /// child declares on its own (`Proxiima.Goals.prerequisiteRevision`), or a
 /// follow-up, which a decomposed child never has
 /// (`Proxiima.Goals.followRevision`).
-pub(super) fn decompose_replay_declarations(
+fn decompose_replay_declarations(
     req: &DecomposeGoalAtomicRequest<'_>,
 ) -> Result<Vec<ReplayDeclaration>, StorageError> {
     if !req.topology.prerequisites().is_empty() {
@@ -867,7 +867,7 @@ pub(super) fn decompose_replay_declarations(
         .collect()
 }
 
-pub(super) async fn resolve_decompose_replay_set(
+async fn resolve_decompose_replay_set(
     conn: &mut PgConnection,
     req: &DecomposeGoalAtomicRequest<'_>,
     declarations: &[ReplayDeclaration],
@@ -955,17 +955,31 @@ pub(super) async fn resolve_decompose_replay_set(
 /// The stored key of a Goal edit: the caller's key scoped to the Goal it
 /// edits, whichever authority admits the caller. Authority is checked, not
 /// keyed, so an exact retry finds its replay after the caller's route changes
-/// (`Proxiima.Goals.requestReplay`).
-pub(super) async fn edit_request_key(
+/// (`Proxiima.Goals.requestReplay`). A Goal grant names the Goal it admits;
+/// the owner's authority takes it from `series`, the edited version's own.
+pub(super) fn edit_request_key(
+    permit: &GoalEditPermit<'_>,
+    prior: GoalId,
+    series: Option<uuid::Uuid>,
+    original: &IdempotencyKey,
+) -> Result<GoalRequestKey, StorageError> {
+    let goal = permit.goal().map(GoalHandle::into_inner).or(series);
+    Ok(GoalRequestKey::Edit(GoalEditKey::new(
+        prior.into_inner(),
+        goal.ok_or(StorageError::NotFound)?,
+        original.clone(),
+    )))
+}
+
+/// The key of an edit whose version this transaction has not read.
+async fn unread_edit_request_key(
     conn: &mut PgConnection,
     permit: &GoalEditPermit<'_>,
     prior: GoalId,
     original: &IdempotencyKey,
 ) -> Result<GoalRequestKey, StorageError> {
-    // A Goal grant names the Goal it admits; the owner's authority reads it
-    // from the edited version.
-    let goal = match permit.goal() {
-        Some(goal) => goal.into_inner(),
+    let series = match permit.goal() {
+        Some(_) => None,
         None => sqlx::query_scalar(
             "SELECT handle FROM proxiima_core.goal WHERE owner_id = $1 AND t = $2",
         )
@@ -973,14 +987,9 @@ pub(super) async fn edit_request_key(
         .bind(prior.into_inner())
         .fetch_optional(&mut *conn)
         .await
-        .map_err(map_err)?
-        .ok_or(StorageError::NotFound)?,
+        .map_err(map_err)?,
     };
-    Ok(GoalRequestKey::Edit(GoalEditKey::new(
-        prior.into_inner(),
-        goal,
-        original.clone(),
-    )))
+    edit_request_key(permit, prior, series, original)
 }
 
 pub(crate) async fn resolve_goal_command_replay_on(
@@ -1001,21 +1010,24 @@ pub(crate) async fn resolve_goal_command_replay_on(
             .map(|outcome| outcome.map(GoalReplayOutcome::Goal))
         }
         GoalReplayRequest::Transition(req) => {
-            let key = edit_request_key(conn, permit, req.prior_goal_id, &req.request_id).await?;
+            let key =
+                unread_edit_request_key(conn, permit, req.prior_goal_id, &req.request_id).await?;
             let declaration = transition_replay_declaration(req);
             resolve_goal_replay(conn, &req.owner, &key, &declaration)
                 .await
                 .map(|outcome| outcome.map(GoalReplayOutcome::Goal))
         }
         GoalReplayRequest::Achieve(req) => {
-            let key = edit_request_key(conn, permit, req.prior_goal_id, &req.request_id).await?;
+            let key =
+                unread_edit_request_key(conn, permit, req.prior_goal_id, &req.request_id).await?;
             let declaration = achieve_replay_declaration(req);
             resolve_goal_replay(conn, &req.owner, &key, &declaration)
                 .await
                 .map(|outcome| outcome.map(GoalReplayOutcome::Goal))
         }
         GoalReplayRequest::Modify(req) => {
-            let key = edit_request_key(conn, permit, req.prior_goal_id, &req.request_id).await?;
+            let key =
+                unread_edit_request_key(conn, permit, req.prior_goal_id, &req.request_id).await?;
             let declaration = modify_replay_declaration(req)?;
             resolve_goal_replay(conn, &req.owner, &key, &declaration)
                 .await
@@ -1032,7 +1044,7 @@ pub(crate) async fn resolve_goal_command_replay_on(
 
 /// `Proxiima.Goals.requestReplay`. Resolve after authority and before checking
 /// mutable targets. An exact replay returns the original without a second write.
-pub(super) async fn resolve_goal_replay(
+async fn resolve_goal_replay(
     conn: &mut PgConnection,
     owner: &OwnerId,
     request_id: &GoalRequestKey,
@@ -1096,49 +1108,144 @@ fn replay_outcome(
     })
 }
 
-pub(super) async fn require_goal_replay(
-    conn: &mut PgConnection,
-    owner: &OwnerId,
-    request_id: &GoalRequestKey,
-    declaration: &ReplayDeclaration,
-) -> Result<GoalWriteOutcome, StorageError> {
-    resolve_goal_replay(conn, owner, request_id, declaration)
-        .await?
-        .ok_or_else(|| internal("Goal replay row disappeared after request-id match"))
+/// A Goal request this transaction serializes and judged new: it holds the
+/// request key's lock, and no stored version answers the key. Only
+/// [`judge_goal_request`] and [`judge_goal_requests`] make one, and a write
+/// takes it, so each key is locked and judged once, before the write.
+#[derive(Debug)]
+pub(super) struct FreshGoalRequest {
+    owner: OwnerId,
+    key: GoalRequestKey,
+    declaration: ReplayDeclaration,
 }
 
-pub(super) async fn record_goal_replay_declaration(
-    conn: &mut PgConnection,
-    key: &GoalRequestKey,
-    declaration: &ReplayDeclaration,
-    outcome: &GoalWriteOutcome,
-) -> Result<(), StorageError> {
-    let owner_id: uuid::Uuid =
-        sqlx::query_scalar("SELECT owner_id FROM proxiima_core.goal WHERE t = $1")
-            .bind(outcome.goal_id.into_inner())
-            .fetch_one(&mut *conn)
-            .await
-            .map_err(map_err)?;
-    let edge_count = i32::try_from(outcome.edge_count)
-        .map_err(|_| internal("Goal replay edge_count exceeds PostgreSQL integer"))?;
-    sqlx::query(
-        "INSERT INTO proxiima_core.goal_replay_declaration
-             (owner_id, edit_request, request_id, prior_goal_t, prior_handle,
-              goal_t, declaration, edge_count)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+/// What a Goal request is answered with.
+pub(super) enum JudgedRequest<Stored, Fresh> {
+    /// An earlier write already did it.
+    Replay(Stored),
+    /// Nothing did.
+    Fresh(Fresh),
+}
+
+/// Lock one request's key, then judge it.
+pub(super) async fn judge_goal_request(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: &OwnerId,
+    key: GoalRequestKey,
+    declaration: ReplayDeclaration,
+) -> Result<JudgedRequest<GoalWriteOutcome, FreshGoalRequest>, StorageError> {
+    lock_goal_requests(tx, owner, &[&key]).await?;
+    Ok(
+        match resolve_goal_replay(tx.as_mut(), owner, &key, &declaration).await? {
+            Some(replay) => JudgedRequest::Replay(replay),
+            None => JudgedRequest::Fresh(FreshGoalRequest {
+                owner: *owner,
+                key,
+                declaration,
+            }),
+        },
     )
-    .bind(owner_id)
-    .bind(key.edit_request())
-    .bind(key.caller_key().as_str())
-    .bind(key.prior())
-    .bind(key.series())
-    .bind(outcome.goal_id.into_inner())
-    .bind(sqlx::types::Json(declaration))
-    .bind(edge_count)
-    .execute(&mut *conn)
+}
+
+/// Lock the keys of a decomposition's children, then judge them as one set:
+/// one fresh request per child, in their order.
+pub(super) async fn judge_goal_requests(
+    tx: &mut Transaction<'_, Postgres>,
+    req: &DecomposeGoalAtomicRequest<'_>,
+) -> Result<JudgedRequest<DecomposeGoalOutcome, Vec<FreshGoalRequest>>, StorageError> {
+    let declarations = decompose_replay_declarations(req)?;
+    let keys: Vec<GoalRequestKey> = req
+        .children
+        .iter()
+        .map(|child| GoalRequestKey::Caller(child.request_id.clone()))
+        .collect();
+    lock_goal_requests(tx, &req.owner, &keys.iter().collect::<Vec<_>>()).await?;
+    if let Some(replay) = resolve_decompose_replay_set(tx.as_mut(), req, &declarations).await? {
+        return Ok(JudgedRequest::Replay(replay));
+    }
+    let fresh = keys.into_iter().zip(declarations);
+    Ok(JudgedRequest::Fresh(
+        fresh
+            .map(|(key, declaration)| FreshGoalRequest {
+                owner: req.owner,
+                key,
+                declaration,
+            })
+            .collect(),
+    ))
+}
+
+/// Serialize on the request keys of a write before its replay probe, so a
+/// retry that overlaps its first write waits for it and replays what it
+/// committed; nothing a commit in between changes (a prerequisite's head, an
+/// evidence target) can refuse it first. Keys are taken in one order, so two
+/// decompositions that share children wait rather than deadlock.
+///
+/// The `proxiima-goal-request:` prefix keeps a key apart from the owner
+/// fence, series handles and lifecycle keys; the key is hashed in the server
+/// and neither id is logged.
+async fn lock_goal_requests(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: &OwnerId,
+    keys: &[&GoalRequestKey],
+) -> Result<(), StorageError> {
+    let mut keys: Vec<(bool, Option<uuid::Uuid>, &str)> = keys
+        .iter()
+        .map(|key| (key.edit_request(), key.series(), key.caller_key().as_str()))
+        .collect();
+    keys.sort_unstable();
+    keys.dedup();
+    let edits: Vec<bool> = keys.iter().map(|key| key.0).collect();
+    let series: Vec<Option<uuid::Uuid>> = keys.iter().map(|key| key.1).collect();
+    let caller_keys: Vec<&str> = keys.iter().map(|key| key.2).collect();
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtextextended(
+                    'proxiima-goal-request:' || $1::text || ':' || edit::text || ':'
+                    || COALESCE(series::text, '') || ':' || request_id, 0))
+           FROM unnest($2::bool[], $3::uuid[], $4::text[]) AS k(edit, series, request_id)",
+    )
+    .bind(owner.into_inner())
+    .bind(&edits)
+    .bind(&series)
+    .bind(&caller_keys)
+    .execute(tx.as_mut())
     .await
     .map_err(map_err)?;
     Ok(())
+}
+
+impl FreshGoalRequest {
+    pub(super) const fn key(&self) -> &GoalRequestKey {
+        &self.key
+    }
+
+    /// Record what the request was answered with, for its exact retries.
+    pub(super) async fn answer(
+        self,
+        tx: &mut Transaction<'_, Postgres>,
+        outcome: &GoalWriteOutcome,
+    ) -> Result<(), StorageError> {
+        let edge_count = i32::try_from(outcome.edge_count)
+            .map_err(|_| internal("Goal replay edge_count exceeds PostgreSQL integer"))?;
+        sqlx::query(
+            "INSERT INTO proxiima_core.goal_replay_declaration
+                 (owner_id, edit_request, request_id, prior_goal_t, prior_handle,
+                  goal_t, declaration, edge_count)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        )
+        .bind(self.owner.into_inner())
+        .bind(self.key.edit_request())
+        .bind(self.key.caller_key().as_str())
+        .bind(self.key.prior())
+        .bind(self.key.series())
+        .bind(outcome.goal_id.into_inner())
+        .bind(sqlx::types::Json(&self.declaration))
+        .bind(edge_count)
+        .execute(tx.as_mut())
+        .await
+        .map_err(map_err)?;
+        Ok(())
+    }
 }
 
 pub(super) fn idempotency_conflict(request_id: &str, existing: Option<uuid::Uuid>) -> StorageError {

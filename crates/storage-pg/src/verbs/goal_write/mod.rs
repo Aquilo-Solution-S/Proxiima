@@ -20,10 +20,8 @@ use crate::sidecars::{PgSidecarKey, PgSidecarRegistryFrozen};
 pub(crate) mod authority;
 mod children;
 mod commands;
-mod edges;
 mod evidence;
 mod insert;
-mod lifecycle;
 mod order;
 pub(crate) mod prerequisites;
 mod prior;
@@ -31,29 +29,22 @@ mod replay;
 mod types;
 
 use children::ensure_goal_children_closed;
-use edges::assert_goal_topology_references;
-use evidence::validate_evidence_in_owner;
+use evidence::declared_evidence;
 use insert::{
-    PostLockGuard, PreparedGoalInsert, RevisionWrite, insert_or_replay_goal,
-    persist_prepared_goal_insert, prepare_goal_insert,
+    PostLockGuard, RevisionWrite, SeriesStep, insert_goal, persist_goal_insert, prepare_goal_insert,
 };
-use lifecycle::{LifecycleWrite, lifecycle_outcome};
 use prior::{
-    DraftFromPayload, child_draft, draft_from_payload, draft_from_stored, load_prior_goal,
-    validate_active_head, validate_goal_achievement, validate_goal_transition,
+    DraftFromPayload, PriorVersion, active_head_series, child_draft, draft_from_payload,
+    draft_from_stored, validate_goal_achievement, validate_goal_transition,
 };
 use replay::{
-    ReplayDeclaration, achieve_replay_declaration, create_replay_declaration,
-    decompose_replay_declarations, edit_request_key, modify_replay_declaration,
-    record_goal_replay_declaration, require_goal_replay, resolve_decompose_replay_set,
-    resolve_goal_replay, transition_replay_declaration,
+    JudgedRequest, achieve_replay_declaration, create_replay_declaration, edit_request_key,
+    judge_goal_request, judge_goal_requests, modify_replay_declaration,
+    transition_replay_declaration,
 };
-use types::{EvidenceTarget, InsertedGoal, RowColumns, StoredGoal};
+use types::{EvidenceTarget, RowColumns, StoredGoal};
 
-pub(crate) use crate::verbs::goal_timeseries::{
-    GoalEditKey, GoalRequestKey, GoalWritePreparation, lock_prepared_goal_write,
-    lock_prepared_goal_writes, persist_prepared_goal_write, prepare_goal_write,
-};
+pub(crate) use crate::verbs::goal_timeseries::{GoalEditKey, GoalRequestKey};
 
 pub(crate) use commands::{
     CreatePermit, achieve_goal_atomic, create_goal_atomic, create_goal_in_tx,

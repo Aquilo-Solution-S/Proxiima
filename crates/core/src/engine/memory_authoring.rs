@@ -1,5 +1,4 @@
 use super::Engine;
-use super::embeddings::WriteRouteGuard;
 use super::naming::{self, Naming};
 use crate::authz::EngineAuthority;
 use crate::edge::{EdgeEndpoint, MemoryPinField};
@@ -24,7 +23,6 @@ pub(super) struct PreparedDerived<P = super::pipeline::WritePermit> {
     pub(super) sidecar_payload: SidecarPayload,
     pub(super) supersedes: Option<RevisedVersion>,
     pub(super) lexical_language: Option<String>,
-    pub(super) queued_spaces: crate::WriteSpaces,
     pub(super) origins: Vec<EdgeEndpoint>,
     pub(super) references: Vec<EdgeEndpoint>,
     pub(super) retained_pins: Option<crate::RetainedPins>,
@@ -107,7 +105,11 @@ impl RawDerivedTestRequest<'_> {
 }
 
 impl<P> PreparedDerived<P> {
-    pub(super) fn storage_request(&self) -> AuthorDerivedRequest<'_> {
+    /// The write of this item, queued for `spaces`.
+    pub(super) fn storage_request<'a>(
+        &'a self,
+        spaces: &'a crate::WriteSpaces,
+    ) -> AuthorDerivedRequest<'a> {
         AuthorDerivedRequest {
             memory_id: self.memory_id,
             owner: self.owner,
@@ -118,7 +120,7 @@ impl<P> PreparedDerived<P> {
             sidecar_payload: self.sidecar_payload.clone(),
             supersedes: self.supersedes,
             lexical_language: self.lexical_language.as_deref(),
-            queued_spaces: &self.queued_spaces,
+            queued_spaces: spaces,
             origins: &self.origins,
             references: &self.references,
             retained_pins: self.retained_pins.as_ref(),
@@ -844,22 +846,14 @@ impl Engine {
         write_permit: &super::pipeline::WritePermit,
         memory_id: MemoryId,
     ) -> Result<bool, ProtocolError> {
+        let authoring = &self.storage().memory_authoring.memory_authoring;
+        let permit = write_permit.owner_write_permit();
         // Route the Owner the permit resolved `owner` to: the memory is its.
-        let (embedding_spaces, _write_guard) = self
-            .write_route(write_permit.owner_write_permit().owner())
-            .await?;
-        self.storage()
-            .memory_authoring
-            .memory_authoring
-            .restore_memory(
-                write_permit.owner_write_permit(),
-                memory_id,
-                &embedding_spaces,
-            )
-            .await
-            .map_err(|err| {
-                super::errors::map_write_storage_error(err, "memory", "memory not found")
-            })
+        self.in_write_route(permit.owner(), |spaces| async move {
+            authoring.restore_memory(permit, memory_id, &spaces).await
+        })
+        .await?
+        .map_err(|err| super::errors::map_write_storage_error(err, "memory", "memory not found"))
     }
 
     /// Authorized graph-write verb for agent-authored derived memory.
@@ -882,22 +876,22 @@ impl Engine {
             let operation = self.operation_authority(authority)?;
             return self.derive_goal_work(operation.authz(), goal, memory).await;
         }
-        let (item, _write_guard) = self
-            .prepare_derived_memory(authority, memory, &[], &[], None)
+        let item = self
+            .prepare_derived_memory(authority, memory, &[], &[])
             .await?;
-        let req = item.storage_request();
-        let outcome = self
-            .storage()
-            .memory_authoring
-            .memory_authoring
-            .author_derived(
-                &req,
-                item.write_permit.owner_write_permit(),
-                crate::storage_ports::OperatorWriteProof::new(),
-            )
-            .await
-            .map_err(map_derived_storage_error)?;
-        Ok(outcome.into())
+        let (authoring, item) = (&self.storage().memory_authoring.memory_authoring, &item);
+        self.in_write_spaces(&item.owner, item.schema_id.as_str(), |spaces| async move {
+            authoring
+                .author_derived(
+                    &item.storage_request(&spaces),
+                    item.write_permit.owner_write_permit(),
+                    crate::storage_ports::OperatorWriteProof::new(),
+                )
+                .await
+        })
+        .await?
+        .map(Into::into)
+        .map_err(map_derived_storage_error)
     }
 
     /// Author or revise A/P work through one explicitly delegated Goal.
@@ -923,21 +917,22 @@ impl Engine {
             .await?;
         let owner = command.controller();
         let permit = crate::GoalWorkPermit::new(command, kind, memory.target, authz.bound_reads());
-        let (item, _write_guard) = self
-            .prepare_derived_with_permit(authz, memory, &[], &[], owner, permit, None)
+        let item = self
+            .prepare_derived_with_permit(authz, memory, &[], &[], owner, permit)
             .await?;
-        let request = item.storage_request();
-        self.storage()
-            .goal_command
-            .goal_collaboration
-            .author_work_memory(
-                &request,
-                &item.write_permit,
-                crate::storage_ports::OperatorWriteProof::new(),
-            )
-            .await
-            .map(Into::into)
-            .map_err(map_derived_storage_error)
+        let (goals, item) = (&self.storage().goal_command.goal_collaboration, &item);
+        self.in_write_spaces(&item.owner, item.schema_id.as_str(), |spaces| async move {
+            goals
+                .author_work_memory(
+                    &item.storage_request(&spaces),
+                    &item.write_permit,
+                    crate::storage_ports::OperatorWriteProof::new(),
+                )
+                .await
+        })
+        .await?
+        .map(Into::into)
+        .map_err(map_derived_storage_error)
     }
 
     /// Return only the exact memory pins sealed from a readable forked prior.
@@ -1028,19 +1023,15 @@ impl Engine {
         Ok(guided_by.to_vec())
     }
 
-    /// Shared authorization, provenance, references, and embedding
-    /// preparation. The guard admits the item's queued spaces: hold it until
-    /// the write commits ([`Self::write_route`]). A unit of work passes its
-    /// open `session`, which may hold the pool's last connection: the route's
-    /// minimum is read in it ([`Self::ingest_route_in`]).
+    /// Shared authorization, provenance and reference preparation. The write
+    /// names the spaces its memory is queued for.
     pub(super) async fn prepare_derived_memory<A>(
         &self,
         authority: &A,
         memory: DerivedMemory,
         session_kinds: &[(MemoryId, EntityKind)],
         session_goals: &[(crate::GoalId, OwnerId)],
-        session: Option<&mut dyn crate::storage_ports::WriteSession>,
-    ) -> Result<(PreparedDerived, WriteRouteGuard), ProtocolError>
+    ) -> Result<PreparedDerived, ProtocolError>
     where
         A: EngineAuthority + ?Sized,
     {
@@ -1062,12 +1053,10 @@ impl Engine {
             session_goals,
             owner,
             write_permit,
-            session,
         )
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn prepare_derived_with_permit<A, P>(
         &self,
         authority: &A,
@@ -1076,8 +1065,7 @@ impl Engine {
         session_goals: &[(crate::GoalId, OwnerId)],
         owner: OwnerId,
         write_permit: P,
-        session: Option<&mut dyn crate::storage_ports::WriteSession>,
-    ) -> Result<(PreparedDerived<P>, WriteRouteGuard), ProtocolError>
+    ) -> Result<PreparedDerived<P>, ProtocolError>
     where
         A: EngineAuthority + ?Sized,
     {
@@ -1155,11 +1143,7 @@ impl Engine {
         };
         validate_typed_invocation(&memory, memory_id, kind, phase, &origins)
             .map_err(map_derived_storage_error)?;
-        let schema = memory.sidecar_payload.schema_id.as_str();
-        let (queued_spaces, write_route_guard) = self
-            .embedding_spaces_for_write_in(&owner, schema, session)
-            .await?;
-        let prepared = PreparedDerived {
+        Ok(PreparedDerived {
             owner,
             write_permit,
             memory_id,
@@ -1170,7 +1154,6 @@ impl Engine {
             sidecar_payload: memory.sidecar_payload,
             supersedes,
             lexical_language: memory.lexical_language,
-            queued_spaces,
             origins,
             references,
             retained_pins,
@@ -1178,8 +1161,7 @@ impl Engine {
             external_references,
             guided_by,
             request: memory.request,
-        };
-        Ok((prepared, write_route_guard))
+        })
     }
 
     async fn prepare_derived_references<A: EngineAuthority + ?Sized>(

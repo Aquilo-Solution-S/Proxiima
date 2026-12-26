@@ -43,7 +43,7 @@
 //! selects candidates after a write at revision 8 committed. A transaction
 //! that holds no Owner's lock waits for the lock; one that already holds any
 //! Owner's lock, that Owner's included, takes it without waiting and refuses
-//! as [`StorageError::Retryable`] ([`settle_route_without_waiting_tx`]),
+//! as [`StorageError::Retryable`] ([`admit_held_route_tx`]),
 //! which also covers a session that holds it shared and would raise: it
 //! never waits to upgrade. A purge and a fence raise the minimum under the
 //! route revision lock held exclusively, which no writer holds beside them,
@@ -69,45 +69,17 @@ use sqlx::PgConnection;
 use crate::error::map_err;
 use crate::sidecars::int_to_u64;
 
-const LOCK_SHARED_SQL: &str = "\
-SELECT pg_advisory_xact_lock_shared(
-           hashtextextended('proxiima-embedding-route-rev:' || $1::text, 0)
-       )";
+const LOCK_SHARED_SQL: &str =
+    "SELECT pg_advisory_xact_lock_shared(proxiima_core.route_revision_lock_key($1))";
 
-const TRY_LOCK_SHARED_SQL: &str = "\
-SELECT pg_try_advisory_xact_lock_shared(
-           hashtextextended('proxiima-embedding-route-rev:' || $1::text, 0)
-       )";
+const TRY_LOCK_SHARED_SQL: &str =
+    "SELECT pg_try_advisory_xact_lock_shared(proxiima_core.route_revision_lock_key($1))";
 
-const LOCK_EXCLUSIVE_SQL: &str = "\
-SELECT pg_advisory_xact_lock(
-           hashtextextended('proxiima-embedding-route-rev:' || $1::text, 0)
-       )";
+const LOCK_EXCLUSIVE_SQL: &str =
+    "SELECT pg_advisory_xact_lock(proxiima_core.route_revision_lock_key($1))";
 
-const TRY_LOCK_EXCLUSIVE_SQL: &str = "\
-SELECT pg_try_advisory_xact_lock(
-           hashtextextended('proxiima-embedding-route-rev:' || $1::text, 0)
-       )";
-
-const FLOOR_WRITE_LOCK_SQL: &str = "\
-SELECT pg_advisory_xact_lock(
-           hashtextextended('proxiima-embedding-route-floor:' || $1::text, 0)
-       )";
-
-const TRY_FLOOR_WRITE_LOCK_SQL: &str = "\
-SELECT pg_try_advisory_xact_lock(
-           hashtextextended('proxiima-embedding-route-floor:' || $1::text, 0)
-       )";
-
-const FLOOR_WRITE_LOCK_SHARED_SQL: &str = "\
-SELECT pg_advisory_xact_lock_shared(
-           hashtextextended('proxiima-embedding-route-floor:' || $1::text, 0)
-       )";
-
-const TRY_FLOOR_WRITE_LOCK_SHARED_SQL: &str = "\
-SELECT pg_try_advisory_xact_lock_shared(
-           hashtextextended('proxiima-embedding-route-floor:' || $1::text, 0)
-       )";
+const TRY_LOCK_EXCLUSIVE_SQL: &str =
+    "SELECT pg_try_advisory_xact_lock(proxiima_core.route_revision_lock_key($1))";
 
 /// Why a route admission failed: the database's own error, kept raw so a
 /// caller that settles its transaction by SQLSTATE and severity (a
@@ -128,27 +100,17 @@ impl From<AdmissionError> for StorageError {
     }
 }
 
-/// Take `owners`' route revision locks in ascending id order.
+/// Take `owner`'s route revision lock with `sql`, waiting for it.
 async fn lock(
     conn: &mut PgConnection,
-    owners: &[OwnerId],
-    exclusive: bool,
-) -> Result<(), AdmissionError> {
-    let mut ids: Vec<uuid::Uuid> = owners.iter().map(|owner| owner.into_inner()).collect();
-    ids.sort_unstable();
-    ids.dedup();
-    let sql = if exclusive {
-        LOCK_EXCLUSIVE_SQL
-    } else {
-        LOCK_SHARED_SQL
-    };
-    for id in ids {
-        sqlx::query(sql)
-            .bind(id)
-            .execute(&mut *conn)
-            .await
-            .map_err(AdmissionError::Sqlx)?;
-    }
+    owner: &OwnerId,
+    sql: &'static str,
+) -> Result<(), StorageError> {
+    sqlx::query(sql)
+        .bind(owner.into_inner())
+        .execute(&mut *conn)
+        .await
+        .map_err(map_err)?;
     Ok(())
 }
 
@@ -164,7 +126,7 @@ pub(crate) async fn hold_route_revision_tx(
     conn: &mut PgConnection,
     owner: &OwnerId,
 ) -> Result<(), StorageError> {
-    Ok(lock(conn, std::slice::from_ref(owner), false).await?)
+    lock(conn, owner, LOCK_SHARED_SQL).await
 }
 
 /// [`hold_route_revision_tx`] without waiting: whether the lock was taken.
@@ -210,9 +172,8 @@ pub(crate) async fn route_min_revision_tx(
 /// ([`admit_route_revision_tx`]). A routed write that
 /// names no space and carries no revision is one all the same, since it may
 /// drop the Owner's vectors. The write's admission
-/// ([`admit_route_revision_tx`]) and a write session's floor-write lock taken
-/// before it ([`settle_route_without_waiting_tx`]) both ask here, so the two
-/// never disagree on whether a write takes the Owner's floor-write lock.
+/// ([`admit_route_revision_tx`], [`admit_held_route_tx`]) asks here whether it
+/// takes the Owner's floor-write lock.
 ///
 /// # Errors
 ///
@@ -255,7 +216,7 @@ pub(crate) async fn admit_route_revision_tx(
     owner: &OwnerId,
     spaces: &WriteSpaces,
 ) -> Result<RouteAdmission, StorageError> {
-    let mut admission = match route_write(owner, spaces)? {
+    let admission = match route_write(owner, spaces)? {
         Some(write) => admit_write_routes_tx(conn, &[write]).await?,
         None if spaces.is_unrouted() => {
             hold_route_revision_tx(conn, owner).await?;
@@ -263,10 +224,33 @@ pub(crate) async fn admit_route_revision_tx(
         }
         None => return Ok(RouteAdmission::default()),
     };
-    if spaces.owes_catch_up() {
-        admission.catch_ups.push(*owner);
-    }
-    Ok(admission)
+    Ok(admission.owing(owner, spaces))
+}
+
+/// [`admit_route_revision_tx`] for a write session that holds `owner`'s route
+/// revision lock and may hold locks another transaction waits for: it takes
+/// the floor-write lock without waiting, since another transaction raising
+/// the minimum may hold it while it waits on a lock this one holds. A lock
+/// another transaction holds in a conflicting mode, or waits for, answers
+/// [`StorageError::Retryable`], which the session meets by rolling back: a
+/// session that holds the lock shared from an earlier write and now raises
+/// never waits to upgrade it beside another holder.
+///
+/// # Errors
+///
+/// As [`admit_route_revision_tx`]; `Retryable` when the floor-write lock is
+/// not free to take.
+pub(crate) async fn admit_held_route_tx(
+    conn: &mut PgConnection,
+    owner: &OwnerId,
+    spaces: &WriteSpaces,
+) -> Result<RouteAdmission, StorageError> {
+    let Some(write) = route_write(owner, spaces)? else {
+        return Ok(RouteAdmission::default().owing(owner, spaces));
+    };
+    let rows = stored_rows(conn, std::slice::from_ref(owner)).await?;
+    let admission = settle_writes(conn, &[write], rows, FloorLock::Try).await?;
+    Ok(admission.owing(owner, spaces))
 }
 
 /// An Owner's embedding state written through a route read at a revision,
@@ -311,14 +295,26 @@ pub(crate) async fn admit_write_routes_raw_tx(
         return Ok(RouteAdmission::default());
     }
     let owners: Vec<OwnerId> = writes.iter().map(|(owner, ..)| *owner).collect();
-    lock(conn, &owners, false).await?;
-    let mut rows = stored_rows(conn, &owners).await?;
+    let rows = locked_rows(conn, &owners, FloorLocks::Later).await?;
+    settle_writes(conn, writes, rows, FloorLock::Wait).await
+}
+
+/// Admit `writes` against `rows`, read under their Owners' route revision
+/// locks: refuse one below its Owner's minimum, settle the minimum under its
+/// floor-write lock taken as `lock`, and refuse again below what was read
+/// there.
+async fn settle_writes(
+    conn: &mut PgConnection,
+    writes: &[RouteWrite<'_>],
+    mut rows: HashMap<OwnerId, RouteRow>,
+    lock: FloorLock,
+) -> Result<RouteAdmission, AdmissionError> {
     let admitted: Vec<(OwnerId, Option<u64>)> = writes
         .iter()
         .map(|(owner, revision, _)| (*owner, *revision))
         .collect();
     refuse_below_floors(conn, &rows, &admitted).await?;
-    let admission = settle_admitted_routes(conn, writes, &mut rows).await?;
+    let admission = settle_admitted_routes(conn, writes, &mut rows, lock).await?;
     refuse_below_floors(conn, &rows, &admitted).await?;
     Ok(admission)
 }
@@ -345,28 +341,7 @@ pub(crate) async fn admit_read_routes_tx(
     let mut owners: Vec<OwnerId> = reads.iter().map(|(owner, _)| *owner).collect();
     owners.sort_unstable();
     owners.dedup();
-    // One message of statements, run in this order, however many Owners the
-    // read covers. A search dropped while one of them waits takes the rest
-    // before its transaction rolls back.
-    let mut locks = proxiima_core::SqlText::new("");
-    for prefix in [
-        "SELECT pg_advisory_xact_lock_shared(\
-         hashtextextended('proxiima-embedding-route-rev:' || '",
-        "SELECT pg_advisory_xact_lock_shared(\
-         hashtextextended('proxiima-embedding-route-floor:' || '",
-    ] {
-        for owner in &owners {
-            locks
-                .push(prefix)
-                .push_uuid(owner.into_inner())
-                .push("', 0));\n");
-        }
-    }
-    sqlx::raw_sql(locks)
-        .execute(&mut *conn)
-        .await
-        .map_err(AdmissionError::Sqlx)?;
-    let rows = stored_rows(conn, &owners).await?;
+    let rows = locked_rows(conn, &owners, FloorLocks::Shared).await?;
     refuse_below_floors(conn, &rows, reads).await?;
     Ok(owners
         .into_iter()
@@ -396,53 +371,45 @@ enum FloorHold {
     Exclusive,
 }
 
-/// Take `owner`'s floor-write lock as `hold`, waiting or not as `lock`.
+/// Take `owner`'s floor-write lock as `hold`, waiting or not as `lock`, and
+/// read its row under it.
 async fn lock_floor(
     conn: &mut PgConnection,
     owner: &OwnerId,
     lock: FloorLock,
     hold: FloorHold,
-) -> Result<(), AdmissionError> {
-    let sql = match (lock, hold) {
-        (FloorLock::Wait, FloorHold::Exclusive) => FLOOR_WRITE_LOCK_SQL,
-        (FloorLock::Wait, FloorHold::Shared) => FLOOR_WRITE_LOCK_SHARED_SQL,
-        (FloorLock::Try, FloorHold::Exclusive) => TRY_FLOOR_WRITE_LOCK_SQL,
-        (FloorLock::Try, FloorHold::Shared) => TRY_FLOOR_WRITE_LOCK_SHARED_SQL,
-    };
-    match lock {
-        FloorLock::Wait => {
-            sqlx::query(sql)
-                .bind(owner.into_inner())
-                .execute(&mut *conn)
-                .await
-                .map_err(AdmissionError::Sqlx)?;
-        }
-        FloorLock::Try => {
-            let taken = sqlx::query_scalar::<_, bool>(sql)
-                .bind(owner.into_inner())
-                .fetch_one(&mut *conn)
-                .await
-                .map_err(AdmissionError::Sqlx)?;
-            if !taken {
-                return Err(AdmissionError::Refused(StorageError::Retryable(format!(
-                    "concurrent embedding route floor raise on owner {owner}; retry the unit of \
-                     work"
-                ))));
-            }
-        }
+) -> Result<Option<RouteRow>, AdmissionError> {
+    #[derive(sqlx::FromRow)]
+    struct LockedFloor {
+        taken: bool,
+        #[sqlx(flatten)]
+        row: StoredRow,
     }
-    Ok(())
+    let floor: LockedFloor = sqlx::query_as(
+        "SELECT taken, owner_id, min_revision, purge_epoch, retired_model_ids, retired_dims
+           FROM proxiima_core.lock_route_floor($1, $2, $3)",
+    )
+    .bind(owner.into_inner())
+    .bind(matches!(hold, FloorHold::Exclusive))
+    .bind(matches!(lock, FloorLock::Wait))
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(AdmissionError::Sqlx)?;
+    if !floor.taken {
+        return Err(AdmissionError::Refused(StorageError::Retryable(format!(
+            "concurrent embedding route floor raise on owner {owner}; retry the unit of work"
+        ))));
+    }
+    Ok(floor.row.parse()?.map(|(_, row)| row))
 }
 
-/// Settle, in ascending Owner order, each Owner `writes` are admitted for,
-/// waiting on its floor-write lock ([`settle_owner`]). A transaction that
-/// holds no other Owner's lock comes here; a write session that does took
-/// the Owner's floor-write lock before, in the same mode, without waiting
-/// ([`settle_route_without_waiting_tx`]), so the wait here is none.
+/// Settle, in ascending Owner order, each Owner `writes` are admitted for
+/// ([`settle_owner`]), taking its floor-write lock as `lock`.
 async fn settle_admitted_routes(
     conn: &mut PgConnection,
     writes: &[RouteWrite<'_>],
     rows: &mut HashMap<OwnerId, RouteRow>,
+    lock: FloorLock,
 ) -> Result<RouteAdmission, AdmissionError> {
     let mut owners: Vec<OwnerId> = writes.iter().map(|(owner, ..)| *owner).collect();
     owners.sort_unstable();
@@ -451,7 +418,7 @@ async fn settle_admitted_routes(
     for owner in owners {
         admission
             .owners
-            .extend(settle_owner(conn, &owner, writes, rows, FloorLock::Wait).await?);
+            .extend(settle_owner(conn, &owner, writes, rows, lock).await?);
     }
     Ok(admission)
 }
@@ -507,6 +474,15 @@ impl StoredRevision {
 }
 
 impl RouteAdmission {
+    /// This admission of `owner`'s write of `spaces`, with the catch-up the
+    /// write owes when its route names no space.
+    fn owing(mut self, owner: &OwnerId, spaces: &WriteSpaces) -> Self {
+        if spaces.owes_catch_up() {
+            self.catch_ups.push(*owner);
+        }
+        self
+    }
+
     /// Write what the admitted write owes the route rows, after the write
     /// succeeded and before its transaction commits.
     ///
@@ -726,7 +702,7 @@ pub(crate) async fn hold_route_revision_exclusively_tx(
     open_writes: proxiima_core::OpenWrites,
 ) -> Result<(), StorageError> {
     match open_writes {
-        proxiima_core::OpenWrites::Wait => Ok(lock(conn, std::slice::from_ref(owner), true).await?),
+        proxiima_core::OpenWrites::Wait => lock(conn, owner, LOCK_EXCLUSIVE_SQL).await,
         proxiima_core::OpenWrites::Skip => {
             let taken = sqlx::query_scalar::<_, bool>(TRY_LOCK_EXCLUSIVE_SQL)
                 .bind(owner.into_inner())
@@ -776,11 +752,7 @@ async fn settle_owner(
     } else {
         FloorHold::Exclusive
     };
-    lock_floor(conn, owner, lock, hold).await?;
-    match stored_rows(conn, std::slice::from_ref(owner))
-        .await?
-        .remove(owner)
-    {
+    match lock_floor(conn, owner, lock, hold).await? {
         Some(row) => rows.insert(*owner, row),
         None => rows.remove(owner),
     };
@@ -842,31 +814,6 @@ fn routed_again(
     routed
 }
 
-/// Take the floor-write lock of a write session's route `write`
-/// ([`route_write`]) without waiting, in the mode the write's own admission
-/// then takes it again, when the session already holds an Owner's locks,
-/// the write's Owner's included, and whether or not the Owner's row exists
-/// yet. It writes nothing: the write's admission answers what the write owes
-/// the row, and the write persists it once it succeeded. A floor-write lock
-/// another transaction holds in a conflicting mode, or waits for, answers
-/// [`StorageError::Retryable`], which the session meets by rolling back: a
-/// session that holds the lock shared from an earlier write and now raises
-/// never waits to upgrade it beside another holder.
-///
-/// # Errors
-///
-/// `Retryable` when the floor-write lock is not free to take; storage
-/// errors from the reads and the lock.
-pub(crate) async fn settle_route_without_waiting_tx(
-    conn: &mut PgConnection,
-    write: RouteWrite<'_>,
-) -> Result<(), StorageError> {
-    let owner = write.0;
-    let mut rows = stored_rows(conn, std::slice::from_ref(&owner)).await?;
-    settle_owner(conn, &owner, &[write], &mut rows, FloorLock::Try).await?;
-    Ok(())
-}
-
 /// Of `owners`, those whose minimum route revision admits `revision`, each
 /// with its route revision lock taken shared until the transaction ends: a
 /// pass over every Owner writes embedding state in `spaces` only for these,
@@ -886,14 +833,13 @@ pub(crate) async fn admitted_owners_tx(
     if owners.is_empty() {
         return Ok((Vec::new(), RouteAdmission::default()));
     }
-    lock(conn, owners, false).await?;
-    let mut rows = stored_rows(conn, owners).await?;
+    let mut rows = locked_rows(conn, owners, FloorLocks::Later).await?;
     let admitted: Vec<RouteWrite<'_>> = owners
         .iter()
         .filter(|owner| revision_meets_floor(revision, floor_of(&rows, owner)))
         .map(|owner| (*owner, revision, spaces))
         .collect();
-    let admission = settle_admitted_routes(conn, &admitted, &mut rows).await?;
+    let admission = settle_admitted_routes(conn, &admitted, &mut rows, FloorLock::Wait).await?;
     let owners = admitted
         .into_iter()
         .filter(|(owner, ..)| revision_meets_floor(revision, floor_of(&rows, owner)))
@@ -924,7 +870,7 @@ pub(crate) async fn admit_purge_tx(
     revision: Option<u64>,
 ) -> Result<(), StorageError> {
     let stored = revision.map(StoredRevision::parse).transpose()?;
-    lock(tx.as_mut(), std::slice::from_ref(owner), true).await?;
+    lock(tx.as_mut(), owner, LOCK_EXCLUSIVE_SQL).await?;
     crate::access::fences::lock_owner_fence_shared_tx(tx, owner).await?;
     let rows = stored_rows(tx.as_mut(), std::slice::from_ref(owner)).await?;
     refuse_below_floor(owner, revision, floor_of(&rows, owner))?;
@@ -1125,63 +1071,98 @@ fn floor_of(rows: &HashMap<OwnerId, RouteRow>, owner: &OwnerId) -> Option<u64> {
     rows.get(owner).and_then(|row| row.min_revision)
 }
 
+/// A row as the database answers it, every column NULL where the Owner has
+/// none.
+#[derive(sqlx::FromRow)]
+struct StoredRow {
+    owner_id: Option<uuid::Uuid>,
+    min_revision: Option<i64>,
+    purge_epoch: Option<i64>,
+    retired_model_ids: Option<Vec<String>>,
+    retired_dims: Option<Vec<i16>>,
+}
+
+impl StoredRow {
+    fn parse(self) -> Result<Option<(OwnerId, RouteRow)>, AdmissionError> {
+        let Some(owner) = self.owner_id else {
+            return Ok(None);
+        };
+        let min_revision = self
+            .min_revision
+            .map(|value| int_to_u64(value, "min_revision"))
+            .transpose()
+            .map_err(AdmissionError::Refused)?;
+        let purge_epoch = int_to_u64(self.purge_epoch.unwrap_or(0), "purge_epoch")
+            .map_err(AdmissionError::Refused)?;
+        Ok(Some((
+            OwnerId::new(owner),
+            RouteRow {
+                min_revision,
+                purge_epoch,
+                retired: self
+                    .retired_model_ids
+                    .unwrap_or_default()
+                    .into_iter()
+                    .zip(self.retired_dims.unwrap_or_default())
+                    .collect(),
+            },
+        )))
+    }
+}
+
+/// Whether a read of `owners`' rows takes their floor-write locks too.
+#[derive(Clone, Copy)]
+enum FloorLocks {
+    /// Shared, for a read, which writes no row.
+    Shared,
+    /// Not yet: a write reads from the rows how it has to hold them
+    /// ([`settle_owner`]).
+    Later,
+}
+
+/// `owners`' rows, read under their route revision locks held shared until
+/// the transaction ends, taken in ascending id order.
+async fn locked_rows(
+    conn: &mut PgConnection,
+    owners: &[OwnerId],
+    floors: FloorLocks,
+) -> Result<HashMap<OwnerId, RouteRow>, AdmissionError> {
+    let ids: Vec<uuid::Uuid> = owners.iter().map(|owner| owner.into_inner()).collect();
+    sqlx::query_as::<_, StoredRow>(
+        "SELECT owner_id, min_revision, purge_epoch, retired_model_ids, retired_dims
+           FROM proxiima_core.lock_route_rows($1, $2)",
+    )
+    .bind(&ids)
+    .bind(matches!(floors, FloorLocks::Shared))
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(AdmissionError::Sqlx)?
+    .into_iter()
+    .filter_map(|row| row.parse().transpose())
+    .collect()
+}
+
+/// `owners`' rows, read under whatever locks the transaction holds.
 async fn stored_rows(
     conn: &mut PgConnection,
     owners: &[OwnerId],
 ) -> Result<HashMap<OwnerId, RouteRow>, AdmissionError> {
-    type Row = (
-        bool,
-        Option<uuid::Uuid>,
-        Option<i64>,
-        Option<i64>,
-        Option<Vec<String>>,
-        Option<Vec<i16>>,
-    );
     let ids: Vec<uuid::Uuid> = owners.iter().map(|owner| owner.into_inner()).collect();
-    // The isolation is read in the same statement as the rows: under a
-    // snapshot isolation the read after a wait on the route revision lock
-    // could predate the raise that lock waited for.
-    let rows = sqlx::query_as::<_, Row>(
-        "SELECT current_setting('transaction_isolation') = 'read committed',
-                r.owner_id, r.min_revision, r.purge_epoch,
-                r.retired_model_ids, r.retired_dims
-           FROM (SELECT 1) AS one
+    // The isolation is checked in the same statement as the rows are read,
+    // and also where no owner has a row.
+    sqlx::query_as::<_, StoredRow>(
+        "SELECT r.owner_id, r.min_revision, r.purge_epoch, r.retired_model_ids, r.retired_dims
+           FROM proxiima_core.require_route_read_committed()
            LEFT JOIN proxiima_core.embedding_route_revisions r
              ON r.owner_id = ANY($1::uuid[])",
     )
     .bind(&ids)
     .fetch_all(&mut *conn)
     .await
-    .map_err(AdmissionError::Sqlx)?;
-    let mut stored = HashMap::with_capacity(rows.len());
-    for (read_committed, owner, min_revision, purge_epoch, retired_models, retired_dims) in rows {
-        if !read_committed {
-            return Err(AdmissionError::Refused(StorageError::Internal(
-                "embedding route revision floors are read only under READ COMMITTED".into(),
-            )));
-        }
-        if let Some(owner) = owner {
-            let min_revision = min_revision
-                .map(|value| int_to_u64(value, "min_revision"))
-                .transpose()
-                .map_err(AdmissionError::Refused)?;
-            let purge_epoch = int_to_u64(purge_epoch.unwrap_or(0), "purge_epoch")
-                .map_err(AdmissionError::Refused)?;
-            stored.insert(
-                OwnerId::new(owner),
-                RouteRow {
-                    min_revision,
-                    purge_epoch,
-                    retired: retired_models
-                        .unwrap_or_default()
-                        .into_iter()
-                        .zip(retired_dims.unwrap_or_default())
-                        .collect(),
-                },
-            );
-        }
-    }
-    Ok(stored)
+    .map_err(AdmissionError::Sqlx)?
+    .into_iter()
+    .filter_map(|row| row.parse().transpose())
+    .collect()
 }
 
 async fn raise_floor(
@@ -1261,7 +1242,7 @@ pub(crate) async fn advance_embedding_route_revision(
     let stored = StoredRevision::parse(min_revision)?;
     let mut tx = crate::platform_scope::begin_platform_transaction(pool, platform).await?;
     let result = async {
-        lock(tx.as_mut(), std::slice::from_ref(owner), true).await?;
+        lock(tx.as_mut(), owner, LOCK_EXCLUSIVE_SQL).await?;
         crate::access::fences::lock_owner_fence_shared_tx(&mut tx, owner).await?;
         let rows = stored_rows(tx.as_mut(), std::slice::from_ref(owner)).await?;
         refuse_below_floor(owner, Some(min_revision), floor_of(&rows, owner))?;

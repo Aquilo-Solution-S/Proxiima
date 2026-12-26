@@ -2,21 +2,19 @@ use super::authority::{begin_goal_edit, revalidate_goal_edit};
 use super::{
     AchieveGoalAtomicRequest, CreateGoalAtomicRequest, DecomposeGoalAtomicRequest,
     DecomposeGoalOutcome, DecomposedGoalOutcome, DraftFromPayload, GoalAuthorship, GoalChange,
-    GoalId, GoalRequestKey, GoalState, GoalWriteOutcome, LifecycleWrite, MemoryId,
+    GoalId, GoalRequestKey, GoalState, GoalWriteOutcome, JudgedRequest, MemoryId,
     ModifyGoalAtomicRequest, OwnerWritePermit, PgPool, PgSidecarRegistryFrozen, PostLockGuard,
-    PreparedGoalInsert, ReplayDeclaration, RevisionWrite, RowColumns, StorageError, SystemOrigin,
-    TransitionGoalAtomicRequest, achieve_replay_declaration, child_draft,
-    create_replay_declaration, decompose_replay_declarations, draft_from_payload,
-    draft_from_stored, edit_request_key, insert_or_replay_goal, internal, lifecycle_outcome,
-    load_prior_goal, lock_prepared_goal_writes, modify_replay_declaration,
-    persist_prepared_goal_insert, prepare_goal_insert, record_goal_replay_declaration,
-    require_goal_replay, resolve_decompose_replay_set, resolve_goal_replay,
-    transition_replay_declaration, validate_active_head, validate_evidence_in_owner,
-    validate_goal_achievement, validate_goal_transition,
+    PriorVersion, RevisionWrite, RowColumns, SeriesStep, StorageError, StoredGoal, SystemOrigin,
+    TransitionGoalAtomicRequest, achieve_replay_declaration, active_head_series, child_draft,
+    create_replay_declaration, declared_evidence, draft_from_payload, draft_from_stored,
+    edit_request_key, insert_goal, judge_goal_request, judge_goal_requests,
+    modify_replay_declaration, persist_goal_insert, prepare_goal_insert,
+    transition_replay_declaration, validate_goal_achievement, validate_goal_transition,
 };
 use crate::PgStorage;
 use crate::error::with_bounded_retry;
 use crate::ports::goal_heads::PgGoalHeadRegistration;
+use crate::verbs::goal_timeseries::lock_prepared_goal_writes;
 use proxiima_core::goal_collaboration::GoalEditPermit;
 use proxiima_core::storage_ports::GoalHeadMove;
 use proxiima_core::verbs::goal_write::GoalTransitionKind;
@@ -168,23 +166,27 @@ pub(crate) async fn create_goal_in_tx(
     let owner = req.draft.owner();
     let declaration = create_replay_declaration(req)?;
     let key = GoalRequestKey::Caller(req.draft.request_id.clone());
-    super::insert::lock_goal_requests(tx, &owner, [&key]).await?;
-    if let Some(replay) = resolve_goal_replay(tx.as_mut(), &owner, &key, &declaration).await? {
-        return Ok((replay, None));
+    // Ahead of the request key, as in a write of its own: two first writes of
+    // an owner that take its row and one key in two orders wait for each other.
+    if !role_read {
+        super::authority::fence_owner(tx, &owner, permit).await?;
     }
-    super::authority::fence_owner(tx, &owner, (!role_read).then_some(permit)).await?;
+    let request = match judge_goal_request(tx, &owner, key, declaration).await? {
+        JudgedRequest::Replay(replay) => return Ok((replay, None)),
+        JudgedRequest::Fresh(request) => request,
+    };
     let evidence = StoredEvidence::declare(
         GoalChange::Set.kind(),
-        Some(validate_evidence_in_owner(tx, &owner, req.draft.topology.evidence()).await?),
+        Some(declared_evidence(req.draft.topology.evidence())?),
     );
     let change = RevisionWrite::set(admit_set(tx, &owner, &req.draft.topology).await?);
-    let inserted = insert_or_replay_goal(
+    insert_goal(
         tx,
         sidecars,
         heads,
         &req.draft,
-        &key,
-        None,
+        request,
+        SeriesStep::Start { parent: None },
         change,
         req.context,
         RowColumns {
@@ -196,29 +198,7 @@ pub(crate) async fn create_goal_in_tx(
         },
         PostLockGuard::None,
     )
-    .await?;
-    if inserted.idempotent_replay {
-        return Ok((
-            require_goal_replay(tx.as_mut(), &owner, &key, &declaration).await?,
-            None,
-        ));
-    }
-    let dependencies = draft_dependency_ids(&req.draft);
-    let motivated_by = draft_motivation_ids(&req.draft);
-    let head = inserted.head;
-    let outcome = lifecycle_outcome(
-        tx,
-        LifecycleWrite {
-            owner: &owner,
-            inserted,
-            motivated_by: &motivated_by,
-            dependencies: &dependencies,
-            evidence: evidence.list(),
-        },
-    )
-    .await?;
-    record_goal_replay_declaration(tx.as_mut(), &key, &declaration, &outcome).await?;
-    Ok((outcome, head))
+    .await
 }
 
 pub(crate) async fn transition_goal_atomic_in_pool(
@@ -249,15 +229,21 @@ pub(crate) async fn transition_goal_atomic_in_pool(
         req.context.author_self_perspective_id,
     )
     .await?;
-    let key = edit_request_key(tx.as_mut(), permit, req.prior_goal_id, &req.request_id).await?;
+    let prior = PriorVersion::read(&mut tx, &req.owner, req.prior_goal_id).await?;
+    let series = prior.as_ref().map(PriorVersion::series);
+    let key = edit_request_key(permit, req.prior_goal_id, series, &req.request_id)?;
     let declaration = transition_replay_declaration(req);
-    if let Some(replay) = resolve_goal_replay(tx.as_mut(), &req.owner, &key, &declaration).await? {
-        revalidate_goal_edit(storage, &mut tx, fence.as_ref()).await?;
-        crate::write_wake::commit(tx).await?;
-        return Ok(replay);
-    }
-    let prior =
-        load_prior_goal(&mut tx, &req.owner, req.prior_goal_id, req.context.registry).await?;
+    let request = match judge_goal_request(&mut tx, &req.owner, key, declaration).await? {
+        JudgedRequest::Replay(replay) => {
+            revalidate_goal_edit(storage, &mut tx, fence.as_ref()).await?;
+            crate::write_wake::commit(tx).await?;
+            return Ok(replay);
+        }
+        JudgedRequest::Fresh(request) => request,
+    };
+    let prior = prior
+        .ok_or(StorageError::NotFound)?
+        .into_stored(req.context.registry)?;
     let next_state = validate_goal_transition(prior.state, &req.transition)?;
     let change = RevisionWrite::transition(&req.transition)?;
     let draft = draft_from_stored(
@@ -273,13 +259,13 @@ pub(crate) async fn transition_goal_atomic_in_pool(
     // nothing, so the evidence in force stays (`Proxiima.Goals.evidenceStatement`).
     let evidence = StoredEvidence::declare(change.change().kind(), None);
     let guard = transition_guard(&req.transition, permit, fence.as_ref());
-    let inserted = insert_or_replay_goal(
+    let (outcome, head) = insert_goal(
         &mut tx,
         sidecars,
         &storage.goal_heads(),
         &draft,
-        &key,
-        Some(req.prior_goal_id),
+        request,
+        SeriesStep::Revise(&prior),
         change,
         req.context,
         RowColumns {
@@ -293,25 +279,6 @@ pub(crate) async fn transition_goal_atomic_in_pool(
         guard,
     )
     .await?;
-    if inserted.idempotent_replay {
-        let replay = require_goal_replay(tx.as_mut(), &req.owner, &key, &declaration).await?;
-        revalidate_goal_edit(storage, &mut tx, fence.as_ref()).await?;
-        crate::write_wake::commit(tx).await?;
-        return Ok(replay);
-    }
-    let head = inserted.head;
-    let outcome = lifecycle_outcome(
-        &mut tx,
-        LifecycleWrite {
-            owner: &req.owner,
-            inserted,
-            motivated_by: &prior.motivated_by,
-            dependencies: &prior.dependencies,
-            evidence: evidence.list(),
-        },
-    )
-    .await?;
-    record_goal_replay_declaration(tx.as_mut(), &key, &declaration, &outcome).await?;
     revalidate_goal_edit(storage, &mut tx, fence.as_ref()).await?;
     recheck_prerequisite_reads(&mut tx, &req.owner, &draft, guard).await?;
     // After the last guard: a refused edit never reaches the host.
@@ -396,23 +363,29 @@ pub(crate) async fn achieve_goal_atomic_in_pool(
         req.context.author_self_perspective_id,
     )
     .await?;
-    let key = edit_request_key(tx.as_mut(), permit, req.prior_goal_id, &req.request_id).await?;
+    let prior = PriorVersion::read(&mut tx, &req.owner, req.prior_goal_id).await?;
+    let series = prior.as_ref().map(PriorVersion::series);
+    let key = edit_request_key(permit, req.prior_goal_id, series, &req.request_id)?;
     let declaration = achieve_replay_declaration(req);
-    if let Some(replay) = resolve_goal_replay(tx.as_mut(), &req.owner, &key, &declaration).await? {
-        revalidate_goal_edit(storage, &mut tx, fence.as_ref()).await?;
-        crate::write_wake::commit(tx).await?;
-        return Ok(replay);
-    }
+    let request = match judge_goal_request(&mut tx, &req.owner, key, declaration).await? {
+        JudgedRequest::Replay(replay) => {
+            revalidate_goal_edit(storage, &mut tx, fence.as_ref()).await?;
+            crate::write_wake::commit(tx).await?;
+            return Ok(replay);
+        }
+        JudgedRequest::Fresh(request) => request,
+    };
     let change = RevisionWrite::new(GoalChange::Achieve, req.note.clone())?;
     // Achieve stores only its own completion list, which follows the
     // evidence in force (`Proxiima.Goals.evidenceStatement`); its note is
     // no part of it.
     let evidence = StoredEvidence::declare(
         change.change().kind(),
-        Some(validate_evidence_in_owner(&mut tx, &req.owner, &req.evidence).await?),
+        Some(declared_evidence(&req.evidence)?),
     );
-    let prior =
-        load_prior_goal(&mut tx, &req.owner, req.prior_goal_id, req.context.registry).await?;
+    let prior = prior
+        .ok_or(StorageError::NotFound)?
+        .into_stored(req.context.registry)?;
     validate_goal_achievement(prior.state)?;
     let draft = draft_from_stored(
         &req.owner,
@@ -423,13 +396,13 @@ pub(crate) async fn achieve_goal_atomic_in_pool(
         req.authorship.clone(),
         &req.request_id,
     );
-    let inserted = insert_or_replay_goal(
+    let (outcome, head) = insert_goal(
         &mut tx,
         sidecars,
         &storage.goal_heads(),
         &draft,
-        &key,
-        Some(req.prior_goal_id),
+        request,
+        SeriesStep::Revise(&prior),
         change,
         req.context,
         RowColumns {
@@ -443,25 +416,6 @@ pub(crate) async fn achieve_goal_atomic_in_pool(
         PostLockGuard::NoOpenChildren,
     )
     .await?;
-    if inserted.idempotent_replay {
-        let replay = require_goal_replay(tx.as_mut(), &req.owner, &key, &declaration).await?;
-        revalidate_goal_edit(storage, &mut tx, fence.as_ref()).await?;
-        crate::write_wake::commit(tx).await?;
-        return Ok(replay);
-    }
-    let head = inserted.head;
-    let outcome = lifecycle_outcome(
-        &mut tx,
-        LifecycleWrite {
-            owner: &req.owner,
-            inserted,
-            motivated_by: &prior.motivated_by,
-            dependencies: &prior.dependencies,
-            evidence: evidence.list(),
-        },
-    )
-    .await?;
-    record_goal_replay_declaration(tx.as_mut(), &key, &declaration, &outcome).await?;
     revalidate_goal_edit(storage, &mut tx, fence.as_ref()).await?;
     // After the last guard: a refused edit never reaches the host.
     storage
@@ -494,6 +448,7 @@ fn draft_motivation_ids(draft: &proxiima_core::verbs::goal_write::GoalDraft) -> 
 async fn prepare_modified_goal(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     req: &ModifyGoalAtomicRequest<'_>,
+    prior: &StoredGoal,
 ) -> Result<
     (
         proxiima_core::verbs::goal_write::GoalDraft,
@@ -506,12 +461,8 @@ async fn prepare_modified_goal(
     // force stays without being read or copied
     // (`Proxiima.Goals.evidenceStatement`). An omitted motivation list
     // carries forward; a supplied one replaces it, even when empty.
-    let declared = match &req.evidence {
-        Some(evidence) => Some(validate_evidence_in_owner(tx, &req.owner, evidence).await?),
-        None => None,
-    };
+    let declared = req.evidence.as_deref().map(declared_evidence).transpose()?;
     let evidence = StoredEvidence::declare(GoalChange::Modify.kind(), declared);
-    let prior = load_prior_goal(tx, &req.owner, req.prior_goal_id, req.context.registry).await?;
     if !prior.state.is_live() {
         return Err(StorageError::ConstraintViolation(
             "goal_modify requires an Active or InProgress prior head".into(),
@@ -546,7 +497,7 @@ async fn prepare_modified_goal(
         payload: &req.replacement,
         state: prior.state,
         motivated_by,
-        dependencies: prior.dependencies,
+        dependencies: prior.dependencies.clone(),
         prerequisites,
         supersedes: Some(req.prior_goal_id),
         authorship: req.authorship.clone(),
@@ -591,24 +542,29 @@ pub(crate) async fn modify_goal_atomic_in_pool(
         req.context.author_self_perspective_id,
     )
     .await?;
-    let key = edit_request_key(tx.as_mut(), permit, req.prior_goal_id, &req.request_id).await?;
-    super::insert::lock_goal_requests(&mut tx, &req.owner, [&key]).await?;
+    let prior = PriorVersion::read(&mut tx, &req.owner, req.prior_goal_id).await?;
+    let series = prior.as_ref().map(PriorVersion::series);
+    let key = edit_request_key(permit, req.prior_goal_id, series, &req.request_id)?;
     let declaration = modify_replay_declaration(req)?;
-    if let Some(replay) = resolve_goal_replay(tx.as_mut(), &req.owner, &key, &declaration).await? {
-        revalidate_goal_edit(storage, &mut tx, fence.as_ref()).await?;
-        crate::write_wake::commit(tx).await?;
-        return Ok(replay);
-    }
-    // `begin_goal_edit` read the caller's membership under this fence.
-    super::authority::fence_owner(&mut tx, &req.owner, None).await?;
-    let (draft, evidence) = prepare_modified_goal(&mut tx, req).await?;
-    let inserted = insert_or_replay_goal(
+    let request = match judge_goal_request(&mut tx, &req.owner, key, declaration).await? {
+        JudgedRequest::Replay(replay) => {
+            revalidate_goal_edit(storage, &mut tx, fence.as_ref()).await?;
+            crate::write_wake::commit(tx).await?;
+            return Ok(replay);
+        }
+        JudgedRequest::Fresh(request) => request,
+    };
+    let prior = prior
+        .ok_or(StorageError::NotFound)?
+        .into_stored(req.context.registry)?;
+    let (draft, evidence) = prepare_modified_goal(&mut tx, req, &prior).await?;
+    let (outcome, head) = insert_goal(
         &mut tx,
         sidecars,
         &storage.goal_heads(),
         &draft,
-        &key,
-        Some(req.prior_goal_id),
+        request,
+        SeriesStep::Revise(&prior),
         RevisionWrite::new(GoalChange::Modify, None)?,
         req.context,
         RowColumns {
@@ -621,27 +577,6 @@ pub(crate) async fn modify_goal_atomic_in_pool(
         PostLockGuard::None,
     )
     .await?;
-    if inserted.idempotent_replay {
-        let replay = require_goal_replay(tx.as_mut(), &req.owner, &key, &declaration).await?;
-        revalidate_goal_edit(storage, &mut tx, fence.as_ref()).await?;
-        crate::write_wake::commit(tx).await?;
-        return Ok(replay);
-    }
-    let dependencies = draft_dependency_ids(&draft);
-    let motivated_by = draft_motivation_ids(&draft);
-    let head = inserted.head;
-    let outcome = lifecycle_outcome(
-        &mut tx,
-        LifecycleWrite {
-            owner: &req.owner,
-            inserted,
-            motivated_by: &motivated_by,
-            dependencies: &dependencies,
-            evidence: evidence.list(),
-        },
-    )
-    .await?;
-    record_goal_replay_declaration(tx.as_mut(), &key, &declaration, &outcome).await?;
     revalidate_goal_edit(storage, &mut tx, fence.as_ref()).await?;
     // After the last guard: a refused edit never reaches the host.
     storage
@@ -663,46 +598,47 @@ pub(crate) async fn decompose_goal_atomic_in_pool(
     let scope = crate::owner_scope::require_owner_scope(permit.owner_scope())?;
     let writer = scope.writer();
     let mut tx = crate::owner_scope::begin_owner_transaction(pool, scope).await?;
-    let declarations = decompose_replay_declarations(req)?;
-    let keys = req
+    let requests = match judge_goal_requests(&mut tx, req).await? {
+        JudgedRequest::Replay(replay) => {
+            crate::write_wake::commit(tx).await?;
+            return Ok(replay);
+        }
+        JudgedRequest::Fresh(requests) => requests,
+    };
+    super::authority::fence_owner(&mut tx, &req.owner, permit).await?;
+    let parent = active_head_series(&mut tx, &req.owner, req.parent_goal_id).await?;
+    super::prerequisites::admit_children(&mut tx, req, parent).await?;
+
+    let drafts = req
         .children
         .iter()
-        .map(|child| GoalRequestKey::Caller(child.request_id.clone()));
-    super::insert::lock_goal_requests(&mut tx, &req.owner, &keys.collect::<Vec<_>>()).await?;
-    if let Some(replay) = resolve_decompose_replay_set(tx.as_mut(), req, &declarations).await? {
-        crate::write_wake::commit(tx).await?;
-        return Ok(replay);
-    }
-    super::authority::fence_owner(&mut tx, &req.owner, Some(permit)).await?;
-    validate_active_head(&mut tx, &req.owner, req.parent_goal_id).await?;
-    super::prerequisites::admit_children(&mut tx, req).await?;
-
-    let mut prepared_children: Vec<(
-        PreparedGoalInsert<'_>,
-        StoredEvidence<super::EvidenceTarget>,
-        &ReplayDeclaration,
-        GoalRequestKey,
-    )> = Vec::with_capacity(req.children.len());
-    let parent = req.parent_goal_id;
-    for (child, declaration) in req.children.iter().zip(&declarations) {
-        let change = RevisionWrite::new(GoalChange::DecomposeChild { parent }, None)?;
+        .map(|child| {
+            child_draft(
+                &req.owner,
+                req.parent_goal_id,
+                &req.topology,
+                &req.authorship,
+                child,
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut inserts = Vec::with_capacity(drafts.len());
+    let mut prepared = Vec::with_capacity(drafts.len());
+    for ((child, draft), request) in req.children.iter().zip(&drafts).zip(requests) {
+        let change = GoalChange::DecomposeChild {
+            parent: req.parent_goal_id,
+        };
+        let change = RevisionWrite::new(change, None)?;
         let evidence = StoredEvidence::declare(
             change.change().kind(),
-            Some(validate_evidence_in_owner(&mut tx, &req.owner, &child.evidence).await?),
+            Some(declared_evidence(&child.evidence)?),
         );
-        let draft = child_draft(
-            &req.owner,
-            req.parent_goal_id,
-            &req.topology,
-            &req.authorship,
-            child,
-        )?;
-        let key = GoalRequestKey::Caller(child.request_id.clone());
-        let prepared = prepare_goal_insert(
-            &mut tx,
-            &draft,
-            &key,
-            None,
+        let (insert, write) = prepare_goal_insert(
+            draft,
+            request,
+            SeriesStep::Start {
+                parent: Some(parent),
+            },
             change,
             req.context,
             RowColumns {
@@ -712,52 +648,20 @@ pub(crate) async fn decompose_goal_atomic_in_pool(
                 write_act_t: None,
                 evidence: &evidence,
             },
-        )
-        .await?;
-        prepared_children.push((prepared, evidence, declaration, key));
+        )?;
+        inserts.push(insert);
+        prepared.push(write);
     }
 
-    if prepared_children.iter().any(|(prepared, _, _, _)| {
-        matches!(
-            &prepared.preparation,
-            super::GoalWritePreparation::Replay(_)
-        )
-    }) {
-        let replay = resolve_decompose_replay_set(tx.as_mut(), req, &declarations)
-            .await?
-            .ok_or_else(|| internal("prepared Goal replay disappeared before declaration proof"))?;
-        crate::write_wake::commit(tx).await?;
-        return Ok(replay);
-    }
-
-    // One union lock makes crossed child target sets wait in the same sorted order.
-    let lock_items: Vec<&super::GoalWritePreparation> = prepared_children
-        .iter()
-        .map(|(child, _, _, _)| &child.preparation)
-        .collect();
-    lock_prepared_goal_writes(&mut tx, &lock_items).await?;
+    let locked = lock_prepared_goal_writes(&mut tx, prepared).await?;
     // Recheck the parent after locking so an intervening transition aborts before the first child write.
-    validate_active_head(&mut tx, &req.owner, req.parent_goal_id).await?;
+    active_head_series(&mut tx, &req.owner, req.parent_goal_id).await?;
 
-    let mut children = Vec::with_capacity(prepared_children.len());
-    let mut moves = Vec::with_capacity(prepared_children.len());
-    for (prepared, evidence, declaration, key) in prepared_children {
-        // A replayed child was already returned above; `lifecycle_outcome`
-        // holds the single guard for the state that cannot happen here.
-        let inserted = persist_prepared_goal_insert(&mut tx, sidecars, heads, &prepared).await?;
-        moves.extend(inserted.head);
-        let outcome = lifecycle_outcome(
-            &mut tx,
-            LifecycleWrite {
-                owner: &req.owner,
-                inserted,
-                motivated_by: &draft_motivation_ids(&prepared.draft),
-                dependencies: &draft_dependency_ids(&prepared.draft),
-                evidence: evidence.list(),
-            },
-        )
-        .await?;
-        record_goal_replay_declaration(tx.as_mut(), &key, declaration, &outcome).await?;
+    let mut children = Vec::with_capacity(inserts.len());
+    let mut moves = Vec::with_capacity(inserts.len());
+    for (insert, locked) in inserts.into_iter().zip(&locked) {
+        let (outcome, head) = persist_goal_insert(&mut tx, sidecars, heads, insert, locked).await?;
+        moves.extend(head);
         children.push(DecomposedGoalOutcome { outcome });
     }
 
