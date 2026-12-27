@@ -2438,6 +2438,7 @@ class Places:
                                       " settings, by another version, for another sign-in or for another space. The server stores no turn twice.")
             else:
                 self.stayed = kept["stayed"]
+        self.changed = read is None or not isinstance(still, dict)
         self.lost = made_for is None and read is None
         self.read = {path: Place.kept(value) for path, value in (read or {}).items()}
         if isinstance(still, dict):
@@ -2455,16 +2456,30 @@ class Places:
         if place is not None and place.fits(path):
             return place
         if self.made_for is not None:
-            self.stayed.pop(path, None)
+            if self.stayed.pop(path, None) is not None:
+                self.changed = True
             return Place.new()
         with contextlib.suppress(FileNotFoundError):  # an app removed it since it was listed
             if place is None and os.path.getmtime(path) >= int(start):  # a file's clock can lag a little
                 return Place.new()
         return None
 
-    def settle(self, starts: dict[str, float]) -> None:
-        """Has the turns go by their own time in each file of the stream that shows no place."""
-        self.mark({path: 0 for path, start in starts.items() if self._shown(path, start) is None}, time.time())
+    def settle(self, starts: dict[str, float]) -> set[str]:
+        """Mark files with no usable place together. Skip settled files on the second pass,
+        but check the mark again before reading a file that may have changed during the wait."""
+        mark, settled = {}, set()
+        for path, start in starts.items():
+            place = self._shown(path, start)
+            if place is None:
+                mark[path] = 0
+            elif path in self.read and not self._has_more(path, place):
+                settled.add(path)
+        self.mark(mark, time.time())
+        return settled
+
+    def _has_more(self, path: str, place: Place) -> bool:
+        seen = look_at(path)
+        return seen is not None and (seen[0] not in (place.read, place.open) or bool(self.made_for is not None and place.open))
 
     def in_file(self, path: str, start: float | None) -> Place | None:
         """Where to read `path` on; None where it holds no more, or where an app is writing it
@@ -2473,11 +2488,8 @@ class Places:
         place = self._shown(path, start)
         if place is None:
             return None
-        self.read[path] = place
-        seen = look_at(path)
-        if seen is None or (seen[0] in (place.read, place.open) and (self.made_for is None or not place.open)):
-            return None
-        return place
+        self.pass_to(path, place)
+        return place if self._has_more(path, place) else None
 
     def mark(self, files: dict[str, int | None], now: float) -> None:
         """Keeps that all each file held at `now` was there already: it is passed over, or, with a
@@ -2490,16 +2502,20 @@ class Places:
         looked = time.time()
         for path, (size, changed) in first.items():
             read = 0 if changed / 1e9 >= now else files[path]
-            self.read[path] = Place.at(path, size, size if read is None else read, looked)
+            self.pass_to(path, Place.at(path, size, size if read is None else read, looked))
         moving = [path for path, seen in first.items() if now - seen[1] / 1e9 <= AT_REST]
         if moving:
             time.sleep(AT_REST)
-            self.read.update({path: NOWHERE for path in moving if look_at(path) != first[path]})
+            for path in moving:
+                if look_at(path) != first[path]:
+                    self.pass_to(path, NOWHERE)
 
     def pass_to(self, path: str, place: Place, stayed: str | None = None) -> None:
         """Counts what stands before `place` as dealt with, and an exchange that ends there as one
         that stays here for the reason `stayed`."""
-        self.read[path] = place
+        if self.read.get(path) != place or stayed:
+            self.changed = True
+            self.read[path] = place
         if stayed:
             of_file = self.stayed.setdefault(path, {})
             of_file[stayed] = of_file.get(stayed, 0) + 1
@@ -2509,6 +2525,7 @@ class Places:
         read = {path: place.record() for path, place in self.read.items()}
         still = {path: place.open for path, place in self.read.items() if place.open}
         save(self.path, {"read": read, "open": still, **({} if self.made_for is None else {"made_for": self.made_for, "stayed": self.stayed})})
+        self.changed = False
 
 
 def _counts(value: object) -> bool:
@@ -2879,7 +2896,8 @@ def leaving(read: tuple[Reading, ...], settings: Settings, tally: Tally, places:
                 if known is None or (reading.start or 0.0) < (known[1].start or 0.0):
                     files[reader.path] = (reader, reading)
     if places and streams:
-        places.settle({path: reading.start for path, (_, reading) in files.items()})
+        for path in places.settle({path: reading.start for path, (_, reading) in files.items()}):
+            del files[path]
     order = files.keys() if streams else ordered_files(files.keys())
     for path in order:
         reader, reading = files[path]
@@ -3122,6 +3140,8 @@ class Outbox:
                 self.places.pass_to(line.path, line.place, None if stayed in (None, Held.EARLIER) else stayed.name.lower())
 
     def save(self) -> None:
+        if self.sent == self.saved and not self.places.changed:
+            return
         self.answers.save()
         self.places.save()  # last, so that a line counts as passed only with all that is told of it kept
         self.saved = self.sent

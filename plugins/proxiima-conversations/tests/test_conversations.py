@@ -1313,6 +1313,16 @@ class Sending(Machine):
         self.assertEqual(self.send(), [])
         self.assertEqual(self.server.opened, opened)
 
+    def test_an_idle_pass_opens_each_session_once_and_keeps_its_offsets(self):
+        for session in ("first", "second"):
+            self.say(session, session)
+        self.send()
+        with (unittest.mock.patch("builtins.open", wraps=open) as opened,
+              unittest.mock.patch.object(conversations, "save", wraps=conversations.save) as saved):
+            self.assertEqual(self.send(), [])
+        paths = [Path(call.args[0]) for call in opened.call_args_list if isinstance(call.args[0], (str, Path))]
+        self.assertEqual(([paths.count(path) for path in self.sessions.glob("*.jsonl")], saved.call_count), ([1, 1], 0))
+
     def test_a_turn_the_server_did_not_answer_for_is_sent_again(self):
         self.say("first")
         self.say("second")
