@@ -238,6 +238,7 @@ pub async fn stage_previous_head(
         "DROP INDEX proxiima_core.memory_forgotten_owner_t_idx",
         "DROP INDEX proxiima_core.utterance_v1_conversation_idx",
         "DROP INDEX proxiima_core.memory_utterance_age_idx",
+        "DROP INDEX proxiima_core.ingest_keys_t_idx",
         "ALTER TABLE proxiima_core.goal_replay_declaration
              DROP COLUMN prior_goal_t,
              DROP COLUMN prior_handle",

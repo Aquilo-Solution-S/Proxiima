@@ -3297,3 +3297,45 @@ async fn a_debt_on_a_claimed_key_is_kept_and_reported() {
     let _ = drop_db(&db_name).await;
     result.expect("claimed-key drain test failed");
 }
+
+#[tokio::test]
+async fn one_erase_reads_only_its_receipt() -> Result<(), Box<dyn std::error::Error>> {
+    let (pg, _db) = crate::test_fixtures::fresh_pg("receipt_reads").await;
+    let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
+    let t = crate::test_fixtures::TestMemory::fact()
+        .source("source", "turn")
+        .create(&pg, owner)
+        .await?
+        .memory_id
+        .into_inner();
+    let pool = pg.pool_for_tests();
+    sqlx::query(
+        "INSERT INTO proxiima_core.ingest_keys (owner_id, source_id, ingest_key, t)
+                 SELECT $1, 'source', i::text, uuidv7() FROM generate_series(1, 10000) i",
+    )
+    .bind(owner.into_inner())
+    .execute(pool)
+    .await?;
+    sqlx::query("ANALYZE proxiima_core.ingest_keys")
+        .execute(pool)
+        .await?;
+    let mut tx = pool.begin().await?;
+    let _plan = erase_memory(
+        &mut tx,
+        &core_pg_sidecars(),
+        &erase_context(surfaces()),
+        &owner,
+        t,
+    )
+    .await?;
+    let (reads, deleted): (i64, i64) = sqlx::query_as(
+        "SELECT seq_tup_read + idx_tup_fetch, n_tup_del FROM pg_stat_xact_user_tables
+          WHERE schemaname='proxiima_core' AND relname='ingest_keys'",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    eprintln!("receipt reads {reads}");
+    assert_eq!(deleted, 1);
+    assert!(reads <= 2, "read {reads} receipts");
+    Ok(())
+}
