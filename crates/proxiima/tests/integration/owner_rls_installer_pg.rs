@@ -1302,6 +1302,254 @@ async fn the_record_is_platform_scope_only() {
     conn.close().await.expect("close");
 }
 
+/// Force a definitions pass while an outgoing request holds `AccessShareLock`.
+/// The runner sets its own short `lock_timeout` (`Proxiima.Migrations.lockWaitMillis`).
+#[tokio::test]
+async fn unchanged_policies_leave_readers_running() {
+    let db = example_engine::migrated_db("proxiima_policy_reader").await;
+    let pg = migration_storage(&db).await;
+    // Isolate these four reader locks. Following RLS into memory would
+    // also block the definitions pass when it replaces memory triggers.
+    let mut conn = PgConnection::connect(&db.admin_url())
+        .await
+        .expect("reader connection");
+    migrate_example(&pg).await;
+    sqlx::query("DROP FUNCTION proxiima_core.definitions_applied()")
+        .execute(&mut conn)
+        .await
+        .expect("force the definitions pass");
+    let mut reader = conn.begin().await.expect("reader transaction");
+    sqlx::raw_sql(
+        "SELECT 1 FROM proxiima_example.notebooks LIMIT 1;
+         SELECT 1 FROM proxiima_example.stamp_v1 LIMIT 1;
+         SELECT 1 FROM proxiima_core.projection LIMIT 1;
+         SELECT 1 FROM proxiima_core.goal_head LIMIT 1;",
+    )
+    .execute(&mut *reader)
+    .await
+    .expect("read recorded, Follows, search and Goal tables");
+    migrate_example(&pg).await;
+    reader.rollback().await.expect("release reader");
+    assert_eq!(altered_policy_refusal(&pg).await, None);
+    pg.clone_pool_for_backend().close().await;
+}
+
+#[tokio::test]
+async fn definitions_restore_altered_goal_and_search_reader_policies() {
+    let db = example_engine::migrated_db("proxiima_reader_repair").await;
+    let pg = migration_storage(&db).await;
+    let mut conn = PgConnection::connect(db.platform_url())
+        .await
+        .expect("platform connection");
+    let readers = "SELECT policyname::text, qual FROM pg_policies
+                    WHERE schemaname = 'proxiima_core'
+                      AND (tablename, policyname) IN (
+                          ('goal_head', 'proxiima_goal_reader'),
+                          ('projection', 'proxiima_search_candidates'))
+                    ORDER BY policyname";
+    let installed: Vec<(String, String)> = sqlx::query_as(readers)
+        .fetch_all(&mut conn)
+        .await
+        .expect("installed reader policies");
+    assert_eq!(installed.len(), 2);
+    sqlx::raw_sql(
+        "ALTER POLICY proxiima_goal_reader ON proxiima_core.goal_head USING (false);
+         ALTER POLICY proxiima_search_candidates ON proxiima_core.projection USING (false);
+         DROP FUNCTION proxiima_core.definitions_applied();",
+    )
+    .execute(&mut conn)
+    .await
+    .expect("alter both reader predicates and force the definitions pass");
+
+    migrate_example(&pg).await;
+    let restored: Vec<(String, String)> = sqlx::query_as(readers)
+        .fetch_all(&mut conn)
+        .await
+        .expect("reader policies after migration");
+    assert_eq!(restored, installed);
+    pg.clone_pool_for_backend().close().await;
+}
+
+#[tokio::test]
+async fn policy_repairs_restore_flags_dropped_policy_and_fingerprint() {
+    let db = example_engine::migrated_db("proxiima_policy_repair").await;
+    let pg = migration_storage(&db).await;
+    let mut conn = PgConnection::connect(db.platform_url())
+        .await
+        .expect("platform connection");
+    let generated = policies(&mut conn).await;
+    let comment = "SELECT obj_description(oid, 'pg_policy') FROM pg_policy
+                   WHERE polrelid = 'proxiima_example.notebooks'::regclass
+                     AND polname = 'proxiima_platform'";
+    let fingerprint: String = sqlx::query_scalar(comment)
+        .fetch_one(&mut conn)
+        .await
+        .expect("installed fingerprint");
+    for change in [
+        "ALTER TABLE proxiima_example.notebooks NO FORCE ROW LEVEL SECURITY",
+        "ALTER TABLE proxiima_example.notebooks DISABLE ROW LEVEL SECURITY",
+        "DROP POLICY proxiima_owner_write ON proxiima_example.notebooks",
+        "COMMENT ON POLICY proxiima_platform ON proxiima_example.notebooks IS NULL",
+        "COMMENT ON POLICY proxiima_platform ON proxiima_example.notebooks IS 'other'",
+    ] {
+        sqlx::query(change)
+            .execute(&mut conn)
+            .await
+            .expect("apply drift");
+        migrate_example(&pg).await;
+        assert_eq!(policies(&mut conn).await, generated, "{change}");
+        let restored: String = sqlx::query_scalar(comment)
+            .fetch_one(&mut conn)
+            .await
+            .expect("restored fingerprint");
+        assert_eq!(restored, fingerprint, "{change}");
+    }
+    pg.clone_pool_for_backend().close().await;
+}
+
+#[tokio::test]
+async fn policy_follows_the_current_table_owner() {
+    let db = example_engine::migrated_db("proxiima_policy_role").await;
+    let pg = migration_storage(&db).await;
+    let mut conn = PgConnection::connect(&db.admin_url())
+        .await
+        .expect("original owner connection");
+    // Install as the original owner, then hand the table to the migration role.
+    sqlx::raw_sql(
+        "CREATE TABLE proxiima_example.probe (owner_id uuid);
+         SELECT proxiima_core.install_owner_rls_table('proxiima_example', 'probe', 'owner_id');
+         DO $$ BEGIN
+             EXECUTE format('ALTER TABLE proxiima_example.probe OWNER TO %I',
+                (SELECT pg_get_userbyid(relowner) FROM pg_class
+                  WHERE oid = 'proxiima_example.notebooks'::regclass));
+         END $$;",
+    )
+    .execute(&mut conn)
+    .await
+    .expect("transfer table ownership");
+    let matches = "SELECT polroles = ARRAY[relowner] FROM pg_policy JOIN pg_class ON polrelid = pg_class.oid
+                   WHERE polrelid = 'proxiima_example.probe'::regclass AND polname = 'proxiima_platform'";
+    assert!(
+        !sqlx::query_scalar::<_, bool>(matches)
+            .fetch_one(&mut conn)
+            .await
+            .expect("original policy role")
+    );
+    migrate_example(&pg).await;
+    assert!(
+        sqlx::query_scalar::<_, bool>(matches)
+            .fetch_one(&mut conn)
+            .await
+            .expect("reinstalled policy role")
+    );
+    pg.clone_pool_for_backend().close().await;
+}
+
+#[tokio::test]
+async fn policy_tracks_column_class_and_memory_foreign_key() {
+    use proxiima::NamedMigrator;
+    use proxiima::spiice::SpiiceBundle;
+    use proxiima_example::ExampleSpiice;
+    use sqlx::migrate::{Migration, MigrationType, Migrator};
+    use std::borrow::Cow;
+
+    let db = example_engine::migrated_db("proxiima_policy_inputs").await;
+    let pg = migration_storage(&db).await;
+    let mut conn = PgConnection::connect(db.platform_url())
+        .await
+        .expect("platform connection");
+    sqlx::raw_sql(
+        "CREATE TABLE proxiima_example.probe (
+             first_owner uuid, next_owner uuid, first_key uuid, next_key uuid,
+             CONSTRAINT parent FOREIGN KEY (first_key) REFERENCES proxiima_core.memory(t));
+         SELECT proxiima_core.install_owner_rls_table('proxiima_example', 'probe', 'owner_id', 'first_owner');",
+    )
+    .execute(&mut conn)
+    .await
+    .expect("record initial owner column");
+    let mut migrations = Vec::new();
+    for (version, change, present, absent) in [
+        (
+            1,
+            "SELECT proxiima_core.install_owner_rls_table('proxiima_example', 'probe', 'owner_id', 'next_owner')",
+            "next_owner",
+            "first_owner",
+        ),
+        (
+            2,
+            "SELECT proxiima_core.install_owner_rls_table('proxiima_example', 'probe', 'memory_owner')",
+            "first_key",
+            "next_owner",
+        ),
+        (
+            3,
+            "ALTER TABLE proxiima_example.probe DROP CONSTRAINT parent,
+             ADD FOREIGN KEY (next_key) REFERENCES proxiima_core.memory(t)",
+            "next_key",
+            "first_key",
+        ),
+    ] {
+        migrations.push(Migration::new(
+            version,
+            Cow::Borrowed(present),
+            MigrationType::Simple,
+            change.into_sql_str(),
+            false,
+        ));
+        let mut sources = ExampleSpiice::migrators();
+        sources.push(NamedMigrator::spiice(
+            "policy-inputs",
+            Migrator {
+                migrations: Cow::Owned(migrations.clone()),
+                ..Migrator::DEFAULT
+            },
+        ));
+        proxiima::run_core_and_spiice_migrations(&pg, sources, &example_engine::frozen_sidecars())
+            .await
+            .expect("change the policy input in this run");
+        let expressions: Vec<String> = sqlx::query_scalar(
+            "SELECT pg_get_expr(polqual, polrelid) FROM pg_policy
+              WHERE polrelid = 'proxiima_example.probe'::regclass
+                AND polname IN ('proxiima_owner_read', 'proxiima_owner_write')",
+        )
+        .fetch_all(&mut conn)
+        .await
+        .expect("read both predicates");
+        assert_eq!(expressions.len(), 2);
+        for expr in expressions {
+            assert!(
+                expr.contains(present) && !expr.contains(absent),
+                "{change}: {expr}"
+            );
+        }
+    }
+    pg.clone_pool_for_backend().close().await;
+}
+
+#[tokio::test]
+async fn policy_replaces_an_older_generated_predicate_with_the_same_class() {
+    let db = example_engine::migrated_db("proxiima_policy_version").await;
+    let pg = migration_storage(&db).await;
+    let mut conn = PgConnection::connect(db.platform_url())
+        .await
+        .expect("platform connection");
+    let generated = policies(&mut conn).await;
+    // The old installer recorded its own SQL and catalog text consistently.
+    sqlx::raw_sql(
+        "DROP POLICY proxiima_owner_read ON proxiima_example.notebooks;
+         SELECT proxiima_core.owner_rls_apply_policies(
+             'proxiima_example', 'notebooks', 'owner_id IS NOT NULL', 'false')",
+    )
+    .execute(&mut conn)
+    .await
+    .expect("install previous predicates");
+    assert_ne!(policies(&mut conn).await, generated);
+    assert_eq!(altered_policy_refusal(&pg).await, None);
+    migrate_example(&pg).await;
+    assert_eq!(policies(&mut conn).await, generated);
+    pg.clone_pool_for_backend().close().await;
+}
+
 /// A recorded table whose owner policies were replaced by an older generation
 /// has the generated policies again after a plain migration run.
 #[tokio::test]

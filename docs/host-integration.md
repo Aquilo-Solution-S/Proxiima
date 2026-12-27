@@ -1068,15 +1068,24 @@ count does not describe.
 
 Core is the only installer of the owner policy. `install_sidecar`,
 `install_owner_rls_table` and `install_owner_rls` generate the three policies of
-a table and record its class and owner column in the same call. Every migration
-run, including one with nothing pending, ends by reinstalling the generated
-policies of every recorded table, so whatever a migration or a hand edit wrote
-on a recorded table is overwritten. Reinstalling takes an ACCESS EXCLUSIVE lock
-on each recorded table, as the Follows sync does, in one transaction bounded by
-the runner's five-second lock timeout: a long-open transaction on one of them
-fails the run, and the next run retries. Serving boot takes no lock; it only
-validates. A Follows table is governed by its mark and has no record; when its
-mark is removed it has neither, and is refused like any other unrecorded table.
+a table and record its class and owner column in the same call. A Follows table
+is governed by its mark instead of a class record. Removing the mark leaves
+the table unrecorded.
+
+Every migration run checks recorded and Follows tables, even with no pending
+SQL. The next run restores an altered or dropped generated policy on these
+tables and refuses a table with an extra one. Core reapplies policies only
+where the generated policies have changed, the catalog or policy fingerprint
+differs from the last installation, or either `ENABLE` or `FORCE` is missing
+from row security. Serving boot only validates.
+
+On a database whose policies carry no fingerprints, such as one last
+migrated by v0.6.0 or earlier, the first run applies every table's policies
+once more.
+See [when to stop the old version before migrating](operate.md#postgresql-and-migrations).
+Policy changes take an `ACCESS EXCLUSIVE` lock only on the affected tables.
+If a conflicting transaction holds up a lock for five seconds, the run fails
+and the next run retries.
 
 Serving boot and the end of a migration run refuse a table of a composed schema
 that carries owner policies but has no record and no mark, naming each table.
