@@ -237,6 +237,8 @@ and preserves each leg's order (request order for `subject`, relevance for
 `question`, newest-first for `cue_touch` and Goals). Its question leg leaves
 out the schemas whose contracts declare them out of recall, among them raw
 conversation turns, which it answers [apart](#conversation-turns-stand-apart).
+A `core_recall` sketch also carries a search hit's `created_at` and, on a Fact,
+its `occurred_at`; a Goal's `created_at` is what Goal reads call `changed_at`.
 
 When question matches fill the packet, the first eligible Goal motivated
 by an explicitly supplied current Perspective can take the last question

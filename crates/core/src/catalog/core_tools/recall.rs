@@ -132,6 +132,25 @@ pub struct RecallSketch {
     #[serde(deserialize_with = "Option::deserialize")]
     pub space: Option<String>,
     pub kind: EntityKind,
+    /// When this version was written, as in `core_search_memories`; for a
+    /// Goal, its last change. Absent only in an answer stored before
+    /// sketches carried it.
+    #[serde(
+        default,
+        with = "time::serde::rfc3339::option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "Option<String>")]
+    pub created_at: Option<time::OffsetDateTime>,
+    /// When a Fact was observed, as in `core_search_memories`. Absent for
+    /// every other kind.
+    #[serde(
+        default,
+        with = "time::serde::rfc3339::option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "Option<String>")]
+    pub occurred_at: Option<time::OffsetDateTime>,
     pub sketch: String,
     pub reason: RecallReason,
     /// Who said a conversation turn, where, with which tool and when. Absent
@@ -636,6 +655,7 @@ fn ordered_sketches(
 struct Entry {
     handle: Uuid,
     kind: EntityKind,
+    occurred_at: Option<time::OffsetDateTime>,
     reason: RecallReason,
     sketch: String,
     owner: crate::OwnerId,
@@ -722,6 +742,7 @@ impl Packet {
         self.entries.push(Entry {
             handle: key,
             kind,
+            occurred_at: sketch.occurred_at,
             reason,
             sketch: truncate_sketch(&sketch.text),
             owner: sketch.owner,
@@ -822,6 +843,8 @@ impl Packet {
                 handle: entry.handle.to_string(),
                 space: Some(entry.space),
                 kind: entry.kind,
+                created_at: Some(MemoryId::new(entry.handle).created_at()),
+                occurred_at: entry.occurred_at,
                 sketch: entry.sketch,
                 reason: entry.reason,
                 turn: entry.turn,
@@ -950,6 +973,7 @@ mod tests {
             owner: crate::UserId::new(Uuid::from_u128(1)).into(),
             kind,
             text: text.into(),
+            occurred_at: None,
         }
     }
 
@@ -1077,7 +1101,9 @@ mod wire_tests {
         let sketch = RecallSketch {
             handle: "h".into(),
             space: Some("current".into()),
-            kind: EntityKind::Perspective,
+            kind: EntityKind::Fact,
+            created_at: Some(time::OffsetDateTime::UNIX_EPOCH + time::Duration::days(1)),
+            occurred_at: Some(time::OffsetDateTime::UNIX_EPOCH),
             sketch: "s".into(),
             reason: RecallReason::CueTouch,
             turn: None,
@@ -1085,8 +1111,9 @@ mod wire_tests {
         assert_eq!(
             serde_json::to_value(&sketch).expect("serializes"),
             serde_json::json!({
-                "handle": "h", "space": "current", "kind": "Perspective", "sketch": "s",
-                "reason": "cue_touch"
+                "handle": "h", "space": "current", "kind": "Fact",
+                "created_at": "1970-01-02T00:00:00Z", "occurred_at": "1970-01-01T00:00:00Z",
+                "sketch": "s", "reason": "cue_touch"
             })
         );
         for (reason, word) in [
@@ -1103,6 +1130,18 @@ mod wire_tests {
             schema.contains("cue_touch") && schema.contains("Perspective"),
             "{schema}"
         );
+    }
+
+    /// A host keeps the answer of a recall that waited for approval, so one
+    /// stored before sketches carried dates still reads, and gains none.
+    #[test]
+    fn a_stored_sketch_without_dates_reads_and_stays_undated() {
+        let stored = serde_json::json!({
+            "handle": "h", "space": "current", "kind": "Fact", "sketch": "s",
+            "reason": "question"
+        });
+        let sketch: RecallSketch = serde_json::from_value(stored.clone()).expect("reads");
+        assert_eq!(serde_json::to_value(sketch).expect("serializes"), stored);
     }
 
     /// #676: a sketch always carries `space`, null only when the owner is unknown.

@@ -8,10 +8,13 @@ use crate::{
 /// Persisted recall/think one-liner. Plumbing; not a kernel sort.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemorySketch {
+    /// Also says when the version was written: [`MemoryId::created_at`].
     pub id: MemoryId,
     pub owner: OwnerId,
     pub kind: EntityKind,
     pub text: String,
+    /// When a Fact was observed; `None` for every other kind.
+    pub occurred_at: Option<time::OffsetDateTime>,
 }
 
 /// How many current memories a read set holds, by kind: one per series head

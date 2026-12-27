@@ -237,6 +237,7 @@ impl MemoryReadPort for PgStorage {
                 owner: row.owner,
                 kind: row.kind,
                 text: row.text,
+                occurred_at: row.occurred_at,
             })
             .collect())
     }

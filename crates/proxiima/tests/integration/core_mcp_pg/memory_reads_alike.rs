@@ -3,6 +3,7 @@
 //! and a search hit and a by-id read of one memory report the same body and
 //! tags, both derived from the schema's search declaration.
 
+use super::goal_evidence_kinds::{Env, handle_of};
 use super::*;
 use proxiima_core::catalog::core_tools::{
     get_memory::GetMemoryOutput, recall::RecallOutput, think::ThinkOutput,
@@ -513,4 +514,75 @@ async fn every_read_of_a_turn_carries_the_same_turn() {
     .await;
 
     result.expect("turn read parity test failed");
+}
+
+/// A recall sketch carries the dates the memory's other reads give it, however
+/// the recall reached it: a Fact observed before it was stored, a conclusion
+/// and a stance over it, and a Goal changed after it was set.
+#[tokio::test]
+async fn a_recall_sketch_carries_the_dates_of_the_other_reads() {
+    let env = Env::new("proxiima_core_recall_dates")
+        .await
+        .expect("PG required for tests");
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let observed = "2026-03-01T09:00:00Z";
+        let fact = handle_of(
+            &env.call(
+                "core_remember",
+                serde_json::json!({"title": "datedrecall note", "body": "datedrecall note",
+                    "tags": [], "observed_at": observed}),
+            )
+            .await?,
+        )?;
+        let conclusion = env.derive("datedrecall conclusion", &fact).await?;
+        let stance = env.interpret("datedrecall stance", &fact).await?;
+        let set = handle_of(&env.set_goal(&[&fact], &stance, "datedrecall-set").await?)?;
+        let goal = handle_of(&env.modify_goal(&set, None, "datedrecall-changed").await?)?;
+
+        let row = |answer: &serde_json::Value, list: &str, key: &str, id: &str| {
+            answer[list]
+                .as_array()
+                .and_then(|rows| rows.iter().find(|row| row[key] == id))
+                .cloned()
+                .unwrap_or_else(|| panic!("{id} in {list}: {answer}"))
+        };
+        let dates =
+            |row: &serde_json::Value| (row["created_at"].clone(), row["occurred_at"].clone());
+
+        let asked = env
+            .call(
+                "core_recall",
+                serde_json::json!({"question": "datedrecall"}),
+            )
+            .await?;
+        for memory in [&fact, &conclusion, &stance] {
+            let by_id = env.read(&format!("proxiima://memory/{memory}")).await?;
+            assert!(by_id["created_at"].is_string(), "{by_id}");
+            assert_eq!(by_id["occurred_at"].is_string(), memory == &fact, "{by_id}");
+            let sketch = row(&asked, "sketches", "handle", memory);
+            assert_eq!(dates(&sketch), dates(&by_id), "{sketch}");
+        }
+
+        let named = env
+            .call("core_recall", serde_json::json!({"subjects": [fact]}))
+            .await?;
+        let subject = row(&named, "sketches", "handle", &fact);
+        assert_eq!(subject["reason"], "subject", "{subject}");
+        assert_eq!(subject["occurred_at"], observed, "{subject}");
+        assert_ne!(subject["created_at"], subject["occurred_at"], "{subject}");
+
+        let goals = env.read("proxiima://goals").await?;
+        let read = row(&goals, "goals", "goal", &goal);
+        assert_ne!(read["changed_at"], read["set_at"], "{read}");
+        let sketch = row(&asked, "sketches", "handle", &goal);
+        assert_eq!(
+            dates(&sketch),
+            (read["changed_at"].clone(), serde_json::Value::Null),
+            "{sketch}"
+        );
+        Ok(())
+    }
+    .await;
+    env.shutdown().await;
+    result.expect("recall dates match the other reads");
 }
