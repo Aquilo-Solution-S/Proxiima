@@ -137,18 +137,18 @@ fn metric(node: &serde_json::Map<String, serde_json::Value>, key: &str) -> f64 {
 
 /// What one leg of the substring arm read: the sidecar it searches, the
 /// `memory` and `memory_head` rows it read (kept or filtered away, over every
-/// loop) and the conditions of its scans of the owner-and-schema index.
+/// loop) and whether its index bounds the scan to this owner’s utterances.
 struct LegWork {
     sidecar: String,
     memory_rows: f64,
-    schema_index_conds: Vec<String>,
+    owner_utterances: bool,
 }
 
 fn leg_work(leg: &serde_json::Value) -> LegWork {
     let mut work = LegWork {
         sidecar: String::new(),
         memory_rows: 0.0,
-        schema_index_conds: Vec::new(),
+        owner_utterances: false,
     };
     walk(leg, &mut |node| {
         let relation = text(node, "Relation Name");
@@ -161,10 +161,15 @@ fn leg_work(leg: &serde_json::Value) -> LegWork {
                 + metric(node, "Rows Removed by Index Recheck"))
                 * metric(node, "Actual Loops").max(1.0);
         }
-        if text(node, "Index Name") == "memory_owner_schema_t_idx" {
-            work.schema_index_conds
-                .push(text(node, "Index Cond").to_owned());
-        }
+        let cond = text(node, "Index Cond");
+        // The partial index supplies the schema through its predicate, so
+        // only the owner appears in its index condition.
+        work.owner_utterances |= cond.contains("owner_id")
+            && match text(node, "Index Name") {
+                "memory_owner_schema_t_idx" => cond.contains("'{core/utterance-v1}'"),
+                "memory_utterance_age_idx" => true,
+                _ => false,
+            };
     });
     work
 }
@@ -245,8 +250,7 @@ async fn run_candidates(
 /// typo is all of them, so a leg that named only that set read every memory
 /// of the owner: 30,000 notes, each probed for a row in a sidecar that holds
 /// no note. A leg reaches only the memories of the schemas stored in its own
-/// sidecar, through `memory_owner_schema_t_idx`, as the runtime role under
-/// the shipped policies.
+/// sidecar under the runtime role and the shipped policies.
 #[tokio::test]
 async fn substring_legs_read_only_memories_of_their_own_schemas() {
     let (database, admin, runtime, platform, platform_role, runtime_role, _) =
@@ -300,12 +304,8 @@ async fn substring_legs_read_only_memories_of_their_own_schemas() {
         .find(|leg| leg.sidecar == "utterance_v1")
         .unwrap();
     assert!(
-        utterance
-            .schema_index_conds
-            .iter()
-            .any(|cond| cond.contains("'{core/utterance-v1}'")),
-        "the utterance leg reaches memory through the owner-and-schema index, \
-         bounded by its own schema; plan: {plan}"
+        utterance.owner_utterances,
+        "the utterance index scan must be bounded by owner and schema; plan: {plan}"
     );
 
     // The narrowing loses nothing: each leg still finds what its sidecar holds.

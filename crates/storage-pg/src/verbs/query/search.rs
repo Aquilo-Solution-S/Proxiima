@@ -1463,8 +1463,8 @@ impl SidecarLeg<'_> {
     /// The leg's own schema ids as SQL text literals. The leg joins
     /// `memory`, and only a memory of one of these schemas can have a row in
     /// its sidecar, so naming them lets the planner reach the owner's
-    /// memories of just those schemas through `memory_owner_schema_t_idx`
-    /// instead of reading every memory the request's `$8` names (#490).
+    /// memories of just those schemas by index instead of reading every
+    /// memory the request's `$8` names (#490).
     fn schema_literals(&self) -> Result<SqlText, StorageError> {
         let mut sql = SqlText::new("");
         for (index, schema) in self.schema_ids.iter().enumerate() {
