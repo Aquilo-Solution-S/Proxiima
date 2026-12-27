@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use proxiima_core::read_models::MemorySchemaSpec;
 use proxiima_core::storage_ports::{
-    FactIngestPort, MemoryAuthoringPort, MemoryReadPort, OwnerWritePermit,
+    FactIngestPort, MemoryAuthoringPort, MemoryReadPort, OwnerWritePermit, PinTargetKind,
 };
 use proxiima_core::test_fixtures::{authenticated_context, owner_scope_for_tests};
 use proxiima_core::verbs::fact_ingest::{
@@ -14,15 +14,18 @@ use proxiima_core::verbs::fact_ingest::{
 use proxiima_core::verbs::goal_write::GoalState;
 use proxiima_core::verbs::query::{EntityKind, PinStar, QueryRequest, SupersessionStatus};
 use proxiima_core::{
-    AccessCeiling, AuthPath, AuthzContext, EdgeEndpoint, EntityRef, GoalAccess, GoalId, MemoryId,
-    MemoryKind, OwnerId, OwnerScope, Role, SchemaId, SchemaVersion, SqlText, UserId,
+    AccessCeiling, AuthPath, AuthzContext, EdgeEndpoint, EdgeKind, EdgeScope, EntityRef,
+    GoalAccess, GoalId, InboundPinFilter, MemoryId, MemoryKind, OwnerId, OwnerScope, Role,
+    SchemaId, SchemaVersion, SqlText, UserId,
 };
-use proxiima_storage_pg::pin_fields::any_overlap;
+use proxiima_storage_pg::pin_fields::{any_overlap, inbound_overlap};
 use proxiima_storage_pg::test_fixtures::{
     TestGoal, create_external_origin, create_group, create_user, fresh_pg, insert_goal_grant,
 };
 use proxiima_storage_pg::verbs::goal_timeseries::{GoalWriteCommand, GoalWriteOutcome, write_goal};
-use proxiima_storage_pg::verbs::query::surrounding_pins_sql_for_tests;
+use proxiima_storage_pg::verbs::query::{
+    inbound_pin_sql_for_tests, surrounding_pins_sql_for_tests,
+};
 use proxiima_storage_pg::{PgStorage, begin_owner_transaction};
 use uuid::Uuid;
 
@@ -592,6 +595,70 @@ async fn memories_naming_returns_the_ids_its_caller_reads_and_no_other() -> Resu
             assert_eq!(ids(direct.clone()), ids(readable), "{caller}");
             if targets == [named.t] {
                 assert_eq!(ids(direct), named_ids.iter().copied().collect(), "{caller}");
+            }
+        }
+        // Compare one-row pages against the unpaged policy read, including
+        // readers who see only some kinds or only a Goal publication.
+        // Inbound pages also admit the latest version visible through a Goal
+        // grant. The surroundings assertion below uses only owner heads.
+        let inbound_heads: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT t FROM proxiima_core.memory_head
+             UNION SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        let targets = [named.t, observed.into_inner(), derived.into_inner()];
+        let owners = [home.into_inner(), elsewhere.into_inner()];
+        for target in [PinTargetKind::Memory, PinTargetKind::Goal] {
+            for filter in EdgeKind::ALL
+                .into_iter()
+                .map(InboundPinFilter::Only)
+                .chain(EdgeScope::ALL.into_iter().map(InboundPinFilter::Scope))
+            {
+                let mut reference = SqlText::new(
+                    "SELECT m.t FROM proxiima_core.live_memory m
+                      WHERE $1::uuid[] IS NOT NULL AND m.owner_id=ANY($2) AND ",
+                );
+                reference
+                    .push_text(&inbound_overlap("m.", target, filter))
+                    .push(" ORDER BY m.t DESC");
+                let all: Vec<Uuid> = sqlx::query_scalar(reference)
+                    .bind(&targets[..])
+                    .bind(&owners[..])
+                    .fetch_all(&mut *tx)
+                    .await?;
+                for status in [
+                    SupersessionStatus::HeadsOnly,
+                    SupersessionStatus::IncludeSuperseded,
+                ] {
+                    let mut expected = all.clone();
+                    if status == SupersessionStatus::HeadsOnly {
+                        expected.retain(|t| inbound_heads.contains(t));
+                    }
+                    let mut actual = Vec::new();
+                    loop {
+                        let sql = inbound_pin_sql_for_tests(status, filter, target);
+                        let page: Vec<Uuid> = sqlx::query_scalar(sql)
+                            .bind(&targets[..])
+                            .bind(&owners[..])
+                            .bind(actual.last().copied())
+                            .bind(1_i64)
+                            .fetch_all(&mut *tx)
+                            .await?;
+                        if page.is_empty() {
+                            break;
+                        }
+                        actual.extend(page);
+                        assert!(
+                            actual.len() <= expected.len(),
+                            "{caller} {target:?} {filter:?} {status:?}"
+                        );
+                    }
+                    assert_eq!(
+                        actual, expected,
+                        "{caller} {target:?} {filter:?} {status:?}"
+                    );
+                }
             }
         }
         tx.rollback().await?;

@@ -3246,3 +3246,62 @@ async fn no_old_turns_reads_no_history() -> Result<(), Box<dyn std::error::Error
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn inbound_page_probes_the_pin_index_under_rls() -> Result<(), Box<dyn std::error::Error>> {
+    let (pg, _db) = proxiima_storage_pg::test_fixtures::fresh_pg("inbound_plan").await;
+    let pool = pg.pool_for_tests();
+    let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
+    create_user(pool, owner.as_user()).await?;
+    let target = TestMemory::fact()
+        .create(&pg, owner)
+        .await?
+        .memory_id
+        .into_inner();
+    for _ in 0..20 {
+        TestMemory::fact()
+            .refs(vec![target])
+            .create(&pg, owner)
+            .await?;
+    }
+    seed_projection_corpus(pool, owner, "decoy", 99_979).await?;
+    sqlx::raw_sql("VACUUM ANALYZE proxiima_core.memory")
+        .execute(pool)
+        .await?;
+    let probes = "SELECT idx_scan FROM pg_stat_user_indexes
+                   WHERE schemaname='proxiima_core' AND indexrelname='memory_refs_gin'";
+    let initial: i64 = sqlx::query_scalar(probes).fetch_one(pool).await?;
+    let mut tx = pg.clone_pool_for_backend().begin().await?;
+    bind_reader_scope(&mut tx, owner.into_inner(), None).await?;
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT row_security_active('proxiima_core.memory')")
+            .fetch_one(&mut *tx)
+            .await?
+    );
+    let mut explain = SqlText::new("EXPLAIN (ANALYZE, FORMAT JSON, COSTS OFF) ");
+    explain.push_text(&inbound_pin_sql_for_tests(
+        SupersessionStatus::HeadsOnly,
+        proxiima_core::InboundPinFilter::Only(EdgeKind::Reference),
+        PinTargetKind::Memory,
+    ));
+    let before = memory_tuples_read(&mut tx).await?;
+    let plan: serde_json::Value = sqlx::query_scalar(explain)
+        .bind(vec![target])
+        .bind(vec![owner.into_inner()])
+        .bind(None::<Uuid>)
+        .bind(20_i64)
+        .fetch_one(&mut *tx)
+        .await?;
+    let reads = memory_tuples_read(&mut tx).await? - before;
+    eprintln!("page reads {reads}, plan {plan}");
+    assert_eq!(plan[0]["Plan"]["Actual Rows"].as_f64(), Some(20.0));
+    assert!(reads < 500, "read {reads} rows");
+    // EXPLAIN hides the definer's nested plan. Read the actual index counters.
+    sqlx::query("SELECT pg_stat_force_next_flush()")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    let observed: i64 = sqlx::query_scalar(probes).fetch_one(pool).await?;
+    assert!(observed > initial, "expected a memory_refs_gin probe");
+    Ok(())
+}

@@ -163,7 +163,9 @@ pub fn inbound_pin_sql_for_tests(
 
 /// The page of pin carriers that pin any of `$1` through a column holding
 /// `target_kind` targets matching `kind`: the columns come from the pin-column
-/// table, so a Goal target scans only the Goal columns.
+/// table, so a Goal target matches only the Goal columns. As in surroundings,
+/// `memories_naming` probes the pin indexes. The outer read applies the
+/// caller's policies and the exact relation to those candidates.
 fn inbound_pin_sql(
     supersession: SupersessionStatus,
     kind: InboundPinFilter,
@@ -184,7 +186,8 @@ fn inbound_pin_sql(
         .push(
             "
                    FROM proxiima_core.live_memory m
-                  WHERE m.owner_id = ANY($2::uuid[])",
+                  WHERE m.t = ANY(ARRAY(SELECT proxiima_core.memories_naming($1::uuid[])))
+                    AND m.owner_id = ANY($2::uuid[])",
         )
         .push(heads_only)
         .push(
