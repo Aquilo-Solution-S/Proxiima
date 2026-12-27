@@ -1905,14 +1905,15 @@ pub(super) async fn apply_transaction_deadline_timeouts_for_tests(
 
 const EMBEDDING_OWNER_PAGE_SQL: &str = "
 SELECT owner_id
-  FROM proxiima_core.owners
+  FROM proxiima_core.owners o
  WHERE ($1::uuid IS NULL OR owner_id > $1)
+   AND NOT EXISTS (SELECT 1 FROM proxiima_core.removed_owners r WHERE r.owner_id = o.owner_id)
  ORDER BY owner_id ASC
  LIMIT $2";
 
 /// Up to `limit` Owners after `after`, in `owner_id` order.
 ///
-/// The engine pages every Owner through its embedding router before
+/// The engine pages every live Owner through its embedding router before
 /// reconciling, so this reads the Owner registry, not the memory table: an
 /// Owner with nothing to embed routes once and reconciles nothing.
 ///
