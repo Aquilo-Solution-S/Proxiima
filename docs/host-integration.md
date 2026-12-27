@@ -1073,16 +1073,19 @@ is governed by its mark instead of a class record. Removing the mark leaves
 the table unrecorded.
 
 Every migration run checks recorded and Follows tables, even with no pending
-SQL. Core reapplies policies only where the generated policies have changed,
-the catalog or policy fingerprint differs from the last installation, or
-either `ENABLE` or `FORCE` is missing from row security. The next run repairs
-hand edits. Serving boot only validates.
+SQL. The next run restores an altered or dropped generated policy on these
+tables and refuses a table with an extra one. Core reapplies policies only
+where the generated policies have changed, the catalog or policy fingerprint
+differs from the last installation, or either `ENABLE` or `FORCE` is missing
+from row security. Serving boot only validates.
 
-The first run after this update applies every table's policies once more.
+On a database whose policies carry no fingerprints, such as one last
+migrated by v0.6.0 or earlier, the first run applies every table's policies
+once more.
+See [when to stop the old version before migrating](operate.md#postgresql-and-migrations).
 Policy changes take an `ACCESS EXCLUSIVE` lock only on the affected tables.
 If a conflicting transaction holds up a lock for five seconds, the run fails
-and the next run retries. When definitions change, core can still take
-`ACCESS EXCLUSIVE` locks on some core tables when it replaces triggers.
+and the next run retries.
 
 Serving boot and the end of a migration run refuse a table of a composed schema
 that carries owner policies but has no record and no mark, naming each table.

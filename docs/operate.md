@@ -51,9 +51,31 @@ These commands can share the server's environment. `maintain-blobs` and
 `maintain-storage` object actions also read `PROXIIMA_S3_*`.
 The lookup rules are in [`Proxiima.Configuration`](ledger.md#configuration).
 
-Run the migrate step before the first start and before every release that
-ships migrations, for example as a job that completes before the rollout
-starts:
+Before a rollout, call `proxiima::pending_migrations` with the incoming host's
+migrators, frozen sidecars and vector storage choice. Use
+`pending_migrations_with_policy` if the host allows missing versions. The plan
+lists pending SQL by ledger and version, core ledger adoption, changed core
+definitions and schema evolutions. It is a snapshot. The runner checks again
+under the migration lock.
+
+**Stop the old version before migrating** if the plan includes core SQL,
+`AdoptPreviousHead`, `CoreDefinitions` or `SchemaEvolution`. Core migrations
+can take `ACCESS EXCLUSIVE` locks on core tables. Replacing core definitions
+takes that lock on `proxiima_core.memory` and other tables while replacing
+triggers. A schema evolution blocks writes while moving rows and can leave
+the old version unable to read them.
+
+Otherwise the old version can keep serving only if the remaining changes
+are compatible with it and their locks allow serving traffic. Check spiice
+and host SQL, including calls to `install_sidecar`, which takes
+`ACCESS EXCLUSIVE` on `proxiima_core.memory`. The plan omits generated
+work such as [owner policy repairs](host-integration.md#owner-policy),
+Follows index creation and search definition updates. Stop the old version
+first if that work would block it or change a contract it relies on.
+
+Run the migrate step before the first start and before upgrades that change
+the schema or generated state. For example, run a job that completes before
+the new instances start.
 
 ```yaml
 apiVersion: batch/v1
@@ -72,10 +94,6 @@ spec:
             - secretRef:
                 name: proxiima-env
 ```
-
-Old instances keep running against the new schema until the rollout replaces
-them. A migration therefore stays compatible with the previous release, or the
-deployment stops the old instances before it migrates.
 
 A migration that rebuilds the vector indexes, as `0103` does, locks
 `proxiima_core.embeddings` until they are built, and searches and embedding
