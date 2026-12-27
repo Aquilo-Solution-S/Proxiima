@@ -3206,3 +3206,43 @@ async fn an_owners_embedding_coverage_walks_its_own_series_heads() {
     let _ = drop_db(&db_name).await;
     result.expect("embedding coverage series head check failed");
 }
+
+#[tokio::test]
+async fn no_old_turns_reads_no_history() -> Result<(), Box<dyn std::error::Error>> {
+    let (pg, _db) = proxiima_storage_pg::test_fixtures::fresh_pg("no_old_turns").await;
+    let owner = Uuid::now_v7();
+    let mut tx = pg.pool_for_tests().begin().await?;
+    for size in [1_000, 9_000] {
+        sqlx::query("SET LOCAL session_replication_role = replica")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "INSERT INTO proxiima_core.memory (handle,t,kind,owner_id,schema_id,occurred_at,\"by\")
+                         SELECT uuidv7(),uuidv7(),'fact',$1,'core/utterance-v1',now(),$1
+                         FROM generate_series(1,$2)",
+        )
+        .bind(owner)
+        .bind(size)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::raw_sql("SET LOCAL session_replication_role = origin; ANALYZE proxiima_core.memory")
+            .execute(&mut *tx)
+            .await?;
+        let mut explain = SqlText::new("EXPLAIN (ANALYZE, FORMAT JSON, COSTS OFF) ");
+        explain.push(proxiima_storage_pg::verbs::conversation_turns_before_sql_for_tests());
+        let plan: serde_json::Value = sqlx::query_scalar(explain)
+            .bind(owner)
+            .bind(time::OffsetDateTime::UNIX_EPOCH)
+            .bind(vec!["kept"])
+            .bind(20_i64)
+            .bind(None::<Vec<Uuid>>)
+            .persistent(false)
+            .fetch_one(&mut *tx)
+            .await?;
+        let root = &plan[0]["Plan"];
+        assert_eq!(root["Actual Rows"].as_f64(), Some(0.0));
+        assert!(relation_rows_read(root, "memory") == 0.0, "{plan}");
+        assert_plan_names(root, "memory_utterance_age_idx");
+    }
+    Ok(())
+}
