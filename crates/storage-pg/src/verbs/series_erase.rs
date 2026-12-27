@@ -13,7 +13,7 @@ use proxiima_core::verbs::own_erase::{
     SeriesEraseOutcome, SeriesEraseRefusal, SeriesEraseRefusalKind, SeriesEraseReport,
     SeriesEraseRequest, SeriesEraseSelection, SeriesSelection,
 };
-use proxiima_core::{FactPayload as _, MemoryId, OwnerId, SqlText, StorageError, UtteranceV1};
+use proxiima_core::{MemoryId, OwnerId, SqlText, StorageError};
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
@@ -347,22 +347,33 @@ const OCCURRED_BEFORE_SQL: &str = concat!(
  LIMIT $5"
 );
 
-/// The conversation turns that [`OCCURRED_BEFORE_SQL`] ages, without a series
-/// that has any version, live or forgotten, in a kept conversation. One
-/// statement reads the ages and the kept conversations.
-const CONVERSATION_TURNS_BEFORE_SQL: &str = concat!(
-    newest_versions_cte!(),
-    "SELECT n.t FROM newest n
- WHERE n.occurred_at < $3
-   AND ($6::uuid[] IS NULL OR n.handle = ANY($6))
+/// `Proxiima.ErasureExport.ageClock`. Turns are Facts, so always have an occurrence.
+/// Start at the partial index. Check newer versions and keeps over the whole
+/// handle, including forgotten versions, before counting a turn toward the page.
+const CONVERSATION_TURNS_BEFORE_SQL: &str = "\
+WITH own AS (
+    SELECT handle, t, occurred_at FROM proxiima_core.memory_including_forgotten
+     WHERE owner_id = $1 AND schema_id = 'core/utterance-v1' AND occurred_at < $2
+       AND ($5::uuid[] IS NULL OR handle = ANY($5))
+)
+SELECT n.t FROM own n
+ WHERE NOT EXISTS (
+       SELECT 1 FROM proxiima_core.memory_including_forgotten newer
+        WHERE newer.handle = n.handle AND newer.t > n.t)
    AND NOT EXISTS (
-       SELECT 1 FROM versions v
+       SELECT 1 FROM proxiima_core.memory_including_forgotten v
          JOIN proxiima_core.utterance_v1 said ON said.t = v.t
-         JOIN unnest($4::text[]) AS kept (conversation_id) USING (conversation_id)
+         JOIN unnest($3::text[]) AS kept (conversation_id) USING (conversation_id)
         WHERE v.handle = n.handle)
  ORDER BY n.occurred_at, n.t
- LIMIT $5"
-);
+ LIMIT $4";
+
+#[cfg(any(test, feature = "testkit"))]
+#[doc(hidden)]
+#[must_use]
+pub fn conversation_turns_before_sql_for_tests() -> &'static str {
+    CONVERSATION_TURNS_BEFORE_SQL
+}
 
 /// The oldest turns [`CONVERSATION_TURNS_BEFORE_SQL`] selects, at most `limit`
 /// of them and of the series `within` alone where it names some.
@@ -376,7 +387,6 @@ async fn conversation_turns_before_seeds(
 ) -> Result<Vec<Uuid>, StorageError> {
     sqlx::query_scalar(CONVERSATION_TURNS_BEFORE_SQL)
         .bind(owner_id)
-        .bind(UtteranceV1::SCHEMA_ID)
         .bind(cutoff)
         .bind(kept_conversations)
         .bind(limit)
@@ -1113,6 +1123,76 @@ mod tests {
         page_or_refusal, resolve_footprint,
     };
     use crate::test_fixtures::{create_content, create_user, fresh_pg, writer};
+
+    #[tokio::test]
+    async fn turn_age_selection_matches_the_whole_history() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let (pg, _db) = fresh_pg("turn_age").await;
+        let mut tx = pg.pool_for_tests().begin().await?;
+        // Generate the history directly, including forgotten versions, in a rolled-back fixture.
+        sqlx::raw_sql(
+            "SET LOCAL session_replication_role = replica;
+             WITH history AS (
+                 SELECT i, v, md5(i::text)::uuid AS handle,
+                        lpad((i*10+v)::text,32,'0')::uuid AS t
+                   FROM generate_series(1,600) i,
+                        LATERAL generate_series(1, 1 + i%4) v
+             ), inserted AS (
+                 INSERT INTO proxiima_core.memory
+                    (handle,t,kind,owner_id,schema_id,occurred_at,forgotten_at,\"by\")
+                 SELECT handle,t,'fact',md5((i%3)::text)::uuid,'core/utterance-v1',
+                        'epoch'::timestamptz + ((i*v)%13 - 6)*interval '1 day',
+                        CASE WHEN (i+v)%5=0 THEN now() END,handle FROM history
+                 RETURNING t
+             )
+             INSERT INTO proxiima_core.utterance_v1 (t,speaker,conversation_id,text)
+             SELECT t,'user', CASE WHEN (i+v)%7=0 THEN 'kept' ELSE 'other' END,'turn'
+               FROM history JOIN inserted USING (t);
+             SET LOCAL session_replication_role = origin;",
+        )
+        .execute(&mut *tx)
+        .await?;
+        let owners: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT DISTINCT owner_id FROM proxiima_core.memory_including_forgotten",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        assert_eq!(owners.len(), 3);
+        let within: Vec<Uuid> = sqlx::query_scalar("SELECT DISTINCT handle FROM proxiima_core.memory_including_forgotten ORDER BY handle LIMIT 300")
+            .fetch_all(&mut *tx).await?;
+        for owner in owners {
+            for subset in [None, Some(within.as_slice())] {
+                for limit in [7, 1000] {
+                    let cutoff = time::OffsetDateTime::UNIX_EPOCH;
+                    let kept = ["kept".to_owned()];
+                    let expected: Vec<Uuid> = sqlx::query_scalar(concat!(
+                        newest_versions_cte!(),
+                        "SELECT n.t FROM newest n WHERE n.occurred_at < $3
+                           AND ($6::uuid[] IS NULL OR n.handle = ANY($6))
+                           AND NOT EXISTS (SELECT 1 FROM versions v
+                               JOIN proxiima_core.utterance_v1 u ON u.t=v.t
+                              WHERE v.handle=n.handle AND u.conversation_id=ANY($4))
+                         ORDER BY n.occurred_at,n.t LIMIT $5"
+                    ))
+                    .bind(owner)
+                    .bind(UtteranceV1::SCHEMA_ID)
+                    .bind(cutoff)
+                    .bind(&kept[..])
+                    .bind(limit)
+                    .bind(subset)
+                    .fetch_all(&mut *tx)
+                    .await?;
+                    assert!(expected.len() >= 7);
+                    let actual = super::conversation_turns_before_seeds(
+                        &mut tx, owner, cutoff, &kept, subset, limit,
+                    )
+                    .await?;
+                    assert_eq!(actual, expected);
+                }
+            }
+        }
+        Ok(())
+    }
 
     /// A closure of one-version series `1..=n`; each `(a, b)` is a row of
     /// series `a` that references series `b`.

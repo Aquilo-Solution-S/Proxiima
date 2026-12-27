@@ -37,6 +37,8 @@ pub mod query_timeseries;
 pub(crate) mod request_keys;
 pub(crate) mod retention;
 pub(crate) mod series_erase;
+#[cfg(any(test, feature = "testkit"))]
+pub use series_erase::conversation_turns_before_sql_for_tests;
 pub(crate) mod sketch;
 pub(crate) mod source_cursors;
 pub(crate) mod turn_ingest;
