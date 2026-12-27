@@ -1335,6 +1335,42 @@ async fn unchanged_policies_leave_readers_running() {
 }
 
 #[tokio::test]
+async fn definitions_restore_altered_goal_and_search_reader_policies() {
+    let db = example_engine::migrated_db("proxiima_reader_repair").await;
+    let pg = migration_storage(&db).await;
+    let mut conn = PgConnection::connect(db.platform_url())
+        .await
+        .expect("platform connection");
+    let readers = "SELECT policyname::text, qual FROM pg_policies
+                    WHERE schemaname = 'proxiima_core'
+                      AND (tablename, policyname) IN (
+                          ('goal_head', 'proxiima_goal_reader'),
+                          ('projection', 'proxiima_search_candidates'))
+                    ORDER BY policyname";
+    let installed: Vec<(String, String)> = sqlx::query_as(readers)
+        .fetch_all(&mut conn)
+        .await
+        .expect("installed reader policies");
+    assert_eq!(installed.len(), 2);
+    sqlx::raw_sql(
+        "ALTER POLICY proxiima_goal_reader ON proxiima_core.goal_head USING (false);
+         ALTER POLICY proxiima_search_candidates ON proxiima_core.projection USING (false);
+         DROP FUNCTION proxiima_core.definitions_applied();",
+    )
+    .execute(&mut conn)
+    .await
+    .expect("alter both reader predicates and force the definitions pass");
+
+    migrate_example(&pg).await;
+    let restored: Vec<(String, String)> = sqlx::query_as(readers)
+        .fetch_all(&mut conn)
+        .await
+        .expect("reader policies after migration");
+    assert_eq!(restored, installed);
+    pg.clone_pool_for_backend().close().await;
+}
+
+#[tokio::test]
 async fn policy_repairs_restore_flags_dropped_policy_and_fingerprint() {
     let db = example_engine::migrated_db("proxiima_policy_repair").await;
     let pg = migration_storage(&db).await;
