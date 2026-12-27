@@ -44,6 +44,27 @@ mod pg_tests {
     use crate::test_fixtures::fresh_pg;
     use crate::verbs::forget::forget_memory;
 
+    #[tokio::test]
+    async fn startup_pages_past_removed_owners() -> Result<(), Box<dyn std::error::Error>> {
+        let (pg, _db) = fresh_pg("startup_pages").await;
+        let platform = pg.platform_scope_for_host();
+        let pool = pg.pool_for_tests();
+        let owners =
+            [1, 2, 3].map(|n| OwnerId::from(proxiima_core::UserId::new(Uuid::from_u128(n))));
+        for owner in owners {
+            crate::test_fixtures::create_user(pool, owner.as_user()).await?;
+        }
+        sqlx::query("INSERT INTO proxiima_core.removed_owners (owner_id) VALUES ($1)")
+            .bind(owners[1].into_inner())
+            .execute(pool)
+            .await?;
+        let first = super::super::embedding_owner_page(&platform, None, 1).await?;
+        assert_eq!(first, [owners[0]]);
+        let next = super::super::embedding_owner_page(&platform, first.first().copied(), 1).await?;
+        assert_eq!(next, [owners[2]]);
+        Ok(())
+    }
+
     // Memory fixture shorthand around the production entity-based writer.
     async fn insert_memory_embedding(
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
