@@ -31,6 +31,19 @@ pub(crate) struct RouteSpaces<'a> {
 /// row when the key later moves, and the index finds the moved head under
 /// `$1` only once that row is paid.
 ///
+/// `heads` names the Owner on the series head as on its version. The counts
+/// are those of the version's condition alone for every store that keeps the
+/// series contract, a head and its versions having one owner
+/// (`Proxiima.Identity.seriesContract`). With the Owner on the version alone,
+/// plans measured on a store with uneven owners walked every series head and
+/// probed `memory` for each.
+///
+/// `owed` reads those two kinds of row apart; a row that is both may be read
+/// twice and is counted once. `OFFSET 0` keeps the second one's lookup a
+/// subquery of its own, which the measured plans ran by
+/// `vector_index_debt`'s primary key for each head; it does not force an
+/// index.
+///
 /// The Owner's minimum route revision is read in the same statement as the
 /// counts, so both come from one snapshot: under `READ COMMITTED` a check in
 /// an earlier statement could pass a minimum that a write committing between
@@ -49,7 +62,26 @@ WITH floor AS (
        FROM proxiima_core.memory_head mh
        JOIN proxiima_core.live_memory m ON m.handle = mh.handle AND m.t = mh.t
       WHERE m.owner_id = $1
+        AND mh.owner_id = $1
         AND mh.schema_id <> ALL($2::text[])
+ ),
+ owed AS MATERIALIZED (
+     SELECT d.entity_id, d.model_id, d.dim
+       FROM proxiima_core.vector_index_debt d
+      WHERE $5::boolean
+        AND d.owner_id = $1
+     UNION
+     SELECT d.entity_id, d.model_id, d.dim
+       FROM proxiima_core.embedding_heads eh
+      CROSS JOIN LATERAL (
+            SELECT x.entity_id, x.model_id, x.dim
+              FROM proxiima_core.vector_index_debt x
+             WHERE x.entity_id = eh.entity_id
+               AND x.model_id = eh.model_id
+               AND x.dim = eh.dim
+            OFFSET 0) d
+      WHERE $5::boolean
+        AND eh.owner_id = $1
  ),
  spaces AS (
      SELECT DISTINCT e.model_id, e.dim
@@ -64,15 +96,8 @@ WITH floor AS (
        FROM proxiima_core.embedding_jobs j
       WHERE j.owner_id = $1
      UNION
-     SELECT DISTINCT d.model_id, d.dim
-       FROM proxiima_core.vector_index_debt d
-      WHERE $5::boolean
-        AND (d.owner_id = $1 OR EXISTS (
-             SELECT 1 FROM proxiima_core.embedding_heads eh
-              WHERE eh.owner_id = $1
-                AND eh.entity_id = d.entity_id
-                AND eh.model_id = d.model_id
-                AND eh.dim = d.dim))
+     SELECT DISTINCT o.model_id, o.dim
+       FROM owed o
      UNION
      SELECT r.model_id, r.dim
        FROM unnest($3::text[], $4::smallint[]) AS r(model_id, dim)
@@ -113,16 +138,9 @@ WITH floor AS (
             AND e.model_id = s.model_id
             AND e.dim = s.dim)::bigint AS vectors,
         (SELECT count(*)
-           FROM proxiima_core.vector_index_debt d
-          WHERE $5::boolean
-            AND d.model_id = s.model_id
-            AND d.dim = s.dim
-            AND (d.owner_id = $1 OR EXISTS (
-                 SELECT 1 FROM proxiima_core.embedding_heads eh
-                  WHERE eh.owner_id = $1
-                    AND eh.entity_id = d.entity_id
-                    AND eh.model_id = d.model_id
-                    AND eh.dim = d.dim)))::bigint AS vector_index_debt,
+           FROM owed o
+          WHERE o.model_id = s.model_id
+            AND o.dim = s.dim)::bigint AS vector_index_debt,
         j.pending,
         j.processing,
         j.failed,
@@ -143,6 +161,14 @@ WITH floor AS (
    FROM floor f
    LEFT JOIN counts c ON true
   ORDER BY c.model_id, c.dim";
+
+/// The coverage statement, for the plan test that explains it.
+#[cfg(any(test, feature = "testkit"))]
+#[doc(hidden)]
+#[must_use]
+pub fn embedding_coverage_sql_for_tests() -> &'static str {
+    EMBEDDING_COVERAGE_SQL
+}
 
 /// One row of [`EMBEDDING_COVERAGE_SQL`]: the Owner's minimum and, unless
 /// the Owner has no space, one space's counts.

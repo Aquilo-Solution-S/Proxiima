@@ -623,6 +623,8 @@ async fn migrations_apply_to_fresh_db() {
             "embeddings_hnsw_d2048",
             "embeddings_hnsw_d3072",
             "embeddings_owner_model_idx",
+            "embedding_heads_owner_model_idx",
+            "vector_index_debt_owner_model_idx",
             "goal_owner_state_t_idx",
             "goal_parent_handle_idx",
             "sketch_owner_t_idx",

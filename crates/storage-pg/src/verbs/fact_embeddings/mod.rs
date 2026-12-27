@@ -52,6 +52,8 @@ pub use reconcile::reconcile_embeddings_sql_for_tests;
 pub use reconcile::{
     EmbeddingReconcileOptions, EmbeddingReconcileOutcome, EmbeddingReconcileScope,
 };
+#[cfg(any(test, feature = "testkit"))]
+pub use spaces::embedding_coverage_sql_for_tests;
 pub use text::load_embedding_text;
 #[cfg(test)]
 use text::load_embedding_texts;

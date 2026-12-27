@@ -8387,6 +8387,150 @@ mod pg_tests {
         .map(|(_, counts)| counts))
     }
 
+    /// Heads and index debt of `owner` and `other`, each row in a space named
+    /// for how the coverage reaches it, and one job of `owner`'s.
+    // Raw INSERTs on purpose: debt left by moves and erases, set down key by
+    // key.
+    async fn seed_coverage_debt(
+        pool: &sqlx::PgPool,
+        owner: OwnerId,
+        other: OwnerId,
+    ) -> Result<(), sqlx::Error> {
+        let [both, moved, plain, second, theirs, gone, queued] =
+            std::array::from_fn(|_| Uuid::now_v7());
+        for (entity, model, holder) in [
+            (both, "both", owner),
+            (moved, "moved", owner),
+            (plain, "plain", owner),
+            (second, "plain", owner),
+            (theirs, "theirs", other),
+        ] {
+            sqlx::query(
+                "INSERT INTO proxiima_core.embedding_heads
+                     (entity_id, model_id, dim, embedding_version, owner_id)
+                 VALUES ($1, $2, 384, 1, $3)",
+            )
+            .bind(entity)
+            .bind(model)
+            .bind(holder.into_inner())
+            .execute(pool)
+            .await?;
+        }
+        for (entity, model, named) in [
+            (both, "both", owner),
+            (moved, "moved", other),
+            (gone, "gone", owner),
+            (theirs, "theirs", other),
+        ] {
+            sqlx::query(
+                "INSERT INTO proxiima_core.vector_index_debt
+                     (entity_id, model_id, dim, owner_id, op)
+                 VALUES ($1, $2, 384, $3, 'owner')",
+            )
+            .bind(entity)
+            .bind(model)
+            .bind(named.into_inner())
+            .execute(pool)
+            .await?;
+        }
+        sqlx::query(
+            "INSERT INTO proxiima_core.embedding_jobs (entity_id, model_id, dim, owner_id)
+             VALUES ($1, 'queued', 384, $2)",
+        )
+        .bind(queued)
+        .bind(owner.into_inner())
+        .execute(pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Each space `owner`'s coverage lists, with its heads and index debt.
+    async fn heads_and_debt(
+        pg: &crate::PgStorage,
+        vectors: &crate::vector_index::StoreVectors,
+        owner: &OwnerId,
+    ) -> Result<Vec<(String, u64, u64)>, StorageError> {
+        let platform = pg.platform_scope_for_host();
+        let spaces = super::super::embedding_coverage(
+            pg.pool_for_tests(),
+            &platform,
+            vectors,
+            owner,
+            &[],
+            &[],
+            None,
+        )
+        .await?;
+        Ok(spaces
+            .into_iter()
+            .map(|(space, counts)| {
+                (
+                    space.model_id().to_owned(),
+                    counts.heads,
+                    counts.vector_index_debt,
+                )
+            })
+            .collect())
+    }
+
+    /// The coverage counts an index debt row that names the Owner, one on a
+    /// head the Owner holds now though it names another (a moved key), and a
+    /// row that is both once; another Owner's debt is not the Owner's, and a
+    /// pgvector store owes none.
+    #[tokio::test]
+    async fn coverage_counts_the_owners_index_debt_once_however_it_is_reached()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use proxiima_core::storage_ports::InMemoryVectorIndex;
+
+        let (pg, db_name) = fresh_pg("proxiima_spg_coverage_debt").await;
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            let [owner, other, empty] =
+                [(); 3].map(|()| OwnerId::from(proxiima_core::UserId::new(Uuid::now_v7())));
+            for registered in [owner, other, empty] {
+                crate::test_fixtures::create_user(pg.pool_for_tests(), registered.as_user())
+                    .await?;
+            }
+            seed_coverage_debt(pg.pool_for_tests(), owner, other).await?;
+            let host_index =
+                crate::vector_index::StoreVectors::Remote(Arc::new(InMemoryVectorIndex::default()));
+            let listed = |spaces: &[(&str, u64, u64)]| {
+                spaces
+                    .iter()
+                    .map(|(model, heads, debt)| ((*model).to_owned(), *heads, *debt))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                heads_and_debt(&pg, &host_index, &owner).await?,
+                listed(&[
+                    ("both", 1, 1),
+                    ("gone", 0, 1),
+                    ("moved", 1, 1),
+                    ("plain", 2, 0),
+                    ("queued", 0, 0),
+                ])
+            );
+            assert_eq!(
+                heads_and_debt(&pg, &crate::vector_index::StoreVectors::Local, &owner).await?,
+                listed(&[
+                    ("both", 1, 0),
+                    ("moved", 1, 0),
+                    ("plain", 2, 0),
+                    ("queued", 0, 0),
+                ])
+            );
+            assert_eq!(
+                heads_and_debt(&pg, &host_index, &other).await?,
+                listed(&[("moved", 0, 1), ("theirs", 1, 1)])
+            );
+            assert_eq!(heads_and_debt(&pg, &host_index, &empty).await?, listed(&[]));
+            Ok(())
+        }
+        .await;
+        drop(pg);
+        drop_db(&db_name).await?;
+        result
+    }
+
     /// A permanently failed job of `memory` in `space`.
     // Raw INSERT on purpose: a permanently failed job, a state a fresh
     // enqueue never writes.

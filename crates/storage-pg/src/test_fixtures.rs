@@ -186,6 +186,12 @@ pub async fn stage_previous_head(
         .execute(&mut *transaction)
         .await?;
     sqlx::query(
+        "DROP INDEX proxiima_core.embedding_heads_owner_model_idx,
+                    proxiima_core.vector_index_debt_owner_model_idx",
+    )
+    .execute(&mut *transaction)
+    .await?;
+    sqlx::query(
         "ALTER TABLE proxiima_core.vector_index_debt
              DROP COLUMN generation,
              DROP COLUMN moved_from_generation,
