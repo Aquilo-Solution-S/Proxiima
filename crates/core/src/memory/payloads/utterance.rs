@@ -116,6 +116,29 @@ impl TurnWords {
     }
 }
 
+/// The first line of the turn said after a found one: in a question's hit,
+/// the start of its answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct NextTurn {
+    pub speaker: Speaker,
+    /// At most `Proxiima.Search.nextTurnLineMaxChars` characters.
+    pub line: String,
+}
+
+impl NextTurn {
+    /// The first line of `text` that says something, cut to
+    /// `Proxiima.Search.nextTurnLineMaxChars`.
+    #[must_use]
+    pub fn of(speaker: Speaker, text: &str) -> Self {
+        const MAX_CHARS: usize = crate::ledger!(Proxiima.Search.nextTurnLineMaxChars);
+        let first = text.trim_start().lines().next().unwrap_or_default();
+        Self {
+            speaker,
+            line: first.trim_end().chars().take(MAX_CHARS).collect(),
+        }
+    }
+}
+
 /// When a stored turn was said, or that nobody supplied the time.
 /// `Proxiima.Memory.saidAt`, `Proxiima.Memory.storing_time_is_never_a_said_time`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -994,7 +994,7 @@ async fn a_payload_read_leaves_out_a_memory_forgotten_since_its_search() {
     )];
     forget(&pg, owner, identities[0].memory_id).await;
     let rows = pg
-        .load_memory_graph_payloads(Some(&scope), &identities, &schemas, true)
+        .load_memory_graph_payloads(Some(&scope), &identities, &schemas, true, &[])
         .await
         .expect("a forgotten memory is no error");
     let read: Vec<_> = rows.iter().map(|row| row.memory_id).collect();
@@ -1052,7 +1052,7 @@ async fn a_memory_forgotten_during_its_payload_read_is_read_whole() {
     };
     let (read, ()) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
         tokio::join!(
-            pg.load_memory_graph_payloads(Some(&scope), &identities, &schemas, true),
+            pg.load_memory_graph_payloads(Some(&scope), &identities, &schemas, true, &[]),
             forget_while_read_waits,
         )
     })
@@ -1066,7 +1066,7 @@ async fn a_memory_forgotten_during_its_payload_read_is_read_whole() {
     assert_eq!(row.memory_id, memory_id);
     assert_eq!(row.title.as_deref(), Some("going"));
     let after = pg
-        .load_memory_graph_payloads(Some(&scope), &identities, &schemas, true)
+        .load_memory_graph_payloads(Some(&scope), &identities, &schemas, true, &[])
         .await
         .unwrap();
     assert!(after.is_empty(), "it was forgotten: {after:?}");
@@ -1081,4 +1081,24 @@ fn lower_bound_past_the_last_whole_tick_is_refused() {
         super::align_observation_bounds(&mut req),
         Err(proxiima_core::StorageError::ConstraintViolation(_))
     ));
+}
+
+/// `Proxiima.Search.windowHoldsTurn` as the statements apply it.
+#[test]
+fn window_holds_turn_matches_ledger_vectors() {
+    let vectors: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../core/tests/ledger_vectors.json"))
+            .expect("ledger vectors are valid JSON");
+    let rows = vectors["Proxiima.Search.windowHoldsTurn"]
+        .as_array()
+        .expect("ledger rows");
+    assert_eq!(rows.len(), 8);
+    for row in rows {
+        let [ranked, windowed, sent] = [0, 1, 2].map(|at| row["in"][at].as_bool().expect("a flag"));
+        assert_eq!(
+            row["out"],
+            super::window_holds_turn(ranked, windowed, sent),
+            "{row}"
+        );
+    }
 }

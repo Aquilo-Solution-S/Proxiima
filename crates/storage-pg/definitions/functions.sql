@@ -5673,19 +5673,28 @@ BEGIN
 END;
 $$;
 
+-- One SELECT without FROM, of immutable operators only, so that the planner
+-- inlines it. A statement asks this of every match it reads, and a function it
+-- cannot inline starts an executor for each.
 CREATE OR REPLACE FUNCTION proxiima_core.memory_created_at(id uuid)
 RETURNS timestamptz LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $$
-    SELECT TIMESTAMPTZ '1970-01-01 00:00:00+00'
-        + (millis / 1000) * INTERVAL '1 second'
-        + (millis % 1000) * INTERVAL '1 millisecond'
-    FROM (SELECT (
-        (get_byte(uuid_send(id), 0)::bigint << 40) |
-        (get_byte(uuid_send(id), 1)::bigint << 32) |
-        (get_byte(uuid_send(id), 2)::bigint << 24) |
-        (get_byte(uuid_send(id), 3)::bigint << 16) |
-        (get_byte(uuid_send(id), 4)::bigint << 8) |
-        get_byte(uuid_send(id), 5)::bigint
-    ) AS millis) AS timestamp_bits
+    SELECT pg_catalog.timezone('UTC', TIMESTAMP '1970-01-01 00:00:00'
+        + ((
+            (get_byte(uuid_send(id), 0)::bigint << 40) |
+            (get_byte(uuid_send(id), 1)::bigint << 32) |
+            (get_byte(uuid_send(id), 2)::bigint << 24) |
+            (get_byte(uuid_send(id), 3)::bigint << 16) |
+            (get_byte(uuid_send(id), 4)::bigint << 8) |
+            get_byte(uuid_send(id), 5)::bigint
+        ) / 1000) * INTERVAL '1 second'
+        + ((
+            (get_byte(uuid_send(id), 0)::bigint << 40) |
+            (get_byte(uuid_send(id), 1)::bigint << 32) |
+            (get_byte(uuid_send(id), 2)::bigint << 24) |
+            (get_byte(uuid_send(id), 3)::bigint << 16) |
+            (get_byte(uuid_send(id), 4)::bigint << 8) |
+            get_byte(uuid_send(id), 5)::bigint
+        ) % 1000) * INTERVAL '1 millisecond')
 $$;
 
 -- `Proxiima.Identity.publicationCounterUpdate`.

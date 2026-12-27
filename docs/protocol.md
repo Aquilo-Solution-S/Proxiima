@@ -344,6 +344,22 @@ that more turns matched than are shown.
 `sketch` and `turn`, newest first, those without a known time last. A sketch is
 cut short, so search before relying on one.
 
+With a `query`, a turn's `since`, `until` and recency are the time it was
+said, whatever `time_basis` the request sends for its other memories
+([`Proxiima.Search.turnTimeBasis`](ledger.md#search)). A turn sent without a
+time was said on no known day, so a window leaves it out; without one it is
+found as before, and with `order: "recency"` it comes after every dated turn
+([`Proxiima.Search.standsAfterDatedTurns`](ledger.md#search)). A listing keeps the
+clock it asks for, so a reader can still take up what was stored since it last
+read.
+
+A turn a `query` finds, in `memories`, `conversations` or a recall, carries
+`next_turn`: `speaker` and `line`, the first line of the turn after it in its
+conversation, so that a found question shows its answer. It is the next turn a
+read from the hit would list: a forgotten one is passed over. It is absent
+when no readable turn follows, and where the caller does not read the turn's
+space.
+
 A tool that forks a conversation copies its turns into the new one. A search
 with a query and a recall show such a message once on each page, by the turn
 stored first of those on it, and name the others in `copies` as
@@ -364,7 +380,8 @@ query searches, including searches of other stores. See the
 [live catalog](#protocol) for arguments and defaults.
 
 Search bounds (`since` and `until`, inclusive) and recency use the version's
-write time by default. With `time_basis: "observed"`, both use the Fact's
+write time by default, except for the conversation turns of a search with a
+`query`, which [use the time said](#conversation-turns-stand-apart). With `time_basis: "observed"`, both use the Fact's
 `occurred_at` instead. For example, an observation made on Tuesday and
 imported on Thursday belongs to Tuesday's observed window and Thursday's
 default window. Both timestamps remain in the hit. Head selection and

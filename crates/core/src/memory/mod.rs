@@ -9,9 +9,9 @@ pub use payloads::{
     GoalChangeColumnsError, GoalChangeKind, GoalChangeV1, GoalNote, GoalRevisionChange,
     GoalRevisionColumnsError, InterpretationConfidence, InterpretationV1, InvalidGoalNote,
     InvalidInterpretationConfidence, InvalidPauseReason, MAX_GOAL_NOTE_CHARS,
-    MAX_GOAL_PAUSE_REASON_CHARS, MisalignedInterpretationSubjects, NewSentence, PauseReason,
-    PendingWork, SaidAt, Sentence, SentencePlace, SentenceProof, SentenceSpeaker, Speaker,
-    TurnWords, UNRECORDED_PAUSE_REASON, UploadV1, UtteranceV1, WriteActV1,
+    MAX_GOAL_PAUSE_REASON_CHARS, MisalignedInterpretationSubjects, NewSentence, NextTurn,
+    PauseReason, PendingWork, SaidAt, Sentence, SentencePlace, SentenceProof, SentenceSpeaker,
+    Speaker, TurnWords, UNRECORDED_PAUSE_REASON, UploadV1, UtteranceV1, WriteActV1,
 };
 
 use crate::SpiiceRegistry;

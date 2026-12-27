@@ -52,6 +52,64 @@ def recallConversationsMax : Nat := 3
 def copiesReadPerHit : Nat := 4
 
 /-!
+## A turn answers for the day it was said
+
+A search with a query is the question of what was said. A listing is how a
+reader takes up what was stored since it last read, so it keeps the clock it
+is asked for.
+-/
+
+/-- The clock a search bounds and orders conversation turns by: with a query the time each was said, whatever the request asks for its other memories. -/
+def turnTimeBasis : (ranked : Bool) → (asked : Proxiima.Query.SearchTimeBasis) → Proxiima.Query.SearchTimeBasis
+  | true, .created | true, .observed => .observed
+  | false, .created => .created
+  | false, .observed => .observed
+
+/-- A question for last week is about what was said last week, however late it was stored. -/
+theorem a_ranked_search_reads_turns_by_the_time_said (asked : Proxiima.Query.SearchTimeBasis) :
+    turnTimeBasis true asked = .observed := by
+  cases asked <;> rfl
+
+/-- A listing answers the clock it is asked for. -/
+theorem a_listing_keeps_its_clock (asked : Proxiima.Query.SearchTimeBasis) :
+    turnTimeBasis false asked = asked := by
+  cases asked <;> rfl
+
+/-- Whether a window can hold a turn. A turn sent without a time was said on no known day, so a search with a query and a window leaves it out rather than count the day it was stored. -/
+def windowHoldsTurn : (ranked : Bool) → (windowed : Bool) → (timeSent : Bool) → Bool
+  | true, true, false => false
+  | true, true, true | true, false, true | true, false, false
+  | false, true, true | false, true, false | false, false, true | false, false, false => true
+
+/-- Without a window a search finds a turn whether or not its time was sent. -/
+theorem no_window_holds_every_turn (ranked timeSent : Bool) :
+    windowHoldsTurn ranked false timeSent = true := by
+  cases ranked <;> cases timeSent <;> rfl
+
+/-- Whether a turn stands after every dated one when turns are listed newest first. A search with a query puts a turn sent without a time there, as a recall does (`Proxiima.Query.standsBefore`); a listing keeps its own clock. -/
+def standsAfterDatedTurns : (ranked : Bool) → (timeSent : Bool) → Bool
+  | true, false => true
+  | true, true | false, true | false, false => false
+
+/-- An import that sent no times never pushes a dated turn out of the newest of a search. -/
+theorem an_undated_turn_ranks_below_every_dated_one :
+    standsAfterDatedTurns true false = true ∧ standsAfterDatedTurns true true = false := by decide
+
+/-- Maximum characters of the line a found turn carries of the turn after it. -/
+def nextTurnLineMaxChars : Nat := 160
+
+/-- Whether a turn a search or a recall found carries the first line of the turn after it in its conversation, in the order `Proxiima.Query.conversationPageKeys`: the next one the caller reads there, so a turn that is gone is passed over. -/
+def showsNextTurn : (ranked : Bool) → (ownerReadable : Bool) → Bool
+  | true, true => true
+  | true, false | false, true | false, false => false
+
+/-- The line is a read on from the turn, so it needs what that read needs: a turn a Goal shows from a space the caller may not read carries none. -/
+theorem a_next_turn_needs_what_reading_on_needs (ranked ownerReadable : Bool) :
+    showsNextTurn ranked ownerReadable = true →
+      Proxiima.Query.conversationAdmitted .turn ownerReadable true = true := by
+  cases ranked <;> cases ownerReadable <;> decide
+
+/-!
 ## Why `spacesMax` bounds a list and not a reader
 
 An explicit `spaces` list is a client's own enumeration, so it is bounded: the

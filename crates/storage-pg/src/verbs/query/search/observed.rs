@@ -3,6 +3,8 @@
 //! then take the requested window on the occurrence clock. No projection
 //! privileges or function signature changes are needed.
 
+use proxiima_core::{FactPayload, UtteranceV1};
+
 use super::{
     Hit, HitBatch, MemorySearchRequest, PgConnection, SearchOrder, SpiiceScan, SqlText,
     StorageError, SubstringArm, SupersessionStatus, TagMatch, candidate_order, kind_literal,
@@ -13,7 +15,7 @@ use super::{
 /// function orders by id in recency mode, independently of lexical scores.
 /// Each version belongs to one schema (see `projection_insert_sql`), so
 /// the projection key `(memory_id, schema_id)` yields one row per version.
-fn matches_sql(table: &str, substring: bool) -> Result<SqlText, StorageError> {
+fn matches_sql(table: &str, substring: bool, dated: bool) -> Result<SqlText, StorageError> {
     let name = crate::search_candidates::function_name(table, substring)?;
     let mut sql = SqlText::new(
         "WITH RECURSIVE batches(t, lexical_score, position) AS (
@@ -33,12 +35,23 @@ fn matches_sql(table: &str, substring: bool) -> Result<SqlText, StorageError> {
             " $9, true, $10, $11, $12) c
             ) batch WHERE prev.position = $2
         )
-        SELECT m.t, m.owner_id, m.schema_id, m.occurred_at, b.lexical_score
+        SELECT m.t, m.owner_id, m.schema_id,
+               CASE WHEN m.schema_id = '",
+        );
+    // A turn sent without a time is the oldest here, as `recency_at` ranks it.
+    sql.push(<UtteranceV1 as FactPayload>::SCHEMA_ID).push(
+        "' AND m.occurred_at = proxiima_core.memory_created_at(m.t)
+                    THEN '0001-01-01 00:00:00+00'::timestamptz
+                    ELSE m.occurred_at END AS occurred_at,
+               b.lexical_score
         FROM batches b JOIN proxiima_core.live_memory m ON m.t = b.t
         WHERE m.occurred_at IS NOT NULL
           AND ($4::timestamptz IS NULL OR m.occurred_at >= $4)
           AND ($5::timestamptz IS NULL OR m.occurred_at <= $5)",
-        );
+    );
+    if dated {
+        sql.push_text(&super::dated_turns_sql());
+    }
     Ok(sql)
 }
 
@@ -89,8 +102,9 @@ pub(super) async fn scan(
         SearchOrder::Relevance => overfetch,
     };
     let table = &spiice.head().projection_table;
+    let dated = super::leaves_undated_turns_out(req);
     let mut sql = SqlText::new("WITH ranked AS MATERIALIZED (");
-    sql.push_text(&matches_sql(table, false)?).push(
+    sql.push_text(&matches_sql(table, false, dated)?).push(
         "), hits AS (
             SELECT * FROM (SELECT ranked.*, NULL::text[] AS missing_schemas FROM ranked",
     );
@@ -112,7 +126,7 @@ pub(super) async fn scan(
                 GROUP BY o.owner_id
             ) missing CROSS JOIN LATERAL (",
         )
-        .push_text(&matches_sql(table, true)?)
+        .push_text(&matches_sql(table, true, dated)?)
         .push(") fallback");
     }
     sql.push(

@@ -76,7 +76,13 @@ async fn search_and_by_id_reads_fall_back_to_the_memorys_own_text()
         schema_id,
     };
     let hit = pg
-        .load_memory_graph_payloads(Some(&scope), std::slice::from_ref(&identity), &specs, true)
+        .load_memory_graph_payloads(
+            Some(&scope),
+            std::slice::from_ref(&identity),
+            &specs,
+            true,
+            &[],
+        )
         .await?
         .pop()
         .ok_or("search hydration returns the admitted memory")?;
@@ -91,7 +97,7 @@ async fn search_and_by_id_reads_fall_back_to_the_memorys_own_text()
     assert_eq!(hit.body, read.text, "search and by-id agree");
 
     let bodiless = pg
-        .load_memory_graph_payloads(Some(&scope), &[identity], &specs, false)
+        .load_memory_graph_payloads(Some(&scope), &[identity], &specs, false, &[])
         .await?
         .pop()
         .ok_or("search hydration without bodies")?;

@@ -605,9 +605,10 @@ impl proxiima::MemoryReadPort for ForwardingMemoryReads {
         identities: &[proxiima::MemoryGraphIdentity],
         schemas: &[proxiima::MemorySchemaSpec],
         include_body: bool,
+        next_of: &[proxiima::MemoryId],
     ) -> Result<Vec<proxiima::MemoryGraphPayloadRow>, proxiima::StorageError> {
         self.0
-            .load_memory_graph_payloads(owner_scope, identities, schemas, include_body)
+            .load_memory_graph_payloads(owner_scope, identities, schemas, include_body, next_of)
             .await
     }
 

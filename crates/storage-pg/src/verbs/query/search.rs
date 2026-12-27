@@ -61,7 +61,10 @@ use proxiima_core::verbs::query::{
     SupersessionStatus, TagMatch, like_pattern, search_page_limit,
 };
 use proxiima_core::verbs::schema::{MemorySearchProjection, PayloadKind, RenderBands};
-use proxiima_core::{MemoryId, MemoryKind, OwnerId, SchemaId, StorageError};
+use proxiima_core::{
+    FactPayload, MemoryId, MemoryKind, NextTurn, OwnerId, SchemaId, Speaker, StorageError,
+    UtteranceV1,
+};
 use proxiima_core::{PgIdent, SqlText};
 use sqlx::{PgConnection, Postgres};
 
@@ -2628,6 +2631,147 @@ fn rank_weight_array(projection: &MemorySearchProjection) -> Result<SqlText, Sto
     Ok(sql)
 }
 
+/// Whether this search leaves out turns sent without a time, whose stored
+/// occurrence is only the time of storing (`Proxiima.Search.windowHoldsTurn`,
+/// `Proxiima.Search.no_window_holds_every_turn`).
+fn leaves_undated_turns_out(req: &MemorySearchRequest) -> bool {
+    req.time_basis == SearchTimeBasis::Observed
+        && !window_holds_turn(
+            req.query.is_some(),
+            req.since.is_some() || req.until.is_some(),
+            false,
+        )
+}
+
+/// A query's window holds no turn that was sent without a time
+/// (`Proxiima.Search.windowHoldsTurn`).
+const fn window_holds_turn(ranked: bool, windowed: bool, time_sent: bool) -> bool {
+    !(ranked && windowed) || time_sent
+}
+
+/// Keeps `m` unless it is a turn sent without a time.
+fn dated_turns_sql() -> SqlText {
+    let mut sql = SqlText::new(" AND (m.schema_id <> '");
+    sql.push(UtteranceV1::SCHEMA_ID)
+        .push("' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))");
+    sql
+}
+
+/// The first line of the turn after each of `turns` in its conversation: the
+/// next one a read of that conversation from the turn would list, in the same
+/// order (`Proxiima.Query.conversationPageKeys`), so a turn that is gone is
+/// passed over. A turn with none is absent. One statement that reads each
+/// conversation of an owner once, however many of `turns` it holds.
+pub(crate) async fn load_next_turns_on_connection(
+    connection: &mut PgConnection,
+    turns: &[MemoryId],
+) -> Result<HashMap<MemoryId, NextTurn>, StorageError> {
+    let ids: Vec<uuid::Uuid> = turns.iter().map(|turn| turn.into_inner()).collect();
+    let rows = sqlx::query_as::<_, (uuid::Uuid, String, String)>(next_turns_sql())
+        .bind(ids)
+        .bind(UtteranceV1::SCHEMA_ID)
+        .fetch_all(connection)
+        .await
+        .map_err(map_err)?;
+    rows.into_iter()
+        .map(|(turn, speaker, text)| {
+            let speaker = match speaker.as_str() {
+                "user" => Speaker::User,
+                "agent" => Speaker::Agent,
+                other => {
+                    return Err(StorageError::Internal(format!(
+                        "invalid utterance speaker {other}"
+                    )));
+                }
+            };
+            Ok((MemoryId::new(turn), NextTurn::of(speaker, &text)))
+        })
+        .collect()
+}
+
+/// Binds `$1` the turns and `$2` their schema. The turn named and the one
+/// after it have one owner. Each conversation is read once, from the earliest
+/// turn named in it, through the hash index on its ID, and one window hands
+/// every row the head nearest after it. Each `LATERAL … OFFSET 0` fixes which
+/// side drives a read, so that no plan reads turns outside the conversations
+/// named, or one of them again for each turn named. A key is cast before the
+/// read that looks it up: under row security a cast in the condition, which is
+/// not leakproof, would keep it from the index.
+fn next_turns_sql() -> SqlText {
+    let mut sql = SqlText::new(
+        "WITH talk AS (
+             SELECT named.owner_id, u.conversation_id, min(named.occurred_at) AS since
+               FROM proxiima_core.live_memory named
+              CROSS JOIN LATERAL (
+                    SELECT conversation_id FROM proxiima_core.utterance_v1
+                     WHERE t = named.t
+                    OFFSET 0
+              ) u
+              WHERE named.t = ANY($1::uuid[])
+              GROUP BY named.owner_id, u.conversation_id
+         ), said AS (
+             SELECT talk.owner_id, talk.conversation_id, turn.t, turn.occurred_at, turn.head
+               FROM talk
+              CROSS JOIN LATERAL (
+                    SELECT t FROM proxiima_core.utterance_v1
+                     WHERE conversation_id = talk.conversation_id
+                    OFFSET 0
+              ) c
+              CROSS JOIN LATERAL (
+                    SELECT m.t, m.occurred_at, (",
+    );
+    sql.push(IS_SERIES_HEAD).push(
+        ") AS head
+                      FROM proxiima_core.live_memory m
+                     WHERE m.t = c.t AND m.owner_id = talk.owner_id AND m.schema_id = $2
+                       AND m.occurred_at >= talk.since
+                    OFFSET 0
+              ) turn
+         ), placed AS (
+             SELECT owner_id, conversation_id, t, head,
+                    row_number() OVER (
+                        PARTITION BY owner_id, conversation_id ORDER BY occurred_at, t
+                    ) AS place
+               FROM said
+         ), followed AS (
+             -- Read backwards, the least place passed is the nearest one after.
+             SELECT t,
+                    (min(ARRAY[lpad(place::text, 19, '0'), t::text]) FILTER (WHERE head) OVER (
+                        PARTITION BY owner_id, conversation_id ORDER BY place DESC
+                        ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+                    ))[2]::uuid AS after
+               FROM placed
+         )
+         SELECT followed.t, v.speaker, v.text
+           FROM followed
+          CROSS JOIN LATERAL (
+                SELECT speaker, text FROM proxiima_core.utterance_v1
+                 WHERE t = followed.after
+                OFFSET 0
+          ) v
+          WHERE followed.t = ANY($1::uuid[])",
+    );
+    sql
+}
+
+/// The page of next turns, binding `$1` the turns and `$2` their schema.
+#[cfg(any(test, feature = "testkit"))]
+#[doc(hidden)]
+#[must_use]
+pub fn next_turns_sql_for_tests() -> SqlText {
+    next_turns_sql()
+}
+
+/// [`search_admit_sql`] as `req` asks for it.
+fn request_admit_sql(req: &MemorySearchRequest) -> SqlText {
+    let heads_only = matches!(req.supersession, SupersessionStatus::HeadsOnly);
+    let mut sql = search_admit_sql(heads_only, req.time_basis);
+    if leaves_undated_turns_out(req) {
+        sql.push_text(&dated_turns_sql());
+    }
+    sql
+}
+
 /// Admission of hit `t`s `$1`. A head has its versions' owner
 /// (`Proxiima.Identity.seriesContract`), so `HeadsOnly` looks the physical
 /// head up among its memory's owner's heads alone.
@@ -2860,10 +3004,7 @@ fn semantic_candidate_admission_sql_mode(
         .push(" AND eh.vector_generation > 0)");
     }
     sql.push(" AS similar FROM (")
-        .push_text(&search_admit_sql(
-            matches!(req.supersession, SupersessionStatus::HeadsOnly),
-            req.time_basis,
-        ))
+        .push_text(&request_admit_sql(req))
         .push(") base");
     Ok(sql)
 }
@@ -3434,10 +3575,7 @@ async fn admit_hits_on_connection(
         return Ok(Vec::new());
     }
     let hit_ts: Vec<uuid::Uuid> = hits.keys().copied().collect();
-    let sql = search_admit_sql(
-        matches!(req.supersession, SupersessionStatus::HeadsOnly),
-        req.time_basis,
-    );
+    let sql = request_admit_sql(req);
     let rows: Vec<AdmitRow> = sqlx::query_as(sql)
         .bind(&hit_ts)
         .bind(search_owner_ids(req))
@@ -3510,7 +3648,7 @@ fn page_hits(
         results.retain(|result| result.score >= floor);
     }
     if let Some(after) = req.after {
-        results.retain(|result| ranks_after_cursor(result, after, req.time_basis));
+        results.retain(|result| ranks_after_cursor(result, after, req));
     }
     match req.order {
         // `Proxiima.Query.conversationPageKeys`.
@@ -3523,9 +3661,8 @@ fn page_hits(
                 .then_with(|| b.memory_id.into_inner().cmp(&a.memory_id.into_inner()))
         }),
         SearchOrder::Recency => results.sort_by(|a, b| {
-            req.time_basis
-                .timestamp(b)
-                .cmp(&req.time_basis.timestamp(a))
+            recency_of(b, req)
+                .cmp(&recency_of(a, req))
                 .then_with(|| b.memory_id.into_inner().cmp(&a.memory_id.into_inner()))
         }),
     }
@@ -3536,10 +3673,8 @@ fn page_hits(
         && matches!(req.order, SearchOrder::Recency)
     {
         results.retain(|result| {
-            (
-                req.time_basis.timestamp(result),
-                result.memory_id.into_inner(),
-            ) >= (Some(resume.0), resume.1.into_inner())
+            (recency_of(result, req), result.memory_id.into_inner())
+                >= (Some(resume.0), resume.1.into_inner())
         });
         if page_len > 0 && results.len() >= page_len {
             None
@@ -3560,10 +3695,17 @@ fn page_hits(
     }
 }
 
+fn recency_of(
+    result: &MemorySearchResult,
+    req: &MemorySearchRequest,
+) -> Option<time::OffsetDateTime> {
+    req.time_basis.recency_at(result, req.query.is_some())
+}
+
 fn ranks_after_cursor(
     result: &MemorySearchResult,
     after: SearchCursor,
-    time_basis: SearchTimeBasis,
+    req: &MemorySearchRequest,
 ) -> bool {
     match after {
         SearchCursor::Relevance {
@@ -3580,7 +3722,7 @@ fn ranks_after_cursor(
             memory_id,
             ..
         } => {
-            (time_basis.timestamp(result), result.memory_id.into_inner())
+            (recency_of(result, req), result.memory_id.into_inner())
                 < (Some(recency_at), memory_id.into_inner())
         }
     }

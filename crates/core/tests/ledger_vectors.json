@@ -194,6 +194,15 @@
  [{"out": "flatEnvelope", "in": ["flat"]},
   {"out": "selectedTaggedFields", "in": ["taggedAction"]},
   {"out": "argvEnvelope", "in": ["argv"]}],
+ "Proxiima.Search.windowHoldsTurn":
+ [{"out": true, "in": [true, true, true]},
+  {"out": false, "in": [true, true, false]},
+  {"out": true, "in": [true, false, true]},
+  {"out": true, "in": [true, false, false]},
+  {"out": true, "in": [false, true, true]},
+  {"out": true, "in": [false, true, false]},
+  {"out": true, "in": [false, false, true]},
+  {"out": true, "in": [false, false, false]}],
  "Proxiima.Search.warnsOnLexicalDegradation":
  [{"out": false, "in": ["lexical", true, true]},
   {"out": false, "in": ["lexical", true, false]},
@@ -232,6 +241,11 @@
  [{"out": "participating", "in": ["memories"]},
   {"out": "excluded", "in": ["conversations"]},
   {"out": "excluded", "in": ["absent"]}],
+ "Proxiima.Search.turnTimeBasis":
+ [{"out": "observed", "in": [true, "created"]},
+  {"out": "observed", "in": [true, "observed"]},
+  {"out": "created", "in": [false, "created"]},
+  {"out": "observed", "in": [false, "observed"]}],
  "Proxiima.Search.storeHitOrder":
  [{"out": "lt", "in": ["lt", "lt", "lt"]},
   {"out": "lt", "in": ["lt", "lt", "eq"]},
@@ -260,6 +274,16 @@
   {"out": "gt", "in": ["gt", "gt", "lt"]},
   {"out": "gt", "in": ["gt", "gt", "eq"]},
   {"out": "gt", "in": ["gt", "gt", "gt"]}],
+ "Proxiima.Search.standsAfterDatedTurns":
+ [{"out": false, "in": [true, true]},
+  {"out": true, "in": [true, false]},
+  {"out": false, "in": [false, true]},
+  {"out": false, "in": [false, false]}],
+ "Proxiima.Search.showsNextTurn":
+ [{"out": true, "in": [true, true]},
+  {"out": false, "in": [true, false]},
+  {"out": false, "in": [false, true]},
+  {"out": false, "in": [false, false]}],
  "Proxiima.Search.searchKind":
  [{"out": "Fact", "in": ["Fact"]},
   {"out": "Abstraction", "in": ["Abstraction"]},

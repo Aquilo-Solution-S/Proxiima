@@ -1,0 +1,461 @@
+//! A question about a time reads conversation turns by when they were said,
+//! and a found turn carries the first line of the turn after it.
+
+use super::goal_evidence_kinds::{Env, handle_of};
+use super::{GroupId, OwnerId, PgStorage, Role, UserId, Uuid};
+use proxiima_core::storage_ports::MemoryReadPort as _;
+use proxiima_storage_pg::{PgPlatformScope, PgPoolConfig, PgTuning};
+use serde_json::{Value, json};
+use std::cell::Cell;
+use time::format_description::well_known::Rfc3339;
+use time::{Duration, OffsetDateTime};
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+const SEARCH: &str = "core_search_memories";
+const RECALL: &str = "core_recall";
+const SAY: &str = "core_record_utterance";
+const TURNS: &str = "core/utterance-v1";
+
+/// `days` from now: the store's own times are now.
+fn from_now(days: i64) -> String {
+    (OffsetDateTime::now_utc() + Duration::days(days))
+        .format(&Rfc3339)
+        .expect("RFC 3339")
+}
+
+fn turn(conversation: &str, speaker: &str, text: &str, said: Option<i64>) -> Value {
+    let mut turn = json!({"conversation_id": conversation, "speaker": speaker, "text": text});
+    if let Some(said) = said {
+        turn["observed_at"] = json!(from_now(said));
+    }
+    turn
+}
+
+async fn say(
+    env: &Env,
+    conversation: &str,
+    speaker: &str,
+    text: &str,
+    said: Option<i64>,
+) -> TestResult<String> {
+    handle_of(
+        &env.call(SAY, turn(conversation, speaker, text, said))
+            .await?,
+    )
+}
+
+fn with(mut request: Value, more: &Value) -> Value {
+    for (name, value) in more.as_object().expect("an object") {
+        request[name] = value.clone();
+    }
+    request
+}
+
+fn handles(list: &Value) -> Vec<String> {
+    list.as_array()
+        .expect("a list")
+        .iter()
+        .map(|row| {
+            let handle = row.get("handle").unwrap_or(&row["memory"]);
+            handle.as_str().expect("a handle").to_owned()
+        })
+        .collect()
+}
+
+/// Every hit of `request`, page by page.
+async fn paged(env: &Env, mut request: Value) -> TestResult<Vec<String>> {
+    let mut hits = Vec::new();
+    // Bounded, so that a cursor that stands still fails instead of spinning.
+    for _ in 0..16 {
+        let found = env.call(SEARCH, request.clone()).await?;
+        hits.extend(handles(&found["memories"]));
+        if found["next_cursor"].is_null() {
+            return Ok(hits);
+        }
+        request["cursor"] = found["next_cursor"].clone();
+    }
+    Err(format!("the pages do not end: {hits:?}").into())
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one corpus, asked for each window and order
+async fn a_window_reads_turns_by_the_day_said() -> TestResult {
+    let env = Env::new("proxiima_turns_by_day").await?;
+    // Stored today, the newer remark first.
+    let yesterday = say(&env, "codex/a", "user", "ferry at noon", Some(-1)).await?;
+    let last_week = say(&env, "codex/b", "user", "ferry at nine", Some(-7)).await?;
+    let undated = say(&env, "codex/c", "user", "ferry at dusk", None).await?;
+    let note = env.remember("ferry timetable").await?;
+
+    let search = json!({"query": "ferry", "mode": "lexical"});
+    let named = with(search.clone(), &json!({"schema_id": TURNS}));
+    let week = json!({"since": from_now(-10), "until": from_now(-4)});
+    let since_yesterday = json!({"since": from_now(-2), "until": from_now(1)});
+    for asked in [
+        json!({}),
+        json!({"time_basis": "created"}),
+        json!({"time_basis": "observed"}),
+    ] {
+        let asked_week = with(week.clone(), &asked);
+        let found = env.call(SEARCH, with(search.clone(), &asked_week)).await?;
+        assert_eq!(
+            handles(&found["conversations"]["turns"]),
+            [last_week.as_str()],
+            "{asked}: {found}"
+        );
+        assert_eq!(handles(&found["memories"]), [""; 0], "{asked}: {found}");
+        let found = env.call(SEARCH, with(named.clone(), &asked_week)).await?;
+        assert_eq!(handles(&found["memories"]), [last_week.as_str()], "{asked}");
+
+        // Said yesterday, so inside; the others were only stored today.
+        let asked_recent = with(since_yesterday.clone(), &asked);
+        let found = env
+            .call(SEARCH, with(search.clone(), &asked_recent))
+            .await?;
+        assert_eq!(
+            handles(&found["conversations"]["turns"]),
+            [yesterday.as_str()],
+            "{asked}: {found}"
+        );
+        assert_eq!(handles(&found["memories"]), [note.as_str()], "{asked}");
+    }
+
+    // Without a window the turn without a time is found too.
+    let found = env.call(SEARCH, search.clone()).await?;
+    let mut all = handles(&found["conversations"]["turns"]);
+    all.sort();
+    let mut expected = [yesterday.clone(), last_week.clone(), undated.clone()];
+    expected.sort();
+    assert_eq!(all, expected, "{found}");
+
+    // Newest first is by the time said; the turn without one comes last.
+    let newest = [yesterday.as_str(), last_week.as_str(), undated.as_str()];
+    let recency = json!({"order": "recency"});
+    let found = env.call(SEARCH, with(search.clone(), &recency)).await?;
+    assert_eq!(handles(&found["conversations"]["turns"]), newest, "{found}");
+
+    // Pages of the named search go on in the same order, past the dated turns
+    // and from one undated turn to the next.
+    let undated_too = say(&env, "codex/d", "user", "ferry at dawn", None).await?;
+    let page = with(named.clone(), &json!({"order": "recency", "limit": 1}));
+    assert_eq!(
+        paged(&env, page).await?,
+        [&yesterday, &last_week, &undated_too, &undated].map(String::as_str)
+    );
+    let windowed = json!({"order": "recency", "limit": 1, "since": from_now(-10)});
+    assert_eq!(
+        paged(&env, with(named.clone(), &windowed)).await?,
+        [yesterday.as_str(), last_week.as_str()]
+    );
+
+    // A bound finer than the store's clock is refused for turns, which go by
+    // the time said, and stands for a note's own clock.
+    let fine = json!({"since": "2020-01-01T00:00:00.0000000001Z"});
+    for asked in [search.clone(), named.clone()] {
+        let refused = env.call(SEARCH, with(asked, &fine)).await;
+        let why = refused.expect_err("an over-long fraction").to_string();
+        assert!(why.contains("at most nine fractional"), "{why}");
+    }
+    let notes = with(search.clone(), &json!({"schema_id": "core/agent-note-v1"}));
+    let found = env.call(SEARCH, with(notes, &fine)).await?;
+    assert_eq!(handles(&found["memories"]), [note.as_str()], "{found}");
+
+    // A listing keeps the clock it asks for: here, when each was stored.
+    let listing = json!({"order": "recency", "schema_id": TURNS, "since": from_now(-1)});
+    let listed = env.call(SEARCH, listing).await?;
+    assert_eq!(
+        handles(&listed["memories"]),
+        [undated_too, undated, last_week, yesterday],
+        "{listed}"
+    );
+    env.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one conversation, taken away turn by turn
+async fn a_found_turn_carries_the_line_after_it() -> TestResult {
+    let env = Env::new("proxiima_turns_next_line").await?;
+    let question = say(
+        &env,
+        "codex/chat",
+        "user",
+        "Which adapter for the kettle?",
+        Some(-9),
+    )
+    .await?;
+    let answer = say(
+        &env,
+        "codex/chat",
+        "agent",
+        "\n  The violet one. \nIt lies in the drawer.",
+        Some(-8),
+    )
+    .await?;
+    let thanks = say(&env, "codex/chat", "user", "Thanks, understood.", Some(-7)).await?;
+    // The same message and another answer, as a fork leaves them.
+    let first = env
+        .call(
+            SEARCH,
+            json!({"query": "adapter kettle", "mode": "lexical"}),
+        )
+        .await?;
+    let mut copy = turn("codex/fork", "user", "Which adapter for the kettle?", None);
+    copy["observed_at"] = first["conversations"]["turns"][0]["occurred_at"].clone();
+    env.call(SAY, copy).await?;
+    say(&env, "codex/fork", "agent", "The green one.", Some(-6)).await?;
+
+    let search = json!({"query": "adapter kettle", "mode": "lexical"});
+    let line = json!({"speaker": "agent", "line": "The violet one."});
+    let found = env.call(SEARCH, search.clone()).await?;
+    let hits = &found["conversations"]["turns"];
+    assert_eq!(handles(hits), [question.as_str()], "{found}");
+    assert_eq!(
+        hits[0]["copies"].as_array().map(Vec::len),
+        Some(1),
+        "{found}"
+    );
+    assert_eq!(hits[0]["next_turn"], line, "{found}");
+    assert!(!found.to_string().contains("green"), "{found}");
+    let named = env
+        .call(SEARCH, with(search.clone(), &json!({"schema_id": TURNS})))
+        .await?;
+    assert_eq!(named["memories"][0]["next_turn"], line, "{named}");
+    let recalled = env
+        .call(RECALL, json!({"question": "adapter kettle"}))
+        .await?;
+    assert_eq!(recalled["conversations"]["turns"][0]["next_turn"], line);
+    // A listing asks nothing and answers no line.
+    let listed = env
+        .call(SEARCH, json!({"order": "recency", "schema_id": TURNS}))
+        .await?;
+    assert!(!listed.to_string().contains("next_turn"), "{listed}");
+
+    let last = env
+        .call(SEARCH, json!({"query": "understood", "mode": "lexical"}))
+        .await?;
+    assert_eq!(handles(&last["conversations"]["turns"]), [thanks.as_str()]);
+    assert_eq!(last["conversations"]["turns"][0].get("next_turn"), None);
+
+    let long = "word ".repeat(80);
+    say(
+        &env,
+        "codex/long",
+        "user",
+        "Tell me about the lighthouse.",
+        Some(-3),
+    )
+    .await?;
+    say(&env, "codex/long", "agent", &long, Some(-2)).await?;
+    let found = env
+        .call(SEARCH, json!({"query": "lighthouse", "mode": "lexical"}))
+        .await?;
+    assert_eq!(
+        found["conversations"]["turns"][0]["next_turn"]["line"],
+        json!(long.chars().take(160).collect::<String>()),
+    );
+
+    // A forgotten turn is passed over, as a read on from the hit passes it.
+    env.call("core_forget", json!({"memory": answer})).await?;
+    let found = env.call(SEARCH, search.clone()).await?;
+    assert_eq!(
+        found["conversations"]["turns"][0]["next_turn"],
+        json!({"speaker": "user", "line": "Thanks, understood."}),
+        "{found}"
+    );
+    assert!(!found.to_string().contains("violet"), "{found}");
+    env.call("core_forget", json!({"memory": thanks})).await?;
+    let found = env.call(SEARCH, search).await?;
+    assert_eq!(found["conversations"]["turns"][0].get("next_turn"), None);
+
+    // Several hits of one conversation each carry their own next line.
+    let mut hits = Vec::new();
+    for (speaker, text, said) in [
+        ("user", "Is the harpoon ready?", -5),
+        ("agent", "The harpoon is in the shed.", -4),
+        ("user", "Thank you.", -3),
+        ("agent", "Bring the harpoon back.", -2),
+    ] {
+        let turn = say(&env, "codex/shed", speaker, text, Some(said)).await?;
+        if text.contains("harpoon") {
+            hits.push(turn);
+        }
+    }
+    let all = json!({"query": "harpoon", "mode": "lexical", "schema_id": TURNS});
+    let found = env.call(SEARCH, all).await?;
+    let lines: std::collections::BTreeMap<String, Option<&str>> = handles(&found["memories"])
+        .into_iter()
+        .zip(found["memories"].as_array().ok_or("memories")?)
+        .map(|(handle, hit)| (handle, hit["next_turn"]["line"].as_str()))
+        .collect();
+    let expected = [
+        Some("The harpoon is in the shed."),
+        Some("Thank you."),
+        None,
+    ];
+    assert_eq!(lines, hits.into_iter().zip(expected).collect(), "{found}");
+    env.shutdown().await;
+    Ok(())
+}
+
+/// A reader of two spaces holds a turn of each under one conversation ID.
+/// The other space's turn is not the next one of theirs.
+#[tokio::test]
+async fn another_owners_turn_is_no_next_turn() -> TestResult {
+    let group = OwnerId::from(GroupId::new(Uuid::now_v7()));
+    let writer = OwnerId::from(UserId::new(Uuid::now_v7()));
+    let env = Env::in_owner("proxiima_turns_next_owner", group, writer).await?;
+    let member = OwnerId::from(UserId::new(Uuid::now_v7()));
+    let authz = env.stored_member(member, Role::viewer()).await?;
+    env.call_as_with_role(
+        member,
+        Role::admin(),
+        SAY,
+        turn("codex/team", "user", "Where is the anchor?", Some(-3)),
+    )
+    .await?;
+    say(&env, "codex/team", "agent", "In the boathouse.", Some(-2)).await?;
+
+    let ask = |query: &str| json!({"query": query, "mode": "lexical", "all_spaces": true});
+    let theirs = env
+        .call_as_member(member, &authz, SEARCH, ask("boathouse"))
+        .await?;
+    assert_eq!(
+        theirs["conversations"]["turns"].as_array().map(Vec::len),
+        Some(1),
+        "control: the member reads the group's turn: {theirs}"
+    );
+    let own = env
+        .call_as_member(member, &authz, SEARCH, ask("anchor"))
+        .await?;
+    let hit = &own["conversations"]["turns"][0];
+    assert!(hit.is_object(), "{own}");
+    assert_eq!(hit.get("next_turn"), None, "{own}");
+    assert!(!own.to_string().contains("boathouse"), "{own}");
+    env.shutdown().await;
+    Ok(())
+}
+
+thread_local! {
+    /// The statements sqlx sent from this thread.
+    static STATEMENTS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Counts them on the thread that sends them. It is the process's subscriber:
+/// one of a thread alone misses a callsite another test's thread met first.
+struct Statements;
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Statements {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _context: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        if event.metadata().target() == "sqlx::query" {
+            STATEMENTS.set(STATEMENTS.get() + 1);
+        }
+    }
+}
+
+/// `read`'s answer and the statements it sent, on a runtime of one thread.
+async fn statements_of<T>(read: impl Future<Output = T>) -> (T, usize) {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    static COUNTING: std::sync::Once = std::sync::Once::new();
+    COUNTING.call_once(|| {
+        tracing::subscriber::set_global_default(tracing_subscriber::registry().with(Statements))
+            .expect("no other test of this binary sets one");
+    });
+    let before = STATEMENTS.get();
+    let answer = read.await;
+    (answer, STATEMENTS.get() - before)
+}
+
+/// The next turns of every hit are read in one statement.
+#[tokio::test]
+async fn the_next_turns_cost_one_statement() -> TestResult {
+    use proxiima_core::storage::MemoryGraphIdentity;
+    use proxiima_core::{FactPayload as _, MemoryId, SchemaVersion, UtteranceV1};
+
+    let env = Env::new("proxiima_turns_next_cost").await?;
+    let mut said = Vec::new();
+    say(&env, "codex/one", "user", "solitary lantern", Some(-9)).await?;
+    say(&env, "codex/one", "agent", "yes", Some(-8)).await?;
+    for number in 0..8 {
+        let conversation = format!("codex/many-{number}");
+        let text = format!("common lantern {number}");
+        said.push(say(&env, &conversation, "user", &text, Some(-7)).await?);
+        say(&env, &conversation, "agent", "yes", Some(-6)).await?;
+    }
+
+    let search = |query: &str| {
+        env.call(
+            SEARCH,
+            json!({"query": query, "mode": "lexical", "schema_id": TURNS}),
+        )
+    };
+    // sqlx asks for a type once on each connection, and counts that too: let
+    // every connection of the pool meet every statement before counting.
+    for _ in 0..5 {
+        search("solitary").await?;
+        search("common").await?;
+    }
+    let (one, of_one) = statements_of(search("solitary")).await;
+    let (eight, of_eight) = statements_of(search("common")).await;
+    for (answer, hits) in [(one?, 1), (eight?, 8)] {
+        let found = answer["memories"].as_array().ok_or("memories")?;
+        assert_eq!(found.len(), hits, "{answer}");
+        assert!(found.iter().all(|hit| hit["next_turn"]["line"] == "yes"));
+    }
+    assert!(of_one > 0, "the statements are counted");
+    assert_eq!(of_eight, of_one, "no statement per hit");
+
+    // The same payload read with and without the next turns.
+    let platform = sqlx::PgPool::connect(env.platform_url()).await?;
+    let platform = PgPlatformScope::new(platform, &["proxiima_core"]).await?;
+    // One connection, so that the three reads meet the same one.
+    let one = PgPoolConfig {
+        max_connections: 1,
+        ..PgPoolConfig::default()
+    };
+    let pg =
+        PgStorage::connect_with_config(env.runtime_url(), one, PgTuning::default(), platform, 0)
+            .await?;
+    let scope = proxiima_core::test_fixtures::owner_scope_for_tests(&[env.owner]);
+    let turns: Vec<MemoryId> = said
+        .iter()
+        .map(|handle| Ok(MemoryId::new(handle.parse()?)))
+        .collect::<TestResult<_>>()?;
+    let identities: Vec<_> = turns
+        .iter()
+        .map(|memory_id| MemoryGraphIdentity {
+            memory_id: *memory_id,
+            kind: proxiima_core::EntityKind::Fact,
+            schema_id: UtteranceV1::schema_id(),
+        })
+        .collect();
+    let schemas = [proxiima_core::read_models::MemorySchemaSpec::new(
+        proxiima_core::EntityKind::Fact,
+        UtteranceV1::schema_id(),
+        SchemaVersion::new(UtteranceV1::SCHEMA_VERSION),
+        UtteranceV1::sidecar_table().map(str::to_owned),
+    )];
+    let read = |next: usize| {
+        pg.load_memory_graph_payloads(Some(&scope), &identities, &schemas, true, &turns[..next])
+    };
+    read(8).await?;
+    let (rows, none) = statements_of(read(0)).await;
+    assert!(rows?.iter().all(|row| row.next_turn.is_none()));
+    for next in [1, 8] {
+        let (rows, sent) = statements_of(read(next)).await;
+        let answered = rows?.iter().filter(|row| row.next_turn.is_some()).count();
+        assert_eq!(answered, next);
+        assert_eq!(
+            sent,
+            none + 1,
+            "{next} next turns, {none} statements without"
+        );
+    }
+    env.shutdown().await;
+    Ok(())
+}

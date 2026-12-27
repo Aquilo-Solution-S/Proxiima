@@ -323,6 +323,7 @@ impl MemoryReadPort for RejectingStorage {
         _identities: &[crate::MemoryGraphIdentity],
         _schemas: &[MemorySchemaSpec],
         _include_body: bool,
+        _next_of: &[crate::MemoryId],
     ) -> Result<Vec<crate::MemoryGraphPayloadRow>, StorageError> {
         Ok(Vec::new())
     }

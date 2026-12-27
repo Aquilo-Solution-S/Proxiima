@@ -38,6 +38,9 @@ mod large_listing;
 #[path = "core_mcp_pg/observation_time.rs"]
 mod observation_time;
 
+#[path = "core_mcp_pg/turns_by_day.rs"]
+mod turns_by_day;
+
 #[path = "core_mcp_pg/other_stores.rs"]
 mod other_stores;
 

@@ -338,6 +338,14 @@ impl Env {
         .await
     }
 
+    pub(super) fn runtime_url(&self) -> &str {
+        self.split_db.runtime_url()
+    }
+
+    pub(super) fn platform_url(&self) -> &str {
+        self.split_db.platform_url()
+    }
+
     /// A pool of the role the host runs as, which row security binds.
     pub(super) async fn runtime(&self) -> TestResult<sqlx::PgPool> {
         Ok(sqlx::PgPool::connect(self.split_db.runtime_url()).await?)

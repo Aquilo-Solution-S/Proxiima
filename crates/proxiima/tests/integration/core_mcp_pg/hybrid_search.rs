@@ -116,3 +116,83 @@ async fn served_hybrid_rescues_bilingual_queries_and_pages_with_raw_leg_floors()
     }.await;
     result
 }
+
+/// Word search leaves undated turns out as it reads; a search by meaning only
+/// at admission.
+#[tokio::test]
+async fn a_window_by_meaning_holds_no_turn_without_a_time() -> TestResult {
+    use time::format_description::well_known::Rfc3339;
+
+    let split_db = clone_split_core_db("proxiima_semantic_undated").await?;
+    let name = split_db.name().to_owned();
+    let (runtime_url, platform_url) = split_role_urls(&name).await?;
+    let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
+    let router = Arc::new(TestEmbeddingRouter::default());
+    let built = Proxiima::<AgentMemoryApp>::app()
+        .configure(|b| {
+            b.database_url(runtime_url)
+                .store_number(0)
+                .platform_database_url(platform_url)
+                .owner(owner)
+                .served_surface(proxiima_core::ServedSurface::All)
+                .embedding_router(router.clone())
+        })
+        .build()
+        .await?;
+    let tools = built.host().core_mcp_tools();
+    let authz = host_authz(&owner, ToolScope::All);
+    let call = |name: &'static str, args: serde_json::Value| {
+        call_test_model_tool(&tools, authz.clone(), owner, name, args)
+    };
+    let admin = sqlx::PgPool::connect(&db_url(&name)).await?;
+    let day =
+        |days: i64| (time::OffsetDateTime::now_utc() + time::Duration::days(days)).format(&Rfc3339);
+    let mut said = Vec::new();
+    for turn in [
+        serde_json::json!({"speaker": "user", "conversation_id": "codex/dated",
+            "text": "with a time", "observed_at": day(-1)?}),
+        serde_json::json!({"speaker": "user", "conversation_id": "codex/undated",
+            "text": "without one"}),
+    ] {
+        let stored = call("core_record_utterance", turn).await?;
+        let handle: Uuid = stored["handle"].as_str().ok_or("handle")?.parse()?;
+        let mut vector = vec![0.0_f32; 1024];
+        vector[0] = 1.0;
+        proxiima_storage_pg::test_fixtures::create_embedding_of(
+            &admin,
+            owner,
+            proxiima_core::MemoryId::new(handle),
+            "test-embed",
+            vec![vector],
+        )
+        .await?;
+        said.push(handle.to_string());
+    }
+    router.set_default(BoundEmbeddingClient::bind(test_embedding())?);
+    let ask = serde_json::json!({"query": "unrelated words", "mode": "semantic",
+        "schema_id": "core/utterance-v1"});
+    let ids = |found: &serde_json::Value| -> std::collections::BTreeSet<String> {
+        found["memories"]
+            .as_array()
+            .expect("memories")
+            .iter()
+            .map(|hit| hit["memory_id"].as_str().expect("memory").to_owned())
+            .collect()
+    };
+
+    let found = call("core_search_memories", ask.clone()).await?;
+    assert_eq!(
+        ids(&found),
+        said.iter().cloned().collect(),
+        "control: {found}"
+    );
+    let mut windowed = ask;
+    windowed["since"] = serde_json::json!(day(-2)?);
+    windowed["until"] = serde_json::json!(day(1)?);
+    let found = call("core_search_memories", windowed).await?;
+    assert_eq!(ids(&found), [said[0].clone()].into(), "{found}");
+    assert_eq!(found["degraded_to_lexical"], false, "{found}");
+    admin.close().await;
+    built.shutdown().await;
+    Ok(())
+}

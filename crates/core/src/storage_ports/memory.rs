@@ -160,6 +160,7 @@ pub trait MemoryReadPort: Send + Sync {
         identities: &[MemoryGraphIdentity],
         schemas: &[MemorySchemaSpec],
         include_body: bool,
+        next_of: &[MemoryId],
     ) -> Result<Vec<MemoryGraphPayloadRow>, StorageError>;
 
     /// Owner-scoped PK load of pin carriers (`t`, kind, `origins`, `refs`).
