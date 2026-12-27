@@ -335,7 +335,9 @@ async fn fact_reference_unreadable_writes_nothing() -> TestResult {
 
 #[tokio::test]
 async fn a_replayed_write_omits_a_forgotten_read_pin() -> TestResult {
-    use proxiima_core::{ReadPin, ReadSet};
+    use proxiima_core::storage_ports::{InboundPinQuery, MemoryReadPort, PinTargetKind};
+    use proxiima_core::verbs::query::SupersessionStatus;
+    use proxiima_core::{EdgeKind, InboundPinFilter, MemoryKind, ReadPin, ReadSet};
 
     let w = World::new("replay_read_pins").await;
     let live = w.fact(w.owner).await?;
@@ -373,5 +375,25 @@ async fn a_replayed_write_omits_a_forgotten_read_pin() -> TestResult {
             .fetch_one(w.pg.pool_for_tests())
             .await?;
     assert_eq!(stored, [live.into_inner()]);
+    let page =
+        w.pg.load_inbound_pin_nodes(
+            w.authz.owner_scope(),
+            &[w.owner],
+            InboundPinQuery {
+                targets: &[live],
+                target_kind: PinTargetKind::Memory,
+                owner: Some(w.owner),
+                memory_kind: Some(MemoryKind::Fact),
+                kind: InboundPinFilter::Only(EdgeKind::Read),
+                supersession: SupersessionStatus::HeadsOnly,
+                after: None,
+                limit: 1,
+            },
+        )
+        .await?;
+    assert_eq!(
+        page.iter().map(|node| node.id).collect::<Vec<_>>(),
+        [committed.memory_id]
+    );
     Ok(())
 }
