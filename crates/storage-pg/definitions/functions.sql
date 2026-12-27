@@ -5018,37 +5018,64 @@ REVOKE ALL ON FUNCTION proxiima_core.owner_rls_policy_text(rel oid) FROM PUBLIC;
 
 -- The three owner-RLS policies of one table from its read and write
 -- predicates, with ENABLE and FORCE: the one place they are created.
-CREATE OR REPLACE FUNCTION proxiima_core.owner_rls_apply_policies(target_schema text, target_table text, read_expr text, write_expr text)
+DROP FUNCTION IF EXISTS proxiima_core.owner_rls_apply_policies(text, text, text, text);
+CREATE OR REPLACE FUNCTION proxiima_core.owner_rls_apply_policies(
+    target_schema text, target_table text, read_expr text, write_expr text, check_expr text DEFAULT NULL)
  RETURNS void
  LANGUAGE plpgsql
  SET search_path TO 'pg_catalog'
 AS $function$
 DECLARE
+    rel regclass := format('%I.%I', target_schema, target_table)::regclass;
     rel_owner name;
+    secured boolean;
+    statements text[];
+    ddl text;
+    fingerprint text;
     previous_scope text := current_setting('app.proxiima_scope', true);
 BEGIN
-    SELECT pg_get_userbyid(c.relowner) INTO rel_owner
-      FROM pg_class AS c JOIN pg_namespace AS n ON n.oid = c.relnamespace
-     WHERE n.nspname = target_schema AND c.relname = target_table AND c.relkind IN ('r', 'p');
+    SELECT pg_get_userbyid(relowner), relrowsecurity AND relforcerowsecurity
+      INTO rel_owner, secured FROM pg_class WHERE oid = rel;
 
-    EXECUTE format('ALTER TABLE %I.%I ENABLE ROW LEVEL SECURITY', target_schema, target_table);
-    EXECUTE format('ALTER TABLE %I.%I FORCE ROW LEVEL SECURITY', target_schema, target_table);
-    EXECUTE format('DROP POLICY IF EXISTS proxiima_owner_read ON %I.%I', target_schema, target_table);
-    EXECUTE format('DROP POLICY IF EXISTS proxiima_owner_write ON %I.%I', target_schema, target_table);
-    EXECUTE format('DROP POLICY IF EXISTS proxiima_platform ON %I.%I', target_schema, target_table);
-    EXECUTE format('CREATE POLICY proxiima_owner_read ON %I.%I FOR SELECT TO PUBLIC USING (%s)', target_schema, target_table, read_expr);
-    EXECUTE format('CREATE POLICY proxiima_owner_write ON %I.%I FOR ALL TO PUBLIC USING (%s) WITH CHECK (%s)', target_schema, target_table, write_expr, write_expr);
-    EXECUTE format('CREATE POLICY proxiima_platform ON %I.%I FOR ALL TO %I USING (current_setting(''app.proxiima_scope'', true) = ''platform'') WITH CHECK (current_setting(''app.proxiima_scope'', true) = ''platform'')', target_schema, target_table, rel_owner);
+    -- PostgreSQL deparses expressions differently from the input SQL. Keep
+    -- the input fingerprint on the policy and the boot record in catalog form.
+    statements := ARRAY[
+        format('CREATE POLICY proxiima_owner_read ON %I.%I FOR SELECT TO PUBLIC USING (%s)', target_schema, target_table, read_expr),
+        format('CREATE POLICY proxiima_owner_write ON %I.%I FOR ALL TO PUBLIC USING (%s) WITH CHECK (%s)', target_schema, target_table, write_expr, COALESCE(check_expr, write_expr)),
+        format('CREATE POLICY proxiima_platform ON %I.%I FOR ALL TO %I USING (current_setting(''app.proxiima_scope'', true) = ''platform'') WITH CHECK (current_setting(''app.proxiima_scope'', true) = ''platform'')', target_schema, target_table, rel_owner)
+    ];
+    fingerprint := encode(sha256(convert_to(to_json(statements)::text, 'UTF8')), 'hex');
 
     PERFORM set_config('app.proxiima_scope', 'platform', true);
+    IF secured AND EXISTS (
+        SELECT 1 FROM pg_policy p
+        JOIN proxiima_core.owner_rls_installed i
+          ON i.schema_name = target_schema AND i.table_name = target_table
+        WHERE p.polrelid = rel AND p.polname = 'proxiima_platform'
+          AND obj_description(p.oid, 'pg_policy') = fingerprint
+          AND i.policies = proxiima_core.owner_rls_policy_text(rel)
+    ) THEN
+        PERFORM set_config('app.proxiima_scope', COALESCE(previous_scope, ''), true);
+        RETURN;
+    END IF;
+
+    EXECUTE format('ALTER TABLE %s ENABLE ROW LEVEL SECURITY', rel);
+    EXECUTE format('ALTER TABLE %s FORCE ROW LEVEL SECURITY', rel);
+    EXECUTE format('DROP POLICY IF EXISTS proxiima_owner_read ON %s', rel);
+    EXECUTE format('DROP POLICY IF EXISTS proxiima_owner_write ON %s', rel);
+    EXECUTE format('DROP POLICY IF EXISTS proxiima_platform ON %s', rel);
+    FOREACH ddl IN ARRAY statements LOOP
+        EXECUTE ddl;
+    END LOOP;
+    EXECUTE format('COMMENT ON POLICY proxiima_platform ON %s IS %L', rel, fingerprint);
+
     INSERT INTO proxiima_core.owner_rls_installed (schema_name, table_name, policies)
-    VALUES (target_schema, target_table,
-            proxiima_core.owner_rls_policy_text(format('%I.%I', target_schema, target_table)::regclass::oid))
+    VALUES (target_schema, target_table, proxiima_core.owner_rls_policy_text(rel))
     ON CONFLICT (schema_name, table_name) DO UPDATE SET policies = EXCLUDED.policies;
     PERFORM set_config('app.proxiima_scope', COALESCE(previous_scope, ''), true);
 END
 $function$;
-REVOKE ALL ON FUNCTION proxiima_core.owner_rls_apply_policies(target_schema text, target_table text, read_expr text, write_expr text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION proxiima_core.owner_rls_apply_policies(target_schema text, target_table text, read_expr text, write_expr text, check_expr text) FROM PUBLIC;
 
 -- `Proxiima.Goals.motivationDeclaration`.
 CREATE OR REPLACE FUNCTION proxiima_core.sync_goal_motivation_index()
@@ -5071,6 +5098,36 @@ END
 $function$;
 REVOKE ALL ON FUNCTION proxiima_core.sync_goal_motivation_index() FROM PUBLIC;
 
+CREATE OR REPLACE FUNCTION proxiima_core.is_reader_policy(p pg_catalog.pg_policy, reader regrole)
+ RETURNS boolean
+ LANGUAGE sql STABLE
+ SET search_path TO 'pg_catalog'
+AS $function$
+    SELECT p.polcmd = 'r' AND p.polpermissive AND p.polroles = ARRAY[reader::oid]
+       AND pg_get_expr(p.polqual, p.polrelid) IS NOT DISTINCT FROM 'true'
+       AND p.polwithcheck IS NULL
+$function$;
+REVOKE ALL ON FUNCTION proxiima_core.is_reader_policy(pg_catalog.pg_policy, regrole) FROM PUBLIC;
+
+-- Goal and search readers each need a single unconditional SELECT policy.
+CREATE OR REPLACE FUNCTION proxiima_core.install_reader_policy(rel regclass, policy_name name, reader regrole)
+ RETURNS void
+ LANGUAGE plpgsql
+ SET search_path TO 'pg_catalog'
+AS $function$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM pg_policy p WHERE polrelid = rel AND polname = policy_name
+           AND proxiima_core.is_reader_policy(p, reader)
+    ) THEN
+        RETURN;
+    END IF;
+    EXECUTE format('DROP POLICY IF EXISTS %I ON %s', policy_name, rel);
+    EXECUTE format('CREATE POLICY %I ON %s FOR SELECT TO %s USING (true)', policy_name, rel, reader);
+END
+$function$;
+REVOKE ALL ON FUNCTION proxiima_core.install_reader_policy(regclass, name, regrole) FROM PUBLIC;
+
 -- Goal visibility has an isolated read-only definer authority. It cannot
 -- write a table, inherit platform authority, or be assumed by the runtime.
 GRANT USAGE, CREATE ON SCHEMA proxiima_core TO proxiima_goal_reader;
@@ -5084,8 +5141,8 @@ BEGIN
     FOREACH table_name IN ARRAY ARRAY['memory', 'memory_head', 'goal', 'goal_head',
         'goal_access_grant', 'goal_memory_publication', 'goal_work_binding',
         'group_role_projection'] LOOP
-        EXECUTE format('DROP POLICY IF EXISTS proxiima_goal_reader ON proxiima_core.%I', table_name);
-        EXECUTE format('CREATE POLICY proxiima_goal_reader ON proxiima_core.%I FOR SELECT TO proxiima_goal_reader USING (true)', table_name);
+        PERFORM proxiima_core.install_reader_policy(format('proxiima_core.%I', table_name)::regclass,
+            'proxiima_goal_reader', 'proxiima_goal_reader');
     END LOOP;
 END
 $goal_reader_policies$;
@@ -5502,7 +5559,7 @@ CREATE OR REPLACE FUNCTION proxiima_core.owner_rls_census_table(target_schema te
 AS $function$
 DECLARE
     relation record;
-    candidate_policy record;
+    candidate_policy pg_policy%ROWTYPE;
     expected_policies integer := 3;
 BEGIN
     SELECT c.oid, n.nspname AS schema_name, c.relname, c.relowner,
@@ -5518,10 +5575,7 @@ BEGIN
      WHERE polrelid = relation.oid AND polname = 'proxiima_search_candidates';
     IF FOUND THEN
         IF NOT proxiima_core.is_search_candidate_relation(relation.oid)
-           OR candidate_policy.polcmd <> 'r' OR NOT candidate_policy.polpermissive
-           OR candidate_policy.polroles IS DISTINCT FROM ARRAY[to_regrole('proxiima_search')::oid]
-           OR pg_get_expr(candidate_policy.polqual, relation.oid) IS DISTINCT FROM 'true'
-           OR candidate_policy.polwithcheck IS NOT NULL
+           OR NOT proxiima_core.is_reader_policy(candidate_policy, 'proxiima_search')
         THEN
             RAISE EXCEPTION 'table %.% has an invalid search candidate policy', relation.schema_name, relation.relname
                 USING ERRCODE = 'PX002';
@@ -5534,10 +5588,7 @@ BEGIN
         IF relation.schema_name <> 'proxiima_core'
            OR relation.relname <> ALL(ARRAY['memory', 'memory_head', 'goal', 'goal_head',
                'goal_access_grant', 'goal_memory_publication', 'goal_work_binding', 'group_role_projection'])
-           OR candidate_policy.polcmd <> 'r' OR NOT candidate_policy.polpermissive
-           OR candidate_policy.polroles IS DISTINCT FROM ARRAY[to_regrole('proxiima_goal_reader')::oid]
-           OR pg_get_expr(candidate_policy.polqual, relation.oid) IS DISTINCT FROM 'true'
-           OR candidate_policy.polwithcheck IS NOT NULL
+           OR NOT proxiima_core.is_reader_policy(candidate_policy, 'proxiima_goal_reader')
         THEN
             RAISE EXCEPTION 'table %.% has an invalid Goal reader policy', relation.schema_name, relation.relname
                 USING ERRCODE = 'PX002';
@@ -5765,8 +5816,7 @@ DECLARE original_role name := current_user;
 BEGIN
 GRANT USAGE, CREATE ON SCHEMA proxiima_core TO proxiima_search;
 GRANT SELECT ON proxiima_core.agent_derivation_v1, proxiima_core.agent_note_v1, proxiima_core.decision_v1, proxiima_core.interpretation_v1, proxiima_core.lexical_default, proxiima_core.lexical_languages, proxiima_core.memory, proxiima_core.memory_head, proxiima_core.projection, proxiima_core.upload_v1, proxiima_core.utterance_v1 TO proxiima_search;
-DROP POLICY IF EXISTS proxiima_search_candidates ON proxiima_core.projection;
-CREATE POLICY proxiima_search_candidates ON proxiima_core.projection FOR SELECT TO proxiima_search USING (true);
+PERFORM proxiima_core.install_reader_policy('proxiima_core.projection', 'proxiima_search_candidates', 'proxiima_search');
 SET LOCAL ROLE proxiima_search;
 EXECUTE $generated_function$CREATE OR REPLACE FUNCTION proxiima_core.search_lexical_candidates(query_text text, candidate_limit bigint, requested_tags text[], since_time timestamptz, until_time timestamptz, before_id uuid, requested_owners uuid[], requested_schemas text[], rescue boolean, recency boolean, heads_only boolean, requested_kind text, tag_all boolean)
 RETURNS TABLE(t uuid, schema_id text, lexical_score real)
@@ -6096,20 +6146,13 @@ DECLARE original_role name := current_user;
 BEGIN
 GRANT USAGE, CREATE ON SCHEMA proxiima_core TO proxiima_search;
 GRANT SELECT ON proxiima_core.agent_derivation_v1, proxiima_core.agent_note_v1, proxiima_core.decision_v1, proxiima_core.interpretation_v1, proxiima_core.lexical_default, proxiima_core.lexical_languages, proxiima_core.memory, proxiima_core.memory_head, proxiima_core.projection, proxiima_core.upload_v1, proxiima_core.utterance_v1 TO proxiima_search;
-DROP POLICY IF EXISTS proxiima_search_candidates ON proxiima_core.projection;
-CREATE POLICY proxiima_search_candidates ON proxiima_core.projection FOR SELECT TO proxiima_search USING (true);
-DROP POLICY IF EXISTS proxiima_search_candidates ON proxiima_core.agent_derivation_v1;
-CREATE POLICY proxiima_search_candidates ON proxiima_core.agent_derivation_v1 FOR SELECT TO proxiima_search USING (true);
-DROP POLICY IF EXISTS proxiima_search_candidates ON proxiima_core.agent_note_v1;
-CREATE POLICY proxiima_search_candidates ON proxiima_core.agent_note_v1 FOR SELECT TO proxiima_search USING (true);
-DROP POLICY IF EXISTS proxiima_search_candidates ON proxiima_core.decision_v1;
-CREATE POLICY proxiima_search_candidates ON proxiima_core.decision_v1 FOR SELECT TO proxiima_search USING (true);
-DROP POLICY IF EXISTS proxiima_search_candidates ON proxiima_core.interpretation_v1;
-CREATE POLICY proxiima_search_candidates ON proxiima_core.interpretation_v1 FOR SELECT TO proxiima_search USING (true);
-DROP POLICY IF EXISTS proxiima_search_candidates ON proxiima_core.upload_v1;
-CREATE POLICY proxiima_search_candidates ON proxiima_core.upload_v1 FOR SELECT TO proxiima_search USING (true);
-DROP POLICY IF EXISTS proxiima_search_candidates ON proxiima_core.utterance_v1;
-CREATE POLICY proxiima_search_candidates ON proxiima_core.utterance_v1 FOR SELECT TO proxiima_search USING (true);
+PERFORM proxiima_core.install_reader_policy('proxiima_core.projection', 'proxiima_search_candidates', 'proxiima_search');
+PERFORM proxiima_core.install_reader_policy('proxiima_core.agent_derivation_v1', 'proxiima_search_candidates', 'proxiima_search');
+PERFORM proxiima_core.install_reader_policy('proxiima_core.agent_note_v1', 'proxiima_search_candidates', 'proxiima_search');
+PERFORM proxiima_core.install_reader_policy('proxiima_core.decision_v1', 'proxiima_search_candidates', 'proxiima_search');
+PERFORM proxiima_core.install_reader_policy('proxiima_core.interpretation_v1', 'proxiima_search_candidates', 'proxiima_search');
+PERFORM proxiima_core.install_reader_policy('proxiima_core.upload_v1', 'proxiima_search_candidates', 'proxiima_search');
+PERFORM proxiima_core.install_reader_policy('proxiima_core.utterance_v1', 'proxiima_search_candidates', 'proxiima_search');
 SET LOCAL ROLE proxiima_search;
 EXECUTE $generated_function$CREATE OR REPLACE FUNCTION proxiima_core.search_substring_candidates(query_text text, candidate_limit bigint, requested_tags text[], since_time timestamptz, until_time timestamptz, before_id uuid, requested_owners uuid[], requested_schemas text[], rescue boolean, recency boolean, heads_only boolean, requested_kind text, tag_all boolean)
 RETURNS TABLE(t uuid, lexical_score real)

@@ -517,25 +517,21 @@ async fn census(vectors: VectorStorage) {
     .into_iter()
     .collect();
     assert_eq!(live_triggers, declared_triggers);
-    let tables: BTreeSet<String> = definitions::POLICIES
+    let mut declared_policies: BTreeSet<(String, String)> = definitions::POLICIES
         .lines()
         .filter_map(|line| {
-            line.split("'proxiima_core', '")
-                .nth(1)?
-                .split('\'')
-                .next()
-                .map(str::to_owned)
+            line.trim()
+                .strip_prefix("SELECT proxiima_core.install_core_policy('")?
+                .split_once("',")
+                .map(|(table, _)| table)
         })
-        .collect();
-    let mut declared_policies: BTreeSet<(String, String)> = tables
-        .into_iter()
         .flat_map(|table| {
             [
                 "proxiima_owner_read",
                 "proxiima_owner_write",
                 "proxiima_platform",
             ]
-            .map(|policy| (table.clone(), policy.to_owned()))
+            .map(|policy| (table.to_owned(), policy.to_owned()))
         })
         .collect();
     declared_policies.extend(
@@ -543,9 +539,11 @@ async fn census(vectors: VectorStorage) {
             .iter()
             .flat_map(|file| file.lines())
             .filter_map(|line| {
-                let declaration = line.trim().strip_prefix("CREATE POLICY ")?;
-                let (policy, rest) = declaration.split_once(" ON proxiima_core.")?;
-                let table = rest.split_whitespace().next()?;
+                let args = line
+                    .trim()
+                    .strip_prefix("PERFORM proxiima_core.install_reader_policy('proxiima_core.")?;
+                let (table, rest) = args.split_once("', '")?;
+                let (policy, _) = rest.split_once("', '")?;
                 Some((table.to_owned(), policy.to_owned()))
             }),
     );

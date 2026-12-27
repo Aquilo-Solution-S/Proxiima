@@ -637,11 +637,9 @@ pub(crate) fn installation_sql(
         }
         // The candidate table is contract-derived.
         policies
-            .push("DROP POLICY IF EXISTS proxiima_search_candidates ON ")
-            .push_ident(&table)
-            .push(";\nCREATE POLICY proxiima_search_candidates ON ")
-            .push_ident(&table)
-            .push(" FOR SELECT TO proxiima_search USING (true);");
+            .push("PERFORM proxiima_core.install_reader_policy(")
+            .push_literal(table.as_str())?
+            .push(", 'proxiima_search_candidates', 'proxiima_search');");
     }
     let mut sql = SqlText::new(
         "DO $install_candidate$\n\

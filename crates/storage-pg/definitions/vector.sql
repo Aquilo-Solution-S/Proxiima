@@ -8,10 +8,8 @@ DECLARE original_role name := current_user;
 BEGIN
 GRANT USAGE, CREATE ON SCHEMA proxiima_core TO proxiima_search;
 GRANT SELECT ON proxiima_core.embeddings, proxiima_core.embedding_heads, proxiima_core.memory TO proxiima_search;
-DROP POLICY IF EXISTS proxiima_search_candidates ON proxiima_core.embeddings;
-CREATE POLICY proxiima_search_candidates ON proxiima_core.embeddings FOR SELECT TO proxiima_search USING (true);
-DROP POLICY IF EXISTS proxiima_search_candidates ON proxiima_core.embedding_heads;
-CREATE POLICY proxiima_search_candidates ON proxiima_core.embedding_heads FOR SELECT TO proxiima_search USING (true);
+PERFORM proxiima_core.install_reader_policy('proxiima_core.embeddings', 'proxiima_search_candidates', 'proxiima_search');
+PERFORM proxiima_core.install_reader_policy('proxiima_core.embedding_heads', 'proxiima_search_candidates', 'proxiima_search');
 SET LOCAL ROLE proxiima_search;
 EXECUTE $generated_function$DROP FUNCTION IF EXISTS proxiima_core.vector_candidates_d384(uuid[], text, public.vector, bigint), proxiima_core.vector_candidates_d384(uuid[], text, public.vector, bigint, boolean);
                  CREATE OR REPLACE FUNCTION proxiima_core.vector_candidates_d384(uuid[], text, public.vector, bigint, boolean,
@@ -251,10 +249,8 @@ DECLARE original_role name := current_user;
 BEGIN
 GRANT USAGE, CREATE ON SCHEMA proxiima_core TO proxiima_search;
 GRANT SELECT ON proxiima_core.embeddings, proxiima_core.embedding_heads, proxiima_core.memory TO proxiima_search;
-DROP POLICY IF EXISTS proxiima_search_candidates ON proxiima_core.embeddings;
-CREATE POLICY proxiima_search_candidates ON proxiima_core.embeddings FOR SELECT TO proxiima_search USING (true);
-DROP POLICY IF EXISTS proxiima_search_candidates ON proxiima_core.embedding_heads;
-CREATE POLICY proxiima_search_candidates ON proxiima_core.embedding_heads FOR SELECT TO proxiima_search USING (true);
+PERFORM proxiima_core.install_reader_policy('proxiima_core.embeddings', 'proxiima_search_candidates', 'proxiima_search');
+PERFORM proxiima_core.install_reader_policy('proxiima_core.embedding_heads', 'proxiima_search_candidates', 'proxiima_search');
 SET LOCAL ROLE proxiima_search;
 EXECUTE $generated_function$DROP FUNCTION IF EXISTS proxiima_core.vector_candidates_d768(uuid[], text, public.vector, bigint), proxiima_core.vector_candidates_d768(uuid[], text, public.vector, bigint, boolean);
                  CREATE OR REPLACE FUNCTION proxiima_core.vector_candidates_d768(uuid[], text, public.vector, bigint, boolean,
@@ -494,10 +490,8 @@ DECLARE original_role name := current_user;
 BEGIN
 GRANT USAGE, CREATE ON SCHEMA proxiima_core TO proxiima_search;
 GRANT SELECT ON proxiima_core.embeddings, proxiima_core.embedding_heads, proxiima_core.memory TO proxiima_search;
-DROP POLICY IF EXISTS proxiima_search_candidates ON proxiima_core.embeddings;
-CREATE POLICY proxiima_search_candidates ON proxiima_core.embeddings FOR SELECT TO proxiima_search USING (true);
-DROP POLICY IF EXISTS proxiima_search_candidates ON proxiima_core.embedding_heads;
-CREATE POLICY proxiima_search_candidates ON proxiima_core.embedding_heads FOR SELECT TO proxiima_search USING (true);
+PERFORM proxiima_core.install_reader_policy('proxiima_core.embeddings', 'proxiima_search_candidates', 'proxiima_search');
+PERFORM proxiima_core.install_reader_policy('proxiima_core.embedding_heads', 'proxiima_search_candidates', 'proxiima_search');
 SET LOCAL ROLE proxiima_search;
 EXECUTE $generated_function$DROP FUNCTION IF EXISTS proxiima_core.vector_candidates_d1024(uuid[], text, public.vector, bigint), proxiima_core.vector_candidates_d1024(uuid[], text, public.vector, bigint, boolean);
                  CREATE OR REPLACE FUNCTION proxiima_core.vector_candidates_d1024(uuid[], text, public.vector, bigint, boolean,
@@ -737,10 +731,8 @@ DECLARE original_role name := current_user;
 BEGIN
 GRANT USAGE, CREATE ON SCHEMA proxiima_core TO proxiima_search;
 GRANT SELECT ON proxiima_core.embeddings, proxiima_core.embedding_heads, proxiima_core.memory TO proxiima_search;
-DROP POLICY IF EXISTS proxiima_search_candidates ON proxiima_core.embeddings;
-CREATE POLICY proxiima_search_candidates ON proxiima_core.embeddings FOR SELECT TO proxiima_search USING (true);
-DROP POLICY IF EXISTS proxiima_search_candidates ON proxiima_core.embedding_heads;
-CREATE POLICY proxiima_search_candidates ON proxiima_core.embedding_heads FOR SELECT TO proxiima_search USING (true);
+PERFORM proxiima_core.install_reader_policy('proxiima_core.embeddings', 'proxiima_search_candidates', 'proxiima_search');
+PERFORM proxiima_core.install_reader_policy('proxiima_core.embedding_heads', 'proxiima_search_candidates', 'proxiima_search');
 SET LOCAL ROLE proxiima_search;
 EXECUTE $generated_function$DROP FUNCTION IF EXISTS proxiima_core.vector_candidates_d1536(uuid[], text, public.vector, bigint), proxiima_core.vector_candidates_d1536(uuid[], text, public.vector, bigint, boolean);
                  CREATE OR REPLACE FUNCTION proxiima_core.vector_candidates_d1536(uuid[], text, public.vector, bigint, boolean,
@@ -980,10 +972,8 @@ DECLARE original_role name := current_user;
 BEGIN
 GRANT USAGE, CREATE ON SCHEMA proxiima_core TO proxiima_search;
 GRANT SELECT ON proxiima_core.embeddings, proxiima_core.embedding_heads, proxiima_core.memory TO proxiima_search;
-DROP POLICY IF EXISTS proxiima_search_candidates ON proxiima_core.embeddings;
-CREATE POLICY proxiima_search_candidates ON proxiima_core.embeddings FOR SELECT TO proxiima_search USING (true);
-DROP POLICY IF EXISTS proxiima_search_candidates ON proxiima_core.embedding_heads;
-CREATE POLICY proxiima_search_candidates ON proxiima_core.embedding_heads FOR SELECT TO proxiima_search USING (true);
+PERFORM proxiima_core.install_reader_policy('proxiima_core.embeddings', 'proxiima_search_candidates', 'proxiima_search');
+PERFORM proxiima_core.install_reader_policy('proxiima_core.embedding_heads', 'proxiima_search_candidates', 'proxiima_search');
 SET LOCAL ROLE proxiima_search;
 EXECUTE $generated_function$DROP FUNCTION IF EXISTS proxiima_core.vector_candidates_d2048(uuid[], text, public.vector, bigint), proxiima_core.vector_candidates_d2048(uuid[], text, public.vector, bigint, boolean);
                  CREATE OR REPLACE FUNCTION proxiima_core.vector_candidates_d2048(uuid[], text, public.vector, bigint, boolean,
@@ -1223,10 +1213,8 @@ DECLARE original_role name := current_user;
 BEGIN
 GRANT USAGE, CREATE ON SCHEMA proxiima_core TO proxiima_search;
 GRANT SELECT ON proxiima_core.embeddings, proxiima_core.embedding_heads, proxiima_core.memory TO proxiima_search;
-DROP POLICY IF EXISTS proxiima_search_candidates ON proxiima_core.embeddings;
-CREATE POLICY proxiima_search_candidates ON proxiima_core.embeddings FOR SELECT TO proxiima_search USING (true);
-DROP POLICY IF EXISTS proxiima_search_candidates ON proxiima_core.embedding_heads;
-CREATE POLICY proxiima_search_candidates ON proxiima_core.embedding_heads FOR SELECT TO proxiima_search USING (true);
+PERFORM proxiima_core.install_reader_policy('proxiima_core.embeddings', 'proxiima_search_candidates', 'proxiima_search');
+PERFORM proxiima_core.install_reader_policy('proxiima_core.embedding_heads', 'proxiima_search_candidates', 'proxiima_search');
 SET LOCAL ROLE proxiima_search;
 EXECUTE $generated_function$DROP FUNCTION IF EXISTS proxiima_core.vector_candidates_d3072(uuid[], text, public.vector, bigint), proxiima_core.vector_candidates_d3072(uuid[], text, public.vector, bigint, boolean);
                  CREATE OR REPLACE FUNCTION proxiima_core.vector_candidates_d3072(uuid[], text, public.vector, bigint, boolean,
