@@ -34,9 +34,9 @@ pub struct RecallArgs {
     #[serde(default)]
     #[schemars(
         length(max = crate::catalog::MAX_QUERY_CHARS),
-        description = "Question / situation text. At least one of question or subjects is required."
+        description = "The question or situation, in words. At least one of query or subjects is required."
     )]
-    pub question: Option<String>,
+    pub query: Option<String>,
     #[serde(default)]
     #[schemars(
         length(max = MAX_SUBJECTS),
@@ -177,7 +177,7 @@ impl Tool for RecallTool {
     const OPEN_WORLD: bool = false;
     const NAME: &'static str = protocol_tool::CORE_RECALL;
     const TITLE: &'static str = "Recall a memory";
-    const DESCRIPTION: &'static str = "Recall sketches for a question and/or subject handles. A question asks every readable space, or `space` alone if given or for kind Goal; Perspectives and Active/InProgress Goals from `space` (default current), other subjects from any. No bodies. Matching conversation turns stand apart in `conversations`, newest first and cut short: search before you rely on one, and say its tool and day where known. Use core_search_memories for filters.";
+    const DESCRIPTION: &'static str = "Recall sketches for a query and/or subject handles. A query asks every readable space, or `space` alone if given or for kind Goal; Perspectives and Active/InProgress Goals from `space` (default current), other subjects from any. No bodies. Matching conversation turns stand apart in `conversations`, newest first and cut short: search before you rely on one, and say its tool and day where known. Use core_search_memories for filters.";
     const EFFECT: Option<ToolEffect> = Some(ToolEffect::ReadOnly);
     type Args = RecallArgs;
     type Output = RecallOutput;
@@ -189,7 +189,7 @@ impl Tool for RecallTool {
 
 async fn recall(ctx: ToolCtx, args: RecallArgs) -> Result<RecallOutput, ToolError> {
     crate::reject_zero_limit(Some(args.limit))?;
-    require_cue(args.question.as_deref(), &args.subjects)?;
+    require_cue(args.query.as_deref(), &args.subjects)?;
     if args.subjects.len() > MAX_SUBJECTS {
         return Err(ToolError::InvalidInput(format!(
             "at most {MAX_SUBJECTS} subjects; got {}",
@@ -197,7 +197,7 @@ async fn recall(ctx: ToolCtx, args: RecallArgs) -> Result<RecallOutput, ToolErro
         )));
     }
     let question = args
-        .question
+        .query
         .as_deref()
         .map(str::trim)
         .filter(|q| !q.is_empty());
@@ -745,7 +745,7 @@ fn require_cue(question: Option<&str>, subjects: &[String]) -> Result<(), ToolEr
     let question = question.map(str::trim).filter(|q| !q.is_empty());
     if question.is_none() && subjects.is_empty() {
         return Err(ToolError::InvalidInput(
-            "recall requires a question and/or subjects; Self is not parameterless".into(),
+            "recall requires a query and/or subjects; Self is not parameterless".into(),
         ));
     }
     Ok(())
@@ -837,7 +837,7 @@ mod tests {
     fn kind_accepts_only_the_wire_spelling() {
         let parse = |kind: &str| {
             serde_json::from_value::<RecallArgs>(
-                serde_json::json!({"question": "what changed", "kind": kind}),
+                serde_json::json!({"query": "what changed", "kind": kind}),
             )
         };
         for kind in [

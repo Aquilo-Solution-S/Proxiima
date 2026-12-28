@@ -356,7 +356,7 @@ async fn memory_search_embeds_its_query_in_the_default_instruction() {
             authz,
             owner,
             "core_recall",
-            serde_json::json!({ "question": "needle" }),
+            serde_json::json!({ "query": "needle" }),
         )
         .await?;
         assert_eq!(
@@ -7081,7 +7081,7 @@ async fn recall_routes_the_resolved_owner_at_its_route_revision() {
             .expect("the route is at the revision the test names");
 
         let recall = |space: Option<OwnerId>| {
-            let mut args = serde_json::json!({ "question": "recall floor" });
+            let mut args = serde_json::json!({ "query": "recall floor" });
             if let Some(space) = space {
                 args["space"] = serde_json::Value::from(space.into_inner().to_string());
             }

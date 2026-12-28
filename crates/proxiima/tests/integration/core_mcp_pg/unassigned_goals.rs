@@ -13,7 +13,7 @@ async fn recalled(env: &Env) -> TestResult<Vec<String>> {
     let out = env
         .call(
             "core_recall",
-            json!({"question": "unrelated cue", "kind": "Goal"}),
+            json!({"query": "unrelated cue", "kind": "Goal"}),
         )
         .await?;
     out["sketches"]

@@ -9,7 +9,7 @@ The server's `proxiima://how-to` resource documents the tools and handles
 named here, and what each search argument does. This skill only puts them in
 order.
 
-1. **Name a space only to leave the others out.** A `core_recall` question
+1. **Name a space only to leave the others out.** A `core_recall` `query`
    without `space` is asked in every space you may read (for `kind: "Goal"` in
    the current one), and each match names its own. `core_search_memories` does
    the same with `all_spaces: true`.

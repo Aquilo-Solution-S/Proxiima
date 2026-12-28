@@ -222,9 +222,7 @@ async fn a_found_turn_carries_the_line_after_it() -> TestResult {
         .call(SEARCH, with(search.clone(), &json!({"schema_id": TURNS})))
         .await?;
     assert_eq!(named["memories"][0]["next_turn"], line, "{named}");
-    let recalled = env
-        .call(RECALL, json!({"question": "adapter kettle"}))
-        .await?;
+    let recalled = env.call(RECALL, json!({"query": "adapter kettle"})).await?;
     assert_eq!(recalled["conversations"]["turns"][0]["next_turn"], line);
     // A listing asks nothing and answers no line.
     let listed = env

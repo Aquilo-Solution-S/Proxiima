@@ -303,7 +303,7 @@ async fn a_forgotten_memory_reads_as_absent_everywhere_and_redacted_from_another
             "query": "How does the checkpoint recovery commit work?",
             "mode": "hybrid", "kind": "Fact", "semantic_weight": 1.0,
         });
-        let by_question = serde_json::json!({"question": "forgetneedle", "limit": 16});
+        let by_question = serde_json::json!({"query": "forgetneedle", "limit": 16});
         let by_subject = serde_json::json!({"subjects": [gone.clone(), kept.clone()], "limit": 16});
         let think = serde_json::json!({"seeds": [gone.clone()], "direction": "ancestors"});
         let walk = format!("proxiima://memory/{gone}/lineage?direction=ancestors&depth=3");
