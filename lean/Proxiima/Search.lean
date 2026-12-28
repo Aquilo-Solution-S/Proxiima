@@ -42,8 +42,11 @@ lists a whole window takes a few pages, not one per `pageSizeMax` rows.
 /-- The maximum number of memories in one page of a queryless recency listing. -/
 def listingPageSizeMax : Nat := 1000
 
-/-- The most conversation turns a search or a recall answers apart from the memories. -/
+/-- The most conversation turns a search answers apart from the memories. -/
 def conversationHitsMax : Nat := 8
+
+/-- The most conversation turns a recall answers apart from its sketches. Its turns are cut short, so it can show more of them than a search. -/
+def recallTurnsMax : Nat := 12
 
 /-- Turns read for each one shown, so that copies are merged before the list is cut. -/
 def copiesReadPerHit : Nat := 4

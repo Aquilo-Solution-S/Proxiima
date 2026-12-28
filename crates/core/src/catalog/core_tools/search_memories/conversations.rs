@@ -10,9 +10,14 @@ use super::{
     paginate_merged_outputs_with_plan, paginate_rank_fused_with_plan, ranked_lists, ranking_for,
 };
 
-const TURNS_SHOWN: u32 = crate::ledger!(Proxiima.Search.conversationHitsMax);
+/// The most turns a search shows beside its memories.
+pub(super) const SEARCH_TURNS: u32 = crate::ledger!(Proxiima.Search.conversationHitsMax);
+/// The most turns a recall shows. A decision's last word often stands behind
+/// messages that repeat its subject.
+pub(super) const RECALL_TURNS: u32 = crate::ledger!(Proxiima.Search.recallTurnsMax);
 const TURNS_READ_PER_SHOWN: u32 = crate::ledger!(Proxiima.Search.copiesReadPerHit);
-const _: () = assert!(TURNS_SHOWN * TURNS_READ_PER_SHOWN <= MAX_SEARCH_PAGE_LIMIT);
+const _: () = assert!(SEARCH_TURNS * TURNS_READ_PER_SHOWN <= MAX_SEARCH_PAGE_LIMIT);
+const _: () = assert!(RECALL_TURNS * TURNS_READ_PER_SHOWN <= MAX_SEARCH_PAGE_LIMIT);
 
 /// Where this request answers the turns it matches.
 pub(super) fn turns_answered_in(args: &SearchMemoriesArgs, ranked: bool) -> TurnPlace {
@@ -58,8 +63,8 @@ pub(super) struct TurnSearch {
 }
 
 impl TurnSearch {
-    pub(super) fn of(args: &SearchMemoriesArgs) -> Self {
-        let shown = args.limit.min(TURNS_SHOWN);
+    pub(super) fn of(args: &SearchMemoriesArgs, most: u32) -> Self {
+        let shown = args.limit.min(most);
         Self {
             args: SearchMemoriesArgs {
                 schema_id: Some(UtteranceV1::SCHEMA_ID.to_owned()),

@@ -456,7 +456,10 @@ impl Tool for SearchMemoriesTool {
                 args.time_basis = conversations::clock_of_turns(&args);
             }
             let turn_search = match place {
-                TurnPlace::Conversations => Some(conversations::TurnSearch::of(&args)),
+                TurnPlace::Conversations => Some(conversations::TurnSearch::of(
+                    &args,
+                    conversations::SEARCH_TURNS,
+                )),
                 TurnPlace::Memories | TurnPlace::Absent => None,
             };
             // A named schema already leaves the turns out.

@@ -12313,7 +12313,9 @@ a search takes, never what it answers.
 
 **listing page size max** = 1000: The maximum number of memories in one page of a queryless recency listing.
 
-**conversation hits max** = 8: The most conversation turns a search or a recall answers apart from the memories.
+**conversation hits max** = 8: The most conversation turns a search answers apart from the memories.
+
+**recall turns max** = 12: The most conversation turns a recall answers apart from its sketches. Its turns are cut short, so it can show more of them than a search.
 
 **copies read per hit** = 4: Turns read for each one shown, so that copies are merged before the list is cut.
 

@@ -365,7 +365,7 @@ that more turns matched than are shown.
 `conversations` too: the best matches as sketches with `handle`, `space`,
 `sketch` and `turn`, newest first, those without a known time last. It shows at
 most `limit` of them, and never more than
-[`Proxiima.Search.conversationHitsMax`](ledger.md#search). It
+[`Proxiima.Search.recallTurnsMax`](ledger.md#search). It
 reads a few matches for each place. One that says again what the same speaker of
 the same owner says in a better one is chosen only after those that say
 something else, so a question asked on many days leaves room for its answer. A

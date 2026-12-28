@@ -136,7 +136,7 @@ async fn stored_turns_move_no_memory_of_a_search() -> TestResult {
         )
         .await?;
     assert_eq!(apart(&wide, "memory").len(), 8);
-    assert_eq!(apart(&recalled, "handle").len(), 8);
+    assert_eq!(apart(&recalled, "handle").len(), 12);
     assert_eq!(recalled["conversations"]["has_more"], true);
 
     // Requests whose own filters admit no turn answer none anywhere.
@@ -452,14 +452,14 @@ async fn a_recall_shows_a_later_decision_that_matches_less() -> TestResult {
     Ok(())
 }
 
-/// The same question on ten days matches better each time than the one turn
+/// The same question on fourteen days matches better each time than the one turn
 /// that answers it. A recall shows the answer all the same, and repetitions in
 /// the places that are left.
 #[tokio::test]
 async fn a_question_asked_again_leaves_a_recall_room_for_its_answer() -> TestResult {
     let env = Env::new("proxiima_turns_repeated").await?;
     let question = "how long is the change of trains";
-    for day in 0..10 {
+    for day in 0..14 {
         say(&env, &format!("codex/day-{day}"), question, Some(day)).await?;
     }
     let answer = say(
@@ -480,7 +480,7 @@ async fn a_question_asked_again_leaves_a_recall_room_for_its_answer() -> TestRes
 
     let recalled = env.call(RECALL, json!({"query": question})).await?;
     let shown = apart(&recalled, "handle");
-    assert_eq!(shown.len(), 8, "{recalled}");
+    assert_eq!(shown.len(), 12, "{recalled}");
     assert!(shown.contains(&answer), "{recalled}");
     assert_eq!(recalled["conversations"]["has_more"], true, "{recalled}");
     env.shutdown().await;

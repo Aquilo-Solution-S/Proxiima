@@ -1,6 +1,6 @@
 //! The question of a recall: the search's own read, without a page after it.
 
-use super::conversations::{TurnSearch, only_page};
+use super::conversations::{RECALL_TURNS, TurnSearch, only_page};
 use super::{
     PreparedSearch, SearchConversations, SearchMemoriesArgs, SearchMemoriesMode,
     SearchMemoriesSupersession, StatementShared, ToolCtx, ToolError, effective_body_max_chars,
@@ -48,7 +48,7 @@ impl RecallQuestion<'_> {
         let mut args = self.search_args(query);
         let asks_facts = self.kind.is_none_or(|kind| kind == MemoryKind::Fact);
         let turn_search = (turn_place(true, false, asks_facts, false) == TurnPlace::Conversations)
-            .then(|| TurnSearch::of(&args));
+            .then(|| TurnSearch::of(&args, RECALL_TURNS));
         // `Proxiima.Query.questionReadsSchema`: the schemas left out come from
         // their contracts, so a schema written in bulk states it once.
         args.exclude_schema_ids = ctx.registry().recall_left_out_schema_ids().to_vec();

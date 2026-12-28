@@ -96,7 +96,7 @@ pub struct RecallOutput {
 #[derive(Debug, Serialize, Deserialize, JsonSchema, Clone)]
 pub struct RecallConversations {
     /// The best matches, at most `limit` and never more than
-    /// `Proxiima.Search.conversationHitsMax`, newest first; turns without a
+    /// `Proxiima.Search.recallTurnsMax`, newest first; turns without a
     /// known time stand last (`Proxiima.Query.standsBefore`).
     pub turns: Vec<RecallTurn>,
     /// Whether more turns matched than are shown: `core_search_memories` over
