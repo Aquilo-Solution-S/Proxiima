@@ -254,13 +254,9 @@ pub fn build_instructions(
     if s.remember {
         let _ = write!(
             out,
-            " when the user states a preference{} fact about a person, customer, project or \
-             process, remember it right away with `core_remember`;",
-            if s.decide {
-                " or another"
-            } else {
-                ", a decision, or a"
-            }
+            " when the user states, even in passing, a preference,{} who does what or another lasting fact \
+             about a person, customer, project or process, remember it right away with `core_remember`;",
+            if s.decide { "" } else { " a decision," }
         );
     }
     if s.derive {
@@ -285,13 +281,11 @@ pub fn build_instructions(
         let _ = write!(out, "Read a memory whole at {read}. ");
     }
     out.push_str(
-        "Memory has three layers: Facts (observations), Abstractions (conclusions) and \
-         Perspectives (stances). ",
+        "Three layers: Facts (observations), Abstractions (conclusions), Perspectives \
+         (stances). ",
     );
     if s.remember {
-        out.push_str(
-            "Write one Fact per observation, with a short title and a self-contained body. ",
-        );
+        out.push_str("One Fact per observation: short title, self-contained body. ");
     }
     if s.derive {
         out.push_str("Store a conclusion with `core_derive`, never as a Fact. ");
@@ -309,7 +303,7 @@ pub fn build_instructions(
         out.push_str("Pass `idempotency_key` on a write you might replay. ");
     }
     if s.how_to {
-        out.push_str("For the rest, read `proxiima://how-to`.");
+        out.push_str("Read `proxiima://how-to`.");
     }
     let trimmed = out.trim_end().len();
     out.truncate(trimmed);
@@ -2033,7 +2027,7 @@ mod tests {
         let loop_end = instructions
             .find("re-save a memory only if asked.")
             .expect("the loop's last step");
-        assert!(loop_end < instructions.find("three layers").expect("the structure"));
+        assert!(loop_end < instructions.find("Three layers").expect("the structure"));
     }
 
     #[test]
@@ -2092,7 +2086,7 @@ mod tests {
             with.contains("record it in that turn with `core_decide`, not `core_remember`;"),
             "{with}"
         );
-        assert!(!with.contains("a decision, or a fact"), "{with}");
+        assert!(!with.contains("a decision, who does what"), "{with}");
         assert!(
             with.contains("its reason, also from an earlier message"),
             "{with}"
@@ -2105,7 +2099,7 @@ mod tests {
         tools.remove(DecideTool::NAME);
         let without = build_instructions(&tools, &resources);
         assert!(
-            without.contains("a preference, a decision, or a fact"),
+            without.contains("a preference, a decision, who does what or another lasting fact"),
             "{without}"
         );
         assert!(!without.contains("takes back"), "{without}");
