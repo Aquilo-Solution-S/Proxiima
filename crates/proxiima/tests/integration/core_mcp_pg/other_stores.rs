@@ -1498,7 +1498,7 @@ async fn assert_remote_search_intent(
         query: Some("zebra".into()),
         spaces: vec![ResolvedMemorySpace {
             key: "current".into(),
-            label: "Current owner".into(),
+            label: "Your own space".into(),
             owner,
         }],
         limit: 1,

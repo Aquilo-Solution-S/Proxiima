@@ -18,6 +18,7 @@ pub struct MemorySpacesOutput {
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct MemorySpaceOutput {
     pub key: String,
+    /// Whose space it is: the caller's own, or one shared with others.
     pub label: String,
     pub access: MemorySpaceAccessOutput,
 }
@@ -56,10 +57,11 @@ impl Tool for MemorySpacesTool {
 
 #[must_use]
 pub fn list_memory_spaces(ctx: &ToolCtx) -> Vec<MemorySpaceOutput> {
-    sorted_accessible_principals(ctx)
+    let own = own_owner(ctx);
+    sorted_accessible_principals(ctx, own)
         .into_iter()
         .map(|owner| {
-            let ResolvedMemorySpace { key, label, .. } = space_for(ctx, owner);
+            let ResolvedMemorySpace { key, label, .. } = space_for(ctx, own, owner);
             MemorySpaceOutput {
                 key,
                 label,
@@ -136,12 +138,14 @@ pub fn resolve_space_owner(
             .can_access_owner(&default_owner)
             .then_some(default_owner),
     };
-    owner.map(|owner| space_for(ctx, owner)).ok_or_else(|| {
-        ToolError::InvalidInput(raw.map_or_else(
-            || "current memory space is not accessible".to_string(),
-            |key| format!("unknown memory space: {key}"),
-        ))
-    })
+    owner
+        .map(|owner| space_for(ctx, own_owner(ctx), owner))
+        .ok_or_else(|| {
+            ToolError::InvalidInput(raw.map_or_else(
+                || "current memory space is not accessible".to_string(),
+                |key| format!("unknown memory space: {key}"),
+            ))
+        })
 }
 
 /// The caller's own space, for a call that writes there
@@ -169,27 +173,17 @@ pub(crate) fn own_space_to_write(ctx: &ToolCtx) -> Result<OwnerId, ToolError> {
     Ok(own.owner())
 }
 
-/// The one key builder: `current` for the session's own owner, otherwise
-/// the owner's bare id. `core_memory_spaces`, space resolution and the
-/// memory reads all report keys through here, so they cannot disagree.
-fn space_for(ctx: &ToolCtx, owner: OwnerId) -> ResolvedMemorySpace {
-    // `Proxiima.OwnerAuthority.SpaceKey`.
-    let current = owner == ctx.owner();
+fn space_for(ctx: &ToolCtx, own: Option<OwnerId>, owner: OwnerId) -> ResolvedMemorySpace {
     ResolvedMemorySpace {
-        key: if current {
-            MemorySpaceKey::Current.to_wire()
-        } else {
-            MemorySpaceKey::owner(owner).to_wire()
-        },
-        label: if current {
-            "Current owner".into()
-        } else {
-            space_label(&owner)
-        },
+        key: space_key_for_owner(ctx, owner),
+        label: space_label(own, owner).into(),
         owner,
     }
 }
 
+/// The one key builder: `core_memory_spaces`, space resolution and the memory
+/// reads all report keys through here, so they cannot disagree.
+///
 /// The space key a memory read reports for a memory whose home owner is
 /// `owner`: `current` iff it is the session's owner, otherwise the same key
 /// `core_memory_spaces` advertises for that owner.
@@ -198,7 +192,12 @@ fn space_for(ctx: &ToolCtx, owner: OwnerId) -> ResolvedMemorySpace {
 /// on a second candidate), so the label is total and deterministic.
 #[must_use]
 pub fn space_key_for_owner(ctx: &ToolCtx, owner: OwnerId) -> String {
-    space_for(ctx, owner).key
+    // `Proxiima.OwnerAuthority.SpaceKey`.
+    if owner == ctx.owner() {
+        MemorySpaceKey::Current.to_wire()
+    } else {
+        MemorySpaceKey::owner(owner).to_wire()
+    }
 }
 
 /// The space key of each readable memory in `ids`, read from the same
@@ -228,16 +227,22 @@ pub(super) async fn local_space_keys(
 /// `core_memory_spaces` lists them: the set of "all spaces", named by the
 /// engine and not by a caller.
 pub(super) fn readable_spaces(ctx: &ToolCtx, owners: &[OwnerId]) -> Vec<ResolvedMemorySpace> {
-    sorted_accessible_principals(ctx)
+    let own = own_owner(ctx);
+    sorted_accessible_principals(ctx, own)
         .into_iter()
         .filter(|owner| owners.contains(owner))
-        .map(|owner| space_for(ctx, owner))
+        .map(|owner| space_for(ctx, own, owner))
         .collect()
 }
 
-fn sorted_accessible_principals(ctx: &ToolCtx) -> Vec<OwnerId> {
+/// The caller's own space, read once for a whole list.
+fn own_owner(ctx: &ToolCtx) -> Option<OwnerId> {
+    // `Proxiima.OwnerAuthority.ownSpace`.
+    ctx.authz().own_space().map(crate::OwnSpace::owner)
+}
+
+fn sorted_accessible_principals(ctx: &ToolCtx, own: Option<OwnerId>) -> Vec<OwnerId> {
     let mut owners = ctx.authz().accessible_owners().collect::<Vec<_>>();
-    let own = ctx.authz().own_space().map(crate::OwnSpace::owner);
     owners.sort_by_key(|owner| (*owner != ctx.owner(), Some(*owner) != own, *owner));
     owners
 }
@@ -275,9 +280,15 @@ impl MemorySpaceKey {
     }
 }
 
-/// Display label only; it decides nothing.
-pub(crate) fn space_label(owner: &OwnerId) -> String {
-    format!("Owner {owner}")
+/// Display label only; it decides nothing. `current` is the default of a
+/// session, which can be the caller's own space or a group's, so the label
+/// says which.
+fn space_label(own: Option<OwnerId>, owner: OwnerId) -> &'static str {
+    if own == Some(owner) {
+        "Your own space"
+    } else {
+        "Shared space"
+    }
 }
 
 /// Engine-free `ToolCtx` builders shared by unit tests across the core
@@ -338,6 +349,8 @@ mod tests {
             .unwrap();
         // current (own personal) sorts first; the editor group follows.
         assert_eq!(out.spaces[0].key, "current");
+        let labels: Vec<_> = out.spaces.iter().map(|space| &space.label).collect();
+        assert_eq!(labels, ["Your own space", "Shared space"]);
         assert!(writable_for(&out.spaces, "current"));
         // Editor on the group → writable.
         assert!(writable_for(&out.spaces, &shared_key));
@@ -428,6 +441,18 @@ mod tests {
         let current = resolve_space_owner(&ctx, None, SpaceDefault::Current).unwrap();
         assert_eq!(current.owner, shared);
         assert_eq!(current.key, "current");
+        let listed: Vec<_> = list_memory_spaces(&ctx)
+            .into_iter()
+            .map(|space| (space.key, space.label))
+            .collect();
+        let personal = MemorySpaceKey::owner(subject.into()).to_wire();
+        assert_eq!(
+            listed,
+            [
+                ("current".to_owned(), "Shared space".to_owned()),
+                (personal, "Your own space".to_owned()),
+            ]
+        );
     }
 
     #[test]

@@ -181,7 +181,7 @@ fn local_and_remote_search_outputs_keep_the_recorded_writer() {
         let local = super::search_memory_output(
             &crate::catalog::core_tools::memory_spaces::ResolvedMemorySpace {
                 key: "current".into(),
-                label: "Current owner".into(),
+                label: "Your own space".into(),
                 owner: crate::OwnerId::new(uuid::Uuid::from_u128(4)),
             },
             MemorySearchResult {
@@ -240,7 +240,7 @@ fn a_citing_hit_names_its_cited_object_and_an_uncited_hit_has_no_citation() {
         super::search_memory_output(
             &crate::catalog::core_tools::memory_spaces::ResolvedMemorySpace {
                 key: "current".into(),
-                label: "Current owner".into(),
+                label: "Your own space".into(),
                 owner: crate::OwnerId::new(uuid::Uuid::from_u128(4)),
             },
             MemorySearchResult {
@@ -304,7 +304,7 @@ fn ranked_note_hit(
         time::OffsetDateTime::UNIX_EPOCH,
         &crate::catalog::core_tools::memory_spaces::ResolvedMemorySpace {
             key: "current".into(),
-            label: "Current owner".into(),
+            label: "Your own space".into(),
             owner: crate::OwnerId::new(uuid::Uuid::from_u128(4)),
         },
         MemorySearchResult {
@@ -2838,7 +2838,7 @@ mod other_stores {
                     query: Some("needle".into()),
                     spaces: vec![ResolvedMemorySpace {
                         key: "current".into(),
-                        label: "Current owner".into(),
+                        label: "Your own space".into(),
                         owner,
                     }],
                     limit: 50,
@@ -2948,7 +2948,7 @@ mod other_stores {
             requests[0].spaces,
             [ResolvedMemorySpace {
                 key: "current".into(),
-                label: "Current owner".into(),
+                label: "Your own space".into(),
                 owner: resolved,
             }]
         );
