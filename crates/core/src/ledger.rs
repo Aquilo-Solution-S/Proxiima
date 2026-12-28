@@ -1181,8 +1181,12 @@ macro_rules! ledger {
     (Proxiima.Search.laterTurnsMax) => {
         2
     };
-    // Turns read for the later ones a recall adds, nearest first: those said earlier or in a talk it shows already are passed over.
-    (Proxiima.Search.laterTurnsRead) => {
+    // The most places of a recall's sketches that go to memories newer than the best one and near to it: the last ones, and never more than half. A note that changes a matter is often near the note it changes, not near the question.
+    (Proxiima.Search.laterMemoriesMax) => {
+        2
+    };
+    // Turns, or memories, read for the later ones a recall shows, nearest first: those from before the best one are passed over, and so is what keeps its place.
+    (Proxiima.Search.laterRead) => {
         24
     };
     // Turns read for each one shown, so that copies are merged before the list is cut.

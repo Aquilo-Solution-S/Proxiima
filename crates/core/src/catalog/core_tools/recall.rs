@@ -94,8 +94,9 @@ pub struct RecallOutput {
     /// provider outage; `core/search_memories` already reports this case on
     /// the wire, and the two surfaces have to agree that it is declarable.
     ///
-    /// Also `true` where only the second question failed, the one for the turns
-    /// said later (`Proxiima.Search.laterTurnsMax`): then those are missing.
+    /// Also `true` where only a second question failed, the one for the turns
+    /// said later (`Proxiima.Search.laterTurnsMax`) or for the newer memories
+    /// (`Proxiima.Search.laterMemoriesMax`): then those are missing.
     pub degraded_to_lexical: bool,
 }
 
@@ -213,6 +214,8 @@ pub struct RecallSketch {
 pub enum RecallReason {
     Subject,
     CueTouch,
+    /// It matches the question, or is newer than the best match and near to it
+    /// (`Proxiima.Search.laterMemoriesMax`).
     Question,
     AssignedGoal,
     UnassignedGoal,
@@ -276,6 +279,7 @@ async fn recall(ctx: ToolCtx, args: RecallArgs) -> Result<RecallOutput, ToolErro
                 .kind
                 .map(|kind| MemoryKind::of(kind).unwrap_or(MemoryKind::Perspective)),
             limit,
+            shows_memories: !goals_only,
             space: (args.space.is_some() || goals_only).then_some(space.key.as_str()),
         };
         asked = collect_question(&ctx, &reader, &question, &mut packet).await?;

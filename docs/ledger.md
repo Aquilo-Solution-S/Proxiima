@@ -12330,7 +12330,9 @@ a search takes, never what it answers.
 
 **later turns max** = 2: The most turns a recall adds to those that were said later on the matter of the best one it found. A talk that changes a matter is often near the talk that opened it, not near the question.
 
-**later turns read** = 24: Turns read for the later ones a recall adds, nearest first: those said earlier or in a talk it shows already are passed over.
+**later memories max** = 2: The most places of a recall's sketches that go to memories newer than the best one and near to it: the last ones, and never more than half. A note that changes a matter is often near the note it changes, not near the question.
+
+**later read** = 24: Turns, or memories, read for the later ones a recall shows, nearest first: those from before the best one are passed over, and so is what keeps its place.
 
 **copies read per hit** = 4: Turns read for each one shown, so that copies are merged before the list is cut.
 

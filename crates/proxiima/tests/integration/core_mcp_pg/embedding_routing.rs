@@ -364,7 +364,12 @@ async fn memory_search_embeds_its_query_in_the_default_instruction() {
         .await?;
         assert_eq!(
             recorder.texts()[stored.len()..],
-            ["note: needle", "note: needle"]
+            [
+                "note: needle",
+                "note: needle",
+                "note: needle\nneedle fact needle survey notes"
+            ],
+            "the search, the recall, and the recall's question for newer memories"
         );
 
         held.release();

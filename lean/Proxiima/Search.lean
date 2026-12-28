@@ -51,8 +51,11 @@ def recallTurnsMax : Nat := 12
 /-- The most turns a recall adds to those that were said later on the matter of the best one it found. A talk that changes a matter is often near the talk that opened it, not near the question. -/
 def laterTurnsMax : Nat := 2
 
-/-- Turns read for the later ones a recall adds, nearest first: those said earlier or in a talk it shows already are passed over. -/
-def laterTurnsRead : Nat := 24
+/-- The most places of a recall's sketches that go to memories newer than the best one and near to it: the last ones, and never more than half. A note that changes a matter is often near the note it changes, not near the question. -/
+def laterMemoriesMax : Nat := 2
+
+/-- Turns, or memories, read for the later ones a recall shows, nearest first: those from before the best one are passed over, and so is what keeps its place. -/
+def laterRead : Nat := 24
 
 /-- Turns read for each one shown, so that copies are merged before the list is cut. -/
 def copiesReadPerHit : Nat := 4

@@ -1,4 +1,4 @@
-//! What was said later on the matter a recall found.
+//! What was said or noted later on the matter a recall found.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -258,6 +258,130 @@ async fn later_turns_leave_the_rest_of_the_answer_true() -> TestResult {
     let (texts, answer) = home.recall_own().await?;
     assert_eq!(texts, [minds], "{answer}");
     assert_eq!(answer["degraded_to_lexical"], true, "{answer}");
+    home.fixture.shutdown().await;
+    Ok(())
+}
+
+impl Home {
+    /// Notes in one of the caller's spaces, each on a day of March.
+    async fn note(&self, space: &str, notes: &[(u8, &str)]) -> TestResult {
+        for (day, body) in notes {
+            let note = json!({"space": space, "title": "note", "body": body,
+                "observed_at": format!("2026-03-0{day}T09:00:00Z")});
+            self.call("core_remember", note).await?;
+        }
+        let engine = self.fixture.built.host().engine();
+        engine.drain_embedding_jobs(20).await?;
+        Ok(())
+    }
+
+    /// The notes that a recall with these arguments shows for the question.
+    async fn recall_notes(&self, args: Value) -> TestResult<(Vec<String>, Value)> {
+        let mut args = args;
+        args["query"] = QUESTION.into();
+        let answer = self.call("core_recall", args).await?;
+        let sketches = answer["sketches"].as_array().ok_or("sketches")?;
+        let body = |sketch: &Value| {
+            let text = sketch["text"].as_str().or(sketch["sketch"].as_str());
+            text.map(str::to_owned)
+        };
+        let shown = sketches.iter().map(body).collect::<Option<_>>();
+        Ok((shown.ok_or("a sketch says nothing")?, answer))
+    }
+}
+
+/// A note that changes a matter may share no word with the question about it,
+/// only with the note it changes. The nearest two that were observed after the
+/// best one take the last places, whenever they were written.
+#[tokio::test]
+async fn a_recall_shows_what_was_noted_later_on_the_matter_it_found() -> TestResult {
+    let split_db = clone_split_core_db("proxiima_later_notes").await?;
+    let home = Home::boot(split_db.name()).await?;
+    let best = "Detlef minds our hut in winter";
+    let own = [
+        (8, "Detlef and Edda sold a boat on a lake"),
+        (6, "Detlef is ill, Edda has a key"),
+        (7, "Detlef moved away"),
+        (5, best),
+        (4, "Detlef has a good key"),
+        (2, "our hut in the snow"),
+        (1, "our hut is cold in winter"),
+        (3, "in winter we ski"),
+    ];
+    home.note("current", &own).await?;
+
+    let mine = |limit: u32| json!({"limit": limit, "space": "current"});
+    let mut before = home.own.texts().len();
+    let mut asked = || {
+        let texts = home.own.texts().split_off(before);
+        before += texts.len();
+        texts
+    };
+
+    let (shown, answer) = home.recall_notes(mine(4)).await?;
+    let cold = "our hut is cold in winter";
+    let (moved, ill) = ("Detlef moved away", "Detlef is ill, Edda has a key");
+    assert_eq!(shown, [best, cold, moved, ill]);
+    assert_eq!(answer["degraded_to_lexical"], false, "{answer}");
+    assert_eq!(asked(), [QUESTION, &format!("{QUESTION}\nnote {best}")]);
+
+    // One place is the best note's: nothing newer is asked for.
+    let (shown, _) = home.recall_notes(mine(1)).await?;
+    assert_eq!(shown, [best]);
+    assert_eq!(asked(), [QUESTION]);
+
+    // Over both spaces the best note is the group's. Its words go to the group's
+    // provider alone, to the one that holds when they are asked.
+    let theirs = [(5, "who minds our hut in winter: Falk"), (6, "Falk is ill")];
+    home.note(&home.fixture.shared_space, &theirs).await?;
+    let (group, next) = (home.group.texts().len(), SharedWords::new("group"));
+    *home.group.hands_over.lock().expect("next") = Some(HandOver {
+        router: home.fixture.router.clone(),
+        owner: home.fixture.shared,
+        next: next.clone(),
+    });
+    let (shown, _) = home.recall_notes(json!({"limit": 2})).await?;
+    assert_eq!(shown, theirs.map(|(_, body)| body));
+    assert_eq!(asked(), [QUESTION]);
+    assert_eq!(home.group.texts()[group..], [QUESTION]);
+    let words = format!("{QUESTION}\nnote {}", theirs[0].1);
+    assert_eq!(next.texts(), [words]);
+
+    // Where the note's words cannot be asked, the matches keep every place.
+    home.own.refuses_talks.store(true, Ordering::SeqCst);
+    let (shown, answer) = home.recall_notes(mine(4)).await?;
+    assert_eq!(
+        shown,
+        [best, cold, "in winter we ski", "our hut in the snow"]
+    );
+    assert_eq!(answer["degraded_to_lexical"], true, "{answer}");
+    home.fixture.shutdown().await;
+    Ok(())
+}
+
+/// A recall of Goals reads the Perspectives near the question for the Goals they
+/// motivate, and shows none of them: it asks for no newer one.
+#[tokio::test]
+async fn a_recall_of_goals_asks_once() -> TestResult {
+    let split_db = clone_split_core_db("proxiima_later_goals").await?;
+    let home = Home::boot(split_db.name()).await?;
+    let noted = json!({"space": "current", "title": "note", "body": "a door was left open"});
+    let noted = home.call("core_remember", noted).await?;
+    let claim = json!({"space": "current", "claim": "Detlef minds our hut in winter",
+        "confidence": 70, "subjects": [noted["handle"]]});
+    let stance = home.call("core_interpret", claim).await?;
+    let goal = json!({"action": "set", "space": "current",
+        "schema_id": "core/simple-text-v1", "title": "Buy a lock", "text": "Buy a lock",
+        "body": {}, "evidence": [noted["handle"]],
+        "motivated_by": [stance["handle"]]});
+    home.call("core_goal", goal).await?;
+    let engine = home.fixture.built.host().engine();
+    engine.drain_embedding_jobs(20).await?;
+
+    let before = home.own.texts().len();
+    let (shown, answer) = home.recall_notes(json!({"kind": "Goal"})).await?;
+    assert_eq!(shown, ["Buy a lock"], "{answer}");
+    assert_eq!(home.own.texts()[before..], [QUESTION]);
     home.fixture.shutdown().await;
     Ok(())
 }

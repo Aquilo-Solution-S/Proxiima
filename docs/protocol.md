@@ -265,12 +265,25 @@ space the caller may read. A Goal that holds words of the query is a
 after the memories, where they leave a place; with `kind: "Goal"` these Goals follow the `subjects`. A Goal's sketch says its
 `state`, except that of an older version among the `subjects`; a Goal the
 caller loses while the recall runs can lack it too. The packet preserves each leg's order (request order for `subject`,
-relevance for `question`, newest-first for `cue_touch` and the other Goals).
+relevance for `question` with the newer memories named below after the matches,
+newest-first for `cue_touch` and the other Goals).
 Its question leg leaves
 out the schemas whose contracts declare them out of recall, among them raw
 conversation turns, which it answers [apart](#conversation-turns-stand-apart).
 A `core_recall` sketch also carries a search hit's `created_at` and, on a Fact,
 its `occurred_at`; a Goal's `created_at` is what Goal reads call `changed_at`.
+
+A note that changed a matter is often near the note it changes and not near the
+question. So a recall asks once more with the words of the best memory it found,
+in that memory's space, and gives at most
+[`Proxiima.Search.laterMemoriesMax`](ledger.md#search) of its places, the last
+ones and never more than half, to memories newer than that one and near to it.
+They stand after the matches, the nearest first, and are `question` sketches too;
+one that matched the question as well stands only here. A Fact's time is when it
+was observed. A recall with `limit` 1 has no place for them and one with `kind`
+`Goal` shows no memories: neither asks for them. If a space of the recall could not
+be asked by vectors, or this second question fails, the matches keep every place
+and `degraded_to_lexical` is `true`.
 
 When question matches fill the packet, the first eligible Goal motivated
 by an explicitly supplied current Perspective can take the last question

@@ -1,7 +1,7 @@
 //! The question of a recall: the search's own read, without a page after it.
 
-use super::conversations::{RECALL_TURNS, TurnSearch, only_page};
-use super::later_turns::choose_with_later;
+use super::conversations::{RECALL_TURNS, TurnSearch};
+use super::later::{Asked, FirstRead, later_memory_places, with_later};
 use super::{
     PreparedSearch, SearchConversations, SearchMemoriesArgs, SearchMemoriesMode,
     SearchMemoriesSupersession, StatementShared, ToolCtx, ToolError, effective_body_max_chars,
@@ -20,11 +20,14 @@ pub(in super::super) struct RecallQuestion<'a> {
     pub(in super::super) query: &'a str,
     pub(in super::super) kind: Option<MemoryKind>,
     pub(in super::super) limit: u32,
+    /// `false` where the recall reads them for the Goals they motivate alone.
+    pub(in super::super) shows_memories: bool,
     pub(in super::super) space: Option<&'a str>,
 }
 
 pub(in super::super) struct RecallAnswer {
-    /// Best first, each with the owner it was found with.
+    /// Best first, then the newer ones near the best, each with the owner it was
+    /// found with.
     pub(in super::super) memories: Vec<(MemoryId, crate::OwnerId)>,
     /// `None` where `kind` asks for no Facts.
     pub(in super::super) turns: Option<SearchConversations>,
@@ -108,25 +111,26 @@ impl RecallQuestion<'_> {
         )
         .await;
         let turn_results = results.split_off(statements.len());
-        let (mut found, mut degraded) = only_page(&memories, statements.clone(), results).await?;
-        found.cut(self.limit);
+        let (memories, mut degraded) =
+            FirstRead::of(memories, statements.clone(), results, self.limit).await?;
         let turns = match (turns, &turn_search) {
             (Some(shared), Some(search)) => {
-                let (page, fell_back) = only_page(&shared, statements, turn_results).await?;
-                let fell_back = degraded || fell_back;
-                Some(choose_with_later(&shared, query, spaces, page, fell_back, search.shown).await)
+                let (turns, fell_back) =
+                    FirstRead::of(shared, statements, turn_results, search.shown).await?;
+                degraded |= fell_back;
+                Some(turns)
             }
             _ => None,
         };
-        let turns = turns.map(|(turns, turns_degraded)| {
-            degraded |= turns_degraded;
-            SearchConversations {
-                has_more: turns.has_more,
-                turns: shown_hits(turns.hits),
-            }
-        });
+        let asked = Asked {
+            query,
+            spaces: &spaces,
+            degraded,
+        };
+        let (memories, turns, degraded) =
+            with_later(asked, memories, self.later_memories(), turns).await;
         Ok(RecallAnswer {
-            memories: found
+            memories: memories
                 .hits
                 .iter()
                 .map(|hit| {
@@ -134,10 +138,22 @@ impl RecallQuestion<'_> {
                     (MemoryId::new(hit.memory), crate::OwnerId::new(hit.owner))
                 })
                 .collect(),
-            turns,
+            turns: turns.map(|turns| SearchConversations {
+                has_more: turns.has_more,
+                turns: shown_hits(turns.hits),
+            }),
             degraded_to_lexical: degraded,
             owner,
         })
+    }
+
+    /// The places for memories newer than the best match.
+    fn later_memories(&self) -> u32 {
+        if self.shows_memories {
+            later_memory_places(self.limit)
+        } else {
+            0
+        }
     }
 
     fn search_args(&self, query: &str) -> SearchMemoriesArgs {
