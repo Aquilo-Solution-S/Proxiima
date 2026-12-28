@@ -5,8 +5,9 @@
 use std::collections::{BTreeSet, HashMap};
 use std::num::NonZeroU32;
 
+use proxiima_core::storage_ports::VectorCandidateKind;
 pub(crate) use proxiima_core::storage_ports::VectorCandidateMatcher as Eligible;
-use proxiima_core::{EmbeddingSpace, MemoryId, MemoryKind, OwnerId, StorageError};
+use proxiima_core::{EmbeddingSpace, MemoryId, OwnerId, StorageError};
 use qdrant_client::QdrantError;
 use qdrant_client::qdrant::value::Kind;
 use qdrant_client::qdrant::vector_output::Vector;
@@ -144,9 +145,8 @@ pub(crate) struct Landed {
     pub(crate) owner: Uuid,
     pub(crate) version: i32,
     pub(crate) is_head: bool,
-    pub(crate) is_memory: bool,
-    /// Absent on Goals and memories published before the index stored the layer.
-    pub(crate) kind: Option<MemoryKind>,
+    /// A memory published before the index stored its layer is one of any.
+    pub(crate) kind: VectorCandidateKind,
     /// Schema ID if present on this publication.
     pub(crate) schema: Option<String>,
     pub(crate) owner_revision: i64,
@@ -210,18 +210,14 @@ pub(crate) fn key_state(point: &RetrievedPoint) -> Result<(Uuid, KeyState), Stor
             .and_then(|version| i32::try_from(version).ok())
             .ok_or_else(|| corrupt("state version"))?,
         is_head: flag(IS_HEAD)?,
-        is_memory: flag(IS_MEMORY)?,
-        kind: optional_text(payload, MEMORY_KIND, "state memory kind")?
-            .map(|kind| parse_memory_kind(kind).ok_or_else(|| corrupt("state memory kind")))
-            .transpose()?,
+        kind: stored_kind(
+            flag(IS_MEMORY)?,
+            optional_text(payload, MEMORY_KIND, "state memory kind")?,
+        )?,
         schema: optional_text(payload, SCHEMA_ID, "state schema")?.map(str::to_owned),
         owner_revision: stamp(OWNER_REVISION)?,
         head_revision: stamp(HEAD_REVISION)?,
     };
-    // Only a memory has a layer.
-    if landed.kind.is_some() && !landed.is_memory {
-        return Err(corrupt("state memory kind"));
-    }
     Ok((
         entity,
         KeyState {
@@ -229,6 +225,18 @@ pub(crate) fn key_state(point: &RetrievedPoint) -> Result<(Uuid, KeyState), Stor
             ..state
         },
     ))
+}
+
+/// What a state point says its entity is. Only a memory has a layer.
+fn stored_kind(is_memory: bool, layer: Option<&str>) -> Result<VectorCandidateKind, StorageError> {
+    match (is_memory, layer) {
+        (false, None) => Ok(VectorCandidateKind::Goal),
+        (true, None) => Ok(VectorCandidateKind::AnyMemory),
+        (true, Some(layer)) => parse_memory_kind(layer)
+            .map(VectorCandidateKind::Memory)
+            .ok_or_else(|| corrupt("state memory kind")),
+        (false, Some(_)) => Err(corrupt("state memory kind")),
+    }
 }
 
 /// The state points Qdrant answered for `requested`: each once, each one
@@ -327,14 +335,13 @@ pub(crate) fn rankable(
     {
         return Err(corrupt("state space"));
     }
-    let matches = landed.is_memory
-        && eligible.admits(
-            MemoryId::new(entity),
-            OwnerId::new(landed.owner),
-            landed.is_head,
-            landed.kind,
-            landed.schema.as_deref(),
-        );
+    let matches = eligible.admits(
+        MemoryId::new(entity),
+        OwnerId::new(landed.owner),
+        landed.is_head,
+        landed.kind,
+        landed.schema.as_deref(),
+    );
     Ok(matches.then_some(committed))
 }
 

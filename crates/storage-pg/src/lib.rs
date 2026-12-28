@@ -1925,8 +1925,9 @@ impl PgStorage {
     }
 
     /// Drain up to `limit` payable host vector-index debt rows, returning how
-    /// many were settled (`0` when no payable debt remains or on a local-vector
-    /// store). Operator surface for cutover and maintenance loops, like
+    /// many were settled (`0` when no payable debt remains). A local-vector
+    /// store owes nothing: it discards the rows, and counts them. Operator
+    /// surface for cutover and maintenance loops, like
     /// [`Self::sweep_vector_index_slice`].
     ///
     /// # Errors

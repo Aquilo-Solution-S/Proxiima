@@ -1322,19 +1322,34 @@ even if the nearest thousand vectors all belong to turns. Two layers can
 share a schema, so check the kind independently. See
 [`Proxiima.Search.vectorSchemaEligible`](ledger.md#search).
 
-When implementing a host index, persist `VectorPut::schema_id` and the
-memory kind from `entity` with the same generation as the vectors. A host
-index now learns the schema ID of each published memory. Use
-`VectorCandidateMatcher::admits` for the selection rule.
+One index holds the vectors of memories and of Goals, and a request ranks one
+of the two: `VectorCandidateFilter::kind` is `AnyMemory`, one memory layer, or
+`Goal`. Goals never take a place in the window of a search for memories, nor
+memories in one for Goals. A Goal's schema and current version narrow it as a
+memory's do. With a host index, a Goal shared with a reader from a space whose
+Goals they do not read is found by its words alone.
+
+When implementing a host index, persist `VectorPut::schema_id` and what
+`entity` is, a memory of its layer or a Goal, with the same generation as the
+vectors: `VectorCandidateKind::from` answers it. Use
+`VectorCandidateMatcher::admits` for the selection rule, with `AnyMemory` for a
+memory stored before its layer was kept.
 PostgreSQL still checks the live row, its projection and its visibility
 before returning a hit.
 
-Upgrade an HTTP index server before its clients. Older entries without
-schema labels remain candidates, so they can still consume the window.
-New publications carry the labels. For full coverage of existing vectors,
-use the fresh provider namespace and rebuild procedure below. Before a
-Qdrant upgrade or rebuild, check that each memory schema ID fits the
-provider's 1,024-byte limit. Longer IDs cause publication to fail.
+Upgrade an HTTP index server before its clients. An older server refuses a
+search for Goals and never answers memories in their place, so a recall that
+asks for Goals by meaning fails until then. It can also refuse a Goal published
+with its schema, and the vectors of that batch wait for the upgrade. Older
+entries without schema labels remain candidates, so they can still consume the
+window. New publications carry the labels. For full coverage of existing
+vectors, use the fresh provider namespace and rebuild procedure below. A
+replaced Goal version that the index holds from before Goals were searched
+counts there as current until a sweep corrects it: run
+`ConnectedStorage::sweep_orphan_embedding_rows` after the upgrade. A sweep skips
+an entry that another write holds at that moment, and the next one takes it.
+Before a Qdrant upgrade or rebuild, check that each memory or Goal schema ID
+fits the provider's 1,024-byte limit. Longer IDs cause publication to fail.
 
 Local pgvector reads schema IDs from memory rows. Apply the updated
 definitions before starting the new binary. The definitions replace
@@ -1470,7 +1485,7 @@ to finish or expire so delayed requests cannot land after the cutover:
   (including the 60-second live publish-intent lease).
   For a legacy upgrade, assign a positive generation `G` (for example `1`) to
   both `proxiima_core.embedding_heads.vector_generation` and every existing
-  provider entry (populating `is_head` from `memory_head`/`goal` and
+  provider entry (populating `is_head` from `memory_head`/`goal_head` and
   initializing `owner_revision` and `head_revision` to `0`), then advance the
   sequence with `SELECT setval('proxiima_core.vector_index_generation_seq', G, true)`.
   For a PostgreSQL backup/PITR restore against a retained provider whose stored

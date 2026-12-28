@@ -55,7 +55,8 @@ use proxiima_core::spiice::{
     Band, BandComparability, LanguagePolicy, SubstringArm, TS_RANK_NORMALIZATION_NONE,
 };
 use proxiima_core::storage_ports::{
-    CandidateBound, VectorCandidate, VectorCandidateFilter, VectorCandidatePage,
+    CandidateBound, VectorCandidate, VectorCandidateFilter, VectorCandidateKind,
+    VectorCandidatePage,
 };
 use proxiima_core::verbs::query::{
     ConversationFrom, ConversationListing, EntityKind, MemorySearchPage, MemorySearchRequest,
@@ -3437,7 +3438,10 @@ enum SemanticCandidates<'a> {
 }
 
 /// The requested owners the scope reads, and the memories a Goal shows the
-/// caller, in one statement.
+/// caller, in one statement. A search for Goals asks the index for those owners
+/// alone: the admission checks a candidate's generation against its embedding
+/// head, and the head of a Goal shared from another space is not the caller's
+/// to read.
 async fn remote_candidate_routes(
     connection: &mut PgConnection,
     req: &MemorySearchRequest,
@@ -3445,14 +3449,18 @@ async fn remote_candidate_routes(
 ) -> Result<Vec<VectorCandidateFilter>, StorageError> {
     let selectors: Vec<_> = req.read_owners.iter().map(|id| id.into_inner()).collect();
     let mut sql = SqlText::new("SELECT ARRAY(SELECT owner_id FROM unnest(");
-    let (read_whole, shown) = match Searched::of(req.kind) {
+    let (kind, read_whole, shown) = match Searched::of(req.kind) {
         Searched::Memories => (
+            req.kind
+                .and_then(MemoryKind::of)
+                .map_or(VectorCandidateKind::AnyMemory, VectorCandidateKind::Memory),
             "proxiima_core.search_owner_ids()",
             goal_visible_memories_sql(req.supersession),
         ),
         Searched::Goals => (
+            VectorCandidateKind::Goal,
             "NULLIF(current_setting('app.read_goal', true), '')::uuid[]",
-            SHARED_GOALS_SQL,
+            "SELECT NULL::uuid WHERE false",
         ),
     };
     sql.push(read_whole)
@@ -3472,7 +3480,7 @@ async fn remote_candidate_routes(
         owners,
         memories,
         schema_ids: vector_schemas(spiices).cloned().collect(),
-        kind: req.kind.and_then(MemoryKind::of),
+        kind,
         supersession,
     };
     let mut routes = Vec::new();
@@ -3511,11 +3519,6 @@ fn goal_visible_memories_sql(supersession: SupersessionStatus) -> &'static str {
         }
     }
 }
-
-/// The versions of the Goals of `$1`'s owners that are shared with the caller.
-const SHARED_GOALS_SQL: &str = "SELECT g.t FROM proxiima_core.goal_grants_held() held
-              JOIN proxiima_core.goal g ON g.handle = held.goal_handle
-             WHERE g.owner_id = ANY($1::uuid[])";
 
 /// The owners an owner search may name: the scope's own, and with a Goal
 /// subject those whose memories a Goal shows the caller.

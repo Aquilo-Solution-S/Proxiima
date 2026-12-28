@@ -10,7 +10,7 @@ mod common;
 
 use common::{Chunk, Scratch, at, fact, id};
 use proxiima_core::UserId;
-use proxiima_core::storage_ports::{VectorCandidate, VectorEntry};
+use proxiima_core::storage_ports::{VectorCandidate, VectorCandidateKind, VectorEntry};
 use proxiima_core::verbs::query::SupersessionStatus;
 
 use super::search::{PageFill, Pause, Search, candidate_filter, next_band, rank};
@@ -2042,7 +2042,10 @@ async fn a_commit_landed_in_part_leaves_no_older_class() {
     let landed = held.landed.expect("committed");
     assert_eq!(
         (landed.kind, landed.schema),
-        (Some(proxiima_core::MemoryKind::Fact), None)
+        (
+            VectorCandidateKind::Memory(proxiima_core::MemoryKind::Fact),
+            None
+        )
     );
     // A merged null clears the old field. An upsert can store an explicit null.
     // Both represent an unknown schema.

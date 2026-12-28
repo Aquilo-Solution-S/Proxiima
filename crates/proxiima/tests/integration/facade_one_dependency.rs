@@ -51,12 +51,14 @@ fn host_index_can_match_a_memory_before_ranking_it() {
     let filter = proxiima::VectorCandidateFilter {
         owners: vec![owner],
         schema_ids: vec![proxiima::SchemaId::new("notes".into())],
-        kind: Some(proxiima::MemoryKind::Fact),
+        kind: proxiima::VectorCandidateKind::Memory(proxiima::MemoryKind::Fact),
         ..proxiima::VectorCandidateFilter::default()
     };
     let matcher = proxiima::VectorCandidateMatcher::new(&filter);
     assert!(matcher.admits(memory, owner, true, filter.kind, Some("notes")));
     assert!(!matcher.admits(memory, owner, true, filter.kind, Some("turns")));
+    let goal = proxiima::VectorCandidateKind::Goal;
+    assert!(!matcher.admits(memory, owner, true, goal, Some("notes")));
 }
 
 #[test]

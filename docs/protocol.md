@@ -262,13 +262,14 @@ top-level `space` naming the selected space of its Perspective and Goal legs
 (`current` or the owner UUID, while each sketch's `space` names its own home).
 A `query` is asked in the space the request names, and without one in every
 space the caller may read. The same search finds and ranks the Goals, by the
-words and the meaning of their title and text, with a host vector index by the
-words alone: a match is a `question` sketch
+words and the meaning of their title and text: a match is a `question` sketch
 too, one shared with the caller included, in any state and after the memories.
 A space that only shares a Goal with the caller is asked by words alone, so the
-question reaches no embedding provider of a space the caller does not read. At
-most [`Proxiima.Query.recallNamedGoalsMax`](ledger.md#query) Goals are shown for
-the question, and where `limit` is full they stand beyond it, so an answer can
+question reaches no embedding provider of a space the caller does not read. In a
+store with a host vector index a space whose Goals the caller does not read is
+asked for its shared ones by words alone too. At most
+[`Proxiima.Query.recallNamedGoalsMax`](ledger.md#query) Goals are shown for the
+question, and where `limit` is full they stand beyond it, so an answer can
 hold that many sketches more. With `kind: "Goal"` they follow the `subjects`, as
 many as `limit` leaves places for. A Goal's sketch says its `state`, except that
 of an older version among the `subjects`. The sketch of a memory or a Goal that

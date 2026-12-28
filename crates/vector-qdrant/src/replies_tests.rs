@@ -1,6 +1,6 @@
-use proxiima_core::storage_ports::VectorCandidateFilter;
+use proxiima_core::storage_ports::{VectorCandidateFilter, VectorCandidateKind};
 use proxiima_core::verbs::query::SupersessionStatus;
-use proxiima_core::{EmbeddingDim, UserId};
+use proxiima_core::{EmbeddingDim, MemoryKind, UserId};
 use qdrant_client::qdrant::{
     DenseVector, GroupId, GroupsResult, NamedVectorsOutput, SparseVector, UpdateResult,
     VectorOutput, VectorsOutput, vectors_output,
@@ -322,8 +322,11 @@ fn a_looked_up_state_is_ranked_only_as_the_filter_admits_it() {
     assert_eq!(rank(&eligible(&[OWNER], &[], heads), &superseded), None);
     assert_eq!(rank(&eligible(&[OWNER], &[], all), &superseded), Some(7));
     let mut goal = state.clone();
-    goal.landed.as_mut().unwrap().is_memory = false;
+    goal.landed.as_mut().unwrap().kind = VectorCandidateKind::Goal;
     assert_eq!(rank(&eligible(&[OWNER], &[], all), &goal), None);
+    let goals = classed(&[], VectorCandidateKind::Goal);
+    assert_eq!(rank(&goals, &goal), Some(7));
+    assert_eq!(rank(&goals, &state), None);
     let absent = KeyState {
         generation: 0,
         landed: None,
@@ -785,7 +788,7 @@ fn classed_point(entity: Uuid, kind: Option<&str>, schema: Option<&str>) -> Retr
     point
 }
 
-fn classed(schemas: &[&str], kind: Option<MemoryKind>) -> Eligible {
+fn classed(schemas: &[&str], kind: VectorCandidateKind) -> Eligible {
     Eligible::new(&VectorCandidateFilter {
         owners: vec![OwnerId::from(UserId::new(Uuid::from_u128(OWNER)))],
         schema_ids: schemas
@@ -802,17 +805,21 @@ fn a_state_reads_its_memory_kind_and_schema_or_none_where_not_stored() {
     let entity = Uuid::from_u128(1);
     let landed = |point: &RetrievedPoint| key_state(point).unwrap().1.landed.unwrap();
     let legacy = landed(&landed_point(entity));
-    assert_eq!((legacy.kind, legacy.schema), (None, None));
+    assert_eq!(
+        (legacy.kind, legacy.schema),
+        (VectorCandidateKind::AnyMemory, None)
+    );
     let full = landed(&classed_point(entity, Some("Perspective"), Some("s/a")));
     assert_eq!(
         (full.kind, full.schema.as_deref()),
-        (Some(MemoryKind::Perspective), Some("s/a"))
+        (
+            VectorCandidateKind::Memory(MemoryKind::Perspective),
+            Some("s/a")
+        )
     );
+    let fact = VectorCandidateKind::Memory(MemoryKind::Fact);
     let kind_only = landed(&classed_point(entity, Some("Fact"), None));
-    assert_eq!(
-        (kind_only.kind, kind_only.schema),
-        (Some(MemoryKind::Fact), None)
-    );
+    assert_eq!((kind_only.kind, kind_only.schema), (fact, None));
 
     let change = |field: &str, value: Value| {
         let mut point = classed_point(entity, Some("Fact"), Some("s/a"));
@@ -836,16 +843,19 @@ fn a_state_reads_its_memory_kind_and_schema_or_none_where_not_stored() {
     let mut nulled = classed_point(entity, Some("Fact"), None);
     nulled.payload.insert(SCHEMA_ID.into(), null());
     let nulled = landed(&nulled);
-    assert_eq!((nulled.kind, nulled.schema), (Some(MemoryKind::Fact), None));
-    // A Goal holds neither field, or both as null.
-    let mut goal = landed_point(entity);
+    assert_eq!((nulled.kind, nulled.schema), (fact, None));
+    // A Goal has no layer, absent or null, and a schema since puts name one.
+    let mut goal = classed_point(entity, None, Some("g/a"));
     goal.payload.insert(IS_MEMORY.into(), Value::from(false));
+    let read = landed(&goal);
+    assert_eq!(
+        (read.kind, read.schema.as_deref()),
+        (VectorCandidateKind::Goal, Some("g/a"))
+    );
     goal.payload.insert(MEMORY_KIND.into(), null());
     goal.payload.insert(SCHEMA_ID.into(), null());
-    assert_eq!(landed(&goal).kind, None);
-    let mut goal = landed_point(entity);
-    goal.payload.insert(IS_MEMORY.into(), Value::from(false));
-    assert!(key_state(&goal).is_ok());
+    let read = landed(&goal);
+    assert_eq!((read.kind, read.schema), (VectorCandidateKind::Goal, None));
 }
 
 /// `Proxiima.Search.vectorSchemaEligible`: each field narrows on its own,
@@ -865,18 +875,26 @@ fn a_schema_or_kind_filter_admits_its_class_and_what_lacks_the_field() {
     let fact_unknown_schema = classed_point(entity, Some("Fact"), None);
     let view_unknown_schema = classed_point(entity, Some("Perspective"), None);
     let legacy = landed_point(entity);
-    let fact = Some(MemoryKind::Fact);
+    let goal_of = |schema| {
+        let mut point = classed_point(entity, None, schema);
+        point.payload.insert(IS_MEMORY.into(), Value::from(false));
+        point
+    };
+    let (goal_a, goal_unknown_schema) = (goal_of(Some("s/a")), goal_of(None));
+    let any = VectorCandidateKind::AnyMemory;
+    let fact = VectorCandidateKind::Memory(MemoryKind::Fact);
+    let goal = VectorCandidateKind::Goal;
     for (eligible, point, admitted) in [
         // No class filter admits every class.
-        (classed(&[], None), &fact_a, true),
-        (classed(&[], None), &view_a, true),
-        (classed(&[], None), &legacy, true),
+        (classed(&[], any), &fact_a, true),
+        (classed(&[], any), &view_a, true),
+        (classed(&[], any), &legacy, true),
         // A schema filter: membership, or no schema stored.
-        (classed(&["s/a"], None), &fact_a, true),
-        (classed(&["s/a"], None), &fact_b, false),
-        (classed(&["s/b", "s/a"], None), &fact_b, true),
-        (classed(&["s/a"], None), &fact_unknown_schema, true),
-        (classed(&["s/a"], None), &legacy, true),
+        (classed(&["s/a"], any), &fact_a, true),
+        (classed(&["s/a"], any), &fact_b, false),
+        (classed(&["s/b", "s/a"], any), &fact_b, true),
+        (classed(&["s/a"], any), &fact_unknown_schema, true),
+        (classed(&["s/a"], any), &legacy, true),
         // A kind filter: the kind, or no kind stored.
         (classed(&[], fact), &fact_a, true),
         (classed(&[], fact), &view_a, false),
@@ -888,6 +906,15 @@ fn a_schema_or_kind_filter_admits_its_class_and_what_lacks_the_field() {
         (classed(&["s/a"], fact), &fact_unknown_schema, true),
         (classed(&["s/a"], fact), &view_unknown_schema, false),
         (classed(&["s/a"], fact), &legacy, true),
+        // Memories or Goals, never both, whatever labels are missing.
+        (classed(&[], any), &goal_unknown_schema, false),
+        (classed(&["s/a"], fact), &goal_a, false),
+        (classed(&[], goal), &legacy, false),
+        (classed(&["s/a"], goal), &fact_a, false),
+        // A Goal's schema narrows as a memory's does.
+        (classed(&["s/a"], goal), &goal_a, true),
+        (classed(&["s/b"], goal), &goal_a, false),
+        (classed(&["s/b"], goal), &goal_unknown_schema, true),
     ] {
         assert_eq!(rank(&eligible, point), admitted, "{eligible:?} {point:?}");
     }

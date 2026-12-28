@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use common::{Scratch, at, fact, id, space};
 use proxiima_core::storage_ports::{
-    CandidateBound, InMemoryVectorIndex, VectorCandidateFilter, VectorCandidatePage, VectorIndex,
-    VectorKey, VectorMetadataTarget, VectorPut,
+    CandidateBound, InMemoryVectorIndex, VectorCandidateFilter, VectorCandidateKind,
+    VectorCandidatePage, VectorIndex, VectorKey, VectorMetadataTarget, VectorPut,
 };
 use proxiima_core::verbs::query::SupersessionStatus;
 use proxiima_core::{
@@ -228,7 +228,7 @@ async fn the_index_answers_as_the_reference_does() -> TestResult {
         .await;
     twin.put(fact(id(4)), alice, 5, true, &[at(&wide, 0.0)])
         .await;
-    // A goal is an entry, never a candidate.
+    // A Goal is never among the memories.
     twin.put(
         EmbeddableEntityRef::Goal(GoalId::new(id(5))),
         alice,
@@ -1663,7 +1663,7 @@ fn classed_put<'v>(
 }
 
 /// Owner 10's memories `filter`'s class admits, as `nearest` ranks them.
-fn classed_filter(schemas: &[&str], kind: Option<MemoryKind>) -> VectorCandidateFilter {
+fn classed_filter(schemas: &[&str], kind: VectorCandidateKind) -> VectorCandidateFilter {
     VectorCandidateFilter {
         owners: vec![owner(10)],
         schema_ids: schemas
@@ -1743,7 +1743,8 @@ async fn raw_points(
 /// on the owner route and the exact memory route alike, so memories of a
 /// left-out schema nearest the query never take the window's places. A
 /// memory whose publication holds no schema, or no layer, passes that
-/// field alone, and a Goal never ranks.
+/// field alone. A Goal ranks only where the search asks for Goals, and there
+/// it ranks alone.
 #[tokio::test]
 #[ignore = "needs the Qdrant lane: set PROXIIMA_TEST_QDRANT_URL"]
 #[allow(clippy::too_many_lines)] // One scenario, read top to bottom.
@@ -1790,7 +1791,7 @@ async fn a_class_filter_narrows_the_candidates_before_the_window() -> TestResult
         ),
         classed_put(
             EmbeddableEntityRef::Goal(GoalId::new(goal)),
-            None,
+            Some("s/task"),
             1,
             &v_goal,
         ),
@@ -1819,31 +1820,52 @@ async fn a_class_filter_narrows_the_candidates_before_the_window() -> TestResult
     let query = at(&narrow, 0.0);
 
     // Without a class, the turns nearest the query fill the window.
-    let (ids, bound) = ranked_ids(&index, &classed_filter(&[], None), &query, 3).await?;
+    let (ids, bound) = ranked_ids(
+        &index,
+        &classed_filter(&[], VectorCandidateKind::AnyMemory),
+        &query,
+        3,
+    )
+    .await?;
     assert_eq!(ids, turns[..3]);
     assert_eq!(bound, CandidateBound::Bounded);
     // Left out, they take none of its places.
-    let (ids, bound) = ranked_ids(&index, &classed_filter(&["s/note"], None), &query, 3).await?;
+    let (ids, bound) = ranked_ids(
+        &index,
+        &classed_filter(&["s/note"], VectorCandidateKind::AnyMemory),
+        &query,
+        3,
+    )
+    .await?;
     assert_eq!(ids, [note, view, far_note]);
     assert_eq!(bound, CandidateBound::Bounded);
-    let (ids, _) = ranked_ids(&index, &classed_filter(&["s/note"], None), &query, 10).await?;
+    let (ids, _) = ranked_ids(
+        &index,
+        &classed_filter(&["s/note"], VectorCandidateKind::AnyMemory),
+        &query,
+        10,
+    )
+    .await?;
     assert_eq!(ids, [note, view, far_note, unschemed, legacy]);
     // A layer and a schema narrow together; neither unknown field passes
     // the other's known one.
-    let fact_notes = classed_filter(&["s/note"], Some(MemoryKind::Fact));
+    let fact_notes = classed_filter(&["s/note"], VectorCandidateKind::Memory(MemoryKind::Fact));
     let (ids, bound) = ranked_ids(&index, &fact_notes, &query, 10).await?;
     assert_eq!(ids, [note, far_note, unschemed, legacy]);
     assert_eq!(bound, CandidateBound::Unknown);
-    let views = classed_filter(&[], Some(MemoryKind::Perspective));
+    let views = classed_filter(&[], VectorCandidateKind::Memory(MemoryKind::Perspective));
     let (ids, _) = ranked_ids(&index, &views, &query, 10).await?;
     assert_eq!(ids, [view, legacy]);
-    let other = classed_filter(&["s/other"], Some(MemoryKind::Abstraction));
+    let other = classed_filter(
+        &["s/other"],
+        VectorCandidateKind::Memory(MemoryKind::Abstraction),
+    );
     let (ids, _) = ranked_ids(&index, &other, &query, 10).await?;
     assert_eq!(ids, [legacy]);
     // A superseded version ranks only where the search asks for one.
     let superseded = VectorCandidateFilter {
         supersession: SupersessionStatus::IncludeSuperseded,
-        ..classed_filter(&["s/note"], Some(MemoryKind::Fact))
+        ..classed_filter(&["s/note"], VectorCandidateKind::Memory(MemoryKind::Fact))
     };
     let (ids, _) = ranked_ids(&index, &superseded, &query, 2).await?;
     assert_eq!(ids, [old_note, note]);
@@ -1854,23 +1876,38 @@ async fn a_class_filter_narrows_the_candidates_before_the_window() -> TestResult
             .map(MemoryId::new)
             .collect(),
         schema_ids: vec![SchemaId::new("s/note".to_owned())],
-        kind: Some(MemoryKind::Fact),
+        kind: VectorCandidateKind::Memory(MemoryKind::Fact),
         ..VectorCandidateFilter::default()
     };
     let (ids, _) = ranked_ids(&index, &exact, &query, 10).await?;
     assert_eq!(ids, [note]);
+    let exact_goals = VectorCandidateFilter {
+        schema_ids: Vec::new(),
+        kind: VectorCandidateKind::Goal,
+        ..exact
+    };
+    for goals in [
+        exact_goals,
+        classed_filter(&["s/task"], VectorCandidateKind::Goal),
+    ] {
+        let (ids, _) = ranked_ids(&index, &goals, &query, 10).await?;
+        assert_eq!(ids, [goal]);
+    }
+    let other_goals = classed_filter(&["s/note"], VectorCandidateKind::Goal);
+    let (ids, _) = ranked_ids(&index, &other_goals, &query, 10).await?;
+    assert_eq!(ids, Vec::<Uuid>::new());
     // A zero query scores every memory at zero: the fallback lists the
     // admitted ones by id, largest first, and no other.
     let zero = SpaceVector::new(narrow.clone(), vec![0.0; 384])?;
     let (ids, _) = ranked_ids(&index, &fact_notes, &zero, 10).await?;
     assert_eq!(ids, [legacy, unschemed, far_note, note]);
-    // What the index stored: each memory's class on its state and chunks,
-    // none on a Goal.
+    // What the index stored: each one's class on its state and chunks, no
+    // layer on a Goal.
     for (entity, kind, schema_id) in [
         (note, Some("Fact"), Some("s/note")),
         (view, Some("Perspective"), Some("s/note")),
         (unschemed, Some("Fact"), None),
-        (goal, None, None),
+        (goal, None, Some("s/task")),
     ] {
         let points = raw_points(&scratch, entity).await?;
         assert_eq!(points.len(), 2, "a state and one chunk");
@@ -1909,9 +1946,14 @@ async fn a_newer_publication_replaces_the_class_and_a_delete_clears_it() -> Test
         let index = &index;
         let query = &query;
         async move {
-            ranked_ids(index, &classed_filter(schemas, None), query, 10)
-                .await
-                .map(|(ids, _)| ids)
+            ranked_ids(
+                index,
+                &classed_filter(schemas, VectorCandidateKind::AnyMemory),
+                query,
+                10,
+            )
+            .await
+            .map(|(ids, _)| ids)
         }
     };
     let state_schema = || async {
@@ -1995,7 +2037,7 @@ async fn a_collection_made_before_the_class_indexes_gets_them_on_its_next_write(
     };
     assert_eq!(indexes().await?, []);
     // A search reads the collection without changing it.
-    let filter = classed_filter(&["s/a"], Some(MemoryKind::Fact));
+    let filter = classed_filter(&["s/a"], VectorCandidateKind::Memory(MemoryKind::Fact));
     let (ids, _) = ranked_ids(&index, &filter, &at(&narrow, 0.0), 10).await?;
     assert_eq!(ids, [id(1)]);
     assert_eq!(indexes().await?, []);

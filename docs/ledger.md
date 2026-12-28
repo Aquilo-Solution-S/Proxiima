@@ -12418,7 +12418,7 @@ a search takes, never what it answers.
 
 **hnsw scan tuples min** = 1: The minimum admitted HNSW iterative scan tuple cap.
 
-**candidate stages** = \[restrictToAdmissible, boundRankedWindow, admitVisibleMemory, selectPage, hydrateSnippet]: Restrict lexical and vector candidates before spending the ranked window. The store still admits visible Memories before paging.
+**candidate stages** = \[restrictToAdmissible, boundRankedWindow, admitVisibleMemory, selectPage, hydrateSnippet]: Restrict lexical and vector candidates before spending the ranked window. The store still admits visible Memories, or Goals where a search asks for them, before paging.
 
 **projection requirements** = \[comparableScale, rendererBands, matchesRequestedKind, matchesRequestedSchema, supportsRequestedTags]: An unscoped search still requires the renderer's comparable bands and narrows only by supplied filters.
 
@@ -12587,7 +12587,7 @@ a search takes, never what it answers.
 
 - keep semantic weight: A supplied fusion weight follows only an effective hybrid search.
 
-**vector schema eligible**: Before limiting nearest memories, discard known schema or kind mismatches. Missing labels leave the decision to store admission.
+**vector schema eligible**: Before limiting the nearest, discard known schema or kind mismatches. A search ranks memories, of any layer or of one, or Goals: an entry of the other is a kind mismatch, and every entry says which of the two it is. Missing labels leave the decision to store admission.
 
 ```mermaid
 stateDiagram-v2

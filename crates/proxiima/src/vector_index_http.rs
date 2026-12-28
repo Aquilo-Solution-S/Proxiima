@@ -11,15 +11,18 @@
 //! | `/v1/stores/{store}/delete` | `{keys, fence}` | `{}` |
 //! | `/v1/stores/{store}/owner` | `{targets: [{entity_id, model_id, dim, generation}], owner, revision}` | `{}` |
 //! | `/v1/stores/{store}/head` | `{targets: [{entity_id, model_id, dim, generation}], is_head, revision}` | `{}` |
-//! | `/v1/stores/{store}/nearest` | `{owners, memories, supersession, schema_ids?, kind?, model_id, dim, query, window}` | `{candidates: [{memory_id, score, generation}]}` |
+//! | `/v1/stores/{store}/nearest` | `{owners, memories, kind?, supersession, schema_ids?, model_id, dim, query, window}`, or `goals` in place of `memories` and `kind` | `{candidates: [{memory_id, score, generation}]}` |
 //! | `/v1/stores/{store}/entries` | `{after, limit}` | `{entries: [{entity_id, model_id, dim, owner, version, generation, is_head}], has_more}` |
 //!
 //! `entity` is `{"kind": "Fact" | "Abstraction" | "Perspective" | "Goal", "id": uuid}`;
 //! a key is `{entity_id, model_id, dim}`; `vectors` and `query` are arrays of
-//! numbers of the space's width. A memory put may include its `schema_id`. On a
-//! nearest request, `schema_ids` limits the search to those schemas and `kind`
-//! selects a memory layer. An absent or empty list permits every schema. An absent
-//! kind permits every layer. A refusal answers `400` with
+//! numbers of the space's width. A put may include its `schema_id`. On a
+//! nearest request, `schema_ids` limits the search to those schemas. An absent or
+//! empty list permits every schema. A request that names `memories` ranks
+//! memories, and `kind` selects their layer; an absent kind permits every layer.
+//! One that names `goals` ranks Goals, and `memory_id` in its answer is a Goal's
+//! version. A server from before Goals were ranked requires `memories`, so it
+//! refuses such a request instead of answering memories. A refusal answers `400` with
 //! `{"error": text}` (and optional `all_unsent` / request-relative
 //! `unsent_indices` on `/put`), any other failure `503` without the index's
 //! own error (carrying validated `unsent_indices` on `/put` when reported),
@@ -41,8 +44,9 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use proxiima_core::net::error_causes;
 use proxiima_core::storage_ports::{
-    CandidateBound, VectorCandidate, VectorCandidateFilter, VectorCandidatePage, VectorEntry,
-    VectorEntryPage, VectorIndex, VectorKey, VectorMetadataTarget, VectorPut, VectorPutBatchError,
+    CandidateBound, VectorCandidate, VectorCandidateFilter, VectorCandidateKind,
+    VectorCandidatePage, VectorEntry, VectorEntryPage, VectorIndex, VectorKey,
+    VectorMetadataTarget, VectorPut, VectorPutBatchError,
 };
 use proxiima_core::verbs::query::SupersessionStatus;
 use proxiima_core::{
@@ -168,15 +172,71 @@ struct HeadBody {
     revision: i64,
 }
 
+/// What a nearest request ranks, and the exact versions it ranks beside the
+/// owners' own. An older server requires `memories`: it refuses a request for
+/// Goals and never answers it with memories.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(try_from = "RankedFields", into = "RankedFields")]
+struct WireRanked {
+    kind: VectorCandidateKind,
+    versions: Vec<Uuid>,
+}
+
+/// [`WireRanked`] as the body spells it.
+#[derive(Default, Serialize, Deserialize)]
+struct RankedFields {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    memories: Option<Vec<Uuid>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kind: Option<MemoryKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    goals: Option<Vec<Uuid>>,
+}
+
+impl TryFrom<RankedFields> for WireRanked {
+    type Error = &'static str;
+
+    fn try_from(fields: RankedFields) -> Result<Self, Self::Error> {
+        let (kind, versions) = match (fields.memories, fields.kind, fields.goals) {
+            (Some(memories), None, None) => (VectorCandidateKind::AnyMemory, memories),
+            (Some(memories), Some(layer), None) => (VectorCandidateKind::Memory(layer), memories),
+            (None, None, Some(goals)) => (VectorCandidateKind::Goal, goals),
+            (Some(_), _, Some(_)) | (None, Some(_), _) | (None, None, None) => {
+                return Err("expected `memories`, with a memory layer as `kind`, or `goals` alone");
+            }
+        };
+        Ok(Self { kind, versions })
+    }
+}
+
+impl From<WireRanked> for RankedFields {
+    fn from(WireRanked { kind, versions }: WireRanked) -> Self {
+        let kind = match kind {
+            VectorCandidateKind::Goal => {
+                return Self {
+                    goals: Some(versions),
+                    ..Self::default()
+                };
+            }
+            VectorCandidateKind::AnyMemory => None,
+            VectorCandidateKind::Memory(layer) => Some(layer),
+        };
+        Self {
+            memories: Some(versions),
+            kind,
+            goals: None,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct NearestBody {
     owners: Vec<Uuid>,
-    memories: Vec<Uuid>,
+    #[serde(flatten)]
+    ranked: WireRanked,
     supersession: SupersessionStatus,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     schema_ids: Vec<SchemaId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    kind: Option<MemoryKind>,
     model_id: String,
     dim: usize,
     query: Vec<f32>,
@@ -669,14 +729,12 @@ impl VectorIndex for VectorIndexClient {
                 .copied()
                 .map(OwnerId::into_inner)
                 .collect(),
-            memories: filter
-                .memories
-                .iter()
-                .map(|memory| memory.into_inner())
-                .collect(),
+            ranked: WireRanked {
+                kind: filter.kind,
+                versions: filter.memories.iter().map(|id| id.into_inner()).collect(),
+            },
             supersession: filter.supersession,
             schema_ids: filter.schema_ids.clone(),
-            kind: filter.kind,
             model_id: query.space().model_id().to_owned(),
             dim: query.space().dim().width(),
             query: query.values().to_vec(),
@@ -1004,9 +1062,6 @@ fn parse_wire_puts(entries: Vec<WirePutItem>) -> Result<Vec<ParsedWirePut>, Stor
             return Err(invalid("embedding must contain at least one chunk"));
         }
         let entity = entity_from_wire(&item.entity);
-        if item.schema_id.is_some() && matches!(entity, EmbeddableEntityRef::Goal(_)) {
-            return Err(invalid("a goal has no memory schema"));
-        }
         let space = space(item.model_id, item.dim)?;
         let vectors = item
             .vectors
@@ -1086,12 +1141,13 @@ async fn nearest(State(indexes): State<Indexes>, Path(store): Path<u16>, body: B
         &body,
         |index, body: NearestBody| async move {
             let query = space_vector(&space(body.model_id, body.dim)?, body.query)?;
+            let WireRanked { kind, versions } = body.ranked;
             let filter = VectorCandidateFilter {
                 owners: body.owners.into_iter().map(OwnerId::new).collect(),
-                memories: body.memories.into_iter().map(MemoryId::new).collect(),
+                memories: versions.into_iter().map(MemoryId::new).collect(),
                 supersession: body.supersession,
                 schema_ids: body.schema_ids,
-                kind: body.kind,
+                kind,
             };
             let candidates = index
                 .nearest(&filter, &query, body.window)

@@ -7,7 +7,8 @@ use std::future::Future;
 
 use prost::Message;
 use proxiima_core::storage_ports::{
-    CandidateBound, VectorCandidate, VectorCandidateFilter, VectorCandidatePage,
+    CandidateBound, VectorCandidate, VectorCandidateFilter, VectorCandidateKind,
+    VectorCandidatePage,
 };
 use proxiima_core::verbs::query::SupersessionStatus;
 use proxiima_core::{EmbeddingSpace, MemoryId, SpaceVector, StorageError};
@@ -785,7 +786,23 @@ pub(super) fn candidate_page(
 /// Apply the same restrictions as [`Eligible`] before Qdrant limits state or chunk
 /// points.
 pub(super) fn candidate_filter(filter: &VectorCandidateFilter, kind: &str) -> Filter {
-    let mut must = vec![is_kind(kind), Condition::matches(IS_MEMORY, true)];
+    let mut must = vec![is_kind(kind)];
+    // Every point says whether it is a memory's. A missing layer passes only the
+    // layer's restriction (`Proxiima.Search.vectorSchemaEligible`).
+    match filter.kind {
+        VectorCandidateKind::AnyMemory => must.push(Condition::matches(IS_MEMORY, true)),
+        VectorCandidateKind::Memory(layer) => must.extend([
+            Condition::matches(IS_MEMORY, true),
+            unknown_or(
+                MEMORY_KIND,
+                [Condition::matches(
+                    MEMORY_KIND,
+                    memory_kind_text(layer).to_owned(),
+                )],
+            ),
+        ]),
+        VectorCandidateKind::Goal => must.push(Condition::matches(IS_MEMORY, false)),
+    }
     if kind == CHUNK_KIND {
         must.push(Condition::matches(PUBLISHED, true));
     } else {
@@ -795,17 +812,7 @@ pub(super) fn candidate_filter(filter: &VectorCandidateFilter, kind: &str) -> Fi
         SupersessionStatus::HeadsOnly => must.push(Condition::matches(IS_HEAD, true)),
         SupersessionStatus::IncludeSuperseded => {}
     }
-    // Missing labels pass only their own restriction
-    // (`Proxiima.Search.vectorSchemaEligible`).
-    if let Some(wanted) = filter.kind {
-        must.push(unknown_or(
-            MEMORY_KIND,
-            [Condition::matches(
-                MEMORY_KIND,
-                memory_kind_text(wanted).to_owned(),
-            )],
-        ));
-    }
+    // So does a missing schema.
     if !filter.schema_ids.is_empty() {
         let schemas: Vec<String> = filter
             .schema_ids

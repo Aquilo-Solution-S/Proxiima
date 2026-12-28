@@ -1,4 +1,4 @@
-use proxiima_core::storage_ports::{CandidateBound, VectorEntry};
+use proxiima_core::storage_ports::{CandidateBound, VectorCandidateKind, VectorEntry};
 use proxiima_core::{EmbeddableEntityRef, GoalId, MemoryId, MemoryKind, UserId};
 
 use super::entries::{abandoned, merge_into, merged_page};
@@ -7,7 +7,7 @@ use qdrant_client::qdrant::condition::ConditionOneOf;
 use super::search::{PageFill, ZeroBand, candidate_filter, candidate_page, next_band, rank};
 use super::write::{PreparedPut, commit_operations, slices, unsent};
 use super::*;
-use crate::layout::{CHUNK_KIND, MEMORY_KIND, SCHEMA_ID};
+use crate::layout::{CHUNK_KIND, IS_MEMORY, MEMORY_KIND, SCHEMA_ID};
 use crate::replies::{Hit, Landed, Publication, Shortlisted};
 
 fn space(width: EmbeddingDim) -> EmbeddingSpace {
@@ -595,8 +595,7 @@ fn a_chunk_is_abandoned_once_its_attempt_neither_committed_nor_can() {
                 owner: Uuid::from_u128(10),
                 version: 1,
                 is_head: true,
-                is_memory: true,
-                kind: Some(MemoryKind::Fact),
+                kind: VectorCandidateKind::Memory(MemoryKind::Fact),
                 schema: None,
                 owner_revision: 0,
                 head_revision: 0,
@@ -637,28 +636,6 @@ fn unreachable_index() -> QdrantVectorIndex {
         QdrantVectorIndexConfig::new("http://127.0.0.1:9", &proxiima_core::PlaintextHosts::none())
             .unwrap();
     QdrantVectorIndex::new(&config, 0).unwrap()
-}
-
-#[test]
-fn a_goal_cannot_publish_a_memory_schema() {
-    let vectors = [vector(&space(EmbeddingDim::D384), 1.0)];
-    let goal = EmbeddableEntityRef::Goal(GoalId::new(Uuid::from_u128(1)));
-    let mut entry = put(goal, 1, &vectors);
-    let memory = proxiima_core::storage_ports::InMemoryVectorIndex::default();
-    let qdrant = unreachable_index();
-    let indexes: [&dyn VectorIndex; 2] = [&memory, &qdrant];
-    for index in indexes {
-        index
-            .validate_put_batch(std::slice::from_ref(&entry))
-            .unwrap();
-    }
-    entry.schema_id = Some(proxiima_core::SchemaId::new("notes".into()));
-    for index in indexes {
-        assert!(matches!(
-            index.validate_put_batch(std::slice::from_ref(&entry)),
-            Err(StorageError::ConstraintViolation(_))
-        ));
-    }
 }
 
 #[test]
@@ -728,7 +705,10 @@ fn a_commit_names_each_puts_class_and_drops_what_it_does_not_name() {
             schema_id: schema("s/a"),
             ..put(view, 5, &chunk)
         },
-        put(goal, 5, &chunk),
+        VectorPut {
+            schema_id: schema("g/a"),
+            ..put(goal, 5, &chunk)
+        },
     ];
     let mut spaces = prepare(&entries).unwrap();
     let puts = spaces.pop_first().unwrap().1.1;
@@ -760,11 +740,7 @@ fn a_commit_names_each_puts_class_and_drops_what_it_does_not_name() {
         (some("Fact"), some("s/b"), Vec::new()),
         (some("Fact"), None, vec![SCHEMA_ID.to_owned()]),
         (some("Perspective"), some("s/a"), Vec::new()),
-        (
-            None,
-            None,
-            vec![MEMORY_KIND.to_owned(), SCHEMA_ID.to_owned()],
-        ),
+        (None, some("g/a"), vec![MEMORY_KIND.to_owned()]),
     ];
     expected.sort();
     assert_eq!(found, expected);
@@ -782,7 +758,7 @@ fn a_commit_names_each_puts_class_and_drops_what_it_does_not_name() {
     };
     assert_eq!(chunk_of(1), (some("Fact"), some("s/a")));
     assert_eq!(chunk_of(3), (some("Fact"), None));
-    assert_eq!(chunk_of(5), (None, None));
+    assert_eq!(chunk_of(5), (None, some("g/a")));
 }
 
 /// Each requested label adds one condition that also permits unlabelled points.
@@ -798,7 +774,7 @@ fn a_class_filter_adds_one_condition_per_field_that_unknown_passes() {
             proxiima_core::SchemaId::new("s/a".into()),
             proxiima_core::SchemaId::new("s/b".into()),
         ],
-        kind: Some(MemoryKind::Abstraction),
+        kind: VectorCandidateKind::Memory(MemoryKind::Abstraction),
         ..plain.clone()
     };
     for point_kind in [CHUNK_KIND, STATE_KIND] {
@@ -830,6 +806,33 @@ fn a_class_filter_adds_one_condition_per_field_that_unknown_passes() {
                 ]),
             ]
         );
+    }
+}
+
+/// A search of Goals asks Qdrant for the points that say they are no memory's,
+/// one of memories for the others, before any window.
+#[test]
+fn a_search_asks_for_memories_or_goals_alone() {
+    let owner = OwnerId::from(UserId::new(Uuid::from_u128(10)));
+    let asked = |kind, point_kind| {
+        let filter = VectorCandidateFilter {
+            owners: vec![owner],
+            schema_ids: vec![proxiima_core::SchemaId::new("s/a".into())],
+            kind,
+            ..VectorCandidateFilter::default()
+        };
+        candidate_filter(&filter, point_kind).must
+    };
+    for point_kind in [CHUNK_KIND, STATE_KIND] {
+        let memories = asked(VectorCandidateKind::AnyMemory, point_kind);
+        let goals = asked(VectorCandidateKind::Goal, point_kind);
+        let only_in = |these: &[Condition], those: &[Condition]| -> Vec<Condition> {
+            let left = these.iter().filter(|asked| !those.contains(asked));
+            left.cloned().collect()
+        };
+        let is_memory = |value: bool| vec![Condition::matches(IS_MEMORY, value)];
+        assert_eq!(only_in(&memories, &goals), is_memory(true));
+        assert_eq!(only_in(&goals, &memories), is_memory(false));
     }
 }
 

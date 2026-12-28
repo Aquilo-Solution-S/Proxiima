@@ -578,7 +578,7 @@ pub(crate) fn embedding_head_lock_keys(
 ///   concurrent `drain_debt` or newer publisher), returns `Retryable` so the
 ///   whole transaction rolls back rather than committing a head whose vectors
 ///   may have been deleted.
-/// - If a still-eligible memory's `is_head` flipped during `put_batch`,
+/// - If a still-eligible entity's `is_head` flipped during `put_batch`,
 ///   re-enqueues `'head'` debt so `drain_debt` reconciles `is_head`.
 pub(crate) async fn commit_remote_publish_heads(
     tx: &mut Transaction<'_, Postgres>,
@@ -839,7 +839,11 @@ async fn embedding_entity_head_status(
               FROM proxiima_core.live_memory m
              WHERE m.t = $1 AND m.owner_id = $2
             UNION ALL
-            SELECT true, NULL, NULL, NULL
+            SELECT EXISTS (
+                SELECT 1 FROM proxiima_core.goal_head gh
+                 WHERE gh.handle = g.handle
+                   AND gh.t = g.t
+            ), NULL, NULL, g.schema_id
               FROM proxiima_core.goal g
              WHERE g.t = $1 AND g.owner_id = $2
         ) eligible

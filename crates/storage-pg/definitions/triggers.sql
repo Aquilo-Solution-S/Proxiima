@@ -181,6 +181,12 @@ CREATE OR REPLACE TRIGGER goal_change_v1_append_only BEFORE UPDATE ON proxiima_c
 -- goal_head
 -- A series keeps its handle; each admission appends an immutable, time-ordered ID.
 CREATE OR REPLACE TRIGGER goal_head_t_only BEFORE UPDATE ON proxiima_core.goal_head FOR EACH ROW EXECUTE FUNCTION proxiima_core.goal_head_t_only();
+-- A host vector index learns which version is current, as it does for a memory.
+-- A deleted head leaves none: its versions and their vectors go before it.
+CREATE OR REPLACE TRIGGER goal_head_changed_index_debt
+    AFTER UPDATE OF t ON proxiima_core.goal_head
+    FOR EACH ROW WHEN (OLD.t IS DISTINCT FROM NEW.t)
+    EXECUTE FUNCTION proxiima_core.memory_head_changed_index_debt();
 
 
 -- goal_replay_declaration

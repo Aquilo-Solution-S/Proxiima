@@ -21,9 +21,10 @@
 //!   an owner or head update has reached the state but maybe not yet its
 //!   chunks. A key without a committed publication holds none of its
 //!   metadata or revisions: a delete drops them with the publication.
-//!   Memory publications record `memory_kind` and, when available, `schema_id`.
-//!   Goals carry neither. Older points without these fields stay eligible until
-//!   re-embedded (`Proxiima.Search.vectorSchemaEligible`).
+//!   `is_memory` tells a memory from a Goal, a memory's publication records its
+//!   `memory_kind`, and either records its `schema_id` when the put names one.
+//!   Older points without the last two stay eligible until re-embedded
+//!   (`Proxiima.Search.vectorSchemaEligible`).
 //! - one **chunk** point per chunk of a put attempt, with two named vectors,
 //!   the attempt's id (`attempt_id`) and the fields `nearest` filters on:
 //!   `chunk`, the components scaled to unit length in cosine, int8 in

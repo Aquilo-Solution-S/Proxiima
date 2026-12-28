@@ -188,9 +188,9 @@ pub use proxiima_core::storage_ports::{
     VerifiedCitedBlobRead,
 };
 pub use proxiima_core::storage_ports::{
-    CandidateBound, VectorCandidate, VectorCandidateFilter, VectorCandidateMatcher,
-    VectorCandidatePage, VectorEntry, VectorEntryPage, VectorIndex, VectorIndexSweepOutcome,
-    VectorKey, VectorMetadataTarget, VectorPut, VectorPutBatchError,
+    CandidateBound, VectorCandidate, VectorCandidateFilter, VectorCandidateKind,
+    VectorCandidateMatcher, VectorCandidatePage, VectorEntry, VectorEntryPage, VectorIndex,
+    VectorIndexSweepOutcome, VectorKey, VectorMetadataTarget, VectorPut, VectorPutBatchError,
 };
 /// What a host's [`PgGoalHeadPort`] reads from a [`GoalHeadStep`]: each
 /// [`GoalHeadMove`] of a Goal series' current head the step moved.

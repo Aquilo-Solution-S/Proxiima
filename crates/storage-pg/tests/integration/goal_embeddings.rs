@@ -12,7 +12,10 @@ use proxiima_core::embedding::{
 use proxiima_core::owner_inverse::{
     EraseAuthorization, OwnerEraseOutcome, OwnerEraseTarget, OwnerSurfaces,
 };
-use proxiima_core::storage_ports::{EmbeddingTextPort, MemoryReadPort, OwnerInversePort};
+use proxiima_core::storage_ports::{
+    EmbeddingTextPort, InMemoryVectorIndex, MemoryReadPort, OwnerInversePort,
+    VectorCandidateFilter, VectorCandidateKind, VectorEntry, VectorIndex, VectorMetadataTarget,
+};
 use proxiima_core::test_fixtures::{
     TestEmbeddingRouter, authenticated_context, owner_scope_for_tests,
 };
@@ -24,13 +27,14 @@ use proxiima_core::verbs::query::{MemorySearchRequest, MemorySearchScope, Search
 use proxiima_core::{
     AccessCeiling, AuthPath, AuthzContext, EmbeddingReconcileScope, EmbeddingSpace, Engine,
     GoalAccess, GoalCreatePayloadWriteRequest, GoalDecomposeRequest, GoalId,
-    GoalMarkAchievedRequest, GoalModifyRequest, GoalTransitionRequest, OwnerId, PauseReason,
-    PendingWork, Role, SimpleTextGoalV1, SpiiceRegistry, UserId,
+    GoalMarkAchievedRequest, GoalModifyRequest, GoalPayload, GoalTransitionRequest, OwnerId,
+    PauseReason, PendingWork, Role, SchemaId, SimpleTextGoalV1, SpaceVector, SpiiceRegistry,
+    UserId,
 };
 use proxiima_pg_testkit::DbGuard;
 use proxiima_storage_pg::PgStorage;
 use proxiima_storage_pg::test_fixtures::{
-    TestGoal, TestNote, create_user, fresh_pg, insert_goal_grant,
+    TestGoal, TestNote, create_user, fresh_pg, fresh_pg_host_index, insert_goal_grant,
 };
 use uuid::Uuid;
 
@@ -84,9 +88,12 @@ struct World {
 
 impl World {
     async fn new(prefix: &str) -> Self {
+        Self::on(fresh_pg(prefix).await)
+    }
+
+    fn on((pg, db): (PgStorage, DbGuard)) -> Self {
         let sent = Recording::default();
         let router = SingleClientRouter::bind(Arc::new(sent.clone())).expect("a lane's width");
-        let (pg, db) = fresh_pg(prefix).await;
         let registry = SpiiceRegistry::new().freeze_or_panic_for_tests();
         let pg = pg.with_spiices(&registry);
         let engine = Engine::new_or_panic_for_tests(registry, Arc::new(pg.clone()).storage_ports())
@@ -240,6 +247,71 @@ async fn each_version_of_a_goal_gets_a_vector_of_its_title_and_text() -> TestRes
         w.sent.take(),
         ["Paint the fence\nUntil it is done", gate, gate, gate, gate]
     );
+    Ok(())
+}
+
+/// A host index learns from a Goal's write which version is current, holds each
+/// with its schema, and is told again by the sweep where an entry says the
+/// replaced version still is, as one put before Goals were searched does.
+#[tokio::test]
+async fn a_host_index_knows_the_schema_and_the_current_version_of_a_goal() -> TestResult {
+    let index = Arc::new(InMemoryVectorIndex::default());
+    let w = World::on(fresh_pg_host_index("goal_embed_host_index", index.clone()).await);
+    let current = async || -> TestResult<Vec<Uuid>> {
+        let entries = index.entries(None, 8).await?.entries.into_iter();
+        let heads = entries.filter(|entry| entry.is_head);
+        Ok(heads.map(|entry| entry.key.entity_id).collect())
+    };
+    let first = w.set("set", "Paint the fence").await?;
+    w.engine.drain_embedding_jobs(20).await?;
+    assert_eq!(current().await?, ids(&[first]));
+    let modify = w.modify(first, "Paint the gate");
+    let second = w.engine.modify_goal(&w.authz, &modify).await?.goal_id;
+    w.engine.drain_embedding_jobs(20).await?;
+    w.pg.drain_vector_index_debt(20).await?;
+    assert_eq!(current().await?, ids(&[second]));
+
+    let entries = index.entries(None, 8).await?.entries;
+    let replaced = |entry: &&VectorEntry| entry.key.entity_id == first.into_inner();
+    let replaced = entries.iter().find(replaced).ok_or("the first version")?;
+    let revision: i64 =
+        sqlx::query_scalar("SELECT nextval('proxiima_core.vector_index_generation_seq')")
+            .fetch_one(w.pg.pool_for_tests())
+            .await?;
+    let target = VectorMetadataTarget {
+        key: replaced.key.clone(),
+        generation: replaced.generation,
+    };
+    index.set_head(&[target], true, revision).await?;
+    assert_eq!(current().await?, ids(&[first, second]));
+    let swept = w.pg.sweep_orphan_embedding_rows().await?;
+    assert_eq!((swept.embeddings_deleted, swept.heads_deleted), (0, 0));
+    assert_eq!(current().await?, ids(&[second]));
+
+    let space = EmbeddingSpace::new(MODEL, EmbeddingDim::D1024);
+    let query = SpaceVector::new(space, same_vector())?;
+    let of_schema = async |schema: &str| -> TestResult<usize> {
+        let filter = VectorCandidateFilter {
+            owners: vec![w.owner],
+            schema_ids: vec![SchemaId::new(schema.into())],
+            kind: VectorCandidateKind::Goal,
+            ..VectorCandidateFilter::default()
+        };
+        Ok(index.nearest(&filter, &query, 8).await?.candidates.len())
+    };
+    assert_eq!(of_schema(SimpleTextGoalV1::SCHEMA_ID).await?, 1);
+    assert_eq!(of_schema("another").await?, 0);
+
+    // A version that was replaced before its vector came is published as such.
+    let early = w.set("early", "Sand the door").await?;
+    let pause = GoalTransitionKind::Pause {
+        pending: PendingWork::Keep,
+        reason: PauseReason::new("rain")?,
+    };
+    let late = w.step(early, pause).await?;
+    w.engine.drain_embedding_jobs(20).await?;
+    assert_eq!(index.entries(None, 8).await?.entries.len(), 4);
+    assert_eq!(current().await?, ids(&[second, late]));
     Ok(())
 }
 
@@ -531,10 +603,10 @@ async fn a_memory_search_beside_goal_vectors_returns_memories_only() -> TestResu
     w.engine.drain_embedding_jobs(40).await?;
     assert_eq!(w.entities(Rows::Vectors).await?.len(), 13);
 
-    let space = proxiima_core::EmbeddingSpace::new(MODEL, EmbeddingDim::D1024);
+    let space = EmbeddingSpace::new(MODEL, EmbeddingDim::D1024);
     let mut request = MemorySearchRequest {
         read_owners: vec![w.owner],
-        semantic: Some(proxiima_core::SpaceVector::new(space, same_vector())?),
+        semantic: Some(SpaceVector::new(space, same_vector())?),
         ..MemorySearchRequest::matching(
             MemorySearchScope::Owner(w.owner),
             "hedge".into(),

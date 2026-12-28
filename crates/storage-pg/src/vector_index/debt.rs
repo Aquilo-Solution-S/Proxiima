@@ -1,8 +1,8 @@
 //! What a store owes its host index after a head change, and the sweep that
 //! compares the index with the heads (#519).
 //!
-//! Triggers on `embedding_heads` and `memory_head` write debt in the change's
-//! own transaction. The drain pays it each pass; an erase pays its owner's
+//! Triggers on `embedding_heads`, `memory_head` and `goal_head` write debt in the
+//! change's own transaction. The drain pays it each pass; an erase pays its owner's
 //! before it commits. The sweep repairs what the debt cannot reach: an entry
 //! no head names, an entry whose owner or series-head status drifted, or a
 //! head the index lost.
@@ -237,9 +237,9 @@ async fn apply(
 
 type PoppedDebtRow = (Uuid, String, i16, Uuid, String, i64, i64);
 
-/// Resolve live `(owner_id, vector_generation, is_head)` from `embedding_heads`
-/// and `memory_head` in a fresh READ COMMITTED statement after debt rows have
-/// been locked. Splitting the read from the locking statement prevents
+/// Resolve live `(owner_id, vector_generation, is_head)` from `embedding_heads`,
+/// `memory_head` and `goal_head` in a fresh READ COMMITTED statement after debt
+/// rows have been locked. Splitting the read from the locking statement prevents
 /// PostgreSQL `EvalPlanQual` from joining a newly updated debt row against an
 /// older statement snapshot.
 async fn resolve_live_debt_metadata(
@@ -267,7 +267,9 @@ async fn resolve_live_debt_metadata(
                     eh.dim,
                     eh.owner_id,
                     eh.vector_generation,
-                    (EXISTS (SELECT 1 FROM proxiima_core.goal g WHERE g.t = eh.entity_id)
+                    (EXISTS (SELECT 1 FROM proxiima_core.goal g
+                               JOIN proxiima_core.goal_head gh ON gh.handle = g.handle AND gh.t = g.t
+                              WHERE g.t = eh.entity_id)
                      OR EXISTS (SELECT 1 FROM proxiima_core.memory_head mh
                                  WHERE mh.owner_id = eh.owner_id AND mh.t = eh.entity_id)) AS is_head
                FROM unnest($1::uuid[], $2::text[], $3::smallint[]) AS k(entity_id, model_id, dim)
@@ -1873,12 +1875,13 @@ SELECT eh.entity_id,
  LIMIT $4";
 
 /// Scoped `is_head` resolution for one sweep page's `(entity_id, owner_id)`
-/// pairs, probing `goal_t_key` and `memory_head_owner_t_idx` by key rather than
-/// scanning either table corpus-wide.
+/// pairs, probing `goal_t_key`, `goal_head_pkey` and `memory_head_owner_t_idx`
+/// by key rather than scanning a table corpus-wide.
 const HEADS_IS_HEAD_SQL: &str = "
 SELECT g.t
   FROM unnest($1::uuid[]) AS k(entity_id)
   JOIN proxiima_core.goal g ON g.t = k.entity_id
+  JOIN proxiima_core.goal_head gh ON gh.handle = g.handle AND gh.t = g.t
 UNION
 SELECT mh.t
   FROM unnest($1::uuid[], $2::uuid[]) AS k(entity_id, owner_id)
@@ -2013,7 +2016,9 @@ async fn read_live_head_if_clear(
         "SELECT eh.owner_id,
                 eh.embedding_version,
                 eh.vector_generation,
-                (EXISTS (SELECT 1 FROM proxiima_core.goal g WHERE g.t = eh.entity_id)
+                (EXISTS (SELECT 1 FROM proxiima_core.goal g
+                           JOIN proxiima_core.goal_head gh ON gh.handle = g.handle AND gh.t = g.t
+                          WHERE g.t = eh.entity_id)
                  OR EXISTS (SELECT 1 FROM proxiima_core.memory_head mh
                              WHERE mh.owner_id = eh.owner_id AND mh.t = eh.entity_id)) AS is_head,
                 eh.xmin::text

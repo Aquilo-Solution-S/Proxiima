@@ -39,9 +39,10 @@ impl ConnectedStorage {
     }
 
     /// Drain up to `limit` payable host vector-index debt rows, returning how
-    /// many were settled (`0` when no payable debt remains or on a local-vector
-    /// store). Call in a loop until `0` before running a cutover sweep so
-    /// pre-existing metadata debt never masks a lost head.
+    /// many were settled (`0` when no payable debt remains). A local-vector
+    /// store owes nothing: it discards the rows, and counts them. Call in a loop
+    /// until `0` before running a cutover sweep so pre-existing metadata debt
+    /// never masks a lost head.
     ///
     /// # Errors
     /// Returns storage or host vector-index errors from the drain.

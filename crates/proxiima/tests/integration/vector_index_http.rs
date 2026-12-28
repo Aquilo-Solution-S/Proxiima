@@ -11,8 +11,8 @@ use proxiima::vector_index_http::{
     vector_index_router,
 };
 use proxiima_core::storage_ports::{
-    InMemoryVectorIndex, VectorCandidate, VectorCandidateFilter, VectorEntry, VectorEntryPage,
-    VectorIndex, VectorKey, VectorMetadataTarget, VectorPut,
+    InMemoryVectorIndex, VectorCandidate, VectorCandidateFilter, VectorCandidateKind, VectorEntry,
+    VectorEntryPage, VectorIndex, VectorKey, VectorMetadataTarget, VectorPut,
 };
 use proxiima_core::verbs::query::SupersessionStatus;
 use proxiima_core::{
@@ -91,7 +91,7 @@ fn owner_filter(who: OwnerId) -> VectorCandidateFilter {
         memories: vec![],
         supersession: SupersessionStatus::HeadsOnly,
         schema_ids: vec![],
-        kind: None,
+        kind: VectorCandidateKind::AnyMemory,
     }
 }
 
@@ -155,7 +155,7 @@ async fn the_wire_carries_every_call_to_its_stores_index() {
         wire.candidates,
         mine.nearest(&filter, &query, 10).await.unwrap().candidates
     );
-    assert_eq!(wire.candidates.len(), 2, "a goal is no candidate");
+    assert_eq!(wire.candidates.len(), 2, "a goal is no memory");
 
     remote
         .put(memory(4), you, 1, 4, true, &[vector([1.0, 0.0])])
@@ -170,7 +170,7 @@ async fn the_wire_carries_every_call_to_its_stores_index() {
         memories: vec![MemoryId::new(Uuid::from_u128(5))],
         supersession: SupersessionStatus::IncludeSuperseded,
         schema_ids: vec![],
-        kind: None,
+        kind: VectorCandidateKind::AnyMemory,
     };
     let exact_ranked = remote.nearest(&exact, &query, 1).await.unwrap().candidates;
     assert_eq!(exact_ranked.len(), 1);
@@ -340,7 +340,7 @@ async fn the_wire_carries_set_head_and_supersession_filters() {
                 memories: vec![],
                 supersession: SupersessionStatus::HeadsOnly,
                 schema_ids: vec![],
-                kind: None,
+                kind: VectorCandidateKind::AnyMemory,
             },
             &query,
             10,
@@ -357,7 +357,7 @@ async fn the_wire_carries_set_head_and_supersession_filters() {
                 memories: vec![],
                 supersession: SupersessionStatus::IncludeSuperseded,
                 schema_ids: vec![],
-                kind: None,
+                kind: VectorCandidateKind::AnyMemory,
             },
             &query,
             10,
@@ -478,7 +478,7 @@ async fn the_wire_filters_private_nearer_vectors_before_the_window() {
                 memories: vec![target],
                 supersession: SupersessionStatus::HeadsOnly,
                 schema_ids: vec![],
-                kind: None,
+                kind: VectorCandidateKind::AnyMemory,
             },
             &vector([1.0, 0.0]),
             1,
@@ -655,14 +655,14 @@ async fn the_wire_filters_nearest_by_schema_and_kind_before_the_window() {
     assert_eq!(nearest(by_schema.clone(), 10).await, [3, 4, 2]);
     // The kind restriction still applies to an unlabelled entry.
     let facts = VectorCandidateFilter {
-        kind: Some(MemoryKind::Fact),
+        kind: VectorCandidateKind::Memory(MemoryKind::Fact),
         ..by_schema.clone()
     };
     assert_eq!(nearest(facts, 10).await, [4, 2]);
     assert_eq!(
         nearest(
             VectorCandidateFilter {
-                kind: Some(MemoryKind::Abstraction),
+                kind: VectorCandidateKind::Memory(MemoryKind::Abstraction),
                 ..owner_filter(me)
             },
             10
@@ -670,6 +670,13 @@ async fn the_wire_filters_nearest_by_schema_and_kind_before_the_window() {
         .await,
         Vec::<u128>::new()
     );
+    // A Goal as near as the nearest memory took no place among them, and a
+    // search for Goals ranks it alone.
+    let goals = VectorCandidateFilter {
+        kind: VectorCandidateKind::Goal,
+        ..by_schema
+    };
+    assert_eq!(nearest(goals, 10).await, [5]);
     // The exact-memory route is narrowed the same way.
     let exact = VectorCandidateFilter {
         owners: vec![],
@@ -678,13 +685,13 @@ async fn the_wire_filters_nearest_by_schema_and_kind_before_the_window() {
             .to_vec(),
         supersession: SupersessionStatus::HeadsOnly,
         schema_ids: vec![wanted],
-        kind: Some(MemoryKind::Perspective),
+        kind: VectorCandidateKind::Memory(MemoryKind::Perspective),
     };
     assert_eq!(nearest(exact, 1).await, [3]);
 }
 
 /// Exercise both wire directions, including old requests without labels, unknown
-/// kinds and invalid Goal metadata.
+/// kinds and a Goal's labels.
 #[tokio::test]
 async fn the_wire_carries_schema_and_kind_and_defaults_them_when_absent() {
     let recording = Arc::new(Recording::default());
@@ -697,12 +704,14 @@ async fn the_wire_carries_schema_and_kind_and_defaults_them_when_absent() {
     let me = owner(10);
     let vectors = [vector([1.0, 0.0])];
     let put = |entity, schema_id| schema_put(entity, schema_id, me, 1, &vectors);
-    let goal = EmbeddableEntityRef::Goal(GoalId::new(Uuid::from_u128(3)));
+    let [goal, old_goal] =
+        [3, 4].map(|id| EmbeddableEntityRef::Goal(GoalId::new(Uuid::from_u128(id))));
     remote
         .put_batch(&[
             put(typed(1, MemoryKind::Fact), Some(schema("s"))),
             put(typed(2, MemoryKind::Perspective), None),
-            put(goal, None),
+            put(goal, Some(schema("g"))),
+            put(old_goal, None),
         ])
         .await
         .unwrap();
@@ -711,26 +720,31 @@ async fn the_wire_carries_schema_and_kind_and_defaults_them_when_absent() {
         [
             (typed(1, MemoryKind::Fact), Some(schema("s"))),
             (typed(2, MemoryKind::Perspective), None),
-            (goal, None),
+            (goal, Some(schema("g"))),
+            (old_goal, None),
         ]
     );
 
     let filter = VectorCandidateFilter {
         schema_ids: vec![schema("a"), schema("b")],
-        kind: Some(MemoryKind::Abstraction),
+        kind: VectorCandidateKind::Memory(MemoryKind::Abstraction),
         ..owner_filter(me)
     };
     remote
         .nearest(&filter, &vector([1.0, 0.0]), 3)
         .await
         .unwrap();
-    remote
-        .nearest(&owner_filter(me), &vector([1.0, 0.0]), 3)
-        .await
-        .unwrap();
+    let goals = VectorCandidateFilter {
+        memories: vec![MemoryId::new(Uuid::from_u128(3))],
+        kind: VectorCandidateKind::Goal,
+        ..owner_filter(me)
+    };
+    for asked in [&owner_filter(me), &goals] {
+        remote.nearest(asked, &vector([1.0, 0.0]), 3).await.unwrap();
+    }
     assert_eq!(
         *recording.filters.lock().unwrap(),
-        [filter, owner_filter(me)]
+        [filter, owner_filter(me), goals]
     );
 
     // A caller from before the fields sends neither.
@@ -763,29 +777,71 @@ async fn the_wire_carries_schema_and_kind_and_defaults_them_when_absent() {
         .await
         .unwrap();
     assert_eq!(bad_schemas.status().as_u16(), 400);
-    assert_eq!(recording.filters.lock().unwrap().len(), 3);
+    // Beside `memories` stand no `goals`, whatever `kind` says.
+    for both in ["\"goals\":[],", "\"goals\":[],\"kind\":\"Fact\","] {
+        let both = post("nearest", nearest_body(both)).send().await.unwrap();
+        assert_eq!(both.status().as_u16(), 400);
+    }
+    for no_memories in ["\"goals\":[],\"kind\":\"Fact\",", "\"kind\":\"Fact\",", ""] {
+        let body = nearest_body(no_memories).replace("\"memories\":[],", "");
+        let refused = post("nearest", body).send().await.unwrap();
+        assert_eq!(refused.status().as_u16(), 400);
+    }
+    assert_eq!(recording.filters.lock().unwrap().len(), 4);
+}
 
-    let goal_put = |schema_id: &str| {
-        format!(
-            "{{\"entries\":[{{\"entity\":{{\"kind\":\"Goal\",\"id\":\"00000000-0000-0000-0000-000000000003\"}},{schema_id}\"owner\":\"00000000-0000-0000-0000-000000000002\",\"version\":1,\"generation\":1,\"is_head\":true,\"model_id\":\"wire\",\"dim\":384,\"vectors\":[{:?}]}}]}}",
-            vector([1.0, 0.0]).values()
-        )
+/// The body a client sends for a nearest request of `kind`.
+async fn nearest_body_of(kind: VectorCandidateKind) -> serde_json::Value {
+    let sent = Arc::new(std::sync::Mutex::new(serde_json::Value::Null));
+    let seen = sent.clone();
+    let router = axum::Router::new().fallback(move |body: axum::body::Bytes| {
+        *seen.lock().unwrap() = serde_json::from_slice(&body).unwrap();
+        async { r#"{"candidates":[]}"# }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let served = Served { base, task };
+    let filter = VectorCandidateFilter {
+        kind,
+        ..owner_filter(owner(10))
     };
-    let refused = post("put", goal_put("\"schema_id\":\"s\","))
-        .send()
+    client(&served, 0)
+        .nearest(&filter, &vector([1.0, 0.0]), 3)
         .await
         .unwrap();
-    assert_eq!(refused.status().as_u16(), 400);
-    assert_eq!(recording.puts.lock().unwrap().len(), 3);
-    let accepted = post("put", goal_put("")).send().await.unwrap();
-    assert_eq!(accepted.status().as_u16(), 200);
-    // The client refuses the same entry before sending it.
-    let error = remote
-        .put_batch(&[put(goal, Some(schema("s")))])
-        .await
-        .unwrap_err();
-    assert!(matches!(error.error, StorageError::ConstraintViolation(_)));
-    assert_eq!(recording.puts.lock().unwrap().len(), 4);
+    sent.lock().unwrap().clone()
+}
+
+/// A server of any age reads a request for memories as before. It requires
+/// `memories`, so it refuses a request for Goals, which names none, and never
+/// answers it with memories.
+#[tokio::test]
+async fn an_older_server_reads_memories_and_refuses_goals() {
+    /// The body as every server before Goals were ranked reads it.
+    #[derive(Debug, serde::Deserialize)]
+    #[allow(dead_code)]
+    struct OlderBody {
+        owners: Vec<Uuid>,
+        memories: Vec<Uuid>,
+        supersession: SupersessionStatus,
+        #[serde(default)]
+        kind: Option<MemoryKind>,
+        model_id: String,
+        dim: usize,
+        query: Vec<f32>,
+        window: u32,
+    }
+    let read = |body| serde_json::from_value::<OlderBody>(body);
+    let any = read(nearest_body_of(VectorCandidateKind::AnyMemory).await).unwrap();
+    assert_eq!(any.kind, None);
+    let layer = VectorCandidateKind::Memory(MemoryKind::Fact);
+    let facts = read(nearest_body_of(layer).await).unwrap();
+    assert_eq!(facts.kind, Some(MemoryKind::Fact));
+    let refused = read(nearest_body_of(VectorCandidateKind::Goal).await).unwrap_err();
+    assert_eq!(refused.to_string(), "missing field `memories`");
 }
 
 /// The router parses each body where it enters: an unknown store, a body
@@ -805,7 +861,7 @@ async fn the_router_refuses_unknown_stores_and_malformed_calls() {
                 memories: vec![],
                 supersession: SupersessionStatus::HeadsOnly,
                 schema_ids: vec![],
-                kind: None,
+                kind: VectorCandidateKind::AnyMemory,
             },
             &vector([1.0, 0.0]),
             5,
@@ -1000,7 +1056,7 @@ async fn the_client_refuses_answers_that_break_the_port() {
                         memories: vec![],
                         supersession: SupersessionStatus::HeadsOnly,
                         schema_ids: vec![],
-                        kind: None,
+                        kind: VectorCandidateKind::AnyMemory,
                     },
                     &query,
                     1,
@@ -1018,7 +1074,7 @@ async fn the_client_refuses_answers_that_break_the_port() {
                     memories: vec![],
                     supersession: SupersessionStatus::HeadsOnly,
                     schema_ids: vec![],
-                    kind: None,
+                    kind: VectorCandidateKind::AnyMemory,
                 },
                 &query,
                 2,

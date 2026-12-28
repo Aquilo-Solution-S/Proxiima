@@ -1,20 +1,25 @@
 //! Goals in the memory search: who finds one, by its words and by its vector,
 //! and that its current version stands for it.
 
-use proxiima_core::storage_ports::MemoryReadPort;
+use std::sync::Arc;
+
+use proxiima_core::storage_ports::{
+    InMemoryVectorIndex, MemoryReadPort, VectorCandidateFilter, VectorCandidateKind, VectorIndex,
+    VectorKey, VectorMetadataTarget,
+};
 use proxiima_core::test_fixtures::{authenticated_context, owner_scope_for_tests};
 use proxiima_core::verbs::query::{EntityKind, MemorySearchRequest, MemorySearchScope, SearchMode};
 use proxiima_core::verbs::schema::PayloadKind;
 use proxiima_core::{
-    AccessCeiling, AuthPath, AuthzContext, EmbeddingDim, EmbeddingSpace, GoalAccess, GoalId,
-    OwnerId, OwnerScope, Role, SpaceVector, UserId,
+    AccessCeiling, AuthPath, AuthzContext, EmbeddableEntityRef, EmbeddingDim, EmbeddingSpace,
+    GoalAccess, GoalId, OwnerId, OwnerScope, Role, SpaceVector, UserId,
 };
 use proxiima_pg_testkit::{db_url, drop_db};
 use proxiima_storage_pg::PgStorage;
 use proxiima_storage_pg::projection::ensure_projection_schema;
 use proxiima_storage_pg::test_fixtures::{
     EmbeddingTarget, TestGoal, TestNote, create_core_db, create_embedding_of, create_user,
-    fresh_pg, insert_goal_grant,
+    fresh_pg, fresh_pg_host_index, insert_goal_grant,
 };
 use uuid::Uuid;
 
@@ -177,50 +182,122 @@ async fn a_store_without_the_index_of_the_goals_words_does_not_start() -> TestRe
     Ok(())
 }
 
-/// A Goal is found by its vector alone, by whoever reads it, and never among
-/// the memories. An older version nearer to the question neither stands for its
-/// series nor takes the place of another Goal.
+/// A Goal is found by its vector alone, by whoever reads its space's Goals, and
+/// never among the memories. An older version nearer to the question neither
+/// stands for its series nor takes the place of another Goal in the answer. A
+/// person a Goal is shared with finds it by its words in both stores, and by its
+/// vector where the store keeps the vectors itself.
 #[tokio::test]
 async fn a_goal_is_found_by_its_vector() -> TestResult {
-    let (pg, _db) = fresh_pg("proxiima_goal_search_vector").await;
-    let pg = &pg;
-    let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
-    let [guest, stranger] = [(); 2].map(|()| UserId::new(Uuid::now_v7()));
-    for user in [guest, stranger] {
-        create_user(pg.pool_for_tests(), user).await?;
-    }
-    let note = TestNote::new("glaze", "blue").create(pg, owner).await?;
-    embed(pg, owner, note.memory_id, 0.7).await?;
-    let first = TestGoal::new("first").create(pg, owner).await?;
-    embed(pg, owner, GoalId::new(first.t), 1.0).await?;
-    let second = TestGoal::new("second")
-        .version_of(first.handle)
-        .create(pg, owner)
-        .await?;
-    embed(pg, owner, GoalId::new(second.t), 0.8).await?;
-    let private = TestGoal::new("private").create(pg, owner).await?;
-    embed(pg, owner, GoalId::new(private.t), 0.9).await?;
-    share(pg, owner, first.handle, guest).await?;
+    let (local, _db) = fresh_pg("proxiima_goal_search_vector").await;
+    let index = Arc::new(InMemoryVectorIndex::default());
+    let (hosted, _hosted_db) = fresh_pg_host_index("proxiima_goal_search_index", index).await;
+    for (pg, guest_finds_by_vector) in [(&local, true), (&hosted, false)] {
+        let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
+        let [guest, stranger] = [(); 2].map(|()| UserId::new(Uuid::now_v7()));
+        for user in [guest, stranger] {
+            create_user(pg.pool_for_tests(), user).await?;
+        }
+        let note = TestNote::new("glaze", "blue").create(pg, owner).await?;
+        embed(pg, owner, note.memory_id, 0.7).await?;
+        let first = TestGoal::new("first")
+            .title("rebuild the kiln")
+            .create(pg, owner)
+            .await?;
+        embed(pg, owner, GoalId::new(first.t), 1.0).await?;
+        let second = TestGoal::new("second")
+            .version_of(first.handle)
+            .title("rebuild the kiln")
+            .create(pg, owner)
+            .await?;
+        embed(pg, owner, GoalId::new(second.t), 0.8).await?;
+        let private = TestGoal::new("private").create(pg, owner).await?;
+        embed(pg, owner, GoalId::new(private.t), 0.9).await?;
+        share(pg, owner, first.handle, guest).await?;
+        pg.drain_vector_index_debt(100).await?;
 
-    let own = owner_scope_for_tests(&[owner]);
-    let near = |kind, limit| MemorySearchRequest {
-        limit,
+        let own = owner_scope_for_tests(&[owner]);
+        let near = |kind, limit| MemorySearchRequest {
+            limit,
+            mode: SearchMode::Semantic,
+            semantic: Some(vector(1.0)),
+            ..asked(owner, kind, "no word of it")
+        };
+        let goals = near(Some(EntityKind::Goal), 8);
+        assert_eq!(answers(pg, &own, &goals).await?, [private.t, second.t]);
+        let nearest = near(Some(EntityKind::Goal), 1);
+        assert_eq!(answers(pg, &own, &nearest).await?, [private.t]);
+        let memories = near(None, 8);
+        let note = note.memory_id.into_inner();
+        assert_eq!(answers(pg, &own, &memories).await?, [note]);
+        let words = asked(owner, Some(EntityKind::Goal), "kiln");
+        let by_vector = Vec::from_iter(guest_finds_by_vector.then_some(second.t));
+        for (reader, by_words, by_vector) in [
+            (guest, vec![second.t], by_vector),
+            (stranger, vec![], vec![]),
+        ] {
+            let context = direct(reader);
+            let scope = context.owner_scope().ok_or("a direct scope")?;
+            assert_eq!(answers(pg, scope, &words).await?, by_words, "{reader:?}");
+            assert_eq!(answers(pg, scope, &goals).await?, by_vector, "{reader:?}");
+        }
+    }
+    Ok(())
+}
+
+/// What the index answers is a proposal: the store drops a Goal of somebody else
+/// that the index names among the reader's own, and one whose vectors it never
+/// committed.
+#[tokio::test]
+async fn the_store_decides_on_the_goals_an_index_names() -> TestResult {
+    let index = Arc::new(InMemoryVectorIndex::default());
+    let (pg, _db) = fresh_pg_host_index("proxiima_goal_search_admit", index.clone()).await;
+    let [me, other] = [(); 2].map(|()| OwnerId::from(UserId::new(Uuid::now_v7())));
+    let [mine, renewed] = ["mine", "renewed"].map(TestGoal::new);
+    let mine = mine.create(&pg, me).await?;
+    let renewed = renewed.create(&pg, me).await?;
+    let foreign = TestGoal::new("foreign").create(&pg, other).await?;
+    for (owner, goal, score) in [
+        (me, &mine, 0.7),
+        (me, &renewed, 0.8),
+        (other, &foreign, 0.9),
+    ] {
+        embed(&pg, owner, GoalId::new(goal.t), score).await?;
+    }
+    let near = MemorySearchRequest {
         mode: SearchMode::Semantic,
         semantic: Some(vector(1.0)),
-        ..asked(owner, kind, "no word of it")
+        ..asked(me, Some(EntityKind::Goal), "no word of it")
     };
-    let goals = near(Some(EntityKind::Goal), 8);
-    assert_eq!(answers(pg, &own, &goals).await?, [private.t, second.t]);
-    let nearest = near(Some(EntityKind::Goal), 1);
-    assert_eq!(answers(pg, &own, &nearest).await?, [private.t]);
-    let memories = near(None, 8);
-    let note = note.memory_id.into_inner();
-    assert_eq!(answers(pg, &own, &memories).await?, [note]);
-    for (reader, sees) in [(guest, vec![second.t]), (stranger, vec![])] {
-        let context = direct(reader);
-        let scope = context.owner_scope().ok_or("a direct scope")?;
-        assert_eq!(answers(pg, scope, &goals).await?, sees, "{reader:?}");
-    }
+    let own = owner_scope_for_tests(&[me]);
+    assert_eq!(answers(&pg, &own, &near).await?, [renewed.t, mine.t]);
+
+    let committed: i64 = sqlx::query_scalar(
+        "SELECT vector_generation FROM proxiima_core.embedding_heads WHERE entity_id = $1",
+    )
+    .bind(foreign.t)
+    .fetch_one(pg.pool_for_tests())
+    .await?;
+    let foreign = VectorMetadataTarget {
+        key: VectorKey {
+            entity_id: foreign.t,
+            space: vector(1.0).space().clone(),
+        },
+        generation: committed,
+    };
+    index.set_owner(&[foreign], me, 1_000).await?;
+    let renewed = EmbeddableEntityRef::Goal(GoalId::new(renewed.t));
+    index
+        .put(renewed, me, 2, 1_000, true, &[vector(1.0)])
+        .await?;
+    let filter = VectorCandidateFilter {
+        owners: vec![me],
+        kind: VectorCandidateKind::Goal,
+        ..VectorCandidateFilter::default()
+    };
+    let named = index.nearest(&filter, &vector(1.0), 8).await?.candidates;
+    assert_eq!(named.len(), 3, "the index names all three");
+    assert_eq!(answers(&pg, &own, &near).await?, [mine.t]);
     Ok(())
 }
 

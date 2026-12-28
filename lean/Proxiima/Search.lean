@@ -355,7 +355,7 @@ inductive CandidateStage where
   | hydrateSnippet
   deriving DecidableEq
 
-/-- Restrict lexical and vector candidates before spending the ranked window. The store still admits visible Memories before paging. -/
+/-- Restrict lexical and vector candidates before spending the ranked window. The store still admits visible Memories, or Goals where a search asks for them, before paging. -/
 def candidateStages : List CandidateStage :=
   [.restrictToAdmissible, .boundRankedWindow, .admitVisibleMemory, .selectPage, .hydrateSnippet]
 
@@ -366,7 +366,7 @@ inductive VectorSchema where
   | unknown
   deriving DecidableEq
 
-/-- Before limiting nearest memories, discard known schema or kind mismatches. Missing labels leave the decision to store admission. -/
+/-- Before limiting the nearest, discard known schema or kind mismatches. A search ranks memories, of any layer or of one, or Goals: an entry of the other is a kind mismatch, and every entry says which of the two it is. Missing labels leave the decision to store admission. -/
 def vectorSchemaEligible : (kindEligible : Bool) → VectorSchema → Bool
   | true, .participating | true, .unknown => true
   | true, .excluded | false, .participating | false, .unknown | false, .excluded => false

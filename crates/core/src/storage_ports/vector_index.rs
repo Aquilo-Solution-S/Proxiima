@@ -33,6 +33,7 @@ use crate::{
 /// for a host index, confirms `generation` matches the committed head.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VectorCandidate {
+    /// The memory's version, or the Goal's where the request ranks Goals.
     pub memory_id: MemoryId,
     /// Best-chunk cosine, bounded to `0..=1`.
     pub similarity_score: f32,
@@ -122,17 +123,58 @@ impl VectorCandidatePage {
     }
 }
 
+/// What a nearest request ranks, and what an entry says it is.
+///
+/// Memories and Goals share one index, and a page holds one of the two: an
+/// entry of the other would take a place in the window that the store then
+/// empties.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum VectorCandidateKind {
+    /// A memory of any layer. On an entry: a memory published before the index
+    /// kept its layer.
+    #[default]
+    AnyMemory,
+    /// A memory of this layer.
+    Memory(MemoryKind),
+    Goal,
+}
+
+impl VectorCandidateKind {
+    /// Whether a request for `self` ranks an entry that says it is `entry`.
+    fn ranks(self, entry: Self) -> bool {
+        match (self, entry) {
+            (Self::Memory(wanted), Self::Memory(layer)) => wanted == layer,
+            (Self::AnyMemory, Self::AnyMemory | Self::Memory(_))
+            | (Self::Memory(_), Self::AnyMemory)
+            | (Self::Goal, Self::Goal) => true,
+            (Self::AnyMemory | Self::Memory(_), Self::Goal)
+            | (Self::Goal, Self::AnyMemory | Self::Memory(_)) => false,
+        }
+    }
+}
+
+impl From<EmbeddableEntityRef> for VectorCandidateKind {
+    fn from(entity: EmbeddableEntityRef) -> Self {
+        match entity {
+            EmbeddableEntityRef::Memory { kind, .. } => Self::Memory(kind),
+            EmbeddableEntityRef::Goal(_) => Self::Goal,
+        }
+    }
+}
+
 /// The candidates an external index may rank before the store authorizes each
 /// result through its own row-level policy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VectorCandidateFilter {
     pub owners: Vec<OwnerId>,
+    /// Exact versions to rank beside the owners' own: of memories, or of Goals
+    /// where `kind` is [`VectorCandidateKind::Goal`].
     pub memories: Vec<MemoryId>,
     /// Schema IDs of the participating search projections. Empty means
     /// unrestricted for callers querying an index directly.
     pub schema_ids: Vec<SchemaId>,
-    /// Restrict either access route to this memory layer when known.
-    pub kind: Option<MemoryKind>,
+    /// What either access route ranks.
+    pub kind: VectorCandidateKind,
     /// Whether to rank only series heads (`is_head = true`) or include
     /// superseded versions.
     pub supersession: SupersessionStatus,
@@ -144,7 +186,7 @@ impl Default for VectorCandidateFilter {
             owners: Vec::new(),
             memories: Vec::new(),
             schema_ids: Vec::new(),
-            kind: None,
+            kind: VectorCandidateKind::default(),
             supersession: SupersessionStatus::HeadsOnly,
         }
     }
@@ -159,7 +201,7 @@ pub struct VectorCandidateMatcher {
     memories: HashSet<MemoryId>,
     supersession: SupersessionStatus,
     schemas: HashSet<String>,
-    kind: Option<MemoryKind>,
+    kind: VectorCandidateKind,
 }
 
 impl VectorCandidateMatcher {
@@ -178,15 +220,15 @@ impl VectorCandidateMatcher {
         }
     }
 
-    /// Check a memory before ranking it. Older publications can lack a kind
-    /// or schema. A missing label passes only its own predicate.
+    /// Check a memory or a Goal before ranking it. Older publications can lack a
+    /// layer or schema. A missing label passes only its own predicate.
     #[must_use]
     pub fn admits(
         &self,
         id: MemoryId,
         owner: OwnerId,
         is_head: bool,
-        kind: Option<MemoryKind>,
+        kind: VectorCandidateKind,
         schema: Option<&str>,
     ) -> bool {
         let version = match self.supersession {
@@ -198,11 +240,9 @@ impl VectorCandidateMatcher {
             && self.matches_projection(kind, schema)
     }
 
-    fn matches_projection(&self, kind: Option<MemoryKind>, schema: Option<&str>) -> bool {
+    fn matches_projection(&self, kind: VectorCandidateKind, schema: Option<&str>) -> bool {
         // `Proxiima.Search.vectorSchemaEligible`.
-        self.kind
-            .zip(kind)
-            .is_none_or(|(wanted, actual)| wanted == actual)
+        self.kind.ranks(kind)
             && (self.schemas.is_empty() || schema.is_none_or(|id| self.schemas.contains(id)))
     }
 }
@@ -244,8 +284,8 @@ pub struct VectorMetadataTarget {
 #[derive(Debug, Clone)]
 pub struct VectorPut<'a> {
     pub entity: EmbeddableEntityRef,
-    /// Memory schema at this publication generation. Absent for Goals
-    /// and writes from clients predating schema-aware indexing.
+    /// Schema of the memory or Goal at this publication generation. Absent for
+    /// writes from clients predating schema-aware indexing.
     pub schema_id: Option<SchemaId>,
     pub owner: OwnerId,
     pub version: i32,
@@ -253,8 +293,8 @@ pub struct VectorPut<'a> {
     /// Providers must ignore a put whose `generation` is less than or equal to
     /// the key's current stored generation or delete fence.
     pub generation: i64,
-    /// Whether `entity` is currently its series' head. Always `true` for Goals
-    /// (which are never search candidates).
+    /// Whether `entity` is currently its series' head: a memory's or a Goal's
+    /// current version.
     pub is_head: bool,
     pub vectors: &'a [SpaceVector],
 }
@@ -263,17 +303,12 @@ impl VectorPut<'_> {
     /// Check the common publication contract before any index sends or stores a batch.
     ///
     /// # Errors
-    /// Rejects a nonpositive generation, a Goal carrying a memory schema,
-    /// or chunks that do not name one common embedding space.
+    /// Rejects a nonpositive generation, or chunks that do not name one common
+    /// embedding space.
     pub fn checked_space(&self) -> Result<&EmbeddingSpace, StorageError> {
         if self.generation <= 0 {
             return Err(StorageError::ConstraintViolation(
                 "embedding generation must be positive".into(),
-            ));
-        }
-        if self.schema_id.is_some() && matches!(self.entity, EmbeddableEntityRef::Goal(_)) {
-            return Err(StorageError::ConstraintViolation(
-                "a goal has no memory schema".into(),
             ));
         }
         let Some(first) = self.vectors.first() else {
@@ -501,15 +536,16 @@ pub trait VectorIndex: Send + Sync {
         revision: i64,
     ) -> Result<(), StorageError>;
 
-    /// Up to `window` distinct memories in `query`'s space, narrowed to
-    /// memories owned by `filter.owners` or named by `filter.memories` and to
+    /// Up to `window` distinct memories, or Goals where `filter.kind` asks for
+    /// them, in `query`'s space, narrowed to
+    /// those owned by `filter.owners` or named by `filter.memories` and to
     /// series heads when `filter.supersession` is [`SupersessionStatus::HeadsOnly`].
     /// Apply [`VectorCandidateMatcher::admits`] before taking
     /// the window (`Proxiima.Search.candidateStages`).
-    /// Rank by each memory's best chunk, descending by score, then by memory id
+    /// Rank by each one's best chunk, descending by score, then by id
     /// descending. Each returned candidate carries the stored `generation`. A
-    /// goal is never a candidate. An empty filter or a zero window produce no
-    /// candidates.
+    /// page never mixes memories and Goals. An empty filter or a zero window
+    /// produce no candidates.
     async fn nearest(
         &self,
         filter: &VectorCandidateFilter,
@@ -543,7 +579,7 @@ struct InMemoryState {
 
 #[derive(Debug, Clone)]
 struct Stored {
-    kind: Option<MemoryKind>,
+    kind: VectorCandidateKind,
     schema_id: Option<SchemaId>,
     space: EmbeddingSpace,
     owner: OwnerId,
@@ -608,7 +644,7 @@ impl VectorIndex for InMemoryVectorIndex {
             prepared.push((
                 map_key(&key),
                 Stored {
-                    kind: MemoryKind::of(entry.entity.entity_kind()),
+                    kind: entry.entity.into(),
                     schema_id: entry.schema_id.clone(),
                     space: space.clone(),
                     owner: entry.owner,
@@ -731,8 +767,7 @@ impl VectorIndex for InMemoryVectorIndex {
             .entries
             .iter()
             .filter(|((entity, _, _), stored)| {
-                stored.kind.is_some()
-                    && &stored.space == query.space()
+                &stored.space == query.space()
                     && matcher.admits(
                         MemoryId::new(*entity),
                         stored.owner,
@@ -810,7 +845,7 @@ mod tests {
             serde_json::from_str(include_str!("../../tests/ledger_vectors.json")).unwrap();
         let filter = VectorCandidateMatcher::new(&VectorCandidateFilter {
             schema_ids: vec![SchemaId::new("notes".into())],
-            kind: Some(MemoryKind::Fact),
+            kind: VectorCandidateKind::Memory(MemoryKind::Fact),
             ..VectorCandidateFilter::default()
         });
         for row in vectors["Proxiima.Search.vectorSchemaEligible"]
@@ -829,13 +864,29 @@ mod tests {
                 other => panic!("unknown schema selection: {other}"),
             };
             assert_eq!(
-                filter.matches_projection(Some(kind), schema),
+                filter.matches_projection(VectorCandidateKind::Memory(kind), schema),
                 row["out"],
                 "{row}"
             );
         }
-        assert!(filter.matches_projection(None, None));
-        assert!(!filter.matches_projection(None, Some("turns")));
+        let unlabelled = VectorCandidateKind::AnyMemory;
+        assert!(filter.matches_projection(unlabelled, None));
+        assert!(!filter.matches_projection(unlabelled, Some("turns")));
+    }
+
+    #[test]
+    fn a_request_ranks_memories_or_goals_and_never_both() {
+        use VectorCandidateKind::{AnyMemory, Goal, Memory};
+        let (fact, view) = (Memory(MemoryKind::Fact), Memory(MemoryKind::Perspective));
+        for (wanted, ranked) in [
+            (AnyMemory, [true, true, true, false]),
+            (fact, [true, true, false, false]),
+            (view, [true, false, true, false]),
+            (Goal, [false, false, false, true]),
+        ] {
+            let found = [AnyMemory, fact, view, Goal].map(|entry| wanted.ranks(entry));
+            assert_eq!(found, ranked, "{wanted:?}");
+        }
     }
 
     fn vector(space: &EmbeddingSpace, head: [f32; 2]) -> SpaceVector {
@@ -852,8 +903,9 @@ mod tests {
     }
 
     /// The reference index ranks by best chunk, narrows to owners, head status
-    /// and the query's space, skips goals, replaces a version with a higher
-    /// generation, and fences delayed puts after delete or retry.
+    /// and the query's space, keeps Goals out of a search of memories, replaces a
+    /// version with a higher generation, and fences delayed puts after delete or
+    /// retry.
     #[tokio::test]
     async fn the_in_memory_index_ranks_best_chunks_of_readable_memories() {
         let index = InMemoryVectorIndex::default();
@@ -960,6 +1012,74 @@ mod tests {
                 .candidates
                 .is_empty()
         );
+    }
+
+    /// Memories and Goals share the index and never a window: each kind's
+    /// request ranks its own, by owner and by exact version, though an entry of
+    /// the other is the nearest of all. A Goal's schema and version narrow it as a memory's
+    /// do, and one published without a schema stays a candidate.
+    #[tokio::test]
+    async fn the_in_memory_index_ranks_goals_apart_from_memories() {
+        let index = InMemoryVectorIndex::default();
+        let space = EmbeddingSpace::new("m", EmbeddingDim::D384);
+        let owner = OwnerId::from(UserId::new(Uuid::from_u128(10)));
+        let goal = |id| EmbeddableEntityRef::Goal(GoalId::new(Uuid::from_u128(id)));
+        let schema = |id: &str| Some(SchemaId::new(id.into()));
+        let near = [vector(&space, [1.0, 0.0])];
+        let far = [vector(&space, [1.0, 1.0])];
+        let aside = [vector(&space, [0.0, 1.0])];
+        let put = |entity, schema_id, generation, is_head, vectors| VectorPut {
+            entity,
+            schema_id,
+            owner,
+            version: 1,
+            generation,
+            is_head,
+            vectors,
+        };
+        index
+            .put_batch(&[
+                put(memory(1), schema("notes"), 1, true, &near),
+                put(memory(2), schema("notes"), 2, true, &far),
+                put(goal(3), schema("tasks"), 3, false, &near),
+                put(goal(4), schema("tasks"), 4, true, &far),
+                put(goal(5), schema("plans"), 5, true, &aside),
+                put(goal(6), None, 6, true, &far),
+            ])
+            .await
+            .unwrap();
+        let ranked = async |filter: VectorCandidateFilter, [query]: &[SpaceVector; 1], window| {
+            let page = index.nearest(&filter, query, window).await.unwrap();
+            let ids = page.candidates.iter();
+            ids.map(|c| c.memory_id.into_inner().as_u128())
+                .collect::<Vec<_>>()
+        };
+        let memories = VectorCandidateFilter {
+            owners: vec![owner],
+            ..VectorCandidateFilter::default()
+        };
+        let goals = VectorCandidateFilter {
+            kind: VectorCandidateKind::Goal,
+            ..memories.clone()
+        };
+        let tasks = VectorCandidateFilter {
+            schema_ids: vec![SchemaId::new("tasks".into())],
+            ..goals.clone()
+        };
+        let versions = VectorCandidateFilter {
+            owners: vec![],
+            memories: [1, 3, 4]
+                .map(|id| MemoryId::new(Uuid::from_u128(id)))
+                .into(),
+            supersession: SupersessionStatus::IncludeSuperseded,
+            ..goals.clone()
+        };
+        assert_eq!(ranked(memories.clone(), &near, 10).await, [1, 2]);
+        assert_eq!(ranked(memories, &aside, 1).await, [2]);
+        assert_eq!(ranked(goals.clone(), &near, 10).await, [6, 4, 5]);
+        assert_eq!(ranked(goals, &near, 1).await, [6]);
+        assert_eq!(ranked(tasks, &near, 10).await, [6, 4]);
+        assert_eq!(ranked(versions, &near, 10).await, [3, 4]);
     }
 
     #[tokio::test]
