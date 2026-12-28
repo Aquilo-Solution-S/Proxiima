@@ -571,8 +571,22 @@ async fn a_groups_turns_stand_apart_for_its_members_only() -> TestResult {
     assert_eq!(apart(&recalled, "handle"), [said.as_str()]);
     assert_eq!(apart(&recalled, "space"), [space.to_string()]);
 
+    // Without `space` the question reaches the group; `current` is the
+    // member's own space alone.
+    let anywhere = json!({"question": "anchor"});
+    let own = json!({"question": "anchor", "space": "current"});
+    let recalled = env
+        .call_as_member(member, &authz, RECALL, anywhere.clone())
+        .await?;
+    assert_eq!(apart(&recalled, "handle"), [said.as_str()]);
+    assert_eq!(apart(&recalled, "space"), [space.to_string()]);
+    let recalled = env.call_as_member(member, &authz, RECALL, own).await?;
+    assert_eq!(recalled["conversations"]["turns"], json!([]), "{recalled}");
+
     env.revoke(&authz).await?;
     let found = env.call_as(member, SEARCH, search).await?;
+    assert_eq!(found["conversations"]["turns"], json!([]), "{found}");
+    let found = env.call_as(member, RECALL, anywhere).await?;
     assert_eq!(found["conversations"]["turns"], json!([]), "{found}");
     assert!(env.call_as(member, RECALL, question).await.is_err());
     env.shutdown().await;

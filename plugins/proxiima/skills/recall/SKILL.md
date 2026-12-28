@@ -9,11 +9,14 @@ The server's `proxiima://how-to` resource documents the tools and handles
 named here, and what each search argument does. This skill only puts them in
 order.
 
-1. **Find the spaces first.** Call `core_memory_spaces`, then recall in each
-   space the question concerns. Judgment: skip this when the host offers one
-   space. Why: an omitted `space` reads the current owner alone, so a memory
-   written in another space is absent without any sign of it. Example: a
-   decision stored in the team's space is invisible to a recall in your own.
+1. **Name a space only to leave the others out.** A `core_recall` question
+   without `space` is asked in every space you may read (for `kind: "Goal"` in
+   the current one), and each match names its own. `core_search_memories` does
+   the same with `all_spaces: true`.
+   Judgment: when the question is about one space, name its key from
+   `core_memory_spaces`. Why: with several spaces, the matches of one can push
+   out those of another. Example: "what did the team decide" is a recall in
+   the team's space.
 2. **Choose the read by what you hold.**
    - A question or a situation, and no handle yet: `core_recall`. It returns
      short sketches (no bodies) of what the situation is about, the

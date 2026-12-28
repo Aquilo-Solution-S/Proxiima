@@ -384,7 +384,13 @@ pub fn how_to_markdown(
             out.push_str(&guidance);
             out.push(' ');
         }
-        out.push_str("Omitted `space` preserves the current bound owner. Space keys are selectors only; every write/read is re-authorized by the server. A cross-space derivation or interpretation may ground in readable handles outside the selected write space.\n\n");
+        out.push_str("Omitted `space` preserves the current bound owner");
+        if s.recall {
+            out.push_str(
+                ", except in a `core_recall` question, which then asks every space you may read (`current` alone for `kind: \"Goal\"`)",
+            );
+        }
+        out.push_str(". Space keys are selectors only; every write/read is re-authorized by the server. A cross-space derivation or interpretation may ground in readable handles outside the selected write space.\n\n");
     }
     push_capture_table(&mut out, s);
     push_deciding(&mut out, s);
@@ -1112,16 +1118,20 @@ fn push_reading(out: &mut String, s: Surface) {
     let mut n = 1u8;
     if s.recall {
         let search_first = if s.search {
-            " A sketch is cut short: search before you rely on one."
+            " A sketch is cut short: search before you rely on one. When `has_more`, a search over \
+             the same spaces with `schema_id: \"core/utterance-v1\"` pages through them \
+             (`all_spaces: true` where you named none)."
         } else {
             ""
         };
         let _ = writeln!(
             out,
-            "{n}. `core_recall` — cue packet (question ∪ subjects): question matches, \
-             Perspectives, and Active or InProgress Goals come from the selected space (default `current`, \
-             echoed in `space`), while each sketch's `space` names its own home. This is how \
-             Self is retrieved. When question matches fill the packet, the first eligible \
+            "{n}. `core_recall` — cue packet (question ∪ subjects): question matches \
+             come from every space you may read, or from the selected space alone when you name \
+             one or ask for `kind: \"Goal\"`; the subjects' Perspectives and Active or \
+             InProgress Goals come from the selected space (default `current`, echoed in \
+             `space`). Each sketch's `space` names its own home. This is how Self is retrieved. \
+             When question matches fill the packet, the first eligible \
              Goal motivated by a supplied current Perspective takes the last question slot. \
              Conversation turns that match the question stand apart in `conversations`: the \
              best few, newest first.{search_first}"
@@ -1890,7 +1900,8 @@ mod tests {
             how_to.contains(&format!(
                 "## Memory spaces\n\nIn multi-space hosts, call `core_memory_spaces` before \
                  durable memory writes. {SPACES_CLAUSE_FULL} Omitted `space` preserves the \
-                 current bound owner. Space keys are selectors only;"
+                 current bound owner, except in a `core_recall` question, which then asks every \
+                 space you may read (`current` alone for `kind: \"Goal\"`). Space keys are selectors only;"
             )),
             "{how_to}"
         );

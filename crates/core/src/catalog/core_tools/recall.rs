@@ -10,25 +10,20 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::MemoryId;
-use crate::engine::{GetMemoriesReadRequest, SearchReadRequest, SearchReadResponse};
+use crate::engine::GetMemoriesReadRequest;
 use crate::protocol::tool as protocol_tool;
 use crate::verbs::goal_write::GoalState;
-use crate::verbs::query::{
-    EntityKind, GoalMotivationFilter, MemorySearchRequest, QueryRequest, SearchMode,
-    SupersessionStatus,
-};
-use crate::{FactPayload, NextTurn, Tool, ToolCtx, ToolError, UtteranceV1};
+use crate::verbs::query::{EntityKind, GoalMotivationFilter, QueryRequest, SupersessionStatus};
+use crate::{NextTurn, Tool, ToolCtx, ToolError};
 use uuid::Uuid;
 
-use super::turn::{
-    Listed, StoredTurn, Turn, TurnCopy, TurnPlace, choose, merge_copies, newest_first, turn_place,
-};
+use super::search_memories::SearchConversations;
+use super::search_memories::recall_question::RecallQuestion;
+use super::turn::{Turn, TurnCopy, newest_first};
 
 const DEFAULT_LIMIT: u32 = crate::ledger!(Proxiima.Query.defaultRecallLimit);
 const MAX_LIMIT: u32 = crate::ledger!(Proxiima.Query.maxRecallLimit);
 const MAX_SUBJECTS: usize = crate::ledger!(Proxiima.Query.maxRecallSubjects);
-const TURNS_SHOWN: u32 = crate::ledger!(Proxiima.Search.recallConversationsMax);
-const TURNS_READ_PER_SHOWN: u32 = crate::ledger!(Proxiima.Search.copiesReadPerHit);
 const SKETCH_CHARS: usize = crate::ledger!(Proxiima.Query.sketchChars);
 
 #[derive(Debug, Default)]
@@ -39,7 +34,7 @@ pub struct RecallArgs {
     #[serde(default)]
     #[schemars(
         length(max = crate::catalog::MAX_QUERY_CHARS),
-        description = "Question / situation text. Combined with subjects as the cue. At least one of question or subjects is required."
+        description = "Question / situation text. At least one of question or subjects is required."
     )]
     pub question: Option<String>,
     #[serde(default)]
@@ -50,7 +45,7 @@ pub struct RecallArgs {
     pub subjects: Vec<String>,
     #[serde(default)]
     #[schemars(
-        description = "Perspective also keeps Active/InProgress Goals assigned to returned Perspectives and the selected owner's unassigned ones."
+        description = "Perspective also keeps the selected space's Active/InProgress Goals: those of its returned Perspectives and the unassigned."
     )]
     pub kind: Option<EntityKind>,
     #[serde(default = "default_limit")]
@@ -60,7 +55,9 @@ pub struct RecallArgs {
     )]
     pub limit: u32,
     #[serde(default)]
-    #[schemars(description = "Memory space key from core_memory_spaces. Defaults to `current`.")]
+    #[schemars(
+        description = "Key from core_memory_spaces. Omit for all readable spaces (kind Goal: `current`)."
+    )]
     pub space: Option<String>,
 }
 
@@ -71,8 +68,10 @@ fn default_limit() -> u32 {
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct RecallOutput {
     /// The selected space key (`current` for the session's bound owner,
-    /// otherwise the owner key from `core_memory_spaces`) for question matches,
-    /// Perspectives, and Active or `InProgress` Goals.
+    /// otherwise the owner key from `core_memory_spaces`) for the subjects'
+    /// Perspectives and Active or `InProgress` Goals. Question matches come
+    /// from it alone when the request names it or asks for Goals, else from
+    /// every readable space; each names its own.
     pub space: String,
     pub sketches: Vec<RecallSketch>,
     /// The conversation turns that match the question, apart from `sketches`,
@@ -80,9 +79,9 @@ pub struct RecallOutput {
     /// where `kind` asks for no Facts (`Proxiima.Query.turnPlace`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversations: Option<RecallConversations>,
-    /// The question leg ran lexical-only: the space's Owner had no route
-    /// meeting its minimum revision, the embedding call failed, or storage
-    /// refused the vector read.
+    /// The question leg ran lexical-only in a space it read: the space's
+    /// Owner had no route meeting its minimum revision, the embedding call
+    /// failed, or storage refused the vector read.
     ///
     /// Declared rather than logged. A silent Hybrid→Lexical degrade reads to
     /// the caller as "nothing is remembered about X" during what is actually a
@@ -95,11 +94,12 @@ pub struct RecallOutput {
 #[derive(Debug, Serialize, Deserialize, JsonSchema, Clone)]
 pub struct RecallConversations {
     /// The best matches, at most `limit` and never more than
-    /// `Proxiima.Search.recallConversationsMax`, newest first; turns without a
+    /// `Proxiima.Search.conversationHitsMax`, newest first; turns without a
     /// known time stand last (`Proxiima.Query.standsBefore`).
     pub turns: Vec<RecallTurn>,
-    /// Whether more turns matched than are shown: `core_search_memories` with
-    /// `schema_id: "core/utterance-v1"` pages through all of them.
+    /// Whether more turns matched than are shown: `core_search_memories` over
+    /// the same spaces with `schema_id: "core/utterance-v1"` pages through all
+    /// of them.
     pub has_more: bool,
 }
 
@@ -177,7 +177,7 @@ impl Tool for RecallTool {
     const OPEN_WORLD: bool = false;
     const NAME: &'static str = protocol_tool::CORE_RECALL;
     const TITLE: &'static str = "Recall a memory";
-    const DESCRIPTION: &'static str = "Recall sketches for a question and/or subject handles: question matches, Perspectives, and Active/InProgress Goals come from one selected space (default current); readable Fact/Abstraction subjects from any space. No bodies. Conversation turns that match come apart in `conversations`, newest first and cut short: search before you rely on one, and say its tool and day where known. Use core_search_memories for filters or several spaces.";
+    const DESCRIPTION: &'static str = "Recall sketches for a question and/or subject handles. A question asks every readable space, or `space` alone if given or for kind Goal; Perspectives and Active/InProgress Goals from `space` (default current), other subjects from any. No bodies. Matching conversation turns stand apart in `conversations`, newest first and cut short: search before you rely on one, and say its tool and day where known. Use core_search_memories for filters.";
     const EFFECT: Option<ToolEffect> = Some(ToolEffect::ReadOnly);
     type Args = RecallArgs;
     type Output = RecallOutput;
@@ -221,16 +221,17 @@ async fn recall(ctx: ToolCtx, args: RecallArgs) -> Result<RecallOutput, ToolErro
     collect_subjects(&ctx, &reader, space.owner, &subjects, &mut packet).await?;
     collect_cue_touch(&ctx, &reader, space.owner, &subjects, &mut packet).await?;
     if let Some(query) = question {
-        (conversations, degraded_to_lexical) = collect_question(
-            &ctx,
-            &reader,
-            space.owner,
+        // Goals come from the selected space's Perspectives, so a question
+        // for Goals alone looks nowhere else.
+        let goals_only = args.kind == Some(EntityKind::Goal);
+        let question = RecallQuestion {
             query,
-            args.kind,
+            kind: args.kind,
             limit,
-            &mut packet,
-        )
-        .await?;
+            space: (args.space.is_some() || goals_only).then_some(space.key.as_str()),
+        };
+        (conversations, degraded_to_lexical) =
+            collect_question(&ctx, &reader, &question, &mut packet).await?;
     }
     mark_perspective_heads(&reader, &mut packet).await?;
     if includes_goals(args.kind) {
@@ -337,193 +338,56 @@ async fn collect_cue_touch(
 async fn collect_question(
     ctx: &ToolCtx,
     reader: &RowReader<'_>,
-    owner: crate::OwnerId,
-    query: &str,
-    kind: Option<EntityKind>,
-    limit: u32,
+    question: &RecallQuestion<'_>,
     packet: &mut Packet,
 ) -> Result<(Option<RecallConversations>, bool), ToolError> {
-    let engine = ctx.engine();
-    let query = crate::validate_search_query(query)?;
-    let admits_turns = kind.is_none_or(|kind| kind == EntityKind::Fact);
-    let kind = kind.filter(|kind| *kind != EntityKind::Goal);
-    // Route and search the Owner the read gate resolves the space to: a
-    // host's owner resolver may answer another Owner than the key names.
-    let authorized = engine.authorize_search_owner(ctx.authz(), &owner).await?;
-    let owner = authorized.owner();
-    // Recall always intends Hybrid, so every way of not getting it — no
-    // route for the owner, a route below its minimum revision, a client
-    // whose call failed, or storage refusing the vector read — is the same
-    // fact to the caller: the semantic leg did not run. `degraded` carries it
-    // to the wire instead of leaving it in a log line the caller cannot see.
-    let semantic = match engine.embedding_route_at_floor(&owner).await {
-        Ok(route) => match route.current_client() {
-            Some(embed) => embed_query(embed, query)
-                .await
-                .map(|vector| (vector, route.revision()))
-                .ok(),
-            None => None,
-        },
-        Err(err) => {
-            tracing::warn!(error = %err, "recall embedding route refused; degrading to lexical");
-            None
-        }
-    };
-    let search = QuestionSearch {
-        ctx,
-        authorized,
-        query,
-        semantic,
-    };
-    // `Proxiima.Query.questionReadsSchema`: the schemas left out come from
-    // their contracts, so a schema written in bulk states it once.
-    let left_out = ctx.registry().recall_left_out_schema_ids();
-    let matches = search.read(limit, false, |search| {
-        search.kind = kind;
-        search.exclude_schema_ids = left_out.to_vec();
-    });
-    let shown = limit.min(TURNS_SHOWN);
-    let place = turn_place(true, false, admits_turns, false);
-    let turns = (place == TurnPlace::Conversations).then(|| {
-        search.read(shown * TURNS_READ_PER_SHOWN, true, |search| {
-            search.kind = Some(EntityKind::Fact);
-            search.schema_id = Some(crate::SchemaId::new(UtteranceV1::SCHEMA_ID.into()));
-        })
-    });
-    let (matches, turns) =
-        futures::future::join(matches, futures::future::OptionFuture::from(turns)).await;
-    let (page, mut degraded) = matches?;
-    let conversations = match turns.transpose()? {
-        Some((page, turns_degraded)) => {
-            degraded |= turns_degraded;
-            Some(recalled_turns(ctx, page, shown)?)
-        }
-        None => None,
-    };
-    let ids: Vec<MemoryId> = page.memories.iter().map(|row| row.memory_id).collect();
-    let sketches = load_sketches_in_order(reader, &ids).await?;
+    let answer = question.ask(ctx).await?;
+    let sketches = load_sketches_in_order(reader, &answer.memories).await?;
     for sketch in sketches {
         packet.insert(ctx, &sketch, RecallReason::Question);
         packet.set_head(sketch.id, true);
     }
-    Ok((conversations, degraded))
+    let conversations = answer
+        .turns
+        .map(|found| recalled_turns(ctx, found))
+        .transpose()?;
+    // Declared, not logged: the caller cannot see a log line.
+    Ok((conversations, answer.degraded_to_lexical))
 }
 
-/// One question over one admitted space, embedded once.
-struct QuestionSearch<'a> {
-    ctx: &'a ToolCtx,
-    authorized: crate::engine::AuthorizedSearchOwner,
-    query: &'a str,
-    /// The embedded question and the revision of its route.
-    semantic: Option<(crate::SpaceVector, Option<u64>)>,
-}
-
-impl QuestionSearch<'_> {
-    /// Runs the question over what `narrow` leaves, and says whether it ran
-    /// lexical-only.
-    async fn read(
-        &self,
-        limit: u32,
-        include_body: bool,
-        narrow: impl Fn(&mut MemorySearchRequest),
-    ) -> Result<(SearchReadResponse, bool), ToolError> {
-        let owner = self.authorized.owner();
-        let request = |semantic: Option<&(crate::SpaceVector, Option<u64>)>| {
-            let mode = match semantic {
-                Some(_) => SearchMode::Hybrid,
-                None => SearchMode::Lexical,
-            };
-            let mut search = MemorySearchRequest {
-                route_revisions: semantic
-                    .map(|(_, revision)| (owner, *revision))
-                    .into_iter()
-                    .collect(),
-                semantic: semantic.map(|(vector, _)| vector.clone()),
-                // Keep question matches in the selected memory space.
-                ..MemorySearchRequest::matching(
-                    crate::verbs::query::MemorySearchScope::Owners(vec![owner]),
-                    self.query.to_string(),
-                    mode,
-                    limit,
-                )
-            };
-            narrow(&mut search);
-            SearchReadRequest {
-                search,
-                include_body,
-                neighbor_edges: crate::NeighborEdges::None,
-            }
-        };
-        let (engine, authz) = (self.ctx.engine(), self.ctx.authz());
-        if let Some(semantic) = &self.semantic {
-            match engine
-                .search_authorized_owners(authz, &[self.authorized], &request(Some(semantic)))
-                .await
-            {
-                Ok(page) => return Ok((page, false)),
-                Err(crate::engine::SearchReadError::Unavailable(err)) => {
-                    tracing::warn!(error = %err, "recall vector read refused; degrading to lexical");
-                }
-                Err(crate::engine::SearchReadError::Protocol(err)) => return Err(err.into()),
-            }
-        }
-        let page = engine
-            .search_authorized_owners(authz, &[self.authorized], &request(None))
-            .await
-            .map_err(crate::ProtocolError::from)?;
-        Ok((page, true))
-    }
-}
-
-/// The best `shown` messages of a page of turns, newest first.
+/// The turns a search stands apart, as sketches, newest first.
 fn recalled_turns(
     ctx: &ToolCtx,
-    page: SearchReadResponse,
-    shown: u32,
+    found: SearchConversations,
 ) -> Result<RecallConversations, ToolError> {
-    let mut payloads: HashMap<MemoryId, _> = page
-        .payloads
+    let mut turns = found
+        .turns
         .into_iter()
-        .map(|payload| (payload.memory_id, payload))
-        .collect();
-    let mut listed = Vec::with_capacity(page.memories.len());
-    for row in page.memories {
-        let (words, text, next_turn) = payloads
-            .remove(&row.memory_id)
-            .and_then(|payload| Some((payload.turn?, payload.body?, payload.next_turn)))
-            .ok_or_else(|| ToolError::Other("a recalled turn has no payload".into()))?;
-        let turn = Turn::of(&words, row.occurred_at, row.created_at);
-        let memory = row.memory_id.into_inner();
-        let recalled = RecallTurn {
-            handle: memory.to_string(),
-            space: super::memory_spaces::space_key_for_owner(ctx, row.owner_id),
-            sketch: truncate_sketch(&text),
-            turn: turn.clone(),
-            next_turn,
-            copies: Vec::new(),
-        };
-        listed.push(Listed::turn(
-            recalled,
-            StoredTurn {
-                memory,
-                owner: row.owner_id,
+        .map(|hit| {
+            let (turn, text) = hit
+                .turn
+                .zip(hit.body)
+                .ok_or_else(|| ToolError::Other("a recalled turn has no payload".into()))?;
+            Ok(RecallTurn {
+                handle: hit.memory,
+                // A hit repeats the key the search was asked for; a sketch
+                // names the space the memory is in.
+                space: super::memory_spaces::space_key_for_owner(
+                    ctx,
+                    crate::OwnerId::new(hit.owner),
+                ),
+                sketch: truncate_sketch(&text),
                 turn,
-                text,
-            },
-        ));
-    }
-    let messages = merge_copies(listed);
-    let shown = usize::try_from(shown).unwrap_or(usize::MAX);
-    let has_more = page.has_more || messages.len() > shown;
-    let mut turns: Vec<RecallTurn> = choose(messages, shown)
-        .into_iter()
-        .map(|message| {
-            let (recalled, copies) = message.into_parts();
-            RecallTurn { copies, ..recalled }
+                next_turn: hit.next_turn,
+                copies: hit.copies,
+            })
         })
-        .collect();
+        .collect::<Result<Vec<_>, ToolError>>()?;
     turns.sort_by(|one, two| newest_first(&one.turn, &two.turn));
-    Ok(RecallConversations { turns, has_more })
+    Ok(RecallConversations {
+        turns,
+        has_more: found.has_more,
+    })
 }
 
 async fn mark_perspective_heads(
@@ -947,19 +811,6 @@ fn question_reads_schema_matches_ledger_vectors() {
             "{row}"
         );
     }
-}
-
-async fn embed_query(
-    embed: &crate::embedding::BoundEmbeddingClient,
-    query: &str,
-) -> Result<crate::SpaceVector, String> {
-    embed
-        .embed_query(query, crate::embedding::QueryTask::DEFAULT)
-        .await
-        .map_err(|err| {
-            tracing::warn!(error = %err, "embedding provider failed");
-            "embedding provider error".to_string()
-        })
 }
 
 #[cfg(test)]

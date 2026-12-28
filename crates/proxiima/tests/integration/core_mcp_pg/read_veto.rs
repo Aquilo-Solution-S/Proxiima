@@ -181,8 +181,9 @@ async fn a_host_read_veto_hides_an_owner_from_every_read_and_citation_path() {
 
         let lineage_uri =
             format!("proxiima://memory/{m_p}/lineage?direction=descendants&depth=3&limit=50");
-        // A question cue searches the current space only (search is gated
-        // already); subject cues read sketches through the read set.
+        // A question asks every readable space; subject cues read sketches
+        // through the read set.
+        let question = serde_json::json!({"question":"vetoneedle"});
         let recall_args = serde_json::json!({"subjects":[m_p.clone(), m_gf.clone()],"limit":16});
         let think_args = serde_json::json!({"seeds":[m_p.clone()],"direction":"descendants",
             "depth":2,"limit":16});
@@ -207,6 +208,9 @@ async fn a_host_read_veto_hides_an_owner_from_every_read_and_citation_path() {
         );
         let recall = call("core_recall", recall_args.clone()).await?;
         assert!(recall_handles(&recall).contains(&m_gf), "{recall}");
+        let asked = call("core_recall", question.clone()).await?;
+        assert!(recall_handles(&asked).contains(&m_gf), "{asked}");
+        assert!(asked.to_string().contains(&turn_g), "{asked}");
         let think = call("core_think", think_args.clone()).await?;
         assert!(think_handles(&think).contains(&m_g), "{think}");
         call(
@@ -294,6 +298,9 @@ async fn a_host_read_veto_hides_an_owner_from_every_read_and_citation_path() {
             recalled.contains(&m_p),
             "the personal fact is still recalled: {recall}"
         );
+        let asked = call("core_recall", question).await?;
+        assert_eq!(recall_handles(&asked), vec![m_p.clone()], "{asked}");
+        assert!(!asked.to_string().contains(&turn_g), "{asked}");
         let think = call("core_think", think_args).await?;
         assert!(!think.to_string().contains(&m_g), "{think}");
 

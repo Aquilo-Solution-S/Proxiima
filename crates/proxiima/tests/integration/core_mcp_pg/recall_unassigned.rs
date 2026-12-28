@@ -214,3 +214,80 @@ async fn recall_question_and_perspective_subjects_respect_the_selected_owner() {
     built.shutdown().await;
     result.expect("recall question and Perspective subjects respect selected owner scope");
 }
+
+/// A question for Goals alone looks for the selected space's Perspectives: a
+/// better match of another readable space takes no place from them.
+#[tokio::test]
+async fn a_question_for_goals_stays_in_the_selected_space() {
+    let split_db = clone_split_core_db("proxiima_recall_goal_question")
+        .await
+        .expect("PG required for tests");
+    let personal = OwnerId::from(UserId::new(Uuid::now_v7()));
+    let shared = OwnerId::from(GroupId::new(Uuid::now_v7()));
+    let built = Proxiima::<AgentMemoryApp>::app()
+        .configure(|b| {
+            b.database_url(split_db.runtime_url().to_owned())
+                .store_number(0)
+                .platform_database_url(split_db.platform_url().to_owned())
+                .owner(personal)
+                .served_surface(proxiima_core::ServedSurface::All)
+        })
+        .build()
+        .await
+        .expect("host builds");
+    let tools = built.host().core_mcp_tools();
+    let authz = space_authz(personal, vec![personal, shared], Role::admin());
+    let authz = super::stored(split_db.name(), authz)
+        .await
+        .expect("roles stored");
+    let call = |owner, tool: &'static str, args| {
+        call_test_model_tool(&tools, authz.clone(), owner, tool, args)
+    };
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let source = handle_of(
+            &call(
+                personal,
+                "core_remember",
+                serde_json::json!({"title": "orchard", "body": "orchard visit"}),
+            )
+            .await?,
+        )?;
+        let stance = handle_of(
+            &call(
+                personal,
+                "core_interpret",
+                serde_json::json!({"claim": "the quince needs a long season", "subjects": [source]}),
+            )
+            .await?,
+        )?;
+        let goal = handle_of(
+            &call(personal, "core_goal", goal_args("plant it early", Some(&stance))).await?,
+        )?;
+        call(
+            shared,
+            "core_remember",
+            serde_json::json!({"title": "quince", "body": "quince"}),
+        )
+        .await?;
+
+        // Control: over both spaces the group's note is the better match.
+        let best = call(
+            personal,
+            "core_recall",
+            serde_json::json!({"question": "quince", "limit": 1}),
+        )
+        .await?;
+        assert_eq!(best["sketches"][0]["kind"], "Fact", "{best}");
+        let goals = call(
+            personal,
+            "core_recall",
+            serde_json::json!({"question": "quince", "kind": "Goal", "limit": 1}),
+        )
+        .await?;
+        assert_eq!(goals["sketches"][0]["handle"], goal, "{goals}");
+        Ok(())
+    }
+    .await;
+    built.shutdown().await;
+    result.expect("a question for Goals");
+}

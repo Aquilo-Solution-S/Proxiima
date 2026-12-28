@@ -472,14 +472,14 @@ def recallHasCue : (hasQuestion : Bool) → (hasSubjects : Bool) → Bool
   | true, true | true, false | false, true => true
   | false, false => false
 
-/-- Which Perspective heads can supply an assigned Goal for the remaining recall space. -/
+/-- Which Perspective heads of the selected space can supply an assigned Goal for the remaining recall space. -/
 inductive RecallGoalSlot where
   | available
   | question
   | occupied
   deriving DecidableEq
 
-/-- Free slots accept any recalled head. Only a supplied Perspective can displace the last question match. -/
+/-- Free slots accept any recalled head of the selected space. Only a supplied Perspective can displace the last question match. -/
 def recallGoalSource : RecallGoalSlot → (explicitSubject : Bool) → Bool
   | .available, true | .available, false | .question, true => true
   | .question, false | .occupied, true | .occupied, false => false
