@@ -369,7 +369,7 @@ fn recalled_turns(
                 .zip(hit.body)
                 .ok_or_else(|| ToolError::Other("a recalled turn has no payload".into()))?;
             Ok(RecallTurn {
-                handle: hit.memory,
+                handle: hit.memory.to_string(),
                 // A hit repeats the key the search was asked for; a sketch
                 // names the space the memory is in.
                 space: super::memory_spaces::space_key_for_owner(

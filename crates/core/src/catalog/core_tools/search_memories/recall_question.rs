@@ -113,7 +113,7 @@ impl RecallQuestion<'_> {
             memories: found
                 .hits
                 .iter()
-                .map(|hit| MemoryId::new(hit.shown().memory_id))
+                .map(|hit| MemoryId::new(hit.shown().memory))
                 .collect(),
             turns,
             degraded_to_lexical: degraded,
