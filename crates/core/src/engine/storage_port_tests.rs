@@ -227,6 +227,7 @@ impl crate::MemoryReadPort for ReadOnlyFake {
                 body: None,
                 turn: None,
                 next_turn: None,
+                person_reply: None,
                 citation: self.cited.clone(),
             })
             .collect())

@@ -215,7 +215,10 @@ impl MemoryReadPort for PgStorage {
             // together.
             let mut next = verbs::query::load_next_turns_on_connection(&mut read, next_of).await?;
             for row in &mut rows {
-                row.next_turn = next.remove(&row.memory_id);
+                if let Some(after) = next.remove(&row.memory_id) {
+                    row.next_turn = Some(after.next);
+                    row.person_reply = after.person_reply;
+                }
             }
         }
         Ok(rows)

@@ -92,10 +92,10 @@ def standsAfterDatedTurns : (ranked : Bool) → (timeSent : Bool) → Bool
 theorem an_undated_turn_ranks_below_every_dated_one :
     standsAfterDatedTurns true false = true ∧ standsAfterDatedTurns true true = false := by decide
 
-/-- Maximum characters of the line a found turn carries of the turn after it. -/
+/-- Maximum characters of each line a found turn carries of what was said after it. -/
 def nextTurnLineMaxChars : Nat := 160
 
-/-- Whether a turn a search or a recall found carries the first line of the turn after it in its conversation, in the order `Proxiima.Query.conversationPageKeys`: the next one the caller reads there, so a turn that is gone is passed over. -/
+/-- Whether a turn a search or a recall found carries the first line of the turn after it in its conversation, in the order `Proxiima.Query.conversationPageKeys`: the next one the caller reads there, so a turn that is gone is passed over. Where the agent said it, the person's next turn after it is their reply, and its first line comes with it, except on a turn from another store. -/
 def showsNextTurn : (ranked : Bool) → (ownerReadable : Bool) → Bool
   | true, true => true
   | true, false | false, true | false, false => false

@@ -373,7 +373,9 @@ A turn a `query` finds, in `memories`, `conversations` or a recall, carries
 conversation, so that a found question shows its answer. It is the next turn a
 read from the hit would list: a forgotten one is passed over. It is absent
 when no readable turn follows, and where the caller does not read the turn's
-space.
+space. Where that turn is the agent's, `person_reply` is the first line of the
+next one the person said: a decision often is their answer to a suggestion. A
+hit from another store carries none.
 
 A tool that forks a conversation copies its turns into the new one. A search
 with a query and a recall show such a message once on each page, by the turn

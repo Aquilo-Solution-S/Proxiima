@@ -1173,7 +1173,7 @@ macro_rules! ledger {
     (Proxiima.Search.copiesReadPerHit) => {
         4
     };
-    // Maximum characters of the line a found turn carries of the turn after it.
+    // Maximum characters of each line a found turn carries of what was said after it.
     (Proxiima.Search.nextTurnLineMaxChars) => {
         160
     };

@@ -115,6 +115,11 @@ pub struct RecallTurn {
     /// when no readable turn follows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_turn: Option<NextTurn>,
+    /// Where `next_turn` is the agent's: the first line of the next turn the
+    /// person said, so that a suggestion shows what they made of it. Absent
+    /// when they said no more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person_reply: Option<String>,
     /// The other turns that store this message, as a forked conversation
     /// leaves them, by admission. Absent when there are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -379,6 +384,7 @@ fn recalled_turns(
                 sketch: truncate_sketch(&text),
                 turn,
                 next_turn: hit.next_turn,
+                person_reply: hit.person_reply,
                 copies: hit.copies,
             })
         })
