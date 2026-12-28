@@ -108,6 +108,11 @@ impl Fixture {
         })
     }
 
+    async fn catch_ups(&self) -> TestResult<i64> {
+        let count = sqlx::query_scalar("SELECT count(*) FROM proxiima_core.embedding_catch_ups");
+        Ok(count.fetch_one(self.pg.pool_for_tests()).await?)
+    }
+
     fn context(&self) -> GoalAtomicContext<'_> {
         GoalAtomicContext {
             registry: &self.registry,
@@ -178,7 +183,11 @@ impl Fixture {
     async fn set(&self, request: &str, grounds: Grounds) -> TestResult<GoalWriteOutcome> {
         Ok(self
             .pg
-            .create_goal_atomic(&self.set_request(request, grounds, &[]), &self.permit)
+            .create_goal_atomic(
+                &self.set_request(request, grounds, &[]),
+                &proxiima_core::WriteSpaces::declined(),
+                &self.permit,
+            )
             .await?)
     }
 
@@ -241,6 +250,7 @@ impl Fixture {
                     request_id: key(request),
                     context: self.context(),
                 },
+                &proxiima_core::WriteSpaces::declined(),
                 GoalEditPermit::Owner(&self.permit),
             )
             .await?;
@@ -317,9 +327,12 @@ where
         done = &mut retry => panic!("the retry answered before its first write committed: {done:?}"),
         waiter = waiter_of(pool, first_pid) => { waiter?; }
     }
+    let before = f.catch_ups().await?;
     park.commit().await?;
     let first = first.await?;
     let retry = retry.await?;
+    // The first write names no space; the retry wrote nothing to catch up on.
+    assert_eq!(f.catch_ups().await?, before + 1);
     Ok((first, retry))
 }
 
@@ -334,9 +347,17 @@ async fn an_overlapping_set_retry_replays_its_committed_write() {
         let (first, retry) = overlap(
             &f,
             park,
-            f.pg.create_goal_atomic(&request, &f.permit),
+            f.pg.create_goal_atomic(
+                &request,
+                &proxiima_core::WriteSpaces::unrouted(f.owner),
+                &f.permit,
+            ),
             q.goal_id,
-            f.pg.create_goal_atomic(&request, &f.permit),
+            f.pg.create_goal_atomic(
+                &request,
+                &proxiima_core::WriteSpaces::unrouted(f.owner),
+                &f.permit,
+            ),
         )
         .await?;
         assert!(!first.idempotent_replay);
@@ -359,9 +380,17 @@ async fn an_overlapping_modify_retry_replays_its_committed_write() {
         let (first, retry) = overlap(
             &f,
             park,
-            f.pg.modify_goal_atomic(&request, GoalEditPermit::Owner(&f.permit)),
+            f.pg.modify_goal_atomic(
+                &request,
+                &proxiima_core::WriteSpaces::unrouted(f.owner),
+                GoalEditPermit::Owner(&f.permit),
+            ),
             q.goal_id,
-            f.pg.modify_goal_atomic(&request, GoalEditPermit::Owner(&f.permit)),
+            f.pg.modify_goal_atomic(
+                &request,
+                &proxiima_core::WriteSpaces::unrouted(f.owner),
+                GoalEditPermit::Owner(&f.permit),
+            ),
         )
         .await?;
         assert!(!first.idempotent_replay);
@@ -371,9 +400,13 @@ async fn an_overlapping_modify_retry_replays_its_committed_write() {
         // A changed list under the same key still conflicts.
         let changed = f.modify_request(s.goal_id, "modify-s-q", &[]);
         assert!(
-            f.pg.modify_goal_atomic(&changed, GoalEditPermit::Owner(&f.permit))
-                .await
-                .is_err(),
+            f.pg.modify_goal_atomic(
+                &changed,
+                &proxiima_core::WriteSpaces::unrouted(f.owner),
+                GoalEditPermit::Owner(&f.permit)
+            )
+            .await
+            .is_err(),
             "a changed declaration under the key is no replay"
         );
         Ok(())
@@ -394,9 +427,17 @@ async fn an_overlapping_decompose_retry_replays_its_committed_write() {
         let (first, retry) = overlap(
             &f,
             park,
-            f.pg.decompose_goal_atomic(&request, &f.permit),
+            f.pg.decompose_goal_atomic(
+                &request,
+                &proxiima_core::WriteSpaces::unrouted(f.owner),
+                &f.permit,
+            ),
             q.goal_id,
-            f.pg.decompose_goal_atomic(&request, &f.permit),
+            f.pg.decompose_goal_atomic(
+                &request,
+                &proxiima_core::WriteSpaces::unrouted(f.owner),
+                &f.permit,
+            ),
         )
         .await?;
         assert!(!first.idempotent_replay);
@@ -430,34 +471,42 @@ async fn a_unit_waits_for_its_owners_first_write_before_it_takes_the_key() {
             evidence: &[],
             memories: Vec::new(),
         };
-        let mut first = super::super::authority::begin_goal_work(&f.pg, &f.permit, &named).await?;
+        let spaces = proxiima_core::WriteSpaces::unrouted(f.owner);
+        let (mut first, _) =
+            super::super::authority::begin_goal_work(&f.pg, &f.permit, &named, &spaces).await?;
         let first_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(&mut *first)
             .await?;
         let mut unit = WriteSessionFactory::begin(&f.pg, f.permit.owner_scope()).await?;
-        let in_unit = unit.create_goal(&request, &f.permit);
-        tokio::pin!(in_unit);
-        tokio::select! {
-            biased;
-            done = &mut in_unit => panic!("the unit did not wait: {done:?}"),
-            waiter = waiter_of(f.pg.pool_for_tests(), first_pid) => { waiter?; }
-        }
-        let (stored, _) = super::super::commands::create_goal_in_tx(
-            &mut first,
-            &f.pg.sidecars,
-            &f.pg.goal_heads(),
-            &request,
-            super::super::CreatePermit {
-                permit: &f.permit,
-                role_read: true,
-            },
-            f.pg.store_number,
-        )
-        .await?;
-        first.commit().await?;
-        let replayed = in_unit.await?;
+        let (stored, replayed) = {
+            let in_unit = unit.create_goal(&request, &spaces, &f.permit);
+            tokio::pin!(in_unit);
+            tokio::select! {
+                biased;
+                done = &mut in_unit => panic!("the unit did not wait: {done:?}"),
+                waiter = waiter_of(f.pg.pool_for_tests(), first_pid) => { waiter?; }
+            }
+            let (stored, _) = super::super::commands::create_goal_in_tx(
+                &mut first,
+                &f.pg.sidecars,
+                &f.pg.goal_heads(),
+                &request,
+                &spaces,
+                super::super::CreatePermit {
+                    permit: &f.permit,
+                    role_read: true,
+                },
+                f.pg.store_number,
+            )
+            .await?;
+            first.commit().await?;
+            (stored, in_unit.await?)
+        };
         assert!(replayed.idempotent_replay, "{replayed:?}");
         assert_eq!(replayed.goal_id, stored.goal_id);
+        // The other set wrote the version and has not persisted its route here.
+        unit.commit().await?;
+        assert_eq!(f.catch_ups().await?, 0);
         Ok(())
     }
     .await;

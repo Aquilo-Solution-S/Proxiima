@@ -18,39 +18,138 @@ const RECONCILE_PAGE: i64 = proxiima_core::ledger!(Proxiima.Embeddings.reconcile
 /// table however many Owners hold stale claims.
 const RECLAIM_OWNER_PAGE: i64 = proxiima_core::ledger!(Proxiima.Embeddings.reconcileOwnerPageSize);
 
+/// The next `$limit` live memories and Goal versions of every Owner after
+/// `$after`, in key order: the page of a pass over every Owner. Memories and
+/// Goals share one key axis, both ids being time-ordered, so each table reads
+/// its own next `$limit` keys by index and the merge keeps the first of them.
+macro_rules! every_owner_page {
+    ($scope:literal, $since:literal, $after:literal, $limit:literal) => {
+        concat!(
+            "SELECT k.t, k.handle, k.owner_id, k.goal
+        FROM (
+            (SELECT m.t, m.handle, m.owner_id, false AS goal
+               FROM proxiima_core.live_memory m
+              WHERE m.t > ",
+            $after,
+            "::uuid
+                AND (",
+            $scope,
+            "::text <> 'since'
+                     OR proxiima_core.memory_created_at(m.t) >= ",
+            $since,
+            ")
+              ORDER BY m.t ASC
+              LIMIT ",
+            $limit,
+            ")
+            UNION ALL
+            (SELECT g.t, g.handle, g.owner_id, true AS goal
+               FROM proxiima_core.goal g
+              WHERE g.t > ",
+            $after,
+            "::uuid
+                AND (",
+            $scope,
+            "::text <> 'since'
+                     OR proxiima_core.memory_created_at(g.t) >= ",
+            $since,
+            ")
+              ORDER BY g.t ASC
+              LIMIT ",
+            $limit,
+            ")) k
+       ORDER BY k.t ASC
+       LIMIT ",
+            $limit
+        )
+    };
+}
+
+/// The first row after `$after` of the Owner `$owner` in one table, as the
+/// step of [`RECONCILE_EMBEDDINGS_SQL`]'s `walk`: a Goal version where `$goal`
+/// holds, else a memory. `$goal` belongs to the row the step starts from, so
+/// a step reads one table and leaves the other unread.
+macro_rules! next_of_owner {
+    ($goal:literal, $owner:literal, $after:literal) => {
+        concat!(
+            "(SELECT m.t, m.handle
+              FROM proxiima_core.memory_including_forgotten m
+             WHERE NOT ",
+            $goal,
+            " AND (m.owner_id, m.t) > (",
+            $owner,
+            ", ",
+            $after,
+            ")
+               AND m.owner_id <= ",
+            $owner,
+            "
+               AND ($3::text <> 'since'
+                    OR proxiima_core.memory_created_at(m.t) >= $4)
+             ORDER BY m.owner_id, m.t
+             LIMIT 1)
+            UNION ALL
+            (SELECT g.t, g.handle
+              FROM proxiima_core.goal g
+             WHERE ",
+            $goal,
+            " AND (g.owner_id, g.t) > (",
+            $owner,
+            ", ",
+            $after,
+            ")
+               AND g.owner_id <= ",
+            $owner,
+            "
+               AND ($3::text <> 'since'
+                    OR proxiima_core.memory_created_at(g.t) >= $4)
+             ORDER BY g.owner_id, g.t
+             LIMIT 1)"
+        )
+    };
+}
+
 /// `Proxiima.Embeddings.candidateMetadata` and `Proxiima.Embeddings.reconcileJob`.
-/// One page of the reconcile scan: the next `$9` live memories after `$8` in
-/// key order, of the owners and age asked for. Of those, the heads that
-/// lack coverage or a job in the space are the candidates, and the first `$2`
-/// of them are enqueued, the heads with no embedding in the space first.
-/// Their memory rows are locked apart from that choice, in ascending id
-/// order: locked in the missing-first order, two reconciles of one Owner in
+/// One page of the reconcile scan: the next `$9` live memories and Goal
+/// versions after `$8` in key order, of the owners and age asked for. Of
+/// those, the heads that lack coverage or a job in the space are the
+/// candidates, and the first `$2` of them are enqueued, the heads with no
+/// embedding in the space first. Their rows are locked apart from that
+/// choice, the memories and then the Goals, each in ascending id order:
+/// locked in the missing-first order, two reconciles of one Owner in
 /// two spaces, each missing the head the other covers, would lock the same
-/// two rows in opposite orders. Each page row probes its head and its
-/// embedding head by key. Returns what was enqueued, how many memories the page
-/// held and the last of them. Owner and age filters run before the page limit.
+/// two rows in opposite orders. A Goal version is never changed or forgotten,
+/// so its lock keeps out only what the erase of its owner deletes, another
+/// reconcile and the repair of a host's index. Each candidate
+/// is locked by a probe of its key, one after the other in that order,
+/// whatever the planner expects a page to hold. Each page row probes its head
+/// and its embedding head by key. Returns what was enqueued, how many rows the
+/// page held and the last of them. Owner and age filters run before the page
+/// limit.
 /// `$10`, when set, names the only Owners whose candidates are enqueued: the
 /// Owners of a pass over every Owner that [`PAGE_OWNERS_SQL`] found and
 /// whose minimum route revision admits the pass.
 ///
 /// The page reads an index range whatever the corpus holds: over every Owner
-/// the key index from `$8` on, and for named Owners (`$7`) each Owner's
-/// `(owner_id, t)` range from `$8`, or from its own start `$11` (aligned with
-/// `$7`, null for none) where that is later, at most `$9` rows each, merged in
-/// key order. `walk` steps through a named Owner's range one row at a time,
-/// each step the first row after the last in `(owner_id, t)` order: a
-/// `LIMIT 1` that `memory_owner_t_handle_idx` answers without sorting,
-/// however the statistics stand. Read as one ordered range with a limit, the
-/// planner could read the key index filtered by Owner, or the Owner's whole
-/// range and sort it. Each row the page keeps is then probed by key for being
-/// forgotten (`live`). `$8` is never null (the nil key starts a pass), so the
-/// range bound is an index condition in a generic plan as well. `settled_to`
+/// each table's key index from `$8` on ([`every_owner_page`]), and for named
+/// Owners (`$7`) each Owner's `(owner_id, t)` range from `$8`, or from its own
+/// start `$11` (aligned with `$7`, null for none) where that is later, at most
+/// `$9` rows each, merged in key order. `walk` steps through a named Owner's
+/// memories and through its Goals one row at a time ([`next_of_owner`]), each
+/// step the first row after the last in `(owner_id, t)` order: a `LIMIT 1` that
+/// `memory_owner_t_handle_idx` or `goal_owner_t_handle_idx` answers without
+/// sorting, however the statistics stand. Read as one ordered range with a
+/// limit, the planner could read the key index filtered by Owner, or the
+/// Owner's whole range and sort it. Each memory the page keeps is then probed
+/// by key for being forgotten (`live`). `$8` is never null (the nil key starts
+/// a pass), so the range bound is an index condition in a generic plan as well.
+/// `settled_to`
 /// is the last key before the first candidate the page did not enqueue, one
 /// the limit left or that lost its Owner, live-state or lock recheck: the end
 /// of the prefix whose every candidate was enqueued.
 ///
 /// `Since` folds its age into `$8`: a key's first 48 bits are its creation
-/// time in milliseconds, so the memories created at or after `since` are the
+/// time in milliseconds, so the rows created at or after `since` are the
 /// keys after [`since_floor`], an index bound like the cursor. The age filter
 /// in the statement states the same condition.
 ///
@@ -58,78 +157,75 @@ const RECLAIM_OWNER_PAGE: i64 = proxiima_core::ledger!(Proxiima.Embeddings.recon
 /// it opens, `BEGIN`, the platform binding, the `transaction_timeout` read and
 /// its arming (one or two statements), the route admission (one lock per
 /// named Owner, one read of their stored routes, and the settlement of each
-/// Owner's route), this statement (the only one that reads memories), the
-/// route persistence (one statement per Owner whose route it raises or
-/// records) and `COMMIT`. This statement probes at most `$9` keys per named
-/// Owner before the merge keeps `$9` of them; each kept row is then probed
-/// once each for being forgotten, its head and its embedding head, and
+/// Owner's route), this statement (the only one that reads memories and
+/// Goals), the route persistence (one statement per Owner whose route it raises
+/// or records) and `COMMIT`. This statement probes at most `$9` keys per named
+/// Owner and table before the merge keeps `$9` of them; each kept row is then
+/// probed once each for being forgotten, its head and its embedding head, and
 /// locked if it is a candidate.
-const RECONCILE_EMBEDDINGS_SQL: &str = "
+const RECONCILE_EMBEDDINGS_SQL: &str = concat!(
+    "
 WITH RECURSIVE named AS (
      SELECT DISTINCT n.owner_id, GREATEST(n.after, $8::uuid) AS after
        FROM unnest($7::uuid[], $11::uuid[]) AS n(owner_id, after)
  ),
- walk(owner_id, t, handle, depth) AS (
-     SELECT named.owner_id, f.t, f.handle, 1
+ walk(owner_id, goal, t, handle, depth) AS (
+     SELECT named.owner_id, tables.goal, f.t, f.handle, 1
        FROM named
+      CROSS JOIN (VALUES (false), (true)) AS tables(goal)
       CROSS JOIN LATERAL (
-            SELECT m.t, m.handle
-              FROM proxiima_core.memory_including_forgotten m
-             WHERE (m.owner_id, m.t) > (named.owner_id, named.after)
-               AND m.owner_id <= named.owner_id
-               AND ($3::text <> 'since'
-                    OR proxiima_core.memory_created_at(m.t) >= $4)
-             ORDER BY m.owner_id, m.t
-             LIMIT 1
+            ",
+    next_of_owner!("tables.goal", "named.owner_id", "named.after"),
+    "
       ) f
      UNION ALL
-     SELECT w.owner_id, f.t, f.handle, w.depth + 1
+     SELECT w.owner_id, w.goal, f.t, f.handle, w.depth + 1
        FROM walk w
       CROSS JOIN LATERAL (
-            SELECT m.t, m.handle
-              FROM proxiima_core.memory_including_forgotten m
-             WHERE (m.owner_id, m.t) > (w.owner_id, w.t)
-               AND m.owner_id <= w.owner_id
-               AND ($3::text <> 'since'
-                    OR proxiima_core.memory_created_at(m.t) >= $4)
-             ORDER BY m.owner_id, m.t
-             LIMIT 1
+            ",
+    next_of_owner!("w.goal", "w.owner_id", "w.t"),
+    "
       ) f
       WHERE w.depth < $9
  ),
  page AS MATERIALIZED (
-     (SELECT m.t, m.handle, m.owner_id, true AS live
-        FROM proxiima_core.live_memory m
-       WHERE $7::uuid[] IS NULL
-         AND m.t > $8::uuid
-         AND ($3::text <> 'since'
-              OR proxiima_core.memory_created_at(m.t) >= $4)
-       ORDER BY m.t ASC
-       LIMIT $9)
+     SELECT every_owner.t, every_owner.handle, every_owner.owner_id, every_owner.goal,
+            true AS live
+       FROM (",
+    every_owner_page!("$3", "$4", "$8", "$9"),
+    ") every_owner
+      WHERE $7::uuid[] IS NULL
      UNION ALL
-     (SELECT k.t, k.handle, k.owner_id, COALESCE(lv.live, false) AS live
-        FROM (SELECT w.t, w.handle, w.owner_id
+     (SELECT k.t, k.handle, k.owner_id, k.goal,
+             k.goal OR COALESCE(lv.live, false) AS live
+        FROM (SELECT w.t, w.handle, w.owner_id, w.goal
                 FROM walk w
                ORDER BY w.t ASC
                LIMIT $9) k
         LEFT JOIN LATERAL (
              SELECT true AS live
                FROM proxiima_core.live_memory l
-              WHERE l.t = k.t
+              WHERE NOT k.goal AND l.t = k.t
               LIMIT 1
         ) lv ON true)
  ),
  scoped AS MATERIALIZED (
-     SELECT p.t AS memory_id,
+     SELECT p.t AS entity_id,
+            p.goal,
             p.owner_id,
             h2.embedding_version AS head_version
        FROM page p
       CROSS JOIN LATERAL (
-            SELECT mh.schema_id
-              FROM proxiima_core.memory_head mh
-             WHERE mh.handle = p.handle AND mh.t = p.t
-             LIMIT 1
-       ) mh
+            (SELECT mh.schema_id
+               FROM proxiima_core.memory_head mh
+              WHERE NOT p.goal AND mh.handle = p.handle AND mh.t = p.t
+              LIMIT 1)
+            UNION ALL
+            (SELECT gh.schema_id
+               FROM proxiima_core.goal_head gh
+              WHERE p.goal AND gh.handle = p.handle AND gh.t = p.t
+              LIMIT 1)
+       ) head
        LEFT JOIN LATERAL (
             SELECT eh.embedding_version
               FROM proxiima_core.embedding_heads eh
@@ -139,7 +235,7 @@ WITH RECURSIVE named AS (
              LIMIT 1
        ) h2 ON true
       WHERE p.live
-        AND mh.schema_id <> ALL($5::text[])
+        AND (p.goal OR head.schema_id <> ALL($5::text[]))
  ),
  eligible AS MATERIALIZED (
      SELECT s.*
@@ -155,7 +251,7 @@ WITH RECURSIVE named AS (
             SELECT 1
               FROM proxiima_core.embedding_jobs j
              WHERE j.owner_id = s.owner_id
-               AND j.entity_id = s.memory_id
+               AND j.entity_id = s.entity_id
                AND j.model_id = $1
                AND j.dim = $6
                AND j.status IN ('pending', 'processing', 'failed_permanent')
@@ -164,24 +260,45 @@ WITH RECURSIVE named AS (
  chosen AS MATERIALIZED (
      SELECT e.*
        FROM eligible e
-      ORDER BY (e.head_version IS NULL) DESC, e.memory_id ASC
+      ORDER BY (e.head_version IS NULL) DESC, e.entity_id ASC
       LIMIT $2
  ),
+ locked_memories AS MATERIALIZED (
+     SELECT c.entity_id, c.owner_id
+       FROM (SELECT * FROM chosen WHERE NOT goal ORDER BY entity_id ASC) c
+      CROSS JOIN LATERAL (
+            SELECT 1
+              FROM proxiima_core.memory m
+             WHERE m.t = c.entity_id
+               AND m.owner_id = c.owner_id
+               AND m.forgotten_at IS NULL
+             LIMIT 1
+               FOR UPDATE
+      ) locked
+ ),
+ locked_goals AS MATERIALIZED (
+     SELECT c.entity_id, c.owner_id
+       FROM (SELECT * FROM chosen WHERE goal ORDER BY entity_id ASC) c
+      CROSS JOIN LATERAL (
+            SELECT 1
+              FROM proxiima_core.goal g
+             WHERE g.t = c.entity_id
+               AND g.owner_id = c.owner_id
+             LIMIT 1
+               FOR NO KEY UPDATE
+      ) locked
+ ),
  limited AS MATERIALIZED (
-     SELECT c.*
-       FROM chosen c
-       JOIN proxiima_core.memory m
-         ON m.t = c.memory_id
-        AND m.owner_id = c.owner_id
-        AND m.forgotten_at IS NULL
-      ORDER BY m.t ASC
-      FOR UPDATE OF m
+     SELECT entity_id, owner_id FROM locked_memories
+     UNION ALL
+     SELECT entity_id, owner_id FROM locked_goals
  ),
  inserted AS (
      INSERT INTO proxiima_core.embedding_jobs
          (entity_id, model_id, dim, owner_id)
-     SELECT memory_id, $1, $6, owner_id
+     SELECT entity_id, $1, $6, owner_id
        FROM limited
+      ORDER BY entity_id ASC
      ON CONFLICT (owner_id, entity_id, model_id, dim)
          DO UPDATE SET status = 'pending',
                        claimed_at = NULL,
@@ -199,27 +316,21 @@ WITH RECURSIVE named AS (
      (SELECT p.t
         FROM page p
        WHERE p.t < ALL (
-             SELECT e.memory_id
+             SELECT e.entity_id
                FROM eligible e
-              WHERE NOT EXISTS (SELECT 1 FROM limited l WHERE l.memory_id = e.memory_id))
+              WHERE NOT EXISTS (SELECT 1 FROM limited l WHERE l.entity_id = e.entity_id))
        ORDER BY p.t DESC
-       LIMIT 1) AS settled_to";
+       LIMIT 1) AS settled_to"
+);
 
 /// The Owners of the page [`RECONCILE_EMBEDDINGS_SQL`] reads over every
 /// Owner, with its `$3, $4, $8, $9` bound here as `$1, $2, $3, $4`, in id
 /// order.
-const PAGE_OWNERS_SQL: &str = "
-SELECT DISTINCT p.owner_id
-  FROM (
-     SELECT m.owner_id
-       FROM proxiima_core.live_memory m
-      WHERE m.t > $3::uuid
-        AND ($1::text <> 'since'
-             OR proxiima_core.memory_created_at(m.t) >= $2)
-      ORDER BY m.t ASC
-      LIMIT $4
-  ) p
- ORDER BY p.owner_id";
+const PAGE_OWNERS_SQL: &str = concat!(
+    "SELECT DISTINCT p.owner_id FROM (",
+    every_owner_page!("$1", "$2", "$3", "$4"),
+    ") p ORDER BY p.owner_id"
+);
 
 /// The first `$3` Owners after `$2` holding a stale claim, in id order.
 const STALE_CLAIM_OWNERS_SQL: &str = "
@@ -263,9 +374,9 @@ pub fn reconcile_embeddings_sql_for_tests() -> &'static str {
     RECONCILE_EMBEDDINGS_SQL
 }
 
-/// Global reconciliation for embeddable memories.
+/// Global reconciliation for embeddable memories and Goals.
 ///
-/// Scans metadata-eligible live Memory heads for the selected Owners and
+/// Scans metadata-eligible live Memory heads and current Goal versions for the selected Owners and
 /// embedding space. The drain resolves text. A row that already holds a
 /// `failed` job (retryable cause, per `fail_embedding_job`) is requeued —
 /// status back to `pending` at its admission position, `last_error`

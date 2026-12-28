@@ -275,7 +275,12 @@ async fn run_concurrent_successor_race(
         "second successor must wait on the predecessor lifecycle lock"
     );
 
-    persist_locked_goal_write(&mut first_tx, &first).await?;
+    persist_locked_goal_write(
+        &mut first_tx,
+        &first,
+        &proxiima_core::WriteSpaces::declined(),
+    )
+    .await?;
     first_tx.commit().await?;
     let second_err = second_lock
         .await
@@ -365,7 +370,8 @@ async fn decomposition_locks_the_union_before_first_goal_persist() {
             "the union lock itself persists no Goal"
         );
         for write in &locked {
-            persist_locked_goal_write(&mut tx, write).await?;
+            persist_locked_goal_write(&mut tx, write, &proxiima_core::WriteSpaces::declined())
+                .await?;
         }
         tx.commit().await?;
         let after: i64 = sqlx::query_scalar(
@@ -500,7 +506,8 @@ async fn low_level_write_act_is_reserved_until_union_lock_release() {
         );
         blocker.commit().await?;
         let locked = lock.await?;
-        persist_locked_goal_write(&mut tx, &locked).await?;
+        persist_locked_goal_write(&mut tx, &locked, &proxiima_core::WriteSpaces::declined())
+            .await?;
         tx.commit().await?;
         assert_eq!(
             sqlx::query_scalar::<_, i64>("SELECT count(*) FROM proxiima_core.memory WHERE t = $1",)

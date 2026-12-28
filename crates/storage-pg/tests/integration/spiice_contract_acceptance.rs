@@ -451,8 +451,10 @@ async fn each_recipe_reproduces_the_bytes_the_shipped_path_embeds() {
             let shipped_text = proxiima_storage_pg::verbs::fact_embeddings::load_embedding_text(
                 pool,
                 &owner,
-                entity_kind_of(schema.kind),
-                proxiima_core::MemoryId::new(*t),
+                proxiima_core::EmbeddableEntityRef::Memory {
+                    kind: memory_kind_of(schema.kind),
+                    memory_id: proxiima_core::MemoryId::new(*t),
+                },
                 registry.non_embeddable_schema_ids(),
                 registry.embed_units(),
             )
@@ -482,12 +484,12 @@ async fn each_recipe_reproduces_the_bytes_the_shipped_path_embeds() {
     result.expect("embedding byte-parity test failed");
 }
 
-fn entity_kind_of(kind: PayloadKind) -> proxiima_core::EntityKind {
+fn memory_kind_of(kind: PayloadKind) -> proxiima_core::MemoryKind {
     match kind {
-        PayloadKind::Fact => proxiima_core::EntityKind::Fact,
-        PayloadKind::Abstraction => proxiima_core::EntityKind::Abstraction,
-        PayloadKind::Perspective => proxiima_core::EntityKind::Perspective,
-        other => panic!("{other:?} has no embedding lane"),
+        PayloadKind::Fact => proxiima_core::MemoryKind::Fact,
+        PayloadKind::Abstraction => proxiima_core::MemoryKind::Abstraction,
+        PayloadKind::Perspective => proxiima_core::MemoryKind::Perspective,
+        other => panic!("{other:?} is no memory with a recipe"),
     }
 }
 

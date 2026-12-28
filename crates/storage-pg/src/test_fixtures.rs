@@ -237,6 +237,8 @@ pub async fn stage_previous_head(
         "ALTER TABLE proxiima_core.projection
              DROP CONSTRAINT projection_pkey,
              ADD PRIMARY KEY (memory_id, schema_id)",
+        "DROP INDEX proxiima_core.goal_owner_t_handle_idx",
+        "ALTER TABLE proxiima_core.goal DROP COLUMN embed_text",
         "DROP INDEX proxiima_core.memory_via_idx",
         "DROP INDEX proxiima_core.memory_forgotten_owner_t_idx",
         "DROP INDEX proxiima_core.utterance_v1_conversation_idx",
@@ -1653,6 +1655,20 @@ impl TestGoal {
     #[must_use]
     pub fn title(mut self, title: &str) -> Self {
         title.clone_into(&mut self.command.title);
+        self
+    }
+
+    /// The schema of its payload, which no host needs to link.
+    #[must_use]
+    pub fn schema(mut self, schema_id: &str) -> Self {
+        schema_id.clone_into(&mut self.command.schema_id);
+        self
+    }
+
+    /// The next version of the series `handle`.
+    #[must_use]
+    pub fn version_of(mut self, handle: Uuid) -> Self {
+        self.command.handle = Some(handle);
         self
     }
 

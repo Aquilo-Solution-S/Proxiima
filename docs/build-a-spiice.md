@@ -364,7 +364,8 @@ migration; keep the declaration until each store has started with it.
 Each schema in the example contract declares kind,
 sidecar, search projection, embedding recipe, provenance, and transfer behavior.
 Each stored surface declares erase/export/transfer behavior. A surface that is
-not searchable or embeddable says so explicitly with its reason. See
+not searchable or embeddable says so explicitly with its reason. A Goal schema
+declares no embedding unit: core embeds each Goal's title and text itself. See
 [data and erasure](data-and-erasure.md#declared-inverses).
 See the [Payloads ledger](ledger.md#payloads) for schema registration and lifecycle rules.
 

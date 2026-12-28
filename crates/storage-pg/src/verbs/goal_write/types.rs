@@ -30,11 +30,12 @@ pub(super) struct EvidenceTarget {
     pub(super) read_elsewhere: bool,
 }
 
-/// The row columns outside the draft. Lifecycle writes pass the prior
+/// What a version is written with outside its draft: its other row columns
+/// and its embedding spaces. Lifecycle writes pass the prior
 /// version’s text as stored, including an unknown prompt.
 /// Historical rows can lack a stored prompt.
 #[derive(Clone, Copy)]
-pub(super) struct RowColumns<'a> {
+pub(super) struct RowColumns<'a, 's> {
     /// The configured number encoded into this row's minted identity.
     pub(super) store_number: u16,
     pub(super) writer: proxiima_core::WriterAttribution,
@@ -44,4 +45,7 @@ pub(super) struct RowColumns<'a> {
     /// (`proxiima_core::StoredEvidence::declare`): the only source of
     /// `evidence_t` and `evidence_cleared`.
     pub(super) evidence: &'a proxiima_core::StoredEvidence<EvidenceTarget>,
+    /// The spaces the version is queued for, whose route the write's
+    /// transaction admitted when it began.
+    pub(super) spaces: &'s proxiima_core::WriteSpaces,
 }

@@ -6,7 +6,7 @@ use proxiima_core::verbs::goal_write::{
     DecomposeGoalOutcome, GoalReplayOutcome, GoalReplayRequest, GoalWriteOutcome,
     ModifyGoalAtomicRequest, TransitionGoalAtomicRequest,
 };
-use proxiima_core::{MemoryId, OwnerId, StorageError};
+use proxiima_core::{MemoryId, OwnerId, StorageError, WriteSpaces};
 
 use super::validate_permit_owner;
 use crate::{PgStorage, verbs};
@@ -29,8 +29,13 @@ async fn resolve_edit_replay(
     permit: GoalEditPermit<'_>,
     prior: proxiima_core::GoalId,
 ) -> Result<Option<GoalReplayOutcome>, StorageError> {
-    use crate::verbs::goal_write::authority::{begin_goal_edit, revalidate_goal_edit};
-    let (mut tx, fence) = begin_goal_edit(storage, permit, prior, &[], &[], None).await?;
+    use crate::verbs::goal_write::authority::{
+        GoalEditWork, begin_goal_edit, revalidate_goal_edit,
+    };
+    // A probe writes no version, so it queues none and admits no route.
+    let spaces = WriteSpaces::declined();
+    let GoalEditWork { mut tx, fence, .. } =
+        begin_goal_edit(storage, permit, prior, &[], &[], None, &spaces).await?;
     let result =
         verbs::goal_write::resolve_goal_command_replay_on(&mut tx, request, &permit).await?;
     revalidate_goal_edit(storage, &mut tx, fence.as_ref()).await?;
@@ -73,54 +78,52 @@ impl GoalWritePort for PgStorage {
     async fn create_goal_atomic(
         &self,
         req: &CreateGoalAtomicRequest<'_>,
+        spaces: &WriteSpaces,
         permit: &OwnerWritePermit,
     ) -> Result<GoalWriteOutcome, StorageError> {
         validate_permit_owner(permit, &req.draft.owner())?;
-        verbs::goal_write::create_goal_atomic(self, req, permit, self.store_number).await
+        verbs::goal_write::create_goal_atomic(self, req, spaces, permit, self.store_number).await
     }
 
     async fn transition_goal_atomic(
         &self,
         req: &TransitionGoalAtomicRequest<'_>,
+        spaces: &WriteSpaces,
         permit: GoalEditPermit<'_>,
     ) -> Result<GoalWriteOutcome, StorageError> {
         validate_edit_permit(&permit, &req.owner)?;
-        verbs::goal_write::transition_goal_atomic(self, req, &permit, self.store_number).await
+        verbs::goal_write::transition_goal_atomic(self, req, spaces, &permit, self.store_number)
+            .await
     }
 
     async fn achieve_goal_atomic(
         &self,
         req: &AchieveGoalAtomicRequest<'_>,
+        spaces: &WriteSpaces,
         permit: GoalEditPermit<'_>,
     ) -> Result<GoalWriteOutcome, StorageError> {
         validate_edit_permit(&permit, &req.owner)?;
-        verbs::goal_write::achieve_goal_atomic(self, req, &permit, self.store_number).await
+        verbs::goal_write::achieve_goal_atomic(self, req, spaces, &permit, self.store_number).await
     }
 
     async fn modify_goal_atomic(
         &self,
         req: &ModifyGoalAtomicRequest<'_>,
+        spaces: &WriteSpaces,
         permit: GoalEditPermit<'_>,
     ) -> Result<GoalWriteOutcome, StorageError> {
         validate_edit_permit(&permit, &req.owner)?;
-        verbs::goal_write::modify_goal_atomic(self, req, &permit, self.store_number).await
+        verbs::goal_write::modify_goal_atomic(self, req, spaces, &permit, self.store_number).await
     }
 
     async fn decompose_goal_atomic(
         &self,
         req: &DecomposeGoalAtomicRequest<'_>,
+        spaces: &WriteSpaces,
         permit: &OwnerWritePermit,
     ) -> Result<DecomposeGoalOutcome, StorageError> {
         validate_permit_owner(permit, &req.owner)?;
-        verbs::goal_write::decompose_goal_atomic(
-            &self.pool,
-            &self.sidecars,
-            &self.goal_heads(),
-            req,
-            permit,
-            self.store_number,
-        )
-        .await
+        verbs::goal_write::decompose_goal_atomic(self, req, spaces, permit, self.store_number).await
     }
 }
 

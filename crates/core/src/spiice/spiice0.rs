@@ -544,7 +544,7 @@ const SIMPLE_TEXT_GOAL_V1: SchemaContract = SchemaContract {
         tag_column: None,
     },
     embedding: EmbeddingRecipe::Never {
-        why: "no embeddings row is ever keyed on a goal t",
+        why: "nothing beside the title and text every Goal is embedded from",
     },
     transfer: GOAL_NOT_TRANSFERABLE,
     provenance: Provenance::None,
@@ -561,7 +561,7 @@ const TASK_GOAL_V1: SchemaContract = SchemaContract {
         tag_column: None,
     },
     embedding: EmbeddingRecipe::Never {
-        why: "no embeddings row is ever keyed on a goal t",
+        why: "nothing beside the title and text every Goal is embedded from",
     },
     transfer: GOAL_NOT_TRANSFERABLE,
     provenance: Provenance::None,
@@ -959,7 +959,7 @@ const KERNEL_SURFACES: &[Surface] = &[
         erase: EraseRule::ByKey,
         export: ExportRule::DerivedFrom {
             source: "proxiima_core.memory",
-            why: "derived index bookkeeping over memory text the bundle carries",
+            why: "derived index bookkeeping over the memory and Goal text the bundle carries",
         },
         import: ImportRule::NotWritten {
             why: "vectors are rebuilt under the receiving store's own models by the embedding reconcile pass",
@@ -979,7 +979,7 @@ const KERNEL_SURFACES: &[Surface] = &[
         erase: EraseRule::ByKey,
         export: ExportRule::DerivedFrom {
             source: "proxiima_core.memory",
-            why: "queue state for vectors the memory text rebuilds, not owner data",
+            why: "queue state for vectors the memory and Goal text rebuilds, not owner data",
         },
         import: ImportRule::NotWritten {
             why: "vectors are rebuilt under the receiving store's own models by the embedding reconcile pass",
@@ -1027,7 +1027,7 @@ const KERNEL_SURFACES: &[Surface] = &[
         erase: EraseRule::ByOwner,
         export: ExportRule::DerivedFrom {
             source: "proxiima_core.memory",
-            why: "embedding catch-up bookkeeping for memories the memory text rebuilds, not owner data",
+            why: "embedding catch-up bookkeeping for vectors the memory and Goal text rebuilds, not owner data",
         },
         import: ImportRule::NotWritten {
             why: "vectors are rebuilt under the receiving store's own models by the embedding reconcile pass",

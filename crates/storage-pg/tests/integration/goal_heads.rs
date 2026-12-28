@@ -418,6 +418,7 @@ impl World {
                         publication: None,
                     },
                 },
+                &proxiima_core::WriteSpaces::declined(),
                 GoalEditPermit::Owner(&permit),
             )
             .await

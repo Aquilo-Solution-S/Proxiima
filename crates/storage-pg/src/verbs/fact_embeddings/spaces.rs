@@ -31,9 +31,10 @@ pub(crate) struct RouteSpaces<'a> {
 /// row when the key later moves, and the index finds the moved head under
 /// `$1` only once that row is paid.
 ///
-/// `heads` names the Owner on the series head as on its version. The counts
-/// are those of the version's condition alone for every store that keeps the
-/// series contract, a head and its versions having one owner
+/// `heads` are the current versions of the Owner's memories and of its Goals.
+/// For a memory it names the Owner on the series head as on its version. The
+/// counts are those of the version's condition alone for every store that
+/// keeps the series contract, a head and its versions having one owner
 /// (`Proxiima.Identity.seriesContract`). With the Owner on the version alone,
 /// plans measured on a store with uneven owners walked every series head and
 /// probed `memory` for each.
@@ -64,6 +65,10 @@ WITH floor AS (
       WHERE m.owner_id = $1
         AND mh.owner_id = $1
         AND mh.schema_id <> ALL($2::text[])
+     UNION ALL
+     SELECT gh.t
+       FROM proxiima_core.goal_head gh
+      WHERE gh.owner_id = $1
  ),
  owed AS MATERIALIZED (
      SELECT d.entity_id, d.model_id, d.dim

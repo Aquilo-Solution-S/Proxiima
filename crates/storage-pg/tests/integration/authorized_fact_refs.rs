@@ -441,6 +441,7 @@ async fn create_goal(
                 },
                 write_act_t: None,
             },
+            &proxiima_core::WriteSpaces::declined(),
             &permit,
         )
         .await?

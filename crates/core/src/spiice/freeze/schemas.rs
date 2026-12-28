@@ -87,6 +87,8 @@ impl SpiiceRegistry {
     /// id resolves one either. A no-table `Units` arm shadowed by a sibling
     /// registration that does resolve a unit is ACCEPTED, and correctly: the
     /// drain matches units by id, so it finds the sibling's and has text.
+    /// A Goal schema is neither judged nor such a sibling: its recipe is not
+    /// read.
     pub(super) fn validate_embedding_recipes_match_behavior(
         &self,
     ) -> Result<(), SpiiceRegistryError> {
@@ -94,7 +96,11 @@ impl SpiiceRegistry {
         let non_embeddable =
             crate::verbs::schema::non_embeddable_schema_ids(&self.contracts, &units);
         for contract in &self.contracts {
-            for schema in contract.schemas {
+            for schema in contract
+                .schemas
+                .iter()
+                .filter(|schema| schema.kind != PayloadKind::Goal)
+            {
                 let schema_id = schema.schema_id();
                 let machinery_embeds = !non_embeddable
                     .iter()

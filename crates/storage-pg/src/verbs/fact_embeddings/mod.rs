@@ -1,4 +1,4 @@
-use proxiima_core::StorageError;
+use proxiima_core::{EmbeddableEntityRef, GoalId, MemoryId, StorageError};
 
 mod jobs;
 mod ops;
@@ -38,7 +38,7 @@ pub use jobs::{claim_embedding_jobs_sql_for_tests, reclaim_stale_embedding_jobs_
 pub(crate) use jobs::{
     claim_pending_embedding_jobs, complete_embedding_job, count_embedding_job_status,
     defer_embedding_jobs_on_connection, embedding_job_diagnostics, enqueue_missing_embedding_jobs,
-    fail_embedding_job, fail_embedding_job_permanently, list_memories_missing_embedding,
+    fail_embedding_job, fail_embedding_job_permanently, list_missing_embeddings,
     reclaim_stale_embedding_jobs, release_embedding_jobs_on_connection, renew_embedding_jobs,
 };
 pub(crate) use ops::{
@@ -67,6 +67,21 @@ pub(crate) use write::{
     lock_embedding_write_fences, prepare_remote_publish_intent, try_lock_embedding_key,
     validate_embedding_vectors, verify_embedding_job_claim,
 };
+
+/// The entity `id` names in a row that reads a memory's kind and leaves it
+/// null for a Goal version, which has none.
+fn embeddable_entity(
+    kind: Option<crate::pg_enums::PgMemoryKind>,
+    id: uuid::Uuid,
+) -> EmbeddableEntityRef {
+    match kind {
+        Some(kind) => EmbeddableEntityRef::Memory {
+            kind: kind.into(),
+            memory_id: MemoryId::new(id),
+        },
+        None => EmbeddableEntityRef::Goal(GoalId::new(id)),
+    }
+}
 
 fn ensure_nonnegative_limit(limit: i64) -> Result<i64, StorageError> {
     if limit < 0 {

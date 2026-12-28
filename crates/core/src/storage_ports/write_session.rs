@@ -264,9 +264,11 @@ pub trait WriteSession: Send {
         permit: &OwnerWritePermit,
     ) -> Result<Option<GoalReplayOutcome>, StorageError>;
 
+    /// Set a Goal and queue its first version for `spaces`, in this session.
     async fn create_goal(
         &mut self,
         req: &CreateGoalAtomicRequest<'_>,
+        spaces: &crate::WriteSpaces,
         permit: &OwnerWritePermit,
     ) -> Result<GoalWriteOutcome, StorageError>;
 

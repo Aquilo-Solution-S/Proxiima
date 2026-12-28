@@ -635,10 +635,12 @@ impl EmbedUnit {
 
 /// Per schema: typed sidecar in → list of embed units out.
 ///
-/// The single declaration of whether a schema embeds, for every kind. Every
-/// write path that can attach a vector — Fact ingest, derived write,
+/// The single declaration of whether a memory schema embeds, for every kind.
+/// Every write path that can attach a vector — Fact ingest, derived write,
 /// rehydrate — resolves its answer from here, so a second statement of it
 /// anywhere would be a thing to keep equal rather than a thing to read.
+/// A Goal schema's recipe is not read: every Goal embeds from its own title
+/// and text.
 /// `Never` carries a reason, and the unit list is per-field, so a schema may
 /// target more than one column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

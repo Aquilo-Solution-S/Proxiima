@@ -5033,13 +5033,13 @@ stateDiagram-v2
 **Routed write**: What a write stores.
 
 - storedWithJobs
-- storedWithoutJobs: The memory is stored and searchable by words; the catch-up embeds it once a route names a space.
+- storedWithoutJobs: The memory or Goal is stored and searchable by words; the catch-up embeds its current version once a route names a space.
 - refused
 
 **Catch up pass**: What an Owner's route and reconcile leave the drain's catch-up of it.
 
-- namesNothing: The route names no space: the host's catch-up queues the memory once a route names one again.
-- queuedAll: The reconcile queued every memory the route's spaces lack.
+- namesNothing: The route names no space: the host's catch-up queues the current version once a route names one again.
+- queuedAll: The reconcile queued every memory and Goal the route's spaces lack.
 - moreLeft: The reconcile reached its limit with more left.
 - routeMoved: The route moved under the reconcile, which wrote nothing, or names no space below the durable minimum, a lagging answer.
 
@@ -5162,9 +5162,9 @@ stateDiagram-v2
 
 **route body bytes** = 65536: Largest route answer in bytes a router client reads.
 
-**admission order** = \[resolveRoute, enqueueWithWrite, commit, drain]: Admission queues routed work in its transaction, and provider work follows commit.
+**admission order** = \[resolveRoute, enqueueWithWrite, commit, drain]: Admission queues routed work in its transaction, and provider work follows commit. Every Memory version of an embeddable schema and every Goal version is admitted this way.
 
-**candidate metadata** = \[liveHead, allowedSchema, requestedSpace]: Metadata used to select candidate Memory heads.
+**candidate metadata** = \[liveHead, allowedSchema, requestedSpace]: Metadata used to select candidate heads. A Goal version is a candidate as a Memory version is: the current version of each series.
 
 **publish chunks** = \[settleFencedClaim, lockHead, appendOrderedChunks, advanceHead]: Publish ordered chunks and advance the head in the same transaction as fenced completion.
 
@@ -5186,7 +5186,7 @@ stateDiagram-v2
 
 **recall comparison** = \[exact, approximate]: Compare exact and approximate chunk neighbors.
 
-**worker start** = \[reconcile, gatedDrain]: Startup reconciles before the first gated claim. A transaction PostgreSQL has not confirmed settled leaves its backend, named by `pg_backend_pid()` and `backend_start`, possibly holding locks; the worker ends that backend with `pg_terminate_backend` and probes `pg_stat_activity`, with backoff, until no row names it. Only that absence settles it: not a later pass, a stop, a failed probe or a pass over other Owners. Neither the drain nor quiescence proceeds before then, and a pass whose work did not settle runs again, with backoff. Each pass resumes each Owner's sweep where the process's earlier passes settled every candidate, and a sweep that reaches the end starts again at the first memory; a restart starts at the first memory.
+**worker start** = \[reconcile, gatedDrain]: Startup reconciles before the first gated claim. A transaction PostgreSQL has not confirmed settled leaves its backend, named by `pg_backend_pid()` and `backend_start`, possibly holding locks; the worker ends that backend with `pg_terminate_backend` and probes `pg_stat_activity`, with backoff, until no row names it. Only that absence settles it: not a later pass, a stop, a failed probe or a pass over other Owners. Neither the drain nor quiescence proceeds before then, and a pass whose work did not settle runs again, with backoff. Each pass resumes each Owner's sweep where the process's earlier passes settled every candidate, and a sweep that reaches the end starts again at the first memory or Goal, which share one key order; a restart starts there too.
 
 | vector lane | vector storage parts |
 | --- | --- |
@@ -5262,7 +5262,7 @@ stateDiagram-v2
 | everyLayerDeclines | no |
 | aLayerEmbeds | yes |
 
-- schema embeddable: An ID is excluded only when every registered layer declines embeddings.
+- schema embeddable: A memory's schema ID is excluded only when every memory layer registered under it declines embeddings. No Goal is excluded: core embeds each Goal version from its title and text, whatever the payload schema declares.
 
 | client state | provider call | admit call |
 | --- | --- | --- |
@@ -5426,7 +5426,7 @@ stateDiagram-v2
 | meetsMinimum | storedWithJobs |
 | lagsMinimum | refused |
 
-- stored without route: An ingest through a route that names nothing never refuses the memory.
+- stored without route: An ingest through a route that names nothing never refuses the memory or the Goal.
 
 | catch up pass | recorded since | catch up owed |
 | --- | --- | --- |

@@ -296,12 +296,14 @@ impl Engine {
             .await?;
         self.author_self_perspective_authorized(authz, req.author_self_perspective_id)
             .await?;
-        self.storage()
-            .goal_command
-            .goal_write
-            .create_goal_atomic(&atomic, permit.owner_write_permit())
-            .await
-            .map_err(map_goal_storage_error)
+        let (goals, atomic) = (&self.storage().goal_command.goal_write, &atomic);
+        self.in_goal_write_spaces(permit.owner(), |spaces| async move {
+            goals
+                .create_goal_atomic(atomic, &spaces, permit.owner_write_permit())
+                .await
+        })
+        .await?
+        .map_err(map_goal_storage_error)
     }
 
     /// Start, release, pause, resume, or abandon a Goal. Abandon applies to
@@ -349,7 +351,13 @@ impl Engine {
         }
         self.author_self_perspective_authorized(authz, req.author_self_perspective_id)
             .await?;
-        transition_goal_authorized(&self.storage().goal_command, &atomic, permit.permit()).await
+        let (goals, atomic) = (&self.storage().goal_command.goal_write, &atomic);
+        let edit = permit.permit();
+        self.in_goal_write_spaces(&req.owner, |spaces| async move {
+            goals.transition_goal_atomic(atomic, &spaces, edit).await
+        })
+        .await?
+        .map_err(|err| map_goal_edit_storage_error(edit, err))
     }
 
     /// Mark an Active or `InProgress` Goal achieved with optional evidence.
@@ -382,12 +390,13 @@ impl Engine {
             .await?;
         self.validate_goal_evidence_authorized(authz, &req.evidence)
             .await?;
-        self.storage()
-            .goal_command
-            .goal_write
-            .achieve_goal_atomic(&atomic, permit.permit())
-            .await
-            .map_err(|err| map_goal_edit_storage_error(permit.permit(), err))
+        let (goals, atomic) = (&self.storage().goal_command.goal_write, &atomic);
+        let edit = permit.permit();
+        self.in_goal_write_spaces(&req.owner, |spaces| async move {
+            goals.achieve_goal_atomic(atomic, &spaces, edit).await
+        })
+        .await?
+        .map_err(|err| map_goal_edit_storage_error(edit, err))
     }
 
     /// The stored answer of an exact retry of a committed
@@ -472,12 +481,13 @@ impl Engine {
             self.validate_goal_topology_authorized(authz, &req.owner, &topology)
                 .await?;
         }
-        self.storage()
-            .goal_command
-            .goal_write
-            .modify_goal_atomic(&atomic, permit.permit())
-            .await
-            .map_err(|err| map_goal_edit_storage_error(permit.permit(), err))
+        let (goals, atomic) = (&self.storage().goal_command.goal_write, &atomic);
+        let edit = permit.permit();
+        self.in_goal_write_spaces(&req.owner, |spaces| async move {
+            goals.modify_goal_atomic(atomic, &spaces, edit).await
+        })
+        .await?
+        .map_err(|err| map_goal_edit_storage_error(edit, err))
     }
 
     /// The stored answer of an exact retry of a committed [`Self::modify_goal`],
@@ -577,12 +587,13 @@ impl Engine {
         .await?;
         self.author_self_perspective_authorized(authz, req.author_self_perspective_id)
             .await?;
-        self.storage()
-            .goal_command
-            .goal_write
-            .decompose_goal_atomic(&atomic, permit.owner_write_permit())
-            .await
-            .map_err(map_goal_storage_error)
+        let (goals, atomic) = (&self.storage().goal_command.goal_write, &atomic);
+        let permit = permit.owner_write_permit();
+        self.in_goal_write_spaces(permit.owner(), |spaces| async move {
+            goals.decompose_goal_atomic(atomic, &spaces, permit).await
+        })
+        .await?
+        .map_err(map_goal_storage_error)
     }
 
     /// The stored answer of an exact retry of a committed
@@ -889,18 +900,6 @@ async fn resolve_goal_replay_shaped<T>(
         return Ok(None);
     };
     shape(outcome).map(Some).map_err(ProtocolError::internal)
-}
-
-pub(in crate::engine) async fn transition_goal_authorized(
-    ports: &GoalCommandStoragePorts,
-    req: &TransitionGoalAtomicRequest<'_>,
-    permit: GoalEditPermit<'_>,
-) -> Result<GoalWriteOutcome, ProtocolError> {
-    ports
-        .goal_write
-        .transition_goal_atomic(req, permit)
-        .await
-        .map_err(|err| map_goal_edit_storage_error(permit, err))
 }
 
 fn map_goal_edit_storage_error(permit: GoalEditPermit<'_>, error: StorageError) -> ProtocolError {

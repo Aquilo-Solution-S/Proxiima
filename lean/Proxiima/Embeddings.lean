@@ -188,7 +188,7 @@ inductive AdmissionPhase where
   | resolveRoute | enqueueWithWrite | commit | drain
   deriving DecidableEq
 
-/-- Admission queues routed work in its transaction, and provider work follows commit. -/
+/-- Admission queues routed work in its transaction, and provider work follows commit. Every Memory version of an embeddable schema and every Goal version is admitted this way. -/
 def admissionOrder : List AdmissionPhase := [.resolveRoute, .enqueueWithWrite, .commit, .drain]
 
 /-- The closed embedding eligibility state of a schema ID. -/
@@ -198,7 +198,7 @@ inductive SchemaEligibility where
   | aLayerEmbeds
   deriving DecidableEq
 
-/-- An ID is excluded only when every registered layer declines embeddings. -/
+/-- A memory's schema ID is excluded only when every memory layer registered under it declines embeddings. No Goal is excluded: core embeds each Goal version from its title and text, whatever the payload schema declares. -/
 def schemaEmbeddable : SchemaEligibility → Bool
   | .unknown | .aLayerEmbeds => true
   | .everyLayerDeclines => false
@@ -346,7 +346,7 @@ inductive CandidateMetadata where
   | liveHead | allowedSchema | requestedSpace
   deriving DecidableEq
 
-/-- Metadata used to select candidate Memory heads. -/
+/-- Metadata used to select candidate heads. A Goal version is a candidate as a Memory version is: the current version of each series. -/
 def candidateMetadata : List CandidateMetadata := [.liveHead, .allowedSchema, .requestedSpace]
 
 /-- The durable write steps for a completed embedding version. -/
@@ -528,12 +528,12 @@ inductive WriteRoute where
 /-- What a write stores. -/
 inductive RoutedWrite where
   | storedWithJobs
-  /-- The memory is stored and searchable by words; the catch-up embeds it once a route names a space. -/
+  /-- The memory or Goal is stored and searchable by words; the catch-up embeds its current version once a route names a space. -/
   | storedWithoutJobs
   | refused
   deriving DecidableEq
 
-/-- An ingest through a route that names nothing never refuses the memory. -/
+/-- An ingest through a route that names nothing never refuses the memory or the Goal. -/
 def storedWithoutRoute : WriteRoute → RoutedWrite
   | .namesNothing => .storedWithoutJobs
   | .meetsMinimum => .storedWithJobs
@@ -541,9 +541,9 @@ def storedWithoutRoute : WriteRoute → RoutedWrite
 
 /-- What an Owner's route and reconcile leave the drain's catch-up of it. -/
 inductive CatchUpPass where
-  /-- The route names no space: the host's catch-up queues the memory once a route names one again. -/
+  /-- The route names no space: the host's catch-up queues the current version once a route names one again. -/
   | namesNothing
-  /-- The reconcile queued every memory the route's spaces lack. -/
+  /-- The reconcile queued every memory and Goal the route's spaces lack. -/
   | queuedAll
   /-- The reconcile reached its limit with more left. -/
   | moreLeft
@@ -586,7 +586,7 @@ inductive WorkerPass where
   | gatedDrain
   deriving DecidableEq
 
-/-- Startup reconciles before the first gated claim. A transaction PostgreSQL has not confirmed settled leaves its backend, named by `pg_backend_pid()` and `backend_start`, possibly holding locks; the worker ends that backend with `pg_terminate_backend` and probes `pg_stat_activity`, with backoff, until no row names it. Only that absence settles it: not a later pass, a stop, a failed probe or a pass over other Owners. Neither the drain nor quiescence proceeds before then, and a pass whose work did not settle runs again, with backoff. Each pass resumes each Owner's sweep where the process's earlier passes settled every candidate, and a sweep that reaches the end starts again at the first memory; a restart starts at the first memory. -/
+/-- Startup reconciles before the first gated claim. A transaction PostgreSQL has not confirmed settled leaves its backend, named by `pg_backend_pid()` and `backend_start`, possibly holding locks; the worker ends that backend with `pg_terminate_backend` and probes `pg_stat_activity`, with backoff, until no row names it. Only that absence settles it: not a later pass, a stop, a failed probe or a pass over other Owners. Neither the drain nor quiescence proceeds before then, and a pass whose work did not settle runs again, with backoff. Each pass resumes each Owner's sweep where the process's earlier passes settled every candidate, and a sweep that reaches the end starts again at the first memory or Goal, which share one key order; a restart starts there too. -/
 def workerStart : List WorkerPass := [.reconcile, .gatedDrain]
 
 /-- The provider responses that distinguish input and configuration failures. -/

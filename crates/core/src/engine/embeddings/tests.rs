@@ -2,6 +2,14 @@ use super::{
     DrainAction, EmbeddingConfigurationFault, EmbeddingInputRefusal, LlmError, Stop, drain_action,
 };
 
+/// The Fact `memory_id` as a job names it.
+const fn fact(memory_id: crate::MemoryId) -> crate::EmbeddableEntityRef {
+    crate::EmbeddableEntityRef::Memory {
+        kind: crate::MemoryKind::Fact,
+        memory_id,
+    }
+}
+
 #[test]
 fn drain_actions_match_ledger_vectors() {
     let vectors: serde_json::Value =
@@ -571,7 +579,7 @@ async fn drain_embedding_jobs_until_stops_every_stalled_owner_and_releases_their
     use std::sync::{Arc, Mutex};
 
     use crate::embedding::{EmbeddingDim, EmbeddingRoute, EmbeddingRouteError, EmbeddingRouter};
-    use crate::{EmbeddingJobClaim, EmbeddingSpace, MemoryId, MemoryKind, OwnerId};
+    use crate::{EmbeddingJobClaim, EmbeddingSpace, MemoryId, OwnerId};
 
     #[derive(Debug)]
     struct StallEveryOwnerRouter {
@@ -595,8 +603,7 @@ async fn drain_embedding_jobs_until_stops_every_stalled_owner_and_releases_their
     let claim_a = EmbeddingJobClaim {
         job_id: job_a,
         owner: owner_a,
-        entity_kind: MemoryKind::Fact,
-        entity_id: MemoryId::new(uuid::Uuid::from_u128(3001)),
+        entity: fact(MemoryId::new(uuid::Uuid::from_u128(3001))),
         space: space.clone(),
         deferred: false,
         claim_token: uuid::Uuid::from_u128(4001),
@@ -604,8 +611,7 @@ async fn drain_embedding_jobs_until_stops_every_stalled_owner_and_releases_their
     let claim_b = EmbeddingJobClaim {
         job_id: job_b,
         owner: owner_b,
-        entity_kind: MemoryKind::Fact,
-        entity_id: MemoryId::new(uuid::Uuid::from_u128(3002)),
+        entity: fact(MemoryId::new(uuid::Uuid::from_u128(3002))),
         space,
         deferred: false,
         claim_token: uuid::Uuid::from_u128(4002),
@@ -681,9 +687,7 @@ async fn drain_embedding_jobs_until_wakes_stalled_batch_across_more_than_30_batc
     use crate::storage_ports::{
         EmbeddingJobDiagnostic, EmbeddingJobPort, EmbeddingJobStatusCounts, OwnerWritePermit,
     };
-    use crate::{
-        EmbeddingJobClaim, EmbeddingSpace, MemoryId, MemoryKind, OwnerId, OwnerScope, StorageError,
-    };
+    use crate::{EmbeddingJobClaim, EmbeddingSpace, MemoryId, OwnerId, OwnerScope, StorageError};
 
     const TOTAL_BATCHES: usize = 35;
 
@@ -815,8 +819,7 @@ async fn drain_embedding_jobs_until_wakes_stalled_batch_across_more_than_30_batc
         claims.push(EmbeddingJobClaim {
             job_id: uuid::Uuid::from_u128(10_000 + idx),
             owner: OwnerId::new(uuid::Uuid::from_u128(20_000 + idx)),
-            entity_kind: MemoryKind::Fact,
-            entity_id: MemoryId::new(uuid::Uuid::from_u128(30_000 + idx)),
+            entity: fact(MemoryId::new(uuid::Uuid::from_u128(30_000 + idx))),
             space: space.clone(),
             deferred: false,
             claim_token: uuid::Uuid::from_u128(40_000 + idx),
@@ -1224,11 +1227,11 @@ async fn reconcile_routed_owners_until_does_not_deadlock_when_lookup_concurrency
 mod drain_ports {
     use std::sync::Mutex;
 
+    use crate::EmbeddableEntityRef;
     use crate::storage_ports::{
         EmbeddingJobDiagnostic, EmbeddingJobPort, EmbeddingJobStatusCounts, EmbeddingTextPort,
         OwnerWritePermit,
     };
-    use crate::verbs::query::EntityKind;
     use crate::{EmbeddingJobClaim, EmbeddingSpace, MemoryId, OwnerId, OwnerScope, StorageError};
 
     #[derive(Debug, Default)]
@@ -1340,8 +1343,7 @@ mod drain_ports {
             &self,
             _scope: Option<&OwnerScope>,
             _owner: &OwnerId,
-            _entity_kind: EntityKind,
-            _memory_id: MemoryId,
+            _entity: EmbeddableEntityRef,
             _non_embeddable_schemas: &[String],
         ) -> Result<Option<String>, StorageError> {
             Ok(Some("embeddable text".to_owned()))
@@ -1349,19 +1351,19 @@ mod drain_ports {
         async fn load_embedding_texts(
             &self,
             _scope: Option<&OwnerScope>,
-            items: &[(OwnerId, EntityKind, MemoryId)],
+            items: &[(OwnerId, EmbeddableEntityRef)],
             _non_embeddable_schemas: &[String],
         ) -> Result<Vec<Option<String>>, StorageError> {
             Ok(vec![Some("embeddable text".to_owned()); items.len()])
         }
-        async fn list_memories_missing_embedding(
+        async fn list_missing_embeddings(
             &self,
             _scope: Option<&OwnerScope>,
             _owner: &OwnerId,
             _space: &EmbeddingSpace,
             _limit: usize,
             _non_embeddable_schemas: &[String],
-        ) -> Result<Vec<MemoryId>, StorageError> {
+        ) -> Result<Vec<EmbeddableEntityRef>, StorageError> {
             Ok(Vec::new())
         }
     }
@@ -1553,7 +1555,7 @@ async fn a_drain_refresh_below_the_floor_never_embeds_in_the_retired_space() {
 
     use crate::embedding::{BoundEmbeddingClient, EmbeddingClient, EmbeddingRoute};
     use crate::test_fixtures::ConstantEmbedding;
-    use crate::{EmbeddingJobClaim, MemoryId, MemoryKind, OwnerId};
+    use crate::{EmbeddingJobClaim, MemoryId, OwnerId};
 
     #[derive(Debug)]
     struct CountingClient(ConstantEmbedding, Arc<AtomicUsize>);
@@ -1593,8 +1595,7 @@ async fn a_drain_refresh_below_the_floor_never_embeds_in_the_retired_space() {
         pending: Mutex::new(vec![EmbeddingJobClaim {
             job_id: job,
             owner,
-            entity_kind: MemoryKind::Fact,
-            entity_id: MemoryId::new(uuid::Uuid::from_u128(5003)),
+            entity: fact(MemoryId::new(uuid::Uuid::from_u128(5003))),
             space: retired.space().clone(),
             deferred: false,
             claim_token: uuid::Uuid::from_u128(5004),
@@ -1845,7 +1846,7 @@ async fn a_move_during_an_owners_embed_keeps_its_next_space_off_the_retired_mode
         BoundEmbeddingClient, EmbeddingClient, EmbeddingRoute, EmbeddingRouteError, EmbeddingRouter,
     };
     use crate::test_fixtures::ConstantEmbedding;
-    use crate::{EmbeddingJobClaim, MemoryId, MemoryKind, OwnerId};
+    use crate::{EmbeddingJobClaim, MemoryId, OwnerId};
 
     /// Owner 1's provider: signals that its call started, then waits.
     #[derive(Debug)]
@@ -1927,8 +1928,7 @@ async fn a_move_during_an_owners_embed_keeps_its_next_space_off_the_retired_mode
     let claim = |n: u128, owner: OwnerId, space: &crate::EmbeddingSpace| EmbeddingJobClaim {
         job_id: uuid::Uuid::from_u128(n),
         owner,
-        entity_kind: MemoryKind::Fact,
-        entity_id: MemoryId::new(uuid::Uuid::from_u128(n + 100)),
+        entity: fact(MemoryId::new(uuid::Uuid::from_u128(n + 100))),
         space: space.clone(),
         deferred: false,
         claim_token: uuid::Uuid::from_u128(n + 200),
@@ -1993,7 +1993,7 @@ async fn refused_batch_after_a_move(claims: u128) {
 
     use crate::embedding::{BoundEmbeddingClient, EmbeddingClient, EmbeddingRoute};
     use crate::test_fixtures::ConstantEmbedding;
-    use crate::{EmbeddingJobClaim, MemoryId, MemoryKind, OwnerId};
+    use crate::{EmbeddingJobClaim, MemoryId, OwnerId};
 
     /// Holds its batch call until released, then refuses it; counts every
     /// single call.
@@ -2054,8 +2054,7 @@ async fn refused_batch_after_a_move(claims: u128) {
                 .map(|job| EmbeddingJobClaim {
                     job_id: *job,
                     owner,
-                    entity_kind: MemoryKind::Fact,
-                    entity_id: MemoryId::new(uuid::Uuid::from_u128(job.as_u128() + 100)),
+                    entity: fact(MemoryId::new(uuid::Uuid::from_u128(job.as_u128() + 100))),
                     space: retired.space().clone(),
                     deferred: false,
                     claim_token: uuid::Uuid::from_u128(job.as_u128() + 200),
@@ -2136,10 +2135,10 @@ async fn an_inline_embedding_rechecks_the_floor_after_its_text_loads() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use crate::EmbeddableEntityRef;
     use crate::embedding::{BoundEmbeddingClient, EmbeddingClient, EmbeddingRoute};
     use crate::storage_ports::EmbeddingTextPort;
     use crate::test_fixtures::ConstantEmbedding;
-    use crate::verbs::query::EntityKind;
     use crate::{EmbeddingSpace, MemoryId, OwnerId, OwnerScope, StorageError};
 
     #[derive(Debug)]
@@ -2172,8 +2171,7 @@ async fn an_inline_embedding_rechecks_the_floor_after_its_text_loads() {
             &self,
             _scope: Option<&OwnerScope>,
             _owner: &OwnerId,
-            _entity_kind: EntityKind,
-            _memory_id: MemoryId,
+            _entity: EmbeddableEntityRef,
             _non_embeddable_schemas: &[String],
         ) -> Result<Option<String>, StorageError> {
             Ok(Some("held text".to_owned()))
@@ -2181,21 +2179,21 @@ async fn an_inline_embedding_rechecks_the_floor_after_its_text_loads() {
         async fn load_embedding_texts(
             &self,
             _scope: Option<&OwnerScope>,
-            items: &[(OwnerId, EntityKind, MemoryId)],
+            items: &[(OwnerId, EmbeddableEntityRef)],
             _non_embeddable_schemas: &[String],
         ) -> Result<Vec<Option<String>>, StorageError> {
             self.loading.notify_one();
             self.release.notified().await;
             Ok(vec![Some("held text".to_owned()); items.len()])
         }
-        async fn list_memories_missing_embedding(
+        async fn list_missing_embeddings(
             &self,
             _scope: Option<&OwnerScope>,
             _owner: &OwnerId,
             _space: &EmbeddingSpace,
             _limit: usize,
             _non_embeddable_schemas: &[String],
-        ) -> Result<Vec<MemoryId>, StorageError> {
+        ) -> Result<Vec<EmbeddableEntityRef>, StorageError> {
             Ok(Vec::new())
         }
     }

@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use proxiima_core::storage_ports::{EmbeddingWriteProof, VectorPut};
 use proxiima_core::{
-    EmbeddableEntityRef, EmbeddingSpace, EmbeddingWriteOutcome, GoalId, MemoryId, OwnerId,
-    SchemaId, SpaceVector, StorageError,
+    EmbeddableEntityRef, EmbeddingSpace, EmbeddingWriteOutcome, OwnerId, SchemaId, SpaceVector,
+    StorageError,
 };
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
@@ -816,13 +816,7 @@ struct EmbeddingStatus {
 
 impl EmbeddingStatus {
     fn entity(&self, id: Uuid) -> EmbeddableEntityRef {
-        match self.kind {
-            Some(kind) => EmbeddableEntityRef::Memory {
-                kind: kind.into(),
-                memory_id: MemoryId::new(id),
-            },
-            None => EmbeddableEntityRef::Goal(GoalId::new(id)),
-        }
+        super::embeddable_entity(self.kind, id)
     }
 }
 

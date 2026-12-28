@@ -367,7 +367,8 @@ pub struct MemorySearchProjection {
     pub rank_source: RankSource,
 }
 
-/// One `(sidecar table, column)` the embedding drain reads text from.
+/// One `(sidecar table, column)` the embedding drain reads a memory's text
+/// from. A Goal's text is on its own row, whatever its schema.
 ///
 /// Separate from `MemorySearchProjection`: a schema may embed without
 /// searching (a file-revision schema that only feeds similarity is one), so embed
@@ -423,7 +424,7 @@ struct FrozenIndex {
     schema_by_id_version_kind: HashMap<(SchemaId, SchemaVersion, PayloadKind), usize>,
     /// Protocol-ingress parsers keyed by `(schema_id, version, kind)`.
     protocol_ingress_by_key: HashMap<(SchemaId, SchemaVersion, PayloadKind), usize>,
-    /// Schema ids the embed-text drain resolves no unit for.
+    /// Schema ids the embed-text drain resolves no unit of a memory for.
     ///
     /// Precomputed as a flat `Vec<String>` because its consumer is a SQL
     /// bind: the enqueue-side queries exclude these ids, and building the
@@ -492,10 +493,12 @@ pub(crate) fn recall_left_out_schema_ids(contracts: &[&'static SpiiceContract]) 
 /// The ids the drain can produce no text for: every registration of the id
 /// resolved to zero embed units.
 ///
-/// Kind-agnostic because its consumer is. The enqueue-side SQL binds this
-/// against `memory.schema_id`, a column that carries no kind, so an id
-/// registered across layers stays embeddable unless every layer declines —
-/// the asymmetric direction, because a vector nobody wanted is waste while a
+/// Of memories alone: core embeds every Goal from its title and text, whatever
+/// its schema declares, so a Goal schema that shares an id neither excludes nor
+/// admits a memory. Among the memory layers it is kind-agnostic because its
+/// consumer is. The enqueue-side SQL binds this against the `schema_id` of a
+/// memory, a column that carries no kind, so an id registered across layers
+/// stays embeddable unless every layer declines — the asymmetric direction, because a vector nobody wanted is waste while a
 /// missing one is a memory that is semantically invisible and says so
 /// nowhere.
 ///
@@ -508,7 +511,11 @@ pub(crate) fn non_embeddable_schema_ids(
 ) -> Vec<String> {
     let mut embeds: BTreeMap<String, bool> = BTreeMap::new();
     for contract in contracts {
-        for schema in contract.schemas {
+        for schema in contract
+            .schemas
+            .iter()
+            .filter(|schema| schema.kind != PayloadKind::Goal)
+        {
             let schema_id = schema.schema_id();
             let resolved = embed_units.iter().any(|unit| {
                 unit.schema_id == schema_id
@@ -639,7 +646,8 @@ pub fn contract_search_projections(
     Ok(out)
 }
 
-/// Every stored embed-text column the linked contracts declare.
+/// Every stored embed-text column the memory schemas of the linked contracts
+/// declare.
 ///
 /// The single producer of what the drain reads, which is why freeze checks
 /// each declaration against this rather than against a second declaration:
@@ -667,7 +675,11 @@ pub(crate) fn contract_embed_units(
 ) -> Result<Vec<MemoryEmbedUnit>, crate::spiice::SpiiceRegistryError> {
     let mut out = Vec::new();
     for contract in contracts {
-        for schema in contract.schemas {
+        for schema in contract
+            .schemas
+            .iter()
+            .filter(|schema| schema.kind != PayloadKind::Goal)
+        {
             for unit in schema.embed_units() {
                 let Some(table) = unit.table else {
                     continue;
@@ -936,7 +948,8 @@ impl SpiiceRegistryFrozen {
     ///
     /// Every kind, because every kind can be written with an embedding
     /// client attached: a Fact ingest, a derived write and a rehydrate all
-    /// ask this before spending a provider call or filing a job.
+    /// ask this before spending a provider call or filing a job. A Goal is
+    /// always embedded, so no Goal write asks.
     ///
     /// UNKNOWN SCHEMAS ARE EMBEDDABLE, and that direction is chosen. The
     /// two failure modes are not symmetric: a vector nobody wanted is
@@ -957,7 +970,7 @@ impl SpiiceRegistryFrozen {
             .any(|id| id == schema_id)
     }
 
-    /// Schema ids that resolve to no embed unit, sorted.
+    /// Schema ids of memories that resolve to no embed unit, sorted.
     ///
     /// For the enqueue-side queries, which exclude them: the inline write
     /// path is not enough on its own, because reconciliation would find

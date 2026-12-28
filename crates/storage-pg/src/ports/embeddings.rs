@@ -3,8 +3,8 @@ use proxiima_core::storage_ports::{
     EmbeddingWritePort, OperatorMaintenanceProof, OwnerWritePermit,
 };
 use proxiima_core::{
-    EmbeddingAnnObservability, EmbeddingJobClaim, EmbeddingOrphanSweepOutcome, EmbeddingSpace,
-    EmbeddingWriteOutcome, MemoryId, OwnerId, StorageError,
+    EmbeddableEntityRef, EmbeddingAnnObservability, EmbeddingJobClaim, EmbeddingOrphanSweepOutcome,
+    EmbeddingSpace, EmbeddingWriteOutcome, OwnerId, StorageError,
 };
 
 use crate::{PgStorage, verbs};
@@ -13,7 +13,7 @@ use crate::{PgStorage, verbs};
 impl EmbeddingTextPort for PgStorage {
     async fn load_embedding_texts_for_host(
         &self,
-        items: &[(OwnerId, proxiima_core::EntityKind, MemoryId)],
+        items: &[(OwnerId, EmbeddableEntityRef)],
         non_embeddable_schemas: &[String],
         _proof: OperatorMaintenanceProof,
     ) -> Result<Vec<Option<String>>, StorageError> {
@@ -31,16 +31,14 @@ impl EmbeddingTextPort for PgStorage {
         &self,
         owner_scope: Option<&proxiima_core::OwnerScope>,
         owner: &OwnerId,
-        entity_kind: proxiima_core::EntityKind,
-        memory_id: MemoryId,
+        entity: EmbeddableEntityRef,
         non_embeddable_schemas: &[String],
     ) -> Result<Option<String>, StorageError> {
         let mut read = crate::owner_scope::begin_owner_read(&self.pool, owner_scope).await?;
         verbs::fact_embeddings::load_embedding_text_on_connection(
             &mut read,
             owner,
-            entity_kind,
-            memory_id,
+            entity,
             non_embeddable_schemas,
             &self.embed_units,
         )
@@ -50,7 +48,7 @@ impl EmbeddingTextPort for PgStorage {
     async fn load_embedding_texts(
         &self,
         owner_scope: Option<&proxiima_core::OwnerScope>,
-        items: &[(proxiima_core::OwnerId, proxiima_core::EntityKind, MemoryId)],
+        items: &[(OwnerId, EmbeddableEntityRef)],
         non_embeddable_schemas: &[String],
     ) -> Result<Vec<Option<String>>, StorageError> {
         let mut read = crate::owner_scope::begin_owner_read(&self.pool, owner_scope).await?;
@@ -63,18 +61,20 @@ impl EmbeddingTextPort for PgStorage {
         .await
     }
 
-    async fn list_memories_missing_embedding(
+    async fn list_missing_embeddings(
         &self,
         owner_scope: Option<&proxiima_core::OwnerScope>,
         owner: &OwnerId,
         space: &EmbeddingSpace,
         limit: usize,
         non_embeddable_schemas: &[String],
-    ) -> Result<Vec<MemoryId>, StorageError> {
+    ) -> Result<Vec<EmbeddableEntityRef>, StorageError> {
         let mut read = crate::owner_scope::begin_owner_read(&self.pool, owner_scope).await?;
-        verbs::fact_embeddings::list_memories_missing_embedding(
+        let goals = owner_scope.is_none_or(|scope| scope.goal_reading_owners().contains(owner));
+        verbs::fact_embeddings::list_missing_embeddings(
             &mut *read,
             owner,
+            goals,
             space,
             limit,
             non_embeddable_schemas,

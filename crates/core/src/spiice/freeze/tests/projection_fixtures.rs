@@ -73,6 +73,32 @@ pub(super) static EMBEDDING_DISAGREEMENT: SpiiceContract = uniformity_contract(&
     natural_key_columns: crate::NaturalKeyDeclaration::EMPTY,
 }]);
 
+const fn unsearched_thing(kind: PayloadKind) -> SchemaContract {
+    SchemaContract {
+        id: SchemaRef::new(FIXTURE_SPIICE, "thing", 1),
+        kind,
+        sidecar_table: None,
+        search: SearchProjectionDecl::None {
+            why: "the embedding recipe is what this fixture is about",
+            tag_column: None,
+        },
+        embedding: EmbeddingRecipe::Never {
+            why: "the embedding recipe is what this fixture is about",
+        },
+        transfer: TransferRule::StaysOnKey,
+        provenance: Provenance::None,
+        surfaces: &[],
+        natural_key_columns: crate::NaturalKeyDeclaration::EMPTY,
+    }
+}
+
+/// A memory that declines embeddings, and a Goal under the same id, which core
+/// embeds whatever its recipe says.
+pub(super) static NEVER_EMBEDDED_MEMORY: SpiiceContract =
+    uniformity_contract(&[unsearched_thing(PayloadKind::Fact)]);
+pub(super) static GOAL_OF_THE_SAME_ID: SpiiceContract =
+    uniformity_contract(&[unsearched_thing(PayloadKind::Goal)]);
+
 /// A `Never` arm on an id another layer of the same id embeds.
 ///
 /// The enqueue list is keyed by schema id alone, because the column it

@@ -21,10 +21,10 @@ use super::leg_fixtures::{
 use super::projection_fixtures::{
     BANDS_NOT_UNIFORM, DUPLICATE_NATURAL_KEY, EMBEDDED_SIDECAR_RIGHT_KEY,
     EMBEDDED_SIDECAR_WRONG_KEY, EMBEDDING_DISAGREEMENT, EMBEDDING_NEVER_ON_AN_EMBEDDED_ID,
-    EMPTY_EMBEDDING_UNITS, LANGUAGE_NOT_UNIFORM, NATURAL_KEY_DISAGREEMENT,
-    PROJECTED_SIDECAR_UNDECLARED, PROJECTED_SIDECAR_WRONG_KEY, PROJECTION_A_QUERY_REACHES,
-    PROJECTION_OUTSIDE_THE_MERGE, PROJECTION_WITHOUT_TAGS, RECALL_SIBLINGS_AGREE,
-    RECALL_SIBLINGS_DISAGREE, TOO_MANY_WEIGHT_LEVELS, WEIGHTS_NOT_UNIFORM,
+    EMPTY_EMBEDDING_UNITS, GOAL_OF_THE_SAME_ID, LANGUAGE_NOT_UNIFORM, NATURAL_KEY_DISAGREEMENT,
+    NEVER_EMBEDDED_MEMORY, PROJECTED_SIDECAR_UNDECLARED, PROJECTED_SIDECAR_WRONG_KEY,
+    PROJECTION_A_QUERY_REACHES, PROJECTION_OUTSIDE_THE_MERGE, PROJECTION_WITHOUT_TAGS,
+    RECALL_SIBLINGS_AGREE, RECALL_SIBLINGS_DISAGREE, TOO_MANY_WEIGHT_LEVELS, WEIGHTS_NOT_UNIFORM,
 };
 use crate::catalog::ToolEffect;
 use crate::verbs::schema::PayloadKind;
@@ -802,6 +802,25 @@ fn each_contract_cross_check_rejects_its_own_shape() {
 /// The other half of each new refusal: the shape it must NOT refuse.
 ///
 /// A refusal with no accepted twin proves only that freeze can fail.
+#[test]
+fn a_goal_has_no_say_in_the_embedding_of_a_memory_with_its_schema_id() {
+    let judged = |memory| {
+        let mut registry = SpiiceRegistry::new();
+        registry.contracts = vec![memory, &GOAL_OF_THE_SAME_ID];
+        registry.validate_embedding_recipes_match_behavior()
+    };
+    judged(&NEVER_EMBEDDED_MEMORY).expect("a memory that declines");
+    judged(&EMBEDDED_SIDECAR_RIGHT_KEY).expect("a memory that is embedded");
+    assert!(matches!(
+        judged(&EMBEDDING_DISAGREEMENT),
+        Err(SpiiceRegistryError::EmbeddabilityDisagreement {
+            recipe_is_never: false,
+            machinery_embeds: false,
+            ..
+        })
+    ));
+}
+
 /// Both cases here are one edit away from the rejected fixtures the table
 /// draws on —
 /// a contract registered beside the descriptor; a

@@ -31,9 +31,7 @@ use crate::verbs::goal_write::{
     DecomposeGoalOutcome, GoalReplayOutcome, GoalReplayRequest, GoalWriteOutcome,
     ModifyGoalAtomicRequest, TransitionGoalAtomicRequest,
 };
-use crate::{
-    EntityId, EntityKind, GroupId, MembershipRow, MemoryId, OwnerId, Relation, SourceId, UserId,
-};
+use crate::{EntityId, GroupId, MembershipRow, MemoryId, OwnerId, Relation, SourceId, UserId};
 
 #[derive(Debug)]
 pub(super) struct RejectingStorage;
@@ -423,8 +421,7 @@ impl EmbeddingTextPort for RejectingStorage {
         &self,
         _scope: Option<&crate::OwnerScope>,
         _owner: &OwnerId,
-        _entity_kind: EntityKind,
-        _memory_id: crate::MemoryId,
+        _entity: crate::EmbeddableEntityRef,
         _non_embeddable_schemas: &[String],
     ) -> Result<Option<String>, StorageError> {
         Ok(None)
@@ -433,20 +430,20 @@ impl EmbeddingTextPort for RejectingStorage {
     async fn load_embedding_texts(
         &self,
         _scope: Option<&crate::OwnerScope>,
-        items: &[(OwnerId, EntityKind, crate::MemoryId)],
+        items: &[(OwnerId, crate::EmbeddableEntityRef)],
         _non_embeddable_schemas: &[String],
     ) -> Result<Vec<Option<String>>, StorageError> {
         Ok(vec![None; items.len()])
     }
 
-    async fn list_memories_missing_embedding(
+    async fn list_missing_embeddings(
         &self,
         _scope: Option<&crate::OwnerScope>,
         _owner: &OwnerId,
         _space: &crate::EmbeddingSpace,
         _limit: usize,
         _non_embeddable_schemas: &[String],
-    ) -> Result<Vec<crate::MemoryId>, StorageError> {
+    ) -> Result<Vec<crate::EmbeddableEntityRef>, StorageError> {
         Ok(Vec::new())
     }
 }
@@ -775,6 +772,7 @@ impl GoalWritePort for RejectingStorage {
     async fn create_goal_atomic(
         &self,
         _req: &CreateGoalAtomicRequest<'_>,
+        _spaces: &crate::WriteSpaces,
         _permit: &OwnerWritePermit,
     ) -> Result<GoalWriteOutcome, StorageError> {
         Err(StorageError::Internal(
@@ -785,6 +783,7 @@ impl GoalWritePort for RejectingStorage {
     async fn transition_goal_atomic(
         &self,
         _req: &TransitionGoalAtomicRequest<'_>,
+        _spaces: &crate::WriteSpaces,
         _permit: GoalEditPermit<'_>,
     ) -> Result<GoalWriteOutcome, StorageError> {
         Err(StorageError::Internal(
@@ -795,6 +794,7 @@ impl GoalWritePort for RejectingStorage {
     async fn achieve_goal_atomic(
         &self,
         _req: &AchieveGoalAtomicRequest<'_>,
+        _spaces: &crate::WriteSpaces,
         _permit: GoalEditPermit<'_>,
     ) -> Result<GoalWriteOutcome, StorageError> {
         Err(StorageError::Internal(
@@ -805,6 +805,7 @@ impl GoalWritePort for RejectingStorage {
     async fn modify_goal_atomic(
         &self,
         _req: &ModifyGoalAtomicRequest<'_>,
+        _spaces: &crate::WriteSpaces,
         _permit: GoalEditPermit<'_>,
     ) -> Result<GoalWriteOutcome, StorageError> {
         Err(StorageError::Internal(
@@ -815,6 +816,7 @@ impl GoalWritePort for RejectingStorage {
     async fn decompose_goal_atomic(
         &self,
         _req: &DecomposeGoalAtomicRequest<'_>,
+        _spaces: &crate::WriteSpaces,
         _permit: &OwnerWritePermit,
     ) -> Result<DecomposeGoalOutcome, StorageError> {
         Err(StorageError::Internal(

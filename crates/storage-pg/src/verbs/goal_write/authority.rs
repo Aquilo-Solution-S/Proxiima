@@ -5,7 +5,7 @@ use proxiima_core::storage_ports::OwnerWritePermit;
 use proxiima_core::verbs::goal_write::GoalEvidenceRef;
 use proxiima_core::{
     EdgeEndpoint, GoalCommandPermit, GoalId, MemoryId, MemoryKind, OwnerId, OwnerRoles, Role,
-    StorageError,
+    StorageError, WriteSpaces,
 };
 use sqlx::{Postgres, Transaction};
 
@@ -14,6 +14,7 @@ use crate::ports::goal_collaboration::source_reads::SourceReads;
 use crate::ports::goal_collaboration::{
     current_goal_role, current_role, fenced_roles, membership_roles,
 };
+use crate::verbs::fact_embeddings::{RouteAdmission, admit_route_revision_tx};
 use crate::verbs::goal_timeseries::live_memory_kinds;
 use crate::{PgStorage, error::map_err};
 
@@ -109,11 +110,17 @@ pub(crate) struct GoalWorkSources<'a> {
 /// transaction, and the sources are read again against it. A member
 /// removed or demoted since authentication works no Goal, and no source the
 /// caller cannot read enters the write.
+///
+/// It first admits the route the write's versions are queued through, `spaces`,
+/// before any fence of `owner`, as every write that queues embedding work does
+/// (`crate::verbs::fact_embeddings::admit_route_revision_tx`). The command
+/// persists the admission once it wrote a version; a replay owes nothing.
 pub(crate) async fn begin_goal_work(
     storage: &PgStorage,
     permit: &OwnerWritePermit,
     named: &GoalWorkSources<'_>,
-) -> Result<Transaction<'static, Postgres>, StorageError> {
+    spaces: &WriteSpaces,
+) -> Result<(Transaction<'static, Postgres>, RouteAdmission), StorageError> {
     let scope = crate::owner_scope::require_owner_scope(permit.owner_scope())?;
     let owner = *permit.owner();
     // An owner transaction registers the owner row, which takes a Fact write
@@ -122,11 +129,13 @@ pub(crate) async fn begin_goal_work(
         || (scope.administers(&owner) && scope.may_write(&owner, MemoryKind::Fact))
     {
         let mut tx = crate::owner_scope::begin_owner_transaction(&storage.pool, scope).await?;
+        let route = admit_route_revision_tx(tx.as_mut(), &owner, spaces).await?;
         fence_owner(&mut tx, &owner, permit).await?;
-        return Ok(tx);
+        return Ok((tx, route));
     }
     let mut tx = storage.platform_transaction().await?;
     crate::owner_scope::bind_owner_scope(&mut tx, scope).await?;
+    let route = admit_route_revision_tx(tx.as_mut(), &owner, spaces).await?;
     let mut endpoints = memory_endpoints(&mut tx, named.evidence, &named.memories).await?;
     endpoints.extend(named.goals.iter().map(|goal| EdgeEndpoint::goal(*goal)));
     let sources = SourceReads::discover(storage, &mut tx, scope, &endpoints).await?;
@@ -142,7 +151,7 @@ pub(crate) async fn begin_goal_work(
         .revalidate(storage, &mut tx, scope, &roles, &endpoints)
         .await?;
     crate::access::owner_registry::ensure_owner_row(&mut tx, &owner).await?;
-    Ok(tx)
+    Ok((tx, route))
 }
 
 /// The named local memories with their kinds, read under the caller's
@@ -171,9 +180,18 @@ async fn memory_endpoints(
         .collect()
 }
 
+/// A transaction that edits one Goal: the admission of the route its new
+/// version is queued through, and the fence of an edit on a Goal grant.
+pub(crate) struct GoalEditWork<'a> {
+    pub(crate) tx: Transaction<'static, Postgres>,
+    pub(crate) route: RouteAdmission,
+    pub(crate) fence: Option<GoalEditFence<'a>>,
+}
+
 /// Select the existing owner transaction or fence a single Goal route. New
 /// source statements are admitted under the original caller RLS before any
-/// platform materialization.
+/// platform materialization. `spaces` are admitted first, as
+/// [`begin_goal_work`] admits them.
 pub(crate) async fn begin_goal_edit<'a>(
     storage: &PgStorage,
     permit: GoalEditPermit<'a>,
@@ -181,7 +199,8 @@ pub(crate) async fn begin_goal_edit<'a>(
     evidence: &[GoalEvidenceRef],
     motivated_by: &[MemoryId],
     author_self: Option<MemoryId>,
-) -> Result<(Transaction<'static, Postgres>, Option<GoalEditFence<'a>>), StorageError> {
+    spaces: &WriteSpaces,
+) -> Result<GoalEditWork<'a>, StorageError> {
     let command = match permit {
         GoalEditPermit::Goal(command) => command,
         GoalEditPermit::Owner(owner) => {
@@ -190,10 +209,18 @@ pub(crate) async fn begin_goal_edit<'a>(
                 evidence,
                 memories: motivated_by.iter().copied().chain(author_self).collect(),
             };
-            return Ok((begin_goal_work(storage, owner, &named).await?, None));
+            let (tx, route) = begin_goal_work(storage, owner, &named, spaces).await?;
+            return Ok(GoalEditWork {
+                tx,
+                route,
+                fence: None,
+            });
         }
     };
     let mut tx = storage.platform_transaction().await?;
+    // Under platform scope: a grant on one Goal shows its holder no route of
+    // the controller, and a hidden minimum reads as none.
+    let route = admit_route_revision_tx(tx.as_mut(), &command.controller(), spaces).await?;
     crate::owner_scope::bind_owner_scope(&mut tx, command.scope()).await?;
     let mut endpoints = memory_endpoints(&mut tx, evidence, &[]).await?;
     endpoints.push(EdgeEndpoint::goal(prior));
@@ -217,7 +244,11 @@ pub(crate) async fn begin_goal_edit<'a>(
         endpoints,
     };
     fence.revalidate(storage, &mut tx).await?;
-    Ok((tx, Some(fence)))
+    Ok(GoalEditWork {
+        tx,
+        route,
+        fence: Some(fence),
+    })
 }
 
 pub(crate) async fn revalidate_goal_edit(

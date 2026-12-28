@@ -1,7 +1,7 @@
 use proxiima_core::storage_ports::{EmbeddingJobStatusCounts, OwnerWritePermit};
 use proxiima_core::{
-    EmbeddingJobClaim, EmbeddingJobDiagnostic, EmbeddingJobState, EmbeddingSpace, MemoryId,
-    OwnerId, StorageError, check_diagnostic_unit_count,
+    EmbeddableEntityRef, EmbeddingJobClaim, EmbeddingJobDiagnostic, EmbeddingJobState,
+    EmbeddingSpace, MemoryId, OwnerId, StorageError, check_diagnostic_unit_count,
 };
 use sqlx::{PgConnection, PgExecutor, PgPool};
 
@@ -31,8 +31,12 @@ use crate::sidecars::int_to_u64;
 /// `(owner_id, entity_id, model_id, dim)` key guarantees at most one job for
 /// an entity in this space; callers never need an invocation-sized exclusion
 /// list to prevent duplicate work.
+///
+/// A job names its entity by id alone. `entity` finds it as a live memory,
+/// with its kind, or as a Goal version, which has none; a job of neither is
+/// not claimed.
 const CLAIM_EMBEDDING_JOBS_SQL: &str = "WITH claimed AS (
-             SELECT job_id
+             SELECT job_id, entity_id
                FROM proxiima_core.embedding_jobs
               WHERE status = 'pending'
                 AND owner_id <> ALL($2::uuid[])
@@ -52,13 +56,22 @@ const CLAIM_EMBEDDING_JOBS_SQL: &str = "WITH claimed AS (
             SET status = 'processing',
                 claimed_at = now(),
                 claim_token = uuidv7()
-           FROM claimed, proxiima_core.live_memory m, proxiima_core.owners o
+           FROM claimed
+          CROSS JOIN LATERAL (
+                SELECT m.kind
+                  FROM proxiima_core.live_memory m
+                 WHERE m.t = claimed.entity_id
+                UNION ALL
+                SELECT NULL
+                  FROM proxiima_core.goal g
+                 WHERE g.t = claimed.entity_id
+                ) AS entity,
+                proxiima_core.owners o
           WHERE j.job_id = claimed.job_id
-            AND m.t = j.entity_id
             AND o.owner_id = j.owner_id
         RETURNING j.job_id,
                   j.owner_id,
-                  m.kind AS entity_kind,
+                  entity.kind AS entity_kind,
                   j.entity_id,
                   j.model_id,
                   j.dim,
@@ -100,7 +113,7 @@ pub fn reclaim_stale_embedding_jobs_sql_for_tests() -> &'static str {
 struct EmbeddingJobClaimRow {
     job_id: uuid::Uuid,
     owner_id: uuid::Uuid,
-    entity_kind: PgMemoryKind,
+    entity_kind: Option<PgMemoryKind>,
     entity_id: uuid::Uuid,
     model_id: String,
     dim: i16,
@@ -115,8 +128,7 @@ impl TryFrom<EmbeddingJobClaimRow> for EmbeddingJobClaim {
         Ok(Self {
             job_id: row.job_id,
             owner: OwnerId::new(row.owner_id),
-            entity_kind: row.entity_kind.into(),
-            entity_id: MemoryId::new(row.entity_id),
+            entity: super::embeddable_entity(row.entity_kind, row.entity_id),
             space: crate::pgvector::stored_space(row.model_id, row.dim)?,
             claim_token: row.claim_token,
             deferred: row.deferred,
@@ -124,7 +136,10 @@ impl TryFrom<EmbeddingJobClaimRow> for EmbeddingJobClaim {
     }
 }
 
-/// Owner-scoped Memory head IDs with missing coverage in `space`.
+/// The memory heads and, with `goals`, the current Goal versions of `owner`
+/// with missing coverage in `space`, in id order, as the caller's row security
+/// shows them. It shows the vector of a Goal only to who reads every Goal of
+/// `owner`, so `goals` is for them alone.
 /// `Proxiima.Embeddings.candidateMetadata`.
 ///
 /// # Errors
@@ -132,71 +147,88 @@ impl TryFrom<EmbeddingJobClaimRow> for EmbeddingJobClaim {
 /// Returns `ConstraintViolation` when `limit` is too large for
 /// Postgres `bigint`, otherwise maps SQL failures through the shared
 /// mapper.
-pub async fn list_memories_missing_embedding<'e>(
+pub async fn list_missing_embeddings<'e>(
     pool: impl PgExecutor<'e>,
     owner: &OwnerId,
+    goals: bool,
     space: &EmbeddingSpace,
     limit: usize,
     non_embeddable_schemas: &[String],
-) -> Result<Vec<MemoryId>, StorageError> {
+) -> Result<Vec<EmbeddableEntityRef>, StorageError> {
     let owner_id = owner.into_inner();
     let limit = i64::try_from(limit)
         .map_err(|_| StorageError::ConstraintViolation("limit too large".into()))?;
-    missing_embedding_ids(
-        pool,
-        owner_id,
-        space,
-        limit,
-        non_embeddable_schemas,
-        false,
-        None,
-    )
-    .await
+    let every = Candidates {
+        kinds: None,
+        goals,
+        without_job: false,
+    };
+    missing_embeddings(pool, owner_id, space, limit, non_embeddable_schemas, every).await
 }
 
-async fn missing_embedding_ids<'e>(
+/// Which of an Owner's heads [`missing_embeddings`] looks at.
+struct Candidates<'a> {
+    /// The memory kinds, or `None` for every kind.
+    kinds: Option<&'a [PgMemoryKind]>,
+    goals: bool,
+    /// Only the heads with no job in the space.
+    without_job: bool,
+}
+
+async fn missing_embeddings<'e>(
     pool: impl PgExecutor<'e>,
     owner_id: uuid::Uuid,
     space: &EmbeddingSpace,
     limit: i64,
     non_embeddable_schemas: &[String],
-    exclude_existing_jobs: bool,
-    kinds: Option<&[PgMemoryKind]>,
-) -> Result<Vec<MemoryId>, StorageError> {
+    candidates: Candidates<'_>,
+) -> Result<Vec<EmbeddableEntityRef>, StorageError> {
     // Chunks are memory rows. A second arm against a spiice chunk sidecar is a subset of
     // this anti-join and duplicates t.
-    let rows = sqlx::query_scalar::<_, uuid::Uuid>(
-        "SELECT m.t
-           FROM proxiima_core.memory_head h
-           JOIN proxiima_core.live_memory m ON m.handle = h.handle AND m.t = h.t
-          WHERE m.owner_id = $1
-            AND NOT (m.schema_id = ANY($4::text[]))
-            AND NOT EXISTS (
+    let rows: Vec<(uuid::Uuid, Option<PgMemoryKind>)> = sqlx::query_as(
+        "SELECT e.t, e.kind
+           FROM (
+                SELECT m.t, m.kind
+                  FROM proxiima_core.memory_head h
+                  JOIN proxiima_core.live_memory m ON m.handle = h.handle AND m.t = h.t
+                 WHERE m.owner_id = $1
+                   AND NOT (m.schema_id = ANY($4::text[]))
+                   AND ($7::text[] IS NULL OR m.kind::text = ANY($7))
+                UNION ALL
+                SELECT gh.t, NULL
+                  FROM proxiima_core.goal_head gh
+                 WHERE $8::boolean
+                   AND gh.owner_id = $1
+                ) AS e
+          WHERE NOT EXISTS (
                 SELECT 1 FROM proxiima_core.embedding_heads eh
-                 WHERE eh.entity_id = m.t AND eh.model_id = $2 AND eh.dim = $6
+                 WHERE eh.entity_id = e.t AND eh.model_id = $2 AND eh.dim = $6
             )
             AND (NOT $5::boolean OR NOT EXISTS (
                 SELECT 1 FROM proxiima_core.embedding_jobs j
-                 WHERE j.owner_id = m.owner_id
-                   AND j.entity_id = m.t
+                 WHERE j.owner_id = $1
+                   AND j.entity_id = e.t
                    AND j.model_id = $2
                    AND j.dim = $6
             ))
-            AND ($7::text[] IS NULL OR m.kind::text = ANY($7))
-          ORDER BY m.t ASC
+          ORDER BY e.t ASC
           LIMIT $3",
     )
     .bind(owner_id)
     .bind(space.model_id())
     .bind(limit)
     .bind(non_embeddable_schemas)
-    .bind(exclude_existing_jobs)
+    .bind(candidates.without_job)
     .bind(crate::pgvector::Lane::of(space.dim()).width)
-    .bind(kinds.map(PgMemoryKind::labels))
+    .bind(candidates.kinds.map(PgMemoryKind::labels))
+    .bind(candidates.goals)
     .fetch_all(pool)
     .await
     .map_err(map_err)?;
-    Ok(rows.into_iter().map(MemoryId::new).collect())
+    Ok(rows
+        .into_iter()
+        .map(|(t, kind)| super::embeddable_entity(kind, t))
+        .collect())
 }
 
 /// Atomically claim pending embedding jobs in queue order, across every
@@ -249,7 +281,7 @@ pub async fn claim_pending_embedding_jobs<'e, E: PgExecutor<'e>>(
 }
 
 /// The predicate every claimed job's transition carries: the claim's token
-/// while the job is still `processing`, under the owner, memory and space it
+/// while the job is still `processing`, under the owner, entity and space it
 /// was claimed for. A successor claim, or a transfer of the memory while the
 /// provider worked outside any transaction, leaves the statement touching
 /// nothing, so a reclaimed drainer cannot settle another drainer's job.
@@ -295,7 +327,7 @@ impl<'a> From<&'a EmbeddingJobClaim> for ClaimFence<'a> {
             job_id: claim.job_id,
             claim_token: claim.claim_token,
             owner: &claim.owner,
-            entity_id: claim.entity_id.into_inner(),
+            entity_id: claim.entity.entity_id(),
             space: &claim.space,
         }
     }
@@ -728,20 +760,29 @@ async fn enqueue_missing_embedding_jobs_on_connection(
     // Existing jobs are already accounted for, regardless of their status.
     // Exclude them before limiting so they cannot hide later missing work.
     let kinds = crate::verbs::forget::kinds_within(permit.authority().memory_limit());
-    let ids = missing_embedding_ids(
+    let candidates = Candidates {
+        kinds: Some(&kinds),
+        goals: crate::owner_scope::require_owner_scope(permit.owner_scope())?
+            .goal_working_owners()
+            .contains(permit.owner()),
+        without_job: true,
+    };
+    let missing = missing_embeddings(
         &mut *pool,
         owner_id,
         space,
         limit,
         non_embeddable_schemas,
-        true,
-        Some(&kinds),
+        candidates,
     )
     .await?;
-    if ids.is_empty() {
+    if missing.is_empty() {
         return Ok(0);
     }
-    let entity_ids: Vec<uuid::Uuid> = ids.into_iter().map(MemoryId::into_inner).collect();
+    let entity_ids: Vec<uuid::Uuid> = missing
+        .into_iter()
+        .map(EmbeddableEntityRef::entity_id)
+        .collect();
     let result = sqlx::query(
         "INSERT INTO proxiima_core.embedding_jobs (entity_id, model_id, dim, owner_id)
          SELECT t, $2, $4, $1
@@ -991,12 +1032,12 @@ mod diagnostic_state_tests {
 }
 
 /// Enqueue the durable embedding jobs of `entity_ids`, one per entity and
-/// space, in the caller's transaction, so the job rows and the memory rows
-/// land together or not at all.
+/// space, in the caller's transaction, so the job rows and the memory or Goal
+/// rows land together or not at all.
 ///
 /// Idempotent on the table's natural key `(owner_id, entity_id, model_id,
 /// dim)`, which is why a replayed write and a re-enqueued deferral are both
-/// free. The row records no memory kind, so every kind queues the same way.
+/// free. The row records no kind, so every memory and Goal queues the same way.
 ///
 /// # Errors
 ///
@@ -1064,8 +1105,7 @@ mod tests {
         let claim = EmbeddingJobClaim {
             job_id: uuid::Uuid::from_u128(2),
             owner: OwnerId::from(proxiima_core::UserId::new(uuid::Uuid::from_u128(1))),
-            entity_kind: proxiima_core::MemoryKind::Fact,
-            entity_id: MemoryId::new(uuid::Uuid::from_u128(3)),
+            entity: EmbeddableEntityRef::Goal(proxiima_core::GoalId::new(uuid::Uuid::from_u128(3))),
             space: EmbeddingSpace::new("model", proxiima_core::EmbeddingDim::D768),
             claim_token: uuid::Uuid::from_u128(4),
             deferred: false,

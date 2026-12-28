@@ -130,10 +130,18 @@ async fn a_held_readiness_read_holds_the_head_until_its_unit_ends() {
             write_act_t: None,
         };
         let a = pg
-            .create_goal_atomic(&set("held-a", Vec::new()), &permit)
+            .create_goal_atomic(
+                &set("held-a", Vec::new()),
+                &proxiima_core::WriteSpaces::declined(),
+                &permit,
+            )
             .await?;
         let c = pg
-            .create_goal_atomic(&set("held-c", vec![a.goal_handle]), &permit)
+            .create_goal_atomic(
+                &set("held-c", vec![a.goal_handle]),
+                &proxiima_core::WriteSpaces::declined(),
+                &permit,
+            )
             .await?;
 
         let scope = owner_scope_for_tests(&[owner]);
@@ -171,7 +179,8 @@ async fn a_held_readiness_read_holds_the_head_until_its_unit_ends() {
             context: context(),
             evidence: None,
         };
-        let edit = pg.modify_goal_atomic(&clear, GoalEditPermit::Owner(&permit));
+        let spaces = proxiima_core::WriteSpaces::declined();
+        let edit = pg.modify_goal_atomic(&clear, &spaces, GoalEditPermit::Owner(&permit));
         tokio::pin!(edit);
         tokio::select! {
             biased;
@@ -289,10 +298,18 @@ async fn a_held_readiness_read_refuses_a_snapshot_an_edit_has_passed() {
                 evidence: None,
             };
         let a = pg
-            .create_goal_atomic(&set("snapshot-a", Vec::new()), &permit)
+            .create_goal_atomic(
+                &set("snapshot-a", Vec::new()),
+                &proxiima_core::WriteSpaces::declined(),
+                &permit,
+            )
             .await?;
         let c = pg
-            .create_goal_atomic(&set("snapshot-c", Vec::new()), &permit)
+            .create_goal_atomic(
+                &set("snapshot-c", Vec::new()),
+                &proxiima_core::WriteSpaces::declined(),
+                &permit,
+            )
             .await?;
         let scope = owner_scope_for_tests(&[owner]);
         let pool = pg.pool_for_tests();
@@ -315,7 +332,8 @@ async fn a_held_readiness_read_refuses_a_snapshot_an_edit_has_passed() {
             .fetch_one(&mut *unit)
             .await?;
         let wait = edit(c.goal_id, "snapshot-c-wait", vec![a.goal_handle]);
-        let waiting = pg.modify_goal_atomic(&wait, GoalEditPermit::Owner(&permit));
+        let spaces = proxiima_core::WriteSpaces::declined();
+        let waiting = pg.modify_goal_atomic(&wait, &spaces, GoalEditPermit::Owner(&permit));
         tokio::pin!(waiting);
         tokio::select! {
             biased;
@@ -327,6 +345,7 @@ async fn a_held_readiness_read_refuses_a_snapshot_an_edit_has_passed() {
         let c2 = pg
             .modify_goal_atomic(
                 &edit(c1.goal_id, "snapshot-c-clear", Vec::new()),
+                &proxiima_core::WriteSpaces::declined(),
                 GoalEditPermit::Owner(&permit),
             )
             .await?;
@@ -351,6 +370,7 @@ async fn a_held_readiness_read_refuses_a_snapshot_an_edit_has_passed() {
         let c3 = pg
             .modify_goal_atomic(
                 &edit(c2.goal_id, "snapshot-c-wait-again", vec![a.goal_handle]),
+                &proxiima_core::WriteSpaces::declined(),
                 GoalEditPermit::Owner(&permit),
             )
             .await?;

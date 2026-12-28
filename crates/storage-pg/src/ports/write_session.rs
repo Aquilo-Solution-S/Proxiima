@@ -411,7 +411,15 @@ impl WriteSessionFactory for PgStorage {
             memories: Vec::new(),
         };
         let scope = crate::owner_scope::require_owner_scope(permit.owner_scope())?;
-        let mut tx = verbs::goal_write::authority::begin_goal_work(self, permit, &named).await?;
+        // Opening the unit writes no version; each write of it admits its own
+        // route ([`PgWriteSession::admit_route`]).
+        let (mut tx, _) = verbs::goal_write::authority::begin_goal_work(
+            self,
+            permit,
+            &named,
+            &proxiima_core::WriteSpaces::declined(),
+        )
+        .await?;
         // The named Goal was read under the caller's scope; it must be the
         // unit owner's, so a Goal of another owner is not found.
         let of_owner: Option<i32> =
@@ -803,9 +811,11 @@ impl WriteSession for PgWriteSession {
     async fn create_goal(
         &mut self,
         req: &CreateGoalAtomicRequest<'_>,
+        spaces: &proxiima_core::WriteSpaces,
         permit: &OwnerWritePermit,
     ) -> Result<GoalWriteOutcome, StorageError> {
-        self.hold_route_revision(*permit.owner()).await?;
+        let owner = *permit.owner();
+        let route = self.admit_route(owner, spaces).await?;
         let heads = self.goal_heads();
         let tx = self.tx.as_mut().ok_or_else(|| {
             StorageError::Internal("write session transaction is no longer open".into())
@@ -816,6 +826,7 @@ impl WriteSession for PgWriteSession {
             &self.sidecars,
             &heads,
             req,
+            spaces,
             verbs::goal_write::CreatePermit {
                 permit,
                 role_read: self.role_read,
@@ -824,6 +835,9 @@ impl WriteSession for PgWriteSession {
         )
         .await;
         let (outcome, head) = end_write(attempt, created).await?;
+        if !outcome.idempotent_replay {
+            self.persist_route(owner, spaces, route).await?;
+        }
         self.goal_head_moves.extend(head);
         Ok(outcome)
     }

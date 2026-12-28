@@ -16,6 +16,7 @@ pub mod engine_fact_refs;
 pub mod engine_goal_write;
 pub mod external_origin_reach;
 pub mod facade_reads_pg;
+pub mod goal_embeddings;
 pub mod goal_evidence;
 pub mod goal_heads;
 pub mod goal_prerequisites;

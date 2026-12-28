@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use proxiima_core::StorageError;
+use proxiima_core::verbs::schema::PayloadKind;
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
@@ -66,25 +67,22 @@ pub(super) async fn rebuild(
     .await
     .map_err(map_err)?;
     for (target, spaces) in target_spaces {
-        let payload = plan
+        let schema = plan
             .memories
             .iter()
             .find(|m| m.id == target)
-            .map(|m| &m.payload)
+            .map(|m| (m.payload.kind, &m.payload.schema_id))
             .or_else(|| {
                 plan.goals
                     .iter()
                     .find(|g| g.id == target)
-                    .and_then(|g| g.payload.sidecar_payload.as_ref())
+                    .map(|g| (PayloadKind::Goal, &g.payload.schema_id))
             });
-        let embeddable = payload.is_some_and(|payload| {
+        let embeddable = schema.is_some_and(|(kind, schema_id)| {
             program.declaration.targets.iter().any(|schema| {
-                schema.kind == payload.kind
-                    && schema.schema_id() == payload.schema_id
-                    && matches!(
-                        schema.embedding,
-                        proxiima_core::spiice::EmbeddingRecipe::Units(_)
-                    )
+                schema.kind == kind
+                    && schema.schema_id() == *schema_id
+                    && (kind == PayloadKind::Goal || !schema.embed_units().is_empty())
             })
         });
         if !embeddable {

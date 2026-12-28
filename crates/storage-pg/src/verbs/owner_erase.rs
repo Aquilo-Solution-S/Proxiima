@@ -932,6 +932,26 @@ async fn delete_selected_sketches(tx: &mut Tx<'_>) -> Result<u64, StorageError> 
     Ok(memories.saturating_add(goals))
 }
 
+/// Remove the erased person's memberships and the erased group's parent edge.
+///
+/// Core membership state is outside the spiice surface contract; membership
+/// triggers maintain the projection. Their tree and owner-kind locks come after
+/// the owner fence, as in every holder of the owner's shared fence that reads
+/// its authority or moves it.
+async fn delete_membership(tx: &mut Tx<'_>, owner: OwnerId) -> Result<(), StorageError> {
+    for delete in [
+        "DELETE FROM proxiima_core.group_memberships WHERE member_user_id = $1",
+        "DELETE FROM proxiima_core.group_edges WHERE child_group_id = $1",
+    ] {
+        sqlx::query(delete)
+            .bind(owner.into_inner())
+            .execute(&mut **tx)
+            .await
+            .map_err(map_err)?;
+    }
+    Ok(())
+}
+
 /// Erase the selection under the owner fence [`fence_erased_owner`] took,
 /// returning its object debt and settled entities.
 async fn erase_selected(
@@ -943,23 +963,8 @@ async fn erase_selected(
     heads: &crate::ports::goal_heads::PgGoalHeadRegistration,
     vectors: &crate::vector_index::StoreVectors,
 ) -> Result<(ColdPurgePlan, Vec<uuid::Uuid>), crate::vector_index::SettleDebtError> {
-    // Core membership state is outside the spiice surface contract. Remove
-    // the erased person's rows and the erased group's parent edge in this
-    // transaction; membership triggers maintain the projection. Their tree
-    // and owner-kind locks come after the owner fence, as in every holder of
-    // the owner's shared fence that reads its authority or moves it.
     if scope.reaches(OwnerLevel::Membership) {
-        let owner_id = owner.into_inner();
-        sqlx::query("DELETE FROM proxiima_core.group_memberships WHERE member_user_id = $1")
-            .bind(owner_id)
-            .execute(&mut **tx)
-            .await
-            .map_err(map_err)?;
-        sqlx::query("DELETE FROM proxiima_core.group_edges WHERE child_group_id = $1")
-            .bind(owner_id)
-            .execute(&mut **tx)
-            .await
-            .map_err(map_err)?;
+        delete_membership(tx, owner).await?;
     }
     open_erase_bookkeeping(tx, surfaces, owner, scope).await?;
     let heads_before = erased_goal_heads(tx, heads).await?;
@@ -1014,8 +1019,8 @@ async fn erase_selected(
     let sketches = delete_selected_sketches(tx).await?;
     record_count(tx, "sketches", sketches).await?;
 
+    // In the order of a publication, which locks its job before its head.
     let embedding_jobs = delete_embeddings(tx, "proxiima_core.embedding_jobs").await?;
-    record_count(tx, "embedding_jobs", embedding_jobs).await?;
     let embedding_heads = delete_embeddings(tx, "proxiima_core.embedding_heads").await?;
     let embeddings = delete_embeddings(tx, "proxiima_core.embeddings").await?;
     record_count(tx, "embeddings", embeddings.saturating_add(embedding_heads)).await?;
@@ -1043,6 +1048,15 @@ async fn erase_selected(
     let goals = delete_selected_goals(tx, owner).await?;
     assert_selection_fully_deleted(tx, Selection::Goals, goals).await?;
     record_count(tx, "goals", goals).await?;
+    // A reconcile queues a head while it holds the row, so the deletes above
+    // waited for it: what it queued stands here, and nothing queues one again.
+    let queued_meanwhile = delete_embeddings(tx, "proxiima_core.embedding_jobs").await?;
+    record_count(
+        tx,
+        "embedding_jobs",
+        embedding_jobs.saturating_add(queued_meanwhile),
+    )
+    .await?;
     let blobs = delete_blobs(tx, owner, scope, surfaces).await?;
     record_count(tx, "blob_uploads", blobs.uploads).await?;
     record_count(tx, "blobs", blobs.blobs).await?;

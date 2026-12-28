@@ -1,8 +1,6 @@
 use std::sync::Arc;
 
-use crate::storage_ports::{
-    GoalCommandStoragePorts, GoalWritePort, OwnerAccessReadPort, QueryStoragePorts,
-};
+use crate::storage_ports::QueryStoragePorts;
 use crate::{OwnerId, StorageError};
 
 pub(crate) type SearchedVectorRecord = (Vec<OwnerId>, Option<Vec<f32>>);
@@ -329,82 +327,6 @@ impl crate::MemoryReadPort for ReadOnlyFake {
     }
 }
 
-#[derive(Debug)]
-struct GoalFake;
-
-impl crate::GoalCollaborationPort for GoalFake {}
-
-#[async_trait::async_trait]
-impl GoalWritePort for GoalFake {
-    async fn resolve_goal_replay(
-        &self,
-        _req: crate::verbs::goal_write::GoalReplayRequest<'_, '_>,
-        _permit: crate::goal_collaboration::GoalEditPermit<'_>,
-    ) -> Result<Option<crate::verbs::goal_write::GoalReplayOutcome>, StorageError> {
-        Err(StorageError::Internal("goal fake rejects writes".into()))
-    }
-
-    async fn create_goal_atomic(
-        &self,
-        _req: &crate::verbs::goal_write::CreateGoalAtomicRequest<'_>,
-        _permit: &crate::storage_ports::OwnerWritePermit,
-    ) -> Result<crate::verbs::goal_write::GoalWriteOutcome, StorageError> {
-        Err(StorageError::Internal("goal fake rejects writes".into()))
-    }
-
-    async fn transition_goal_atomic(
-        &self,
-        _req: &crate::verbs::goal_write::TransitionGoalAtomicRequest<'_>,
-        _permit: crate::goal_collaboration::GoalEditPermit<'_>,
-    ) -> Result<crate::verbs::goal_write::GoalWriteOutcome, StorageError> {
-        Err(StorageError::Internal("goal fake rejects writes".into()))
-    }
-
-    async fn achieve_goal_atomic(
-        &self,
-        _req: &crate::verbs::goal_write::AchieveGoalAtomicRequest<'_>,
-        _permit: crate::goal_collaboration::GoalEditPermit<'_>,
-    ) -> Result<crate::verbs::goal_write::GoalWriteOutcome, StorageError> {
-        Err(StorageError::Internal("goal fake rejects writes".into()))
-    }
-
-    async fn modify_goal_atomic(
-        &self,
-        _req: &crate::verbs::goal_write::ModifyGoalAtomicRequest<'_>,
-        _permit: crate::goal_collaboration::GoalEditPermit<'_>,
-    ) -> Result<crate::verbs::goal_write::GoalWriteOutcome, StorageError> {
-        Err(StorageError::Internal("goal fake rejects writes".into()))
-    }
-
-    async fn decompose_goal_atomic(
-        &self,
-        _req: &crate::verbs::goal_write::DecomposeGoalAtomicRequest<'_>,
-        _permit: &crate::storage_ports::OwnerWritePermit,
-    ) -> Result<crate::verbs::goal_write::DecomposeGoalOutcome, StorageError> {
-        Err(StorageError::Internal("goal fake rejects writes".into()))
-    }
-}
-
-#[async_trait::async_trait]
-impl OwnerAccessReadPort for GoalFake {
-    async fn resolve_membership(
-        &self,
-        _owner_scope: Option<&crate::OwnerScope>,
-        _member: &OwnerId,
-    ) -> Result<Vec<crate::MembershipRow>, StorageError> {
-        Ok(Vec::new())
-    }
-
-    async fn visible_entries(
-        &self,
-        _owner_scope: Option<&crate::OwnerScope>,
-        entities: &[crate::EntityId],
-        _read_owners: &[OwnerId],
-    ) -> Result<Vec<Option<crate::storage_ports::VisibleEntry>>, StorageError> {
-        Ok(vec![None; entities.len()])
-    }
-}
-
 #[tokio::test]
 async fn query_helper_accepts_only_query_read_handles() {
     let read = Arc::new(ReadOnlyFake::default());
@@ -417,49 +339,6 @@ async fn query_helper_accepts_only_query_read_handles() {
         .expect("query helper should compile against query ports only");
 
     assert!(response.memories.is_empty());
-}
-
-#[tokio::test]
-async fn goal_helper_accepts_only_goal_command_handles() {
-    let goal = Arc::new(GoalFake);
-    let ports = GoalCommandStoragePorts {
-        goal_write: goal.clone(),
-        goal_collaboration: goal.clone(),
-        owner_access_read: goal,
-    };
-    let registry = crate::SpiiceRegistry::new().freeze_or_panic_for_tests();
-    let req = crate::verbs::goal_write::TransitionGoalAtomicRequest {
-        owner: OwnerId::from(crate::UserId::new(uuid::Uuid::now_v7())),
-        prior_goal_id: crate::GoalId::new(uuid::Uuid::now_v7()),
-        transition: crate::verbs::goal_write::GoalTransitionKind::Pause {
-            pending: crate::PendingWork::Keep,
-            reason: crate::PauseReason::new("blocked").expect("valid reason"),
-        },
-        authorship: crate::verbs::goal_write::GoalAuthorship::User,
-        request_id: crate::verbs::goal_write::IdempotencyKey::generated("test")
-            .expect("admitted key"),
-        context: crate::verbs::goal_write::GoalAtomicContext {
-            registry: &registry,
-            author_self_perspective_id: None,
-            publication: None,
-        },
-    };
-    let permit = crate::storage_ports::OwnerWritePermit::new(
-        req.owner,
-        crate::storage_ports::WriteAuthority::GoalWork,
-        None,
-        crate::BoundReadSet::default(),
-    );
-
-    let err = super::goal_write::transition_goal_authorized(
-        &ports,
-        &req,
-        crate::GoalEditPermit::Owner(&permit),
-    )
-    .await
-    .expect_err("goal fake should reject writes");
-
-    assert_eq!(err.code, crate::error::ErrorCode::Internal);
 }
 
 #[allow(dead_code)]

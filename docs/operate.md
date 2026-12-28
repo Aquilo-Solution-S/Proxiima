@@ -408,8 +408,8 @@ standard OpenTelemetry variables (`OTEL_EXPORTER_OTLP_*`,
 `OTEL_METRIC_EXPORT_INTERVAL`, `OTEL_RESOURCE_ATTRIBUTES`) configure the rest.
 The export is a push: there is no scrape endpoint.
 
-Accepted memory writes enqueue embedding work atomically without calling the
-provider. Only typed input refusals (413, 422, a local input cap, or a 400 the
+Accepted memory and Goal writes enqueue embedding work atomically without
+calling the provider. Only typed input refusals (413, 422, a local input cap, or a 400 the
 HTTP adapter shows to be the input's) enter chunk rescue and can become
 permanent job failures. OpenAI-compatible providers answer an input over the
 model's context with 400, so after an indexing 400 the adapter sends one
@@ -454,7 +454,8 @@ An embedding client enables semantic retrieval; lexical retrieval works without
 one. A host may route clients per owner; the canonical host does so through
 the gateway `PROXIIMA_EMBED_ROUTER_URL` names
 ([embedding router](host-integration.md#embedding-router)). The configured embedding space keys
-vectors by model identity and dimension. Include any distinct document
+vectors by model identity and dimension. The drain sends the provider the text
+of each memory and the title and text of each Goal. Include any distinct document
 preprocessing in the configured model identity. See the
 [embedding rules](ledger.md#embeddings). Use the embedding migration/coverage APIs when moving an
 owner between models.

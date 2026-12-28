@@ -1,18 +1,19 @@
 use std::collections::HashMap;
 
 use proxiima_core::verbs::schema::MemoryEmbedUnit;
-use proxiima_core::{EntityKind, MemoryId, OwnerId, StorageError};
+use proxiima_core::{EmbeddableEntityRef, MemoryId, OwnerId, StorageError};
 use sqlx::{Executor, PgConnection, PgPool, Postgres};
 use uuid::Uuid;
 
 use crate::error::map_err;
 use proxiima_core::{PgIdent, SqlText};
 
-/// Owner-scoped embed text for one memory.
+/// Owner-scoped embed text for one memory or Goal version.
 ///
-/// Text comes from the `(table, column)` the row's schema declares as its
+/// A memory's text comes from the `(table, column)` its schema declares as its
 /// [`proxiima_core::spiice::EmbedUnit`]. A schema that declares none, or
-/// that is listed in `non_embeddable_schemas`, has nothing to embed.
+/// that is listed in `non_embeddable_schemas`, has nothing to embed. A Goal's
+/// is its title and text, of any schema: also of one this host no longer links.
 ///
 /// # Errors
 ///
@@ -20,18 +21,12 @@ use proxiima_core::{PgIdent, SqlText};
 pub async fn load_embedding_text(
     pool: &PgPool,
     owner: &OwnerId,
-    entity_kind: EntityKind,
-    memory_id: MemoryId,
+    entity: EmbeddableEntityRef,
     non_embeddable_schemas: &[String],
     units: &[MemoryEmbedUnit],
 ) -> Result<Option<String>, StorageError> {
-    let texts = load_embedding_texts(
-        pool,
-        &[(*owner, entity_kind, memory_id)],
-        non_embeddable_schemas,
-        units,
-    )
-    .await?;
+    let texts =
+        load_embedding_texts(pool, &[(*owner, entity)], non_embeddable_schemas, units).await?;
     Ok(texts.into_iter().next().flatten())
 }
 
@@ -40,14 +35,13 @@ pub async fn load_embedding_text(
 pub async fn load_embedding_text_on_connection(
     connection: &mut PgConnection,
     owner: &OwnerId,
-    entity_kind: EntityKind,
-    memory_id: MemoryId,
+    entity: EmbeddableEntityRef,
     non_embeddable_schemas: &[String],
     units: &[MemoryEmbedUnit],
 ) -> Result<Option<String>, StorageError> {
     let texts = load_embedding_texts_on_connection(
         connection,
-        &[(*owner, entity_kind, memory_id)],
+        &[(*owner, entity)],
         non_embeddable_schemas,
         units,
     )
@@ -55,10 +49,12 @@ pub async fn load_embedding_text_on_connection(
     Ok(texts.into_iter().next().flatten())
 }
 
-/// Owner-scoped embed text for many memories, aligned with `items`.
+/// Owner-scoped embed text for many memories and Goal versions, aligned with
+/// `items`.
 ///
-/// One `memory` lookup for the id set, then one sidecar `embed_text`
-/// SELECT per distinct `(table, key column, column)` in that set.
+/// One read of the Goals' own rows, one `memory` lookup for the other ids, then
+/// one sidecar `embed_text` SELECT per distinct `(table, key column, column)` in
+/// that set.
 ///
 /// The key column is part of the bucket key rather than assumed: two
 /// schemas may share a table and a text column and still be reached through
@@ -70,7 +66,7 @@ pub async fn load_embedding_text_on_connection(
 /// Returns `StorageError::Internal` for SQL failures.
 pub async fn load_embedding_texts(
     pool: &PgPool,
-    items: &[(OwnerId, EntityKind, MemoryId)],
+    items: &[(OwnerId, EmbeddableEntityRef)],
     non_embeddable_schemas: &[String],
     units: &[MemoryEmbedUnit],
 ) -> Result<Vec<Option<String>>, StorageError> {
@@ -86,24 +82,89 @@ pub async fn load_embedding_texts(
 /// Returns storage errors from query execution or invalid stored data.
 pub async fn load_embedding_texts_on_connection(
     pool: &mut PgConnection,
-    items: &[(OwnerId, EntityKind, MemoryId)],
+    items: &[(OwnerId, EmbeddableEntityRef)],
     non_embeddable_schemas: &[String],
     units: &[MemoryEmbedUnit],
 ) -> Result<Vec<Option<String>>, StorageError> {
-    if items.is_empty() {
-        return Ok(Vec::new());
+    let mut out = vec![None; items.len()];
+    let mut goals = Vec::new();
+    let mut memories = Vec::new();
+    for (index, (owner, entity)) in items.iter().enumerate() {
+        let place = Place {
+            index,
+            row: (entity.entity_id(), owner.into_inner()),
+        };
+        match entity {
+            EmbeddableEntityRef::Goal(_) => goals.push(place),
+            EmbeddableEntityRef::Memory { .. } => memories.push(place),
+        }
     }
-    let ids: Vec<Uuid> = items
-        .iter()
-        .map(|(_, _, memory_id)| memory_id.into_inner())
+    load_goal_texts(&mut *pool, &goals, &mut out).await?;
+    load_memory_texts(
+        &mut *pool,
+        &memories,
+        non_embeddable_schemas,
+        units,
+        &mut out,
+    )
+    .await?;
+    Ok(out)
+}
+
+/// Where the text of the version `row`, its id and Owner, stands in the answer.
+struct Place {
+    index: usize,
+    row: (Uuid, Uuid),
+}
+
+fn ids(places: &[Place]) -> Vec<Uuid> {
+    places.iter().map(|place| place.row.0).collect()
+}
+
+async fn load_goal_texts(
+    connection: &mut PgConnection,
+    goals: &[Place],
+    out: &mut [Option<String>],
+) -> Result<(), StorageError> {
+    if goals.is_empty() {
+        return Ok(());
+    }
+    let rows: Vec<(Uuid, Uuid, Option<String>)> = sqlx::query_as(
+        "SELECT t, owner_id, embed_text
+           FROM proxiima_core.goal
+          WHERE t = ANY($1::uuid[])",
+    )
+    .bind(ids(goals))
+    .fetch_all(connection)
+    .await
+    .map_err(map_err)?;
+    let texts: HashMap<(Uuid, Uuid), Option<String>> = rows
+        .into_iter()
+        .map(|(t, owner_id, text)| ((t, owner_id), text))
         .collect();
+    for goal in goals {
+        out[goal.index] = texts.get(&goal.row).cloned().flatten();
+    }
+    Ok(())
+}
+
+async fn load_memory_texts(
+    connection: &mut PgConnection,
+    memories: &[Place],
+    non_embeddable_schemas: &[String],
+    units: &[MemoryEmbedUnit],
+    out: &mut [Option<String>],
+) -> Result<(), StorageError> {
+    if memories.is_empty() {
+        return Ok(());
+    }
     let rows: Vec<(Uuid, Uuid, String)> = sqlx::query_as(
         "SELECT t, owner_id, schema_id
            FROM proxiima_core.live_memory
           WHERE t = ANY($1::uuid[])",
     )
-    .bind(&ids)
-    .fetch_all(&mut *pool)
+    .bind(ids(memories))
+    .fetch_all(&mut *connection)
     .await
     .map_err(map_err)?;
     let mut schema_by_key = HashMap::with_capacity(rows.len());
@@ -111,15 +172,12 @@ pub async fn load_embedding_texts_on_connection(
         schema_by_key.insert((t, owner_id), schema_id);
     }
 
-    let mut out = vec![None; items.len()];
     let mut buckets: HashMap<(String, String, String), Vec<(usize, Uuid)>> = HashMap::new();
-    for (index, (owner, _, memory_id)) in items.iter().enumerate() {
-        let t = memory_id.into_inner();
-        let Some(schema_id) = schema_by_key.get(&(t, owner.into_inner())) else {
+    for memory in memories {
+        let Some(schema_id) = schema_by_key.get(&memory.row) else {
             continue;
         };
-        let Some(unit) = resolve_unit(Some(schema_id.as_str()), non_embeddable_schemas, units)
-        else {
+        let Some(unit) = resolve_unit(schema_id, non_embeddable_schemas, units) else {
             continue;
         };
         buckets
@@ -129,7 +187,7 @@ pub async fn load_embedding_texts_on_connection(
                 unit.column.clone(),
             ))
             .or_default()
-            .push((index, t));
+            .push((memory.index, memory.row.0));
     }
 
     for ((table, key, column), members) in buckets {
@@ -152,7 +210,7 @@ pub async fn load_embedding_texts_on_connection(
             .push(" = ANY($1::uuid[])");
         let texts: Vec<(Uuid, Option<String>)> = sqlx::query_as(sql)
             .bind(&member_ids)
-            .fetch_all(&mut *pool)
+            .fetch_all(&mut *connection)
             .await
             .map_err(map_err)?;
         let mut text_by_t = HashMap::with_capacity(texts.len());
@@ -167,7 +225,7 @@ pub async fn load_embedding_texts_on_connection(
             }
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Owner-scoped read of a Fact row's rendered text on the caller's connection.
@@ -182,18 +240,18 @@ pub async fn load_fact_text_on_connection(
     units: &[MemoryEmbedUnit],
 ) -> Result<Option<String>, StorageError> {
     let schema_id = fetch_schema_id(&mut *connection, owner, memory_id).await?;
-    let Some(unit) = resolve_unit(schema_id.as_deref(), &[], units) else {
+    let Some(unit) = schema_id.and_then(|schema_id| resolve_unit(&schema_id, &[], units)) else {
         return Ok(None);
     };
     fetch_unit_text(connection, memory_id, unit).await
 }
 
+/// The unit a memory written under `schema_id` is embedded from.
 fn resolve_unit<'a>(
-    schema_id: Option<&str>,
+    schema_id: &str,
     non_embeddable_schemas: &[String],
     units: &'a [MemoryEmbedUnit],
 ) -> Option<&'a MemoryEmbedUnit> {
-    let schema_id = schema_id?;
     if non_embeddable_schemas
         .iter()
         .any(|excluded| excluded == schema_id)

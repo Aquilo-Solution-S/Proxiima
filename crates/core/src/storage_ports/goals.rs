@@ -1,5 +1,6 @@
 use crate::OwnerId;
 use crate::OwnerScope;
+use crate::WriteSpaces;
 use crate::goal_collaboration::GoalEditPermit;
 use crate::read_models::ActiveGoalSummary;
 use crate::storage::StorageError;
@@ -10,6 +11,9 @@ use crate::verbs::goal_write::{
     ModifyGoalAtomicRequest, TransitionGoalAtomicRequest,
 };
 
+/// The Goal writes. Each queues every version it writes for the
+/// [`WriteSpaces`] of the Goals' owner, in the transaction that writes it, as
+/// [`crate::storage_ports::FactIngestPort`] does a Fact's.
 #[async_trait::async_trait]
 pub trait GoalWritePort: Send + Sync {
     /// Resolve an exact stored command before callers renew admission of its
@@ -27,30 +31,35 @@ pub trait GoalWritePort: Send + Sync {
     async fn create_goal_atomic(
         &self,
         req: &CreateGoalAtomicRequest<'_>,
+        spaces: &WriteSpaces,
         permit: &OwnerWritePermit,
     ) -> Result<GoalWriteOutcome, StorageError>;
 
     async fn transition_goal_atomic(
         &self,
         req: &TransitionGoalAtomicRequest<'_>,
+        spaces: &WriteSpaces,
         permit: GoalEditPermit<'_>,
     ) -> Result<GoalWriteOutcome, StorageError>;
 
     async fn achieve_goal_atomic(
         &self,
         req: &AchieveGoalAtomicRequest<'_>,
+        spaces: &WriteSpaces,
         permit: GoalEditPermit<'_>,
     ) -> Result<GoalWriteOutcome, StorageError>;
 
     async fn modify_goal_atomic(
         &self,
         req: &ModifyGoalAtomicRequest<'_>,
+        spaces: &WriteSpaces,
         permit: GoalEditPermit<'_>,
     ) -> Result<GoalWriteOutcome, StorageError>;
 
     async fn decompose_goal_atomic(
         &self,
         req: &DecomposeGoalAtomicRequest<'_>,
+        spaces: &WriteSpaces,
         permit: &OwnerWritePermit,
     ) -> Result<DecomposeGoalOutcome, StorageError>;
 }

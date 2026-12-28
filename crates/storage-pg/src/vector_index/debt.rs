@@ -2214,7 +2214,11 @@ async fn fetch_lost_head_candidates(
                 h.owner_id,
                 lost.version,
                 lost.row_xmin,
-                (m.t IS NOT NULL) AS is_live
+                EXISTS (SELECT 1 FROM proxiima_core.live_memory m
+                         WHERE m.t = h.entity_id AND m.owner_id = h.owner_id)
+                OR EXISTS (SELECT 1 FROM proxiima_core.goal g
+                            WHERE g.t = h.entity_id AND g.owner_id = h.owner_id)
+                AS is_live
            FROM unnest($1::uuid[], $2::text[], $3::smallint[], $4::int[], $5::text[])
                 AS lost(entity_id, model_id, dim, version, row_xmin)
            JOIN proxiima_core.embedding_heads h
@@ -2222,10 +2226,7 @@ async fn fetch_lost_head_candidates(
             AND h.model_id = lost.model_id
             AND h.dim = lost.dim
             AND h.embedding_version = lost.version
-            AND h.xmin::text = lost.row_xmin
-           LEFT JOIN proxiima_core.live_memory m
-             ON m.t = h.entity_id
-            AND m.owner_id = h.owner_id",
+            AND h.xmin::text = lost.row_xmin",
     )
     .bind(&columns.0)
     .bind(&columns.1)
@@ -2238,35 +2239,41 @@ async fn fetch_lost_head_candidates(
 }
 
 /// Acquire non-blocking `FOR SHARE` row locks on live `proxiima_core.memory`
-/// rows so sweep defers any memory currently locked `FOR UPDATE` by concurrent
-/// `reconcile_embeddings` (including `IncludeStale`) before inspecting or
-/// inserting `embedding_jobs`.
-async fn lock_unlocked_live_memories(
+/// and `proxiima_core.goal` rows so sweep defers any version currently locked by
+/// concurrent `reconcile_embeddings` (including `IncludeStale`) before
+/// inspecting or inserting `embedding_jobs`.
+async fn lock_unlocked_live_versions(
     tx: &mut PgConnection,
     live_entities: &[Uuid],
 ) -> Result<HashSet<Uuid>, StorageError> {
     if live_entities.is_empty() {
         return Ok(HashSet::new());
     }
-    let locked: Vec<Uuid> = sqlx::query_as::<_, (Uuid,)>(
-        "SELECT m.t
-           FROM proxiima_core.memory m
-          WHERE m.t = ANY($1::uuid[])
-            AND m.forgotten_at IS NULL
-          ORDER BY m.t
-            FOR SHARE OF m SKIP LOCKED",
+    let locked: Vec<Uuid> = sqlx::query_scalar(
+        "WITH memories AS MATERIALIZED (
+             SELECT m.t
+               FROM proxiima_core.memory m
+              WHERE m.t = ANY($1::uuid[])
+                AND m.forgotten_at IS NULL
+              ORDER BY m.t
+                FOR SHARE OF m SKIP LOCKED
+         ), goals AS MATERIALIZED (
+             SELECT g.t
+               FROM proxiima_core.goal g
+              WHERE g.t = ANY($1::uuid[])
+              ORDER BY g.t
+                FOR SHARE OF g SKIP LOCKED
+         )
+         SELECT t FROM memories UNION ALL SELECT t FROM goals",
     )
     .bind(live_entities)
     .fetch_all(tx)
     .await
-    .map_err(map_err)?
-    .into_iter()
-    .map(|(t,)| t)
-    .collect();
+    .map_err(map_err)?;
     Ok(locked.into_iter().collect())
 }
 
-/// Inspect existing `embedding_jobs` for `live_keys` (after `FOR SHARE OF m`
+/// Inspect existing `embedding_jobs` for `live_keys` (after their rows' `FOR SHARE`
 /// serialized against `reconcile_embeddings`) and lock every visible job row
 /// with non-blocking `FOR UPDATE OF j SKIP LOCKED`.
 async fn lock_existing_jobs_for_live_keys(
@@ -2329,14 +2336,14 @@ async fn lock_existing_jobs_for_live_keys(
 /// Remove heads whose version and tuple generation are still missing from the
 /// host index without blocking on concurrent `reconcile_embeddings` inserts or
 /// `renew_embedding_jobs` heartbeats:
-/// 1. Lock each live memory row via `FOR SHARE OF m SKIP LOCKED` (deferring
-///    any memory currently held `FOR UPDATE` by `reconcile_embeddings`,
+/// 1. Lock the row of each live memory and Goal version via `FOR SHARE SKIP
+///    LOCKED` (deferring any version currently held by `reconcile_embeddings`,
 ///    including `IncludeStale`, before deleting its head or inserting a job).
-/// 2. After acquiring `FOR SHARE OF m`, inspect existing `embedding_jobs` and
+/// 2. After acquiring it, inspect existing `embedding_jobs` and
 ///    lock visible rows via `FOR UPDATE OF j SKIP LOCKED` (deferring any key
 ///    currently held by an uncommitted heartbeat `UPDATE`).
 /// 3. Delete safe lost heads, reopen unlocked `'failed'` jobs, skip inserts
-///    for unlocked active jobs, and insert missing jobs for live memories.
+///    for unlocked active jobs, and insert missing jobs for live versions.
 async fn delete_lost_heads(
     tx: &mut PgConnection,
     lost: Vec<(Key, i32, String)>,
@@ -2349,7 +2356,7 @@ async fn delete_lost_heads(
         .iter()
         .filter_map(|(entity, _, _, _, _, _, is_live)| (*is_live).then_some(*entity))
         .collect();
-    let unlocked_live = lock_unlocked_live_memories(&mut *tx, &live_entities).await?;
+    let unlocked_live = lock_unlocked_live_versions(&mut *tx, &live_entities).await?;
     let live_keys: Vec<(Uuid, String, i16, Uuid)> = candidates
         .iter()
         .filter(|(entity, _, _, _, _, _, is_live)| *is_live && unlocked_live.contains(entity))

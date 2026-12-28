@@ -737,7 +737,7 @@ async fn delete_lost_heads_never_blocks_on_processing_job_locked_by_heartbeat() 
     let claims = pg.claim_pending_embedding_jobs(10, &[], &[]).await.unwrap();
     let claim = claims
         .into_iter()
-        .find(|c| c.entity_id.into_inner() == locked_entity)
+        .find(|c| c.entity.entity_id() == locked_entity)
         .expect("claimed job for locked_entity");
 
     // Hold a real uncommitted `UPDATE` on the `processing` job via `renew_embedding_jobs`.
@@ -1820,7 +1820,7 @@ async fn purge_and_a_worker_settling_a_claim_behind_its_key_lock_both_commit() {
     let [claim] = claims.as_slice() else {
         panic!("expected one claim, got {}", claims.len());
     };
-    assert_eq!(claim.entity_id, memory_id);
+    assert_eq!(claim.entity.entity_id(), memory_id.into_inner());
 
     // Hold the head's vector row so the purge, past its job delete, waits
     // inside its head and vector delete holding the head's key lock.

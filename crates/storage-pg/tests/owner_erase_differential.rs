@@ -791,6 +791,9 @@ pub const UNPAIRED_COLUMNS: &[(&str, &str)] = &[
     // 0096 holds the series a Goal waits on before it starts;
     // `goal_prerequisites.rs` and `owner_import.rs` pin it.
     ("goal", "prerequisite_handles"),
+    // 0109 derives the text a Goal is embedded from out of its title and
+    // text; `goal_embeddings.rs` pins it.
+    ("goal", "embed_text"),
 ];
 
 /// 0097 records the change that wrote each Goal version and the series a

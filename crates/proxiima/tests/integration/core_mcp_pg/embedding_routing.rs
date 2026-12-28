@@ -1838,6 +1838,165 @@ async fn a_memory_committed_after_the_catch_up_sweep_is_embedded_by_the_drain() 
     result.expect("a memory committed after the catch-up sweep was not embedded");
 }
 
+/// The database roles a host runs with embed a Goal as they embed a memory. A
+/// member who works a group's Goals and writes none of its memories sets two:
+/// one while the route names nothing, one through a route with a revision. The
+/// drain embeds both, and a search beside them returns the memory alone.
+#[tokio::test]
+async fn a_members_goals_are_embedded_in_the_groups_space() {
+    use proxiima_core::embedding::{EmbeddingDim, EmbeddingRoute};
+    let split_db = clone_split_core_db("proxiima_core_goal_embeddings")
+        .await
+        .expect("PG required for tests");
+    let db_name = split_db.name().to_owned();
+    let result: Result<(), Box<dyn std::error::Error>> = Box::pin(async {
+        let fixture = TwoOwnerFixture::boot(&db_name).await?;
+        let engine = Arc::clone(fixture.built.host().engine());
+        let client = RecordingRouteEmbedding::new("route-a", EmbeddingDim::D768);
+        let member = OwnerId::from(UserId::new(Uuid::now_v7()));
+        let works_goals = Role::viewer().with_goals(proxiima_core::GoalAccess::Works);
+        let authz = space_authz(member, vec![member, fixture.shared], works_goals);
+        proxiima::testkit::store_sealed_memberships(&fixture.admin_pool, &authz).await?;
+        let set = async |title: &str| -> Result<String, Box<dyn std::error::Error>> {
+            let goal = call_test_model_tool(
+                &fixture.tools,
+                authz.clone(),
+                member,
+                "core_goal",
+                serde_json::json!({
+                    "action": "set", "schema_id": "core/simple-text-v1",
+                    "space": fixture.shared_space, "title": title, "text": "a needle",
+                }),
+            )
+            .await?;
+            Ok(goal["handle"].as_str().ok_or("handle")?.to_owned())
+        };
+
+        fixture
+            .router
+            .set_route(fixture.shared, EmbeddingRoute::none());
+        let unrouted = set("Set while the provider is off").await?;
+        assert_eq!(fixture.embedding_rows(&unrouted).await?, (vec![], vec![]));
+
+        route_both_at(&fixture, &client, 1);
+        let routed = set("Set while the route names a space").await?;
+        let space = vec![("route-a".to_owned(), 768)];
+        assert_eq!(
+            fixture.embedding_rows(&routed).await?,
+            (vec![], space.clone())
+        );
+        let note = fixture.remember(&fixture.shared_space, "a needle").await?;
+        engine.drain_embedding_jobs(10).await?;
+        engine.drain_embedding_jobs(10).await?;
+        for handle in [&unrouted, &routed, &note] {
+            assert_eq!(
+                fixture.embedding_rows(handle).await?,
+                (space.clone(), vec![])
+            );
+        }
+        assert!(
+            client
+                .texts()
+                .contains(&"Set while the provider is off\na needle".to_owned())
+        );
+        let found = fixture.search("semantic", 10, None).await?;
+        assert_eq!(returned_handles(&found), [note]);
+        fixture.shutdown().await;
+        Ok(())
+    })
+    .await;
+    result.expect("a member's Goals were not embedded in the group's space");
+}
+
+/// Who holds a grant on one Goal and no role in its space reads nothing of that
+/// space's route row. An edit of theirs that waits while another replica raises
+/// the minimum revision is refused as the owner's own is, not queued in the
+/// space the owner left.
+#[tokio::test]
+async fn an_edit_on_a_goal_grant_is_refused_below_the_controllers_minimum_revision() {
+    use proxiima_core::embedding::EmbeddingDim;
+    use proxiima_core::verbs::goal_write::{
+        GoalAuthorship, GoalPayloadWrite, GoalTopologyWrite, IdempotencyKey,
+    };
+    use proxiima_core::{
+        GoalAudienceGrantInput, GoalCreatePayloadWriteRequest, GoalModifyRequest, SimpleTextGoalV1,
+    };
+    let split_db = clone_split_core_db("proxiima_core_goal_grant_route")
+        .await
+        .expect("PG required for tests");
+    let db_name = split_db.name().to_owned();
+    let result: Result<(), Box<dyn std::error::Error>> = Box::pin(async {
+        let fixture = TwoOwnerFixture::boot(&db_name).await?;
+        let engine = Arc::clone(fixture.built.host().engine());
+        let client = RecordingRouteEmbedding::new("route-a", EmbeddingDim::D768);
+        route_both_at(&fixture, &client, 1);
+        let owner = fixture.personal;
+        let payload = |title| GoalPayloadWrite::from_payload(title, "It sticks", SimpleTextGoalV1 {});
+        let create = GoalCreatePayloadWriteRequest {
+            owner,
+            topology: GoalTopologyWrite::new(Vec::new(), Vec::new(), Vec::new())?,
+            payload: payload("Fix the gate")?,
+            request_id: IdempotencyKey::new("set")?,
+            authorship: GoalAuthorship::User,
+            author_self_perspective_id: None,
+        };
+        let goal = engine
+            .create_goal_from_payload_write(&fixture.authz, &create)
+            .await?;
+        let guest = UserId::new(Uuid::now_v7());
+        let grant = GoalAudienceGrantInput {
+            goal: goal.goal_handle,
+            subject: guest.into(),
+            role: Role::editor(),
+            expires_at: None,
+        };
+        engine.grant_goal_access(&fixture.authz, &grant).await?;
+        let guest = verified(AuthzContext::for_subject(guest, AuthPath::HostBearer));
+
+        let mut fence = fixture.admin_pool.begin().await?;
+        for raise in [
+            "SELECT pg_advisory_xact_lock(proxiima_core.route_revision_lock_key($1))",
+            "UPDATE proxiima_core.embedding_route_revisions SET min_revision = 2 WHERE owner_id = $1",
+        ] {
+            let raised = sqlx::query(raise).bind(owner.into_inner());
+            assert_eq!(raised.execute(&mut *fence).await?.rows_affected(), 1);
+        }
+        let edit = GoalModifyRequest {
+            prerequisites: None,
+            owner,
+            prior_goal_id: goal.goal_id,
+            replacement: payload("Fix the gate and the fence")?,
+            authorship: GoalAuthorship::User,
+            request_id: IdempotencyKey::new("edit")?,
+            evidence: None,
+            motivated_by: None,
+            author_self_perspective_id: None,
+        };
+        let edited = engine.modify_goal(&guest, &edit);
+        let raise = async {
+            wait_for_advisory_waiters(&fixture.admin_pool, 1).await?;
+            fence.commit().await?;
+            Ok::<(), Box<dyn std::error::Error>>(())
+        };
+        let (edited, raised) = futures::future::join(edited, raise).await;
+        raised?;
+        let refused = edited.expect_err("the edit's route lags the minimum").to_string();
+        assert!(refused.contains("lags this owner's minimum revision"), "{refused}");
+        let versions = || {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM proxiima_core.goal")
+                .fetch_one(&fixture.admin_pool)
+        };
+        assert_eq!(versions().await?, 1);
+        route_both_at(&fixture, &client, 2);
+        engine.modify_goal(&guest, &edit).await?;
+        assert_eq!(versions().await?, 2, "the same edit through the current route");
+        fixture.shutdown().await;
+        Ok(())
+    })
+    .await;
+    result.expect("an edit on a Goal grant passed the minimum revision");
+}
+
 /// A turn queued for no space makes its Owner owe a catch-up, and a call
 /// whose only turn was erased stored nothing to catch up on.
 #[tokio::test]

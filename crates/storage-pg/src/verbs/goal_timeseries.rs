@@ -335,7 +335,7 @@ pub async fn write_goal(
         store_number,
     )?;
     let locked = lock_prepared_goal_write(tx, prepared).await?;
-    persist_locked_goal_write(tx, &locked).await?;
+    persist_locked_goal_write(tx, &locked, &proxiima_core::WriteSpaces::declined()).await?;
     Ok(GoalWriteOutcome {
         handle: locked.handle(),
         t: locked.t(),
@@ -604,15 +604,25 @@ pub(crate) async fn persist_goal_change_fact(
     .await
 }
 
-/// Write a Goal version, its lifecycle Facts, its series head and its sketch.
+/// Write a Goal version, its lifecycle Facts, its series head, its embedding
+/// jobs and its sketch. The version and its jobs land together, as a memory's
+/// do (`Proxiima.Embeddings.admissionOrder`).
 pub(crate) async fn persist_locked_goal_write(
     tx: &mut Transaction<'_, Postgres>,
     LockedGoalWrite(prepared): &LockedGoalWrite,
+    spaces: &proxiima_core::WriteSpaces,
 ) -> Result<(), StorageError> {
     validate_goal_targets_live(tx, prepared).await?;
     persist_goal_lifecycle_rows(tx, prepared).await?;
     advance_goal_head(tx, prepared).await?;
     insert_goal_revision(tx, prepared).await?;
+    crate::verbs::fact_embeddings::enqueue_embedding_jobs_in_tx(
+        tx,
+        prepared.owner.into_inner(),
+        &[prepared.t],
+        spaces.spaces(),
+    )
+    .await?;
     crate::verbs::sketch::upsert_sketch(
         tx,
         prepared.owner.into_inner(),

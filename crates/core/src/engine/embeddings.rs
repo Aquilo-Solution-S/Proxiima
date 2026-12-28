@@ -13,7 +13,7 @@ use crate::embedding::{
 use crate::error::ProtocolError;
 use crate::storage::{EmbeddingJobClaim, StorageError};
 use crate::storage_ports::{EmbeddingJobHandle, EmbeddingWrite};
-use crate::{EmbeddableEntityRef, EntityKind, MemoryId, MemoryKind, OwnerId};
+use crate::{EmbeddableEntityRef, MemoryId, MemoryKind, OwnerId};
 
 mod control;
 #[cfg(test)]
@@ -986,11 +986,8 @@ impl Engine {
         Ok((self.routed(route.write_spaces(*owner)), guard))
     }
 
-    /// The spaces of the route this process holds for `owner`, whatever its
-    /// durable minimum revision, and the guard that admits the write. `None`
-    /// when [`Self::ingest_route_in`] has to decide: the schema takes no
-    /// vector, or the route names no space. A route the host refuses refuses
-    /// the write, as there.
+    /// [`Self::held_ingest_spaces`] for a write of `schema_id`: `None` too
+    /// when the schema takes no vector.
     pub(in crate::engine) async fn held_write_spaces(
         &self,
         owner: &OwnerId,
@@ -999,12 +996,45 @@ impl Engine {
         if !self.registry().schema_is_embeddable(schema_id) {
             return Ok(None);
         }
+        self.held_ingest_spaces(owner).await
+    }
+
+    /// The spaces of the route this process holds for `owner`, whatever its
+    /// durable minimum revision, and the guard that admits the write. `None`
+    /// when [`Self::ingest_route_in`] has to decide, because the route names
+    /// no space. A route the host refuses refuses the write, as there.
+    async fn held_ingest_spaces(
+        &self,
+        owner: &OwnerId,
+    ) -> Result<Option<(crate::WriteSpaces, WriteRouteGuard)>, ProtocolError> {
         let guard = self.embedding_control.admit_write(*owner);
         let route = self.held_route(owner).await?;
         if route.spaces().is_empty() {
             return Ok(None);
         }
         Ok(Some((self.routed(route.write_spaces(*owner)), guard)))
+    }
+
+    /// Run `write`, one storage transaction of new Goal versions of `owner`,
+    /// with the spaces those versions are queued for: the spaces a new memory
+    /// of an embeddable schema is queued for ([`Self::ingest_route_in`]).
+    /// Every Goal schema is embeddable, so a transition or an achievement,
+    /// which knows its Goal's schema only once it read the prior version,
+    /// needs none here.
+    pub(in crate::engine) async fn in_goal_write_spaces<T, F>(
+        &self,
+        owner: &OwnerId,
+        write: impl Fn(crate::WriteSpaces) -> F,
+    ) -> Result<Result<T, StorageError>, ProtocolError>
+    where
+        F: Future<Output = Result<T, StorageError>>,
+    {
+        routed_write(
+            self.held_ingest_spaces(owner).await?,
+            self.ingest_route_in(owner, None),
+            write,
+        )
+        .await
     }
 
     /// Run `write`, one storage transaction that puts a stored memory under
@@ -1246,36 +1276,37 @@ impl Engine {
         owner: &OwnerId,
         memory_id: MemoryId,
     ) -> Result<(), StorageError> {
-        self.ensure_memory_embedding(owner, MemoryKind::Fact, memory_id)
-            .await?;
+        let entity = EmbeddableEntityRef::Memory {
+            kind: MemoryKind::Fact,
+            memory_id,
+        };
+        self.ensure_embedding(owner, entity).await?;
         Ok(())
     }
 
-    async fn ensure_memory_embedding(
+    async fn ensure_embedding(
         &self,
         owner: &OwnerId,
-        entity_kind: MemoryKind,
-        memory_id: MemoryId,
+        entity: EmbeddableEntityRef,
     ) -> Result<bool, StorageError> {
         let route = self.embedding_route_at_floor(owner).await?;
         let Some(client) = route.current_client() else {
             return Ok(false);
         };
         let step = self
-            .embed_claimed_memory(client, route.revision(), owner, entity_kind, memory_id)
+            .embed_entity(client, route.revision(), owner, entity)
             .await?;
         Ok(matches!(step, EmbedStep::Embedded))
     }
 
-    async fn embed_claimed_memory(
+    async fn embed_entity(
         &self,
         client: &BoundEmbeddingClient,
         route_revision: Option<u64>,
         owner: &OwnerId,
-        entity_kind: MemoryKind,
-        memory_id: MemoryId,
+        entity: EmbeddableEntityRef,
     ) -> Result<EmbedStep, StorageError> {
-        // This path holds a `MemoryId` and never passes through the job
+        // This path holds an id and never passes through the job
         // queue, so the enqueue-side exclusions do not apply to it. The
         // schema's declaration is enforced here instead.
         let Some(text) = self
@@ -1283,7 +1314,7 @@ impl Engine {
             .ingest
             .embedding_text
             .load_embedding_texts_for_host(
-                &[(*owner, entity_kind.entity_kind(), memory_id)],
+                &[(*owner, entity)],
                 self.registry().non_embeddable_schema_ids(),
                 crate::storage_ports::OperatorMaintenanceProof::new(),
             )
@@ -1309,16 +1340,13 @@ impl Engine {
                 work = "index"),
             )
             .await
-            .map_err(|e| StorageError::Internal(format!("embed memory text: {e}")))?;
+            .map_err(|e| StorageError::Internal(format!("embed text: {e}")))?;
         self.storage
             .ingest
             .embedding_write
             .insert_embedding(
                 owner,
-                EmbeddableEntityRef::Memory {
-                    kind: entity_kind,
-                    memory_id,
-                },
+                entity,
                 &[super::memory_authoring::space_vector(client, embedding)?],
                 route_revision,
                 crate::storage_ports::EmbeddingWriteProof::new(),
@@ -1327,14 +1355,15 @@ impl Engine {
         Ok(EmbedStep::Embedded)
     }
 
-    /// Owner-scoped, idempotent backfill enqueue for memories missing an
-    /// embedding in a space `owner`'s route names.
+    /// Owner-scoped, idempotent backfill enqueue for memories and current
+    /// Goal versions missing an embedding in a space `owner`'s route names.
     ///
     /// Covers Facts *and* derived memories. Derived rows matter because a
     /// spiice can materialize Abstractions through its own sidecar path with
     /// no embedding client in scope (bulk ingest can), leaving them
     /// semantically invisible until someone ran a global reconcile. Only
-    /// the kinds up to the caller's write limit are queued.
+    /// the kinds up to the caller's write limit are queued, and Goals where
+    /// the caller works them.
     ///
     /// # Errors
     ///
@@ -1516,23 +1545,23 @@ impl Engine {
         Ok(outcome)
     }
 
-    /// Queue the memories of the Owners that writes through a route naming no
-    /// space left owing a catch-up, before the drain claims
+    /// Queue the memories and Goals of the Owners that writes through a route
+    /// naming no space left owing a catch-up, before the drain claims
     /// (`Proxiima.Embeddings.catchUpOwed`). Each such write recorded its
-    /// catch-up in its own transaction, so a memory that commits after a
-    /// host's catch-up sweep finished is still found here. The catch-ups an
+    /// catch-up in its own transaction, so a memory or Goal that commits after
+    /// a host's catch-up sweep finished is still found here. The catch-ups an
     /// Owner's read named are cleared once its route names no space, whose
     /// catch-up the host runs when a route names one again, or once its
-    /// reconcile queued every memory its route's spaces lack; a write
-    /// recorded since stays owed. An Owner whose route fails, lags its
-    /// durable minimum, moves under the reconcile or has more left stays
-    /// owed. Each pass reads one page of a traversal bounded by the newest
-    /// catch-up stored when it began, and the next pass continues after
-    /// the last Owner this one reached; a short page ends the traversal and
-    /// the next pass begins another. So no Owner holds the others back, and
-    /// one still owed is reached again within the next traversal however
-    /// many catch-ups are recorded meanwhile. A stop ends the pass before
-    /// the next Owner, and drops one in flight, which then clears nothing.
+    /// reconcile queued every memory and Goal its route's spaces lack; a write
+    /// recorded since stays owed. An Owner whose route fails, lags its durable
+    /// minimum, moves under the reconcile or has more left stays owed. Each
+    /// pass reads one page of a traversal bounded by the newest catch-up stored
+    /// when it began, and the next pass continues after the last Owner this one
+    /// reached; a short page ends the traversal and the next pass begins
+    /// another. So no Owner holds the others back, and one still owed is
+    /// reached again within the next traversal however many catch-ups are
+    /// recorded meanwhile. A stop ends the pass before the next Owner, and
+    /// drops one in flight, which then clears nothing.
     async fn catch_up_owed_owners<F: std::future::Future<Output = ()>>(
         &self,
         stop: &DrainStop<'_, F>,
@@ -1706,8 +1735,8 @@ impl Engine {
         }
     }
 
-    /// Pair each claim with its memory's embeddable text, completing the
-    /// claims whose memory no longer yields any.
+    /// Pair each claim with the embeddable text of its memory or Goal
+    /// version, completing the claims that no longer yield any.
     ///
     /// Also excluded here, not just at enqueue: a job queued before its
     /// schema stopped resolving an embed unit completes as a no-op instead
@@ -1717,15 +1746,9 @@ impl Engine {
         claims: Vec<EmbeddingJobClaim>,
         outcome: &mut EmbeddingDrainOutcome,
     ) -> Result<Vec<(EmbeddingJobClaim, String)>, StorageError> {
-        let items: Vec<(OwnerId, EntityKind, MemoryId)> = claims
+        let items: Vec<(OwnerId, EmbeddableEntityRef)> = claims
             .iter()
-            .map(|claim| {
-                (
-                    claim.owner,
-                    claim.entity_kind.entity_kind(),
-                    claim.entity_id,
-                )
-            })
+            .map(|claim| (claim.owner, claim.entity))
             .collect();
         let texts = self
             .storage
@@ -2018,7 +2041,7 @@ impl Engine {
             .await
     }
 
-    /// Complete a claim without a vector because its memory yields no
+    /// Complete a claim without a vector because its memory or Goal yields no
     /// embeddable text.
     async fn complete_unembedded(
         &self,
@@ -2116,7 +2139,7 @@ impl Engine {
         } = stopped;
         match stop {
             Stop::Defer(error) => {
-                let reason = format!("embed memory text: {error}");
+                let reason = format!("embed text: {error}");
                 jobs.defer_embedding_jobs(&sent, &reason).await?;
                 if unsent.is_empty() {
                     return Ok(());
@@ -2125,7 +2148,7 @@ impl Engine {
             }
             Stop::Release(error) => {
                 sent.extend(unsent);
-                jobs.release_embedding_jobs(&sent, &format!("embed memory text: {error}"))
+                jobs.release_embedding_jobs(&sent, &format!("embed text: {error}"))
                     .await
             }
         }
@@ -2178,10 +2201,7 @@ impl Engine {
             .zip(&vectors)
             .map(|((claim, _), vectors)| EmbeddingWrite {
                 owner: &claim.owner,
-                entity: EmbeddableEntityRef::Memory {
-                    kind: claim.entity_kind,
-                    memory_id: claim.entity_id,
-                },
+                entity: claim.entity,
                 vectors,
                 route_revision,
                 proof: crate::storage_ports::EmbeddingWriteProof::for_claim(claim),
@@ -2271,7 +2291,7 @@ impl Engine {
                         .fail_embedding_job_permanently(
                             &claim,
                             fence.route_revision,
-                            &format!("embed memory text: {refusal}"),
+                            &format!("embed text: {refusal}"),
                         )
                         .await?;
                     outcome.processed += 1;

@@ -213,6 +213,7 @@ impl Space {
                     context: self.context(),
                     write_act_t: None,
                 },
+                &proxiima_core::WriteSpaces::declined(),
                 &writer.permit,
             )
             .await
@@ -259,6 +260,7 @@ impl Space {
                     context: self.context(),
                     evidence: None,
                 },
+                &proxiima_core::WriteSpaces::declined(),
                 GoalEditPermit::Owner(&self.me.permit),
             )
             .await
@@ -280,6 +282,7 @@ impl Space {
                     request_id: key(request),
                     context: self.context(),
                 },
+                &proxiima_core::WriteSpaces::declined(),
                 GoalEditPermit::Owner(&self.me.permit),
             )
             .await
@@ -306,6 +309,7 @@ impl Space {
                     context: self.context(),
                     evidence: vec![GoalEvidenceRef::new(self.me.fact)],
                 },
+                &proxiima_core::WriteSpaces::declined(),
                 GoalEditPermit::Owner(&self.me.permit),
             )
             .await
@@ -358,6 +362,7 @@ impl Space {
                     )
                     .expect("admitted children"),
                 },
+                &proxiima_core::WriteSpaces::declined(),
                 &self.me.permit,
             )
             .await?;

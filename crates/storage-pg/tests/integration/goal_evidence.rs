@@ -152,7 +152,7 @@ async fn perspective_evidence_is_rejected_in_tx() {
                         publication: None,
                     },
                     write_act_t: None,
-                },
+                }, &proxiima_core::WriteSpaces::declined(),
                 &permit)
             .await
             .expect_err("Perspective evidence must fail in-tx");
@@ -194,7 +194,7 @@ async fn perspective_evidence_is_rejected_in_tx() {
                         publication: None,
                     },
                     write_act_t: None,
-                },
+                }, &proxiima_core::WriteSpaces::declined(),
                 &permit)
             .await?;
         assert_eq!(
@@ -244,7 +244,7 @@ async fn perspective_evidence_is_rejected_in_tx() {
                         publication: None,
                     },
                     write_act_t: None,
-                },
+                }, &proxiima_core::WriteSpaces::declined(),
                 &permit)
             .await?;
         assert_eq!(
@@ -279,7 +279,7 @@ async fn perspective_evidence_is_rejected_in_tx() {
                         publication: None,
                     },
                     evidence: None,
-                },
+                }, &proxiima_core::WriteSpaces::declined(),
                 GoalEditPermit::Owner(&permit))
             .await?;
         assert_eq!(stored_row(&pg, kept.goal_id).await?, (Vec::new(), false));
@@ -304,7 +304,7 @@ async fn perspective_evidence_is_rejected_in_tx() {
                     publication: None,
                 },
                 evidence: vec![GoalEvidenceRef::new(fact.memory_id)],
-            },
+            }, &proxiima_core::WriteSpaces::declined(),
                 GoalEditPermit::Owner(&permit))
         .await
         .expect("host mark-achieved must accept Fact evidence");
@@ -338,7 +338,7 @@ async fn perspective_evidence_is_rejected_in_tx() {
                         publication: None,
                     },
                     write_act_t: None,
-                },
+                }, &proxiima_core::WriteSpaces::declined(),
                 &permit)
             .await?;
         assert_eq!(
@@ -375,7 +375,7 @@ async fn perspective_evidence_is_rejected_in_tx() {
                         publication: None,
                     },
                     write_act_t: None,
-                },
+                }, &proxiima_core::WriteSpaces::declined(),
                 &permit)
             .await?;
         assert_eq!(
@@ -397,7 +397,7 @@ async fn perspective_evidence_is_rejected_in_tx() {
                     publication: None,
                 },
                 evidence: vec![GoalEvidenceRef::new(abs.memory_id)],
-            },
+            }, &proxiima_core::WriteSpaces::declined(),
                 GoalEditPermit::Owner(&permit))
         .await
         .expect("host mark-achieved must accept Abstraction evidence");
@@ -429,7 +429,7 @@ async fn perspective_evidence_is_rejected_in_tx() {
                         publication: None,
                     },
                     write_act_t: None,
-                },
+                }, &proxiima_core::WriteSpaces::declined(),
                 &permit)
             .await?;
         let err = pg
@@ -446,7 +446,7 @@ async fn perspective_evidence_is_rejected_in_tx() {
                         publication: None,
                     },
                     evidence: vec![GoalEvidenceRef::new(perspective.memory_id)],
-                },
+                }, &proxiima_core::WriteSpaces::declined(),
                 GoalEditPermit::Owner(&permit))
             .await
             .expect_err("mark-achieved must reject Perspective evidence");
@@ -482,7 +482,7 @@ async fn perspective_evidence_is_rejected_in_tx() {
                         publication: None,
                     },
                     write_act_t: None,
-                },
+                }, &proxiima_core::WriteSpaces::declined(),
                 &permit)
             .await?;
         let decompose_err = pg
@@ -529,7 +529,7 @@ async fn perspective_evidence_is_rejected_in_tx() {
                             request_id: IdempotencyKey::new("d7-child-invalid")?,
                         },
                     ]).expect("admitted children"),
-                },
+                }, &proxiima_core::WriteSpaces::declined(),
                 &permit)
             .await
             .expect_err("one invalid child must roll back every child insert");
@@ -657,6 +657,7 @@ impl Fixture {
                     context: context(registry),
                     write_act_t: None,
                 },
+                &proxiima_core::WriteSpaces::declined(),
                 &self.permit,
             )
             .await
@@ -685,6 +686,7 @@ impl Fixture {
                     evidence: evidence
                         .map(|ids| ids.iter().copied().map(GoalEvidenceRef::new).collect()),
                 },
+                &proxiima_core::WriteSpaces::declined(),
                 GoalEditPermit::Owner(&self.permit),
             )
             .await
@@ -716,6 +718,7 @@ impl Fixture {
                     request_id: IdempotencyKey::new(key)?,
                     context: context(registry),
                 },
+                &proxiima_core::WriteSpaces::declined(),
                 GoalEditPermit::Owner(&self.permit),
             )
             .await?)
@@ -741,6 +744,7 @@ impl Fixture {
                     context: context(registry),
                     evidence: evidence.iter().copied().map(GoalEvidenceRef::new).collect(),
                 },
+                &proxiima_core::WriteSpaces::declined(),
                 GoalEditPermit::Owner(&self.permit),
             )
             .await?)
@@ -882,6 +886,7 @@ async fn operator_modify_and_decompose_accept_fact_evidence() {
                     ])
                     .expect("admitted children"),
                 },
+                &proxiima_core::WriteSpaces::declined(),
                 &fx.permit,
             )
             .await?;
@@ -960,7 +965,10 @@ async fn unassigned_operator_goals_allow_empty_evidence_through_successors() {
             context: context(&registry),
             write_act_t: None,
         };
-        let created = fx.pg.create_goal_atomic(&create, &fx.permit).await?;
+        let created = fx
+            .pg
+            .create_goal_atomic(&create, &proxiima_core::WriteSpaces::declined(), &fx.permit)
+            .await?;
         assert_eq!(created.edge_count, 0);
         let mut versions = vec![created.goal_id];
         let modified = fx
@@ -993,6 +1001,7 @@ async fn unassigned_operator_goals_allow_empty_evidence_through_successors() {
                     ])
                     .expect("admitted children"),
                 },
+                &proxiima_core::WriteSpaces::declined(),
                 &fx.permit,
             )
             .await?;
@@ -1013,6 +1022,7 @@ async fn unassigned_operator_goals_allow_empty_evidence_through_successors() {
                         context: context(&registry),
                         evidence: Vec::new(),
                     },
+                    &proxiima_core::WriteSpaces::declined(),
                     GoalEditPermit::Owner(&fx.permit),
                 )
                 .await?;
@@ -1027,7 +1037,10 @@ async fn unassigned_operator_goals_allow_empty_evidence_through_successors() {
         .fetch_one(fx.pg.pool_for_tests())
         .await?;
         assert_eq!(usize::try_from(valid_count)?, versions.len());
-        let replay = fx.pg.create_goal_atomic(&create, &fx.permit).await?;
+        let replay = fx
+            .pg
+            .create_goal_atomic(&create, &proxiima_core::WriteSpaces::declined(), &fx.permit)
+            .await?;
         assert_eq!(replay.goal_id, created.goal_id);
         assert_eq!(replay.edge_count, 0);
         assert!(replay.idempotent_replay);

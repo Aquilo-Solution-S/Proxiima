@@ -321,10 +321,7 @@ async fn a_stale_second_claim_prevents_every_host_index_put() -> TestResult {
             .each_ref()
             .map(|claim: &proxiima_core::EmbeddingJobClaim| EmbeddingWrite {
                 owner: &owner,
-                entity: EmbeddableEntityRef::Memory {
-                    kind: claim.entity_kind,
-                    memory_id: claim.entity_id,
-                },
+                entity: claim.entity,
                 vectors: &vectors,
                 route_revision: None,
                 proof: EmbeddingWriteProof::for_claim_for_tests(claim),
@@ -3667,7 +3664,7 @@ async fn failed_drain_after_provider_delete_invalidates_in_flight_publish_intent
     let claims = pg.claim_pending_embedding_jobs(10, &[], &[]).await?;
     let claim = claims
         .into_iter()
-        .find(|c| c.entity_id.into_inner() == target)
+        .find(|c| c.entity.entity_id() == target)
         .expect("claimed job for target");
     // Enqueue a `'head'` debt row on `bystander` so the expired-lease drain
     // runs both `delete` (for `target`) and `set_head` (which fails).
@@ -4072,18 +4069,11 @@ async fn drain_claimed_jobs_real(
     owner: OwnerId,
 ) -> Result<Vec<Uuid>, Box<dyn std::error::Error>> {
     use proxiima_core::storage_ports::{EmbeddingJobPort, EmbeddingTextPort};
-    use proxiima_core::verbs::query::EntityKind;
 
     let claims = pg.claim_pending_embedding_jobs(50, &[], &[]).await?;
     let items: Vec<_> = claims
         .iter()
-        .map(|claim| {
-            (
-                claim.owner,
-                EntityKind::from(claim.entity_kind),
-                claim.entity_id,
-            )
-        })
+        .map(|claim| (claim.owner, claim.entity))
         .collect();
     let scope = owner_scope_for_tests(&[owner]);
     let texts = pg.load_embedding_texts(Some(&scope), &items, &[]).await?;
@@ -4093,17 +4083,17 @@ async fn drain_claimed_jobs_real(
         assert!(
             text.as_deref().is_some_and(|t| !t.is_empty()),
             "claimed entity {:?} must resolve embeddable text",
-            claim.entity_id
+            claim.entity
         );
         let write = EmbeddingWrite {
             owner: &claim.owner,
-            entity: fact(claim.entity_id.into_inner()),
+            entity: claim.entity,
             vectors: &vectors,
             route_revision: None,
             proof: EmbeddingWriteProof::for_claim_for_tests(claim),
         };
         pg.insert_embeddings(&[write]).await?;
-        published.push(claim.entity_id.into_inner());
+        published.push(claim.entity.entity_id());
     }
     Ok(published)
 }
@@ -4295,7 +4285,7 @@ async fn hybrid_search_rejects_uncommitted_remote_score_while_preserving_lexical
 /// Fresh-namespace cutover preserves semantic coverage for the entire
 /// previously-indexed live version set — current heads, superseded versions,
 /// and Goal-published older versions — while `reconcile_embeddings` also
-/// queues live heads that had no prior `embedding_heads` row, all drained
+/// queues live heads and Goals that had no prior `embedding_heads` row, all drained
 /// through the real claim-proof pipeline.
 #[tokio::test]
 async fn fresh_namespace_cutover_rebuilds_heads_superseded_and_goal_versions_via_reconcile()
@@ -4362,8 +4352,9 @@ async fn fresh_namespace_cutover_rebuilds_heads_superseded_and_goal_versions_via
             limit: Some(100),
         })
         .await?;
-    assert_eq!(reconciled.enqueued, 1);
-    assert_eq!(drain_claimed_jobs_real(&pg, owner).await?.len(), 3);
+    // The unembedded note and the Goal that shows `v1`.
+    assert_eq!(reconciled.enqueued, 2);
+    assert_eq!(drain_claimed_jobs_real(&pg, owner).await?.len(), 4);
 
     let owner_scope = owner_scope_for_tests(&[owner]);
     let mut owner_heads = request(owner);
@@ -4410,6 +4401,42 @@ async fn fresh_namespace_cutover_rebuilds_heads_superseded_and_goal_versions_via
         .await?;
     assert_eq!(goal_page.results.len(), 1);
     assert_eq!(goal_page.results[0].memory_id, v1.memory_id);
+    Ok(())
+}
+
+/// A Goal version is never forgotten, so each one whose vector the index lost
+/// is queued again, as a superseded memory's is. A reconcile finds only the
+/// current one.
+#[tokio::test]
+async fn every_version_of_a_goal_whose_vector_the_index_lost_is_queued_again() -> TestResult {
+    let index = Arc::new(InMemoryVectorIndex::default());
+    let (pg, _database) = fresh_pg_host_index("lost_goal_vectors", index).await;
+    let pool = pg.pool_for_tests().clone();
+    let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
+    let first = TestGoal::new("first").create(&pg, owner).await?;
+    let second = TestGoal::new("second").version_of(first.handle);
+    let second = second.create(&pg, owner).await?;
+    let mut versions = vec![first.t, second.t];
+    versions.sort();
+    for version in &versions {
+        sqlx::query(
+            "INSERT INTO proxiima_core.embedding_heads
+                 (entity_id, model_id, dim, embedding_version, owner_id, vector_generation)
+             VALUES ($1, 'memory-index', 384, 1, $2, 1)",
+        )
+        .bind(version)
+        .bind(owner.into_inner())
+        .execute(&pool)
+        .await?;
+    }
+    assert_eq!(pg.sweep_orphan_embedding_rows().await?.heads_deleted, 2);
+    let queued: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT entity_id FROM proxiima_core.embedding_jobs
+          WHERE status = 'pending' ORDER BY entity_id",
+    )
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(queued, versions);
     Ok(())
 }
 

@@ -169,7 +169,8 @@ Reusing a key with changed text, speaker or conversation ID conflicts.
 Changing only the observation time or language leaves the original intact.
 A replay marked `forgotten` leaves the Fact forgotten.
 
-Embedding work queues with each new Fact on its configured routes. For the
+Embedding work queues with each new Fact, and with each new version of a Goal
+for its title and text, on its configured routes. For the
 current owner, read `pending_embedding_jobs` and `failed_embedding_jobs`
 on `proxiima://graph` to track the asynchronous backlog.
 

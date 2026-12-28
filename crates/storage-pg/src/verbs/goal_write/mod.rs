@@ -13,7 +13,7 @@ use proxiima_core::verbs::schema::PayloadKind;
 use proxiima_core::{
     EntityKind, GoalChange, GoalId, MemoryId, OwnerId, SchemaId, SchemaVersion, StorageError,
 };
-use sqlx::{PgConnection, PgPool, Postgres, Transaction};
+use sqlx::{PgConnection, Postgres, Transaction};
 
 use crate::error::{internal, map_err};
 use crate::sidecars::{PgSidecarKey, PgSidecarRegistryFrozen};

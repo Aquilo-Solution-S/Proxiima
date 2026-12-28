@@ -24,12 +24,13 @@ pub struct GetGraphOutput {
     /// Counts the owner's embedding jobs in `pending` or `processing` state
     /// across all embedding models; excludes permanently-`failed` jobs, so `0`
     /// means no retryable/in-flight backlog remains (not a proof that every
-    /// memory embedded successfully).
+    /// memory and Goal embedded successfully).
     pub pending_embedding_jobs: u64,
     /// Counts the owner's embedding jobs in a terminal state: `failed` (retries
     /// exhausted) and `failed_permanent` (the provider refuses the input). A
-    /// non-zero value means some Facts are stuck without an embedding — an
-    /// operator signal on this readiness resource. A `reconcile` requeues the
+    /// non-zero value means some memories or Goals are stuck without a vector,
+    /// or with the one they had before a refresh — an operator signal on this
+    /// readiness resource. A `reconcile` requeues the
     /// `failed` ones; it does not requeue `failed_permanent` ones.
     pub failed_embedding_jobs: u64,
     /// Static schema catalog from the frozen `SpiiceRegistry`.

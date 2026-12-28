@@ -190,6 +190,7 @@ impl Tree {
                     context: self.context(),
                     write_act_t: None,
                 },
+                &proxiima_core::WriteSpaces::declined(),
                 &self.permit,
             )
             .await?;
@@ -219,6 +220,7 @@ impl Tree {
                     )
                     .expect("admitted children"),
                 },
+                &proxiima_core::WriteSpaces::declined(),
                 &self.permit,
             )
             .await?;
@@ -242,6 +244,7 @@ impl Tree {
                     request_id: key(request),
                     context: self.context(),
                 },
+                &proxiima_core::WriteSpaces::declined(),
                 GoalEditPermit::Owner(&self.permit),
             )
             .await?;
@@ -263,6 +266,7 @@ impl Tree {
                     request_id: key(request),
                     context: self.context(),
                 },
+                &proxiima_core::WriteSpaces::declined(),
                 GoalEditPermit::Owner(&self.permit),
             )
             .await
@@ -305,6 +309,7 @@ impl Tree {
                     context: self.context(),
                     evidence: None,
                 },
+                &proxiima_core::WriteSpaces::declined(),
                 GoalEditPermit::Owner(&self.permit),
             )
             .await?;
@@ -327,6 +332,7 @@ impl Tree {
                     context: self.context(),
                     evidence: vec![GoalEvidenceRef::new(self.fact)],
                 },
+                &proxiima_core::WriteSpaces::declined(),
                 GoalEditPermit::Owner(&self.permit),
             )
             .await
@@ -347,6 +353,7 @@ impl Tree {
                     request_id: key(request),
                     context: self.context(),
                 },
+                &proxiima_core::WriteSpaces::declined(),
                 GoalEditPermit::Owner(&self.permit),
             )
             .await
@@ -367,6 +374,7 @@ impl Tree {
                     request_id: key(request),
                     context: self.context(),
                 },
+                &proxiima_core::WriteSpaces::declined(),
                 GoalEditPermit::Owner(&self.permit),
             )
             .await
@@ -1702,6 +1710,7 @@ async fn each_version_records_its_change_without_a_change_record() {
                     request_id: key("fr-abandon"),
                     context: tree.context(),
                 },
+                &proxiima_core::WriteSpaces::declined(),
                 GoalEditPermit::Owner(&tree.permit),
             )
             .await?

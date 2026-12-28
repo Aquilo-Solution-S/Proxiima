@@ -163,6 +163,7 @@ impl Harness {
                     context: self.context(),
                     write_act_t: None,
                 },
+                &proxiima_core::WriteSpaces::declined(),
                 &self.permit,
             )
             .await?)
@@ -195,6 +196,7 @@ impl Harness {
                     request_id: IdempotencyKey::new(request_id)?,
                     context: self.context(),
                 },
+                &proxiima_core::WriteSpaces::declined(),
                 GoalEditPermit::Owner(&self.permit),
             )
             .await?)
@@ -221,6 +223,7 @@ impl Harness {
                     context: self.context(),
                     evidence: None,
                 },
+                &proxiima_core::WriteSpaces::declined(),
                 GoalEditPermit::Owner(&self.permit),
             )
             .await?)
@@ -248,6 +251,7 @@ impl Harness {
                     context: self.context(),
                     evidence: vec![GoalEvidenceRef::new(evidence)],
                 },
+                &proxiima_core::WriteSpaces::declined(),
                 GoalEditPermit::Owner(&self.permit),
             )
             .await?)
@@ -284,6 +288,7 @@ impl Harness {
                     children: proxiima_core::verbs::goal_write::ChildGoalDrafts::new(children)
                         .expect("admitted children"),
                 },
+                &proxiima_core::WriteSpaces::declined(),
                 &self.permit,
             )
             .await?;

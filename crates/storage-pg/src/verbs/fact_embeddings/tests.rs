@@ -623,6 +623,22 @@ mod pg_tests {
         result
     }
 
+    /// The Fact `memory_id` as a job names it.
+    const fn fact(memory_id: MemoryId) -> EmbeddableEntityRef {
+        EmbeddableEntityRef::Memory {
+            kind: MemoryKind::Fact,
+            memory_id,
+        }
+    }
+
+    /// The memory `claim` is of.
+    fn claimed_memory(claim: &EmbeddingJobClaim) -> MemoryId {
+        match claim.entity {
+            EmbeddableEntityRef::Memory { memory_id, .. } => memory_id,
+            EmbeddableEntityRef::Goal(goal) => panic!("the job is of the Goal {goal:?}"),
+        }
+    }
+
     async fn insert_claimed_fact_embedding(
         pg: &crate::PgStorage,
         claim: &proxiima_core::EmbeddingJobClaim,
@@ -630,10 +646,7 @@ mod pg_tests {
     ) -> Result<proxiima_core::EmbeddingWriteOutcome, StorageError> {
         pg.insert_embedding(
             &claim.owner,
-            EmbeddableEntityRef::Memory {
-                kind: claim.entity_kind,
-                memory_id: claim.entity_id,
-            },
+            claim.entity,
             &[
                 SpaceVector::new(claim.space.clone(), padded_embedding(prefix))
                     .expect("1024-wide test vector"),
@@ -818,7 +831,7 @@ mod pg_tests {
                 .bind(None::<Vec<Uuid>>)
                 .bind(cursor)
                 .bind(PAGE)
-                .bind(None::<Vec<Uuid>>)
+                .bind(vec![owner.into_inner()])
                 .bind(None::<Vec<Uuid>>)
                 .fetch_one(&mut *tx)
                 .await?;
@@ -1351,13 +1364,12 @@ mod pg_tests {
                 .await?;
             let claims = claim_pending_embedding_jobs(pg.pool_for_tests(), 1, &[], &[]).await?;
             assert_eq!(claims.len(), 1);
-            assert_eq!(claims[0].entity_id, outcome.memory_id);
+            assert_eq!(claimed_memory(&claims[0]), outcome.memory_id);
             assert_eq!(
                 load_embedding_text(
                     pg.pool_for_tests(),
                     &owner,
-                    EntityKind::Fact,
-                    outcome.memory_id,
+                    fact(outcome.memory_id),
                     &[],
                     &core_embed_units(),
                 )
@@ -1393,8 +1405,7 @@ mod pg_tests {
                 load_embedding_text(
                     pg.pool_for_tests(),
                     &owner,
-                    EntityKind::Fact,
-                    outcome.memory_id,
+                    fact(outcome.memory_id),
                     &[],
                     &core_embed_units(),
                 )
@@ -1441,7 +1452,7 @@ mod pg_tests {
                 .await?;
             let claims = claim_pending_embedding_jobs(pg.pool_for_tests(), 1, &[], &[]).await?;
             assert_eq!(claims.len(), 1);
-            assert_eq!(claims[0].entity_id, memory.memory_id);
+            assert_eq!(claimed_memory(&claims[0]), memory.memory_id);
             forget_by_hand(pg.pool_for_tests(), memory.memory_id).await?;
             let entity = EmbeddableEntityRef::Memory {
                 kind: MemoryKind::Fact,
@@ -1477,10 +1488,7 @@ mod pg_tests {
             .iter()
             .map(|claim| EmbeddingWrite {
                 owner: &claim.owner,
-                entity: EmbeddableEntityRef::Memory {
-                    kind: claim.entity_kind,
-                    memory_id: claim.entity_id,
-                },
+                entity: claim.entity,
                 vectors,
                 route_revision: None,
                 proof: EmbeddingWriteProof::for_claim_for_tests(claim),
@@ -1804,10 +1812,7 @@ mod pg_tests {
 
             let claims = claim_pending_embedding_jobs(pool, 1, &[], &[]).await?;
             assert_eq!(
-                claims
-                    .iter()
-                    .map(|claim| claim.entity_id)
-                    .collect::<Vec<_>>(),
+                claims.iter().map(claimed_memory).collect::<Vec<_>>(),
                 [queued[1]]
             );
             Ok(())
@@ -1853,14 +1858,14 @@ mod pg_tests {
                 &platform,
                 &claims[0],
                 None,
-                "embed memory text: over token limit",
+                "embed text: over token limit",
             )
             .await?;
             assert_eq!(
                 job_state(pool, entity_id).await?,
                 (
                     "failed_permanent".to_owned(),
-                    Some("embed memory text: over token limit".to_owned()),
+                    Some("embed text: over token limit".to_owned()),
                     true
                 ),
             );
@@ -1938,7 +1943,7 @@ mod pg_tests {
 
             let claims = claim_pending_embedding_jobs(pool, 1, &[], &[]).await?;
             assert_eq!(claims.len(), 1);
-            assert_eq!(claims[0].entity_id, permanently_rejected.memory_id);
+            assert_eq!(claimed_memory(&claims[0]), permanently_rejected.memory_id);
             fail_embedding_job_permanently(
                 pool,
                 &platform,
@@ -2062,7 +2067,7 @@ mod pg_tests {
         let pool = pg.pool_for_tests();
         let platform = pg.platform_scope_for_host();
         let claims = claim_pending_embedding_jobs(pool, 1, &[], &[]).await?;
-        if claims.len() != 1 || claims[0].entity_id != earlier {
+        if claims.len() != 1 || claimed_memory(&claims[0]) != earlier {
             return Err("the real claim must target only the earlier Fact".into());
         }
         fail_embedding_job_permanently(
@@ -2130,8 +2135,7 @@ mod pg_tests {
         let loaded = load_embedding_text(
             pg.pool_for_tests(),
             owner,
-            EntityKind::Fact,
-            written.memory_id,
+            fact(written.memory_id),
             &[],
             &core_embed_units(),
         )
@@ -2429,7 +2433,7 @@ mod pg_tests {
         destination: OwnerId,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let pool = pg.pool_for_tests();
-        let job = job_snapshot(pool, stale.entity_id, stale.space.model_id()).await?;
+        let job = job_snapshot(pool, claimed_memory(stale), stale.space.model_id()).await?;
         assert_eq!(job.owner_id, destination.into_inner());
         assert_eq!(job.job_id, stale.job_id);
         assert_eq!(job.status, "pending");
@@ -2450,7 +2454,7 @@ mod pg_tests {
         };
         assert_claim_fenced(pg, &former_owner).await?;
         insert_claimed_fact_embedding(pg, successor, [0.4, 0.5, 0.6]).await?;
-        assert_eq!(count_fact_embeddings(pool, stale.entity_id).await?, 1);
+        assert_eq!(count_fact_embeddings(pool, claimed_memory(stale)).await?, 1);
         Ok(())
     }
 
@@ -2526,11 +2530,11 @@ mod pg_tests {
             .await?;
         let claims = pg.claim_pending_embedding_jobs(1, &[], &[]).await?;
         let stale = &claims[0];
-        let retried = job_snapshot(pool, stale.entity_id, STUB_SPACE.model_id()).await?;
+        let retried = job_snapshot(pool, claimed_memory(stale), STUB_SPACE.model_id()).await?;
         assert!(retried.retry_position.is_some());
         let pending = MemoryId::new(queued_note(&pg, source, "pending").await?);
         let mut unchanged = Vec::new();
-        for id in [failed.entity_id, refused.entity_id, pending] {
+        for id in [claimed_memory(failed), claimed_memory(refused), pending] {
             let job = job_snapshot(pool, id, STUB_SPACE.model_id()).await?;
             unchanged.push((id, job));
         }
@@ -2563,7 +2567,7 @@ mod pg_tests {
                 }
             );
         }
-        let moved = job_snapshot(pool, stale.entity_id, STUB_SPACE.model_id()).await?;
+        let moved = job_snapshot(pool, claimed_memory(stale), STUB_SPACE.model_id()).await?;
         assert_eq!(moved.retry_position, retried.retry_position);
         assert_eq!(moved.last_error, retried.last_error);
         assert_destination_can_claim_immediately(&pg, stale, destination).await
@@ -2584,13 +2588,13 @@ mod pg_tests {
             let id = queued_note(&pg, source, "leaving the source space").await?;
             let claims = pg.claim_pending_embedding_jobs(1, &[], &[]).await?;
             let stale = &claims[0];
-            assert_eq!(stale.entity_id.into_inner(), id);
+            assert_eq!(claimed_memory(stale).into_inner(), id);
             let spaces =
                 proxiima_core::WriteSpaces::new(destination, space.iter().cloned().collect(), None);
             assert!(
                 pg.transfer_to_owner(
                     &OwnerWritePermit::transfer_for_tests(source, MemoryKind::Fact, destination),
-                    EntityId::Memory(stale.entity_id),
+                    EntityId::Memory(claimed_memory(stale)),
                     destination,
                     &surfaces,
                     &spaces,
@@ -2606,7 +2610,7 @@ mod pg_tests {
                 let fresh = &claims[0];
                 assert_ne!(fresh.job_id, stale.job_id);
                 assert_eq!(fresh.owner, destination);
-                assert_eq!(fresh.entity_id, stale.entity_id);
+                assert_eq!(claimed_memory(fresh), claimed_memory(stale));
                 assert_eq!(fresh.space, space);
                 assert_claim_fenced(&pg, stale).await?;
                 insert_claimed_fact_embedding(&pg, fresh, [0.4, 0.5, 0.6]).await?;
@@ -2714,7 +2718,7 @@ mod pg_tests {
                 column: "embed_text".to_owned(),
                 key_column: key_column.to_owned(),
             };
-            let items = [(owner, EntityKind::Fact, outcome.memory_id)];
+            let items = [(owner, fact(outcome.memory_id))];
 
             let batched = load_embedding_texts(pool, &items, &[], &[unit(RENAMED_KEY)]).await?;
             assert_eq!(
@@ -2728,8 +2732,7 @@ mod pg_tests {
             let single = load_embedding_text(
                 pool,
                 &owner,
-                EntityKind::Fact,
-                outcome.memory_id,
+                fact(outcome.memory_id),
                 &[],
                 &[unit(RENAMED_KEY)],
             )
@@ -3452,10 +3455,12 @@ mod pg_tests {
                 "an admitted embeddable text reports its queued work"
             );
             let missing =
-                super::super::list_memories_missing_embedding(pool, &owner, &STUB_SPACE, 16, &[])
+                super::super::list_missing_embeddings(pool, &owner, true, &STUB_SPACE, 16, &[])
                     .await?;
             assert!(
-                missing.contains(&outcome.memory_id),
+                missing
+                    .iter()
+                    .any(|head| head.entity_id() == outcome.memory_id.into_inner()),
                 "derived heads are candidates"
             );
             assert_eq!(

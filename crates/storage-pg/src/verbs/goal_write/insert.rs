@@ -90,12 +90,13 @@ pub(super) enum SeriesStep<'a> {
 }
 
 /// A fresh Goal version beside its row: its request, its payload, the version
-/// it revises and the change Fact it publishes.
+/// it revises, the spaces it is queued for and the change Fact it publishes.
 pub(super) struct GoalInsert<'a> {
     draft: &'a GoalDraft,
     context: GoalAtomicContext<'a>,
     request: FreshGoalRequest,
     revises: Option<&'a StoredGoal>,
+    spaces: &'a proxiima_core::WriteSpaces,
     /// The change Fact, when the registry makes it listenable.
     change_fact: Option<GoalChangeFact<'a>>,
 }
@@ -128,7 +129,7 @@ pub(super) async fn insert_goal(
     series: SeriesStep<'_>,
     change: RevisionWrite,
     context: GoalAtomicContext<'_>,
-    columns: RowColumns<'_>,
+    columns: RowColumns<'_, '_>,
     guard: PostLockGuard,
 ) -> Result<(GoalWriteOutcome, Option<GoalHeadMove>), StorageError> {
     let (insert, prepared) = prepare_goal_insert(draft, request, series, change, context, columns)?;
@@ -219,7 +220,7 @@ pub(super) fn prepare_goal_insert<'a>(
     series: SeriesStep<'a>,
     change: RevisionWrite,
     context: GoalAtomicContext<'a>,
-    columns: RowColumns<'_>,
+    columns: RowColumns<'_, 'a>,
 ) -> Result<(GoalInsert<'a>, PreparedGoalWrite), StorageError> {
     validate_goal_schema(context, draft)?;
     let RevisionWrite {
@@ -293,6 +294,7 @@ pub(super) fn prepare_goal_insert<'a>(
         context,
         request,
         revises,
+        spaces: columns.spaces,
         change_fact,
     };
     Ok((insert, prepared))
@@ -331,7 +333,7 @@ pub(super) async fn persist_goal_insert(
     insert: GoalInsert<'_>,
     locked: &LockedGoalWrite,
 ) -> Result<(GoalWriteOutcome, Option<GoalHeadMove>), StorageError> {
-    persist_locked_goal_write(tx, locked).await?;
+    persist_locked_goal_write(tx, locked, insert.spaces).await?;
     insert_goal_sidecar(tx, sidecars, &insert, GoalId::new(locked.t())).await?;
     // Append the change Fact after the Goal in the same transaction.
     if let Some(fact) = &insert.change_fact {

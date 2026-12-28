@@ -1565,9 +1565,17 @@ impl<'a> UnitOfWork<'a> {
                 .author_self_perspective_authorized(self.authz()?, req.author_self_perspective_id)
                 .await?;
         }
+        // A session already open holds a connection, which may be the
+        // pool's last: the route's minimum is read in it.
+        let session = self
+            .session
+            .as_mut()
+            .map(|session| session.as_mut() as &mut dyn WriteSession);
+        let (spaces, write_guard) = self.engine.ingest_route_in(permit.owner(), session).await?;
+        self.write_route_guards.push(write_guard);
         let (session, latch) = self.mutation_session().await?;
         let created = session
-            .create_goal(&atomic, permit.owner_write_permit())
+            .create_goal(&atomic, &spaces, permit.owner_write_permit())
             .await;
         latch.settle();
         let outcome = created.map_err(unit_storage_error(
@@ -2794,6 +2802,7 @@ pub(crate) mod tests {
         async fn create_goal(
             &mut self,
             _req: &crate::verbs::goal_write::CreateGoalAtomicRequest<'_>,
+            _spaces: &crate::WriteSpaces,
             _permit: &crate::storage_ports::OwnerWritePermit,
         ) -> Result<crate::verbs::goal_write::GoalWriteOutcome, StorageError> {
             Err(not_called())

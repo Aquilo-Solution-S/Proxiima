@@ -2,14 +2,14 @@ pub use super::proof::EmbeddingWriteProof;
 
 use crate::storage::{EmbeddingJobClaim, StorageError};
 use crate::storage_ports::{OperatorMaintenanceProof, OwnerWritePermit};
-use crate::{EmbeddableEntityRef, EmbeddingSpace, EntityKind, MemoryId, OwnerId, OwnerScope};
+use crate::{EmbeddableEntityRef, EmbeddingSpace, MemoryId, OwnerId, OwnerScope};
 
 #[async_trait::async_trait]
 pub trait EmbeddingTextPort: Send + Sync {
     /// Host embedding drain, admitted by the engine's sealed maintenance proof.
     async fn load_embedding_texts_for_host(
         &self,
-        items: &[(OwnerId, EntityKind, crate::MemoryId)],
+        items: &[(OwnerId, EmbeddableEntityRef)],
         non_embeddable_schemas: &[String],
         _proof: OperatorMaintenanceProof,
     ) -> Result<Vec<Option<String>>, StorageError> {
@@ -17,21 +17,22 @@ pub trait EmbeddingTextPort: Send + Sync {
             .await
     }
 
-    /// The text to embed for one entity, or `None` when there is nothing
-    /// to embed.
+    /// The text to embed for one memory or Goal version, or `None` when there
+    /// is nothing to embed.
     ///
     /// `non_embeddable_schemas` are excluded exactly as in
-    /// [`Self::list_memories_missing_embedding`]: a row whose schema declared
-    /// [`crate::spiice::EmbeddingRecipe::Never`] has no text to embed.
-    /// The read applies the exclusion because a direct request by `MemoryId`
+    /// [`Self::list_missing_embeddings`]: a memory whose schema declared
+    /// [`crate::spiice::EmbeddingRecipe::Never`] has no text to embed. A Goal
+    /// always has: its title and text, whatever its schema declares and whether
+    /// or not the list names it.
+    /// The read applies the exclusion because a direct request by id
     /// bypasses the job queue. See `Proxiima.Embeddings.schemaEmbeddable`.
     /// Empty slice = exclude nothing.
     async fn load_embedding_text(
         &self,
         scope: Option<&OwnerScope>,
         owner: &OwnerId,
-        entity_kind: EntityKind,
-        memory_id: crate::MemoryId,
+        entity: EmbeddableEntityRef,
         non_embeddable_schemas: &[String],
     ) -> Result<Option<String>, StorageError>;
 
@@ -39,27 +40,29 @@ pub trait EmbeddingTextPort: Send + Sync {
     ///
     /// Output is aligned with `items`. `None` at an index is the same
     /// “nothing to embed” as the single-row method (missing row, owner
-    /// mismatch, excluded schema, or no `embed_text` column).
+    /// mismatch, a memory's excluded schema, or no `embed_text` column).
     async fn load_embedding_texts(
         &self,
         scope: Option<&OwnerScope>,
-        items: &[(OwnerId, EntityKind, crate::MemoryId)],
+        items: &[(OwnerId, EmbeddableEntityRef)],
         non_embeddable_schemas: &[String],
     ) -> Result<Vec<Option<String>>, StorageError>;
 
-    /// Live Memory head IDs across layers with no embedding head in `space`.
-    /// Eligibility here uses schema metadata. The drain resolves the text.
+    /// Live memory heads across layers and current Goal versions with no
+    /// embedding head in `space`, by id. Eligibility here uses schema
+    /// metadata. The drain resolves the text. A `scope` that does not read
+    /// every Goal of `owner` is told of none.
     ///
-    /// `non_embeddable_schemas` excludes ids that declined embeddings.
-    /// An empty slice excludes nothing.
-    async fn list_memories_missing_embedding(
+    /// `non_embeddable_schemas` excludes ids of memories that declined
+    /// embeddings, and no Goal. An empty slice excludes nothing.
+    async fn list_missing_embeddings(
         &self,
         scope: Option<&OwnerScope>,
         owner: &OwnerId,
         space: &EmbeddingSpace,
         limit: usize,
         non_embeddable_schemas: &[String],
-    ) -> Result<Vec<crate::MemoryId>, StorageError>;
+    ) -> Result<Vec<EmbeddableEntityRef>, StorageError>;
 }
 
 /// One embedding version to write: the entity's vectors in text order, the
@@ -290,8 +293,10 @@ pub trait EmbeddingJobPort: Send + Sync {
         error: &str,
     ) -> Result<(), StorageError>;
 
-    /// Owner-scoped backfill: enqueue jobs for embeddable memories that
-    /// have none, at most `limit` in each of `spaces`.
+    /// Owner-scoped backfill: enqueue jobs for embeddable memories and
+    /// current Goal versions that have none, at most `limit` in each of
+    /// `spaces`: the memory kinds up to the permit's write limit, and Goals
+    /// where its scope works them.
     ///
     /// `spaces` are admitted as a write's are ([`crate::WriteSpaces`]): only
     /// for the permit's Owner, whose route named them, and only while that
@@ -479,7 +484,7 @@ impl sqlx::Decode<'_, sqlx::Postgres> for EmbeddingJobState {
     }
 }
 
-/// Which memories a global embedding reconciliation scans.
+/// Which memories and Goals a global embedding reconciliation scans.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EmbeddingReconcileScope {
     MissingOnly,
@@ -498,7 +503,7 @@ pub const EMBEDDING_RECONCILE_DEFAULT_LIMIT: i64 =
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EmbeddingReconcileOptions<'a> {
     pub space: &'a EmbeddingSpace,
-    /// Reconcile only these Owners' memories; `None` is every Owner. The
+    /// Reconcile only these Owners' memories and Goals; `None` is every Owner. The
     /// engine names the Owners whose route names `space`.
     pub owners: Option<&'a [crate::OwnerId]>,
     pub scope: EmbeddingReconcileScope,
@@ -553,8 +558,8 @@ pub enum OpenWrites {
     Skip,
 }
 
-/// The writes an Owner owes a catch-up for: each stored a memory through a
-/// route that named no space (`Proxiima.Embeddings.catchUpOwed`).
+/// The writes an Owner owes a catch-up for: each stored a memory or a Goal
+/// version through a route that named no space (`Proxiima.Embeddings.catchUpOwed`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EmbeddingCatchUp {
     pub owner: crate::OwnerId,
@@ -674,13 +679,12 @@ pub enum RouteFloorsUntilOutcome {
 /// the space, superseded versions included.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EmbeddingSpaceCounts {
-    /// The Owner's current memories under an embeddable schema — the
-    /// memories reconcile and backfill cover. The same number in every
-    /// space.
+    /// The Owner's current memories and Goals under an embeddable schema —
+    /// what reconcile and backfill cover. The same number in every space.
     pub embeddable: u64,
-    /// Of those, the memories with a vector in this space.
+    /// Of those, the ones with a vector in this space.
     pub embedded: u64,
-    /// Of those, the memories with no vector in this space whose job here
+    /// Of those, the ones with no vector in this space whose job here
     /// failed permanently: inputs the space's provider refuses.
     pub failed_permanent_heads: u64,
     /// Every embedding head the Owner has in this space, superseded
@@ -706,17 +710,17 @@ pub struct EmbeddingSpaceCounts {
 }
 
 impl EmbeddingSpaceCounts {
-    /// Whether every embeddable memory has a vector in this space that the
-    /// Owner's search finds: no host index debt is left unpaid
-    /// (`vector_index_debt == 0`). A `Next` space for which this holds is
-    /// ready for a cutover that leaves no memory without semantic search.
+    /// Whether every embeddable memory and Goal has a vector in this space,
+    /// and the Owner's search finds the memories': no host index debt is left
+    /// unpaid (`vector_index_debt == 0`). A `Next` space for which this holds
+    /// is ready for a cutover that leaves no memory without semantic search.
     #[must_use]
     pub const fn every_head_embedded(&self) -> bool {
         self.embedded == self.embeddable && self.vector_index_debt == 0
     }
 
-    /// Whether every embeddable memory is embedded in this space or refused
-    /// by its provider, with no host index debt left unpaid
+    /// Whether every embeddable memory and Goal is embedded in this space or
+    /// refused by its provider, with no host index debt left unpaid
     /// (`vector_index_debt == 0`). It holds while
     /// `failed_permanent_heads > 0`, so a cutover on it drops semantic
     /// search for the refused memories, which may have had a vector in the
@@ -818,17 +822,17 @@ type SweepKey = (OwnerId, EmbeddingSpace, EmbeddingReconcileScope);
 
 /// Where each bounded reconcile sweep has settled to, per Owner, embedding
 /// space and scope, so that a later pass resumes after it instead of reading
-/// the same memories again. A position covers only a contiguous prefix in
+/// the same memories and Goals again. A position covers only a contiguous prefix in
 /// which every candidate was enqueued, and a sweep that reaches the end of
-/// its range starts again at the first memory: the cursor promises each
-/// memory a turn, not that one sweep sees every change behind it. The caller
+/// its range starts again at the first one: the cursor promises each
+/// memory and Goal a turn, not that one sweep sees every change behind it. The caller
 /// holds it in memory across passes; a new one starts every sweep at the
-/// first memory, as a process restart does.
+/// first one, as a process restart does.
 #[derive(Debug, Default)]
 pub struct ReconcileCursor(std::sync::Mutex<std::collections::HashMap<SweepKey, uuid::Uuid>>);
 
 impl ReconcileCursor {
-    /// The memory key after which `owner`'s sweep of `space` in `scope`
+    /// The memory or Goal key after which `owner`'s sweep of `space` in `scope`
     /// resumes, if one has settled past any.
     #[must_use]
     pub fn after(
@@ -1333,7 +1337,7 @@ pub trait EmbeddingMaintenancePort: Send + Sync {
     /// `until`, in id order, up to `limit` writes; without a cursor, from the
     /// first Owner through the newest stored now
     /// (`Proxiima.Embeddings.catchUpOwed`). Each write that stored a memory
-    /// through a route naming no space recorded one in its own transaction,
+    /// or a Goal through a route naming no space recorded one in its own transaction,
     /// when its engine has a router ([`crate::WriteSpaces::owes_catch_up`]).
     async fn embedding_catch_ups(
         &self,
@@ -1343,7 +1347,7 @@ pub trait EmbeddingMaintenancePort: Send + Sync {
     ) -> Result<EmbeddingCatchUps, StorageError>;
 
     /// Clear the catch-up writes `catch_up` read, once the reconcile after
-    /// that read covered their memories. A write recorded since stays owed.
+    /// that read covered what they stored. A write recorded since stays owed.
     async fn settle_embedding_catch_up(
         &self,
         catch_up: &EmbeddingCatchUp,

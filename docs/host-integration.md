@@ -283,8 +283,10 @@ store, then deploy the later schema-only guarded DROP release. A migrate-only
 job cannot run host inverses. See [data and erasure](data-and-erasure.md#spiice-scoped-erase-and-retention)
 and [the transactional DROP guard](contributing.md#migrations).
 
-The engine does not queue embedding calls; the provider queues or refuses what
-exceeds its capacity. `EmbeddingRuntimePolicy::with_drain_concurrency` sets how
+The embedding provider receives the text of each memory whose schema embeds
+and the title and text of each Goal version, whatever its payload schema
+declares. The engine does not queue embedding calls; the provider queues or
+refuses what exceeds its capacity. `EmbeddingRuntimePolicy::with_drain_concurrency` sets how
 many batches a drain pass sends at once; a batch sends the claims of each of its Owners at once. Every search query goes through the
 client's `EmbeddingClient::embed_query` operation; its default uses the
 ordinary embedding algorithm, and an HTTP adapter can carry the query purpose
@@ -1642,14 +1644,14 @@ it (zero-gap promotion, after step 7).
    on another transaction's raise of a minimum, rolls back instead: a
    `WriteSession` answers `StorageError::Retryable`, and an `Engine`
    `UnitOfWork` surfaces the rolled-back unit as `ProtocolError::Internal`.
-   Retry with a fresh unit of work. An ingest whose route names no space and
-   carries no revision, as a gateway answers while its provider is off, is
+   Retry with a fresh unit of work. An ingest or a Goal write whose route names
+   no space and carries no revision, as a gateway answers while its provider is off, is
    not refused for lagging the minimum: it takes the Owner's route revision
    lock shared like any write, so a fence or purge in flight delays it, and
-   stores the memory, searchable by words, with no embedding work. Any other
+   stores the memory or Goal, searchable by words, with no embedding work. Any other
    write through such a route below the minimum still refuses. The catch-up
-   (`engine.reconcile_embeddings`) queues it once a route names a space
-   ([`storedWithoutRoute`](ledger.md#embeddings)). With an embedding router,
+   (`engine.reconcile_embeddings`) queues its current version once a route names
+   a space ([`storedWithoutRoute`](ledger.md#embeddings)). With an embedding router,
    every write whose route names no space records a catch-up for its Owner in
    its own transaction, and
    every embedding drain reconciles the Owners that owe one and clears the
@@ -1777,10 +1779,12 @@ and 4 (Proxiima has no write pause of its own):
    `covers_every_head()`, which a refused head satisfies.
 5. Promote (step 4), then release the held writes.
 
-Then continue with steps 5 to 7. Promoted on `every_head_embedded()`, every
-live embeddable head committed before the hold, the latest version of each
-memory under an embeddable schema, is searchable in the new space when it
-starts serving; a write after the release has the ordinary indexing delay.
+Then continue with steps 5 to 7. The heads both checks count are the latest
+version of each memory under an embeddable schema and the current version of
+each Goal. Promoted on `every_head_embedded()`, every such head committed
+before the hold has its vector in the new space when it starts serving, so each
+memory is searchable there; a write after the release has the ordinary indexing
+delay.
 Promoted on `covers_every_head()`, the heads it counts in
 `failed_permanent_heads` are not: they have no vector in the new space and
 lose semantic search, whatever vector they had in the old one. Neither check

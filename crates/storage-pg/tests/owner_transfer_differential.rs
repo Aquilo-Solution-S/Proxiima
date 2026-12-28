@@ -740,6 +740,9 @@ pub async fn dump_database(
                 // `goal_text.rs` and `migrations/goal_text.rs` assert the
                 // column; this differential compares transfer behaviour.
                 object.remove("text");
+                // 0109 derives the text a Goal is embedded from out of its
+                // title and text; `goal_embeddings.rs` pins it.
+                object.remove("embed_text");
                 // 0063 causal declarations are covered by the feedback,
                 // replay, export and transfer-refusal tests; this baseline
                 // predates them and compares every surviving older column.

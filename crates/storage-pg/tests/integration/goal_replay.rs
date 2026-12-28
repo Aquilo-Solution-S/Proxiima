@@ -297,6 +297,7 @@ async fn goal_replay_identity_uses_durable_body_across_wire_field_rename() {
                     context: context(&registry),
                     write_act_t: None,
                 },
+                &proxiima_core::WriteSpaces::declined(),
                 &permit,
             )
             .await?;
@@ -321,6 +322,7 @@ async fn goal_replay_identity_uses_durable_body_across_wire_field_rename() {
                     context: context(&registry),
                     write_act_t: None,
                 },
+                &proxiima_core::WriteSpaces::declined(),
                 &permit,
             )
             .await?;
@@ -359,6 +361,7 @@ async fn goal_replay_identity_uses_durable_body_across_wire_field_rename() {
                     context: context(&registry),
                     write_act_t: None,
                 },
+                &proxiima_core::WriteSpaces::declined(),
                 &permit,
             )
             .await
@@ -424,7 +427,7 @@ async fn every_goal_verb_writes_one_goal_change_fact_and_a_replay_writes_none() 
             context: stamped(),
             write_act_t: None,
         };
-        let set = pg.create_goal_atomic(&set, &permit).await?.goal_id;
+        let set = pg.create_goal_atomic(&set, &proxiima_core::WriteSpaces::declined(), &permit).await?.goal_id;
         let pause = step(
             set,
             GoalTransitionKind::Pause {
@@ -434,10 +437,10 @@ async fn every_goal_verb_writes_one_goal_change_fact_and_a_replay_writes_none() 
             },
             "feed-pause",
         );
-        let paused = pg.transition_goal_atomic(&pause,
+        let paused = pg.transition_goal_atomic(&pause, &proxiima_core::WriteSpaces::declined(),
                 GoalEditPermit::Owner(&permit)).await?.goal_id;
         let resume = step(paused, GoalTransitionKind::Resume, "feed-resume");
-        let resumed = pg.transition_goal_atomic(&resume,
+        let resumed = pg.transition_goal_atomic(&resume, &proxiima_core::WriteSpaces::declined(),
                 GoalEditPermit::Owner(&permit)).await?.goal_id;
         let modify = ModifyGoalAtomicRequest {
                     prerequisites: None,
@@ -450,15 +453,15 @@ async fn every_goal_verb_writes_one_goal_change_fact_and_a_replay_writes_none() 
             context: stamped(),
             evidence: None,
         };
-        let modified = pg.modify_goal_atomic(&modify,
+        let modified = pg.modify_goal_atomic(&modify, &proxiima_core::WriteSpaces::declined(),
                 GoalEditPermit::Owner(&permit)).await?.goal_id;
         let mut decompose =
             decompose_request(owner, modified, &registry, assignment, evidence, "one", "feed-one", "feed-two")?;
         decompose.context = stamped();
-        let children = pg.decompose_goal_atomic(&decompose, &permit).await?.children;
+        let children = pg.decompose_goal_atomic(&decompose, &proxiima_core::WriteSpaces::declined(), &permit).await?.children;
         let [one, two] = [children[0].outcome.goal_id, children[1].outcome.goal_id];
         let abandoned = pg
-            .transition_goal_atomic(&step(one, GoalTransitionKind::Abandon { note: None }, "feed-abandon"),
+            .transition_goal_atomic(&step(one, GoalTransitionKind::Abandon { note: None }, "feed-abandon"), &proxiima_core::WriteSpaces::declined(),
                 GoalEditPermit::Owner(&permit))
             .await?
             .goal_id;
@@ -473,7 +476,7 @@ async fn every_goal_verb_writes_one_goal_change_fact_and_a_replay_writes_none() 
                     request_id: IdempotencyKey::new("feed-achieve-two")?,
                     context: stamped(),
                     evidence: vec![GoalEvidenceRef::new(evidence)],
-                },
+                }, &proxiima_core::WriteSpaces::declined(),
                 GoalEditPermit::Owner(&permit),
             )
             .await?
@@ -487,7 +490,7 @@ async fn every_goal_verb_writes_one_goal_change_fact_and_a_replay_writes_none() 
             context: stamped(),
             evidence: vec![GoalEvidenceRef::new(evidence)],
         };
-        let achieved = pg.achieve_goal_atomic(&achieve,
+        let achieved = pg.achieve_goal_atomic(&achieve, &proxiima_core::WriteSpaces::declined(),
                 GoalEditPermit::Owner(&permit)).await?.goal_id;
 
         // goal, kind, state, revision, prior, parent, pending, reason
@@ -558,7 +561,7 @@ async fn every_goal_verb_writes_one_goal_change_fact_and_a_replay_writes_none() 
             assert_eq!(envelope["sequence"], format!("{revision:020}"));
         }
 
-        let replay = pg.transition_goal_atomic(&pause,
+        let replay = pg.transition_goal_atomic(&pause, &proxiima_core::WriteSpaces::declined(),
                 GoalEditPermit::Owner(&permit)).await?;
         assert!(replay.idempotent_replay);
         assert_eq!(counts().await?, (9, 9), "a replay writes neither");
@@ -569,7 +572,7 @@ async fn every_goal_verb_writes_one_goal_change_fact_and_a_replay_writes_none() 
             context: context(&registry),
             write_act_t: None,
         };
-        let refused = pg.create_goal_atomic(&unstamped, &permit).await.expect_err("refused");
+        let refused = pg.create_goal_atomic(&unstamped, &proxiima_core::WriteSpaces::declined(), &permit).await.expect_err("refused");
         assert!(
             matches!(&refused, StorageError::ConstraintViolation(m) if m.contains("core/goal-change-v1")),
             "{refused}"
@@ -610,6 +613,7 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
                     context: context(&registry),
                     write_act_t: None,
                 },
+                &proxiima_core::WriteSpaces::declined(),
                 &permit,
             )
             .await?;
@@ -629,6 +633,7 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
                     context: context(&registry),
                     write_act_t: None,
                 },
+                &proxiima_core::WriteSpaces::declined(),
                 &permit,
             )
             .await?;
@@ -646,6 +651,7 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
                     context: context(&registry),
                     write_act_t: None,
                 },
+                &proxiima_core::WriteSpaces::declined(),
                 &permit,
             )
             .await
@@ -664,6 +670,7 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
                     context: context(&registry),
                     write_act_t: None,
                 },
+                &proxiima_core::WriteSpaces::declined(),
                 &permit,
             )
             .await
@@ -687,6 +694,7 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
                     context: context(&registry),
                     write_act_t: None,
                 },
+                &proxiima_core::WriteSpaces::declined(),
                 &permit,
             )
             .await?;
@@ -704,6 +712,7 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
                     request_id: IdempotencyKey::new("replay-transition")?,
                     context: context(&registry),
                 },
+                &proxiima_core::WriteSpaces::declined(),
                 GoalEditPermit::Owner(&permit),
             )
             .await?;
@@ -723,6 +732,7 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
                     request_id: IdempotencyKey::new("replay-transition")?,
                     context: context(&registry),
                 },
+                &proxiima_core::WriteSpaces::declined(),
                 GoalEditPermit::Owner(&permit),
             )
             .await?;
@@ -737,6 +747,7 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
                     request_id: IdempotencyKey::new("replay-transition")?,
                     context: context(&registry),
                 },
+                &proxiima_core::WriteSpaces::declined(),
                 GoalEditPermit::Owner(&permit),
             )
             .await
@@ -756,6 +767,7 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
                     request_id: IdempotencyKey::new("replay-transition")?,
                     context: context(&registry),
                 },
+                &proxiima_core::WriteSpaces::declined(),
                 GoalEditPermit::Owner(&permit),
             )
             .await
@@ -778,6 +790,7 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
                     request_id: IdempotencyKey::new("replay-transition")?,
                     context: context(&registry),
                 },
+                &proxiima_core::WriteSpaces::declined(),
                 GoalEditPermit::Owner(&permit),
             )
             .await
@@ -796,6 +809,7 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
                     request_id: IdempotencyKey::new("replay-transition-fresh")?,
                     context: context(&registry),
                 },
+                &proxiima_core::WriteSpaces::declined(),
                 GoalEditPermit::Owner(&permit),
             )
             .await
@@ -825,6 +839,7 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
                     context: context(&registry),
                     write_act_t: None,
                 },
+                &proxiima_core::WriteSpaces::declined(),
                 &permit,
             )
             .await?;
@@ -841,6 +856,7 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
                     context: context(&registry),
                     write_act_t: None,
                 },
+                &proxiima_core::WriteSpaces::declined(),
                 &permit,
             )
             .await?;
@@ -855,6 +871,7 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
                     context: context(&registry),
                     evidence: vec![GoalEvidenceRef::new(achieve_evidence.memory_id)],
                 },
+                &proxiima_core::WriteSpaces::declined(),
                 GoalEditPermit::Owner(&permit),
             )
             .await?;
@@ -871,6 +888,7 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
                     context: context(&registry),
                     evidence: vec![GoalEvidenceRef::new(achieve_evidence.memory_id)],
                 },
+                &proxiima_core::WriteSpaces::declined(),
                 GoalEditPermit::Owner(&permit),
             )
             .await?;
@@ -886,6 +904,7 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
                     context: context(&registry),
                     evidence: vec![GoalEvidenceRef::new(changed_evidence.memory_id)],
                 },
+                &proxiima_core::WriteSpaces::declined(),
                 GoalEditPermit::Owner(&permit),
             )
             .await
@@ -902,6 +921,7 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
                     context: context(&registry),
                     evidence: vec![GoalEvidenceRef::new(achieve_evidence.memory_id)],
                 },
+                &proxiima_core::WriteSpaces::declined(),
                 GoalEditPermit::Owner(&permit),
             )
             .await
@@ -929,6 +949,7 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
                     context: context(&registry),
                     write_act_t: None,
                 },
+                &proxiima_core::WriteSpaces::declined(),
                 &permit,
             )
             .await?;
@@ -945,6 +966,7 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
                     context: context(&registry),
                     evidence: Some(vec![GoalEvidenceRef::new(modify_evidence.memory_id)]),
                 },
+                &proxiima_core::WriteSpaces::declined(),
                 GoalEditPermit::Owner(&permit),
             )
             .await?;
@@ -963,6 +985,7 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
                     context: context(&registry),
                     evidence: Some(vec![GoalEvidenceRef::new(modify_evidence.memory_id)]),
                 },
+                &proxiima_core::WriteSpaces::declined(),
                 GoalEditPermit::Owner(&permit),
             )
             .await?;
@@ -980,6 +1003,7 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
                     context: context(&registry),
                     evidence: Some(vec![GoalEvidenceRef::new(modify_evidence.memory_id)]),
                 },
+                &proxiima_core::WriteSpaces::declined(),
                 GoalEditPermit::Owner(&permit),
             )
             .await
@@ -998,6 +1022,7 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
                     context: context(&registry),
                     evidence: Some(vec![GoalEvidenceRef::new(modify_evidence.memory_id)]),
                 },
+                &proxiima_core::WriteSpaces::declined(),
                 GoalEditPermit::Owner(&permit),
             )
             .await
@@ -1025,6 +1050,7 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
                     context: context(&registry),
                     write_act_t: None,
                 },
+                &proxiima_core::WriteSpaces::declined(),
                 &permit,
             )
             .await?;
@@ -1040,6 +1066,7 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
                     "replay-decompose-one",
                     "replay-decompose-two",
                 )?,
+                &proxiima_core::WriteSpaces::declined(),
                 &permit,
             )
             .await?;
@@ -1056,6 +1083,7 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
                 request_id: IdempotencyKey::new("replay-decompose-parent-pause")?,
                 context: context(&registry),
             },
+            &proxiima_core::WriteSpaces::declined(),
             GoalEditPermit::Owner(&permit),
         )
         .await?;
@@ -1074,6 +1102,7 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
                     "replay-decompose-one",
                     "replay-decompose-two",
                 )?,
+                &proxiima_core::WriteSpaces::declined(),
                 &permit,
             )
             .await?;
@@ -1101,6 +1130,7 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
                     "replay-decompose-one",
                     "replay-decompose-two",
                 )?,
+                &proxiima_core::WriteSpaces::declined(),
                 &permit,
             )
             .await
@@ -1118,6 +1148,7 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
                     "replay-decompose-one",
                     "replay-decompose-new-two",
                 )?,
+                &proxiima_core::WriteSpaces::declined(),
                 &permit,
             )
             .await
@@ -1135,6 +1166,7 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
                     "replay-decompose-fresh-one",
                     "replay-decompose-fresh-two",
                 )?,
+                &proxiima_core::WriteSpaces::declined(),
                 &permit,
             )
             .await
@@ -1190,6 +1222,7 @@ async fn goal_replay_ignores_host_metadata_but_preserves_authorship_category() {
                     },
                     write_act_t: None,
                 },
+                &proxiima_core::WriteSpaces::declined(),
                 &permit,
             )
             .await?;
@@ -1213,6 +1246,7 @@ async fn goal_replay_ignores_host_metadata_but_preserves_authorship_category() {
                     },
                     write_act_t: None,
                 },
+                &proxiima_core::WriteSpaces::declined(),
                 &permit,
             )
             .await?;
@@ -1237,6 +1271,7 @@ async fn goal_replay_ignores_host_metadata_but_preserves_authorship_category() {
                     },
                     write_act_t: None,
                 },
+                &proxiima_core::WriteSpaces::declined(),
                 &permit,
             )
             .await
@@ -1271,6 +1306,7 @@ async fn a_goal_without_a_replay_declaration_fails_closed() {
                     context: context(&registry),
                     write_act_t: None,
                 },
+                &proxiima_core::WriteSpaces::declined(),
                 &permit,
             )
             .await?;
@@ -1304,6 +1340,7 @@ async fn a_goal_without_a_replay_declaration_fails_closed() {
                     context: context(&registry),
                     write_act_t: None,
                 },
+                &proxiima_core::WriteSpaces::declined(),
                 &permit,
             )
             .await
@@ -1341,8 +1378,12 @@ async fn a_create_key_with_surrounding_whitespace_retries_exactly() {
                 write_act_t: None,
             })
         };
-        let first = pg.create_goal_atomic(&create()?, &permit).await?;
-        let replay = pg.create_goal_atomic(&create()?, &permit).await?;
+        let first = pg
+            .create_goal_atomic(&create()?, &proxiima_core::WriteSpaces::declined(), &permit)
+            .await?;
+        let replay = pg
+            .create_goal_atomic(&create()?, &proxiima_core::WriteSpaces::declined(), &permit)
+            .await?;
         assert_exact_replay(&first, &replay);
         Ok(())
     }
@@ -1405,7 +1446,7 @@ async fn concurrent_identical_goal_writes_replay() {
                     write_act_t: None,
                 };
                 barrier.wait().await;
-                pg.create_goal_atomic(&req, &permit).await
+                pg.create_goal_atomic(&req, &proxiima_core::WriteSpaces::declined(), &permit).await
             })
         };
         let a = writer(pg.clone(), barrier.clone());

@@ -930,10 +930,12 @@ async fn assert_s3_writes(
 }
 
 /// Embedding backfill queues exactly the kinds up to the caller's write
-/// limit: a readable row above it is skipped, not refused mid-batch by the
-/// kind-scoped job policy. Each role backfills a space no memory has a
-/// vector in yet; a job the worker drains first leaves a vector head there
-/// (written before the job is deleted), so either one counts.
+/// limit, and Goals where the caller works them: a readable row above it is
+/// skipped, not refused mid-batch by the kind-scoped job policy. The call asks
+/// for Fact write first, so a role without it queues nothing. Each role
+/// backfills a space nothing has a vector in yet; a job the worker drains
+/// first leaves a vector head there (written before the job is deleted), so
+/// either one counts.
 async fn assert_backfill(
     built: &BuiltProxiima,
     admin: &PgPool,
@@ -951,13 +953,14 @@ async fn assert_backfill(
             .backfill_missing_embeddings(&stored_context(admin, group, role).await?, &group, 1_000)
             .await;
         let kinds: Vec<String> = sqlx::query_scalar(
-            "SELECT m.kind::text
-               FROM proxiima_core.memory m
-              WHERE m.owner_id = $1
-                AND (EXISTS (SELECT 1 FROM proxiima_core.embedding_jobs j
-                              WHERE j.entity_id = m.t AND j.model_id = $2)
-                  OR EXISTS (SELECT 1 FROM proxiima_core.embedding_heads h
-                              WHERE h.entity_id = m.t AND h.model_id = $2))",
+            "SELECT e.kind
+               FROM (SELECT t, kind::text FROM proxiima_core.memory WHERE owner_id = $1
+                     UNION ALL
+                     SELECT t, 'goal' FROM proxiima_core.goal WHERE owner_id = $1) e
+              WHERE EXISTS (SELECT 1 FROM proxiima_core.embedding_jobs j
+                             WHERE j.entity_id = e.t AND j.model_id = $2)
+                 OR EXISTS (SELECT 1 FROM proxiima_core.embedding_heads h
+                             WHERE h.entity_id = e.t AND h.model_id = $2)",
         )
         .bind(group.into_inner())
         .bind(&model)
@@ -968,9 +971,10 @@ async fn assert_backfill(
             (EntityKind::Fact, "fact"),
             (EntityKind::Abstraction, "abstraction"),
             (EntityKind::Perspective, "perspective"),
+            (EntityKind::Goal, "goal"),
         ]
         .into_iter()
-        .filter(|(kind, _)| writes(role, *kind))
+        .filter(|(kind, _)| role.may_write(MemoryKind::Fact) && writes(role, *kind))
         .map(|(_, stored)| stored)
         .collect();
         assert_eq!(touched, expected, "{name} backfill: {queued:?}");

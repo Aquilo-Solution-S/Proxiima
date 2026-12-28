@@ -645,6 +645,10 @@ async fn migrations_apply_to_fresh_db() {
             "drain reads stored sidecar embed_text"
         );
         assert!(
+            column_exists(&pg, "goal", "embed_text").await,
+            "drain reads a Goal's text from its own row"
+        );
+        assert!(
             !column_exists(&pg, "memory", "schema_version").await,
             "no schema_version"
         );
@@ -687,6 +691,7 @@ async fn migrations_apply_to_fresh_db() {
             "embedding_heads_owner_model_idx",
             "vector_index_debt_owner_model_idx",
             "goal_owner_state_t_idx",
+            "goal_owner_t_handle_idx",
             "goal_parent_handle_idx",
             "sketch_owner_t_idx",
             // ONE composite GIN for the whole spiice, not one per sidecar.
