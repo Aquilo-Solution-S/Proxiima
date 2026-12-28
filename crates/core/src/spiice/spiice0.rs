@@ -59,7 +59,10 @@ pub const BAND_EXACT: Band = Band {
     ceiling: percent_score(crate::ledger!(Proxiima.Search.exactCeilingPercent)),
     normalization: TS_RANK_NORMALIZATION_SCALE,
 };
-/// Rescue `any_tsq` arm: `0.25 + LEAST(ts_rank(.., 1|32) * 100, 1.0) * 0.20`.
+/// Rescue `any_tsq` arm: `0.25 + share * 0.20` in relevance order, where
+/// `share` is what the row's words weigh of all the query's, a rarer word
+/// weighing more; `0.25 + LEAST(ts_rank(.., 1|32) * 100, 1.0) * 0.20` in
+/// recency order, which ranks nothing.
 pub const BAND_RESCUE: Band = Band {
     name: BAND_NAME_RESCUE,
     floor: percent_score(crate::ledger!(Proxiima.Search.rescueFloorPercent)),

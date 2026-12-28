@@ -789,7 +789,8 @@ async fn tagged_search_scans_spiice_sidecars() {
 /// A spiice's lexical function returns its single pass's rows, in its order
 /// and with its scores, whatever its language policy and whether or not its
 /// bands let it stage: a per-row and a pinned surface stage, a surface whose
-/// exact band reaches into its rescue band runs the single pass.
+/// exact band reaches into its rescue band runs the single pass, where an exact
+/// match scores the higher of its two bands.
 #[tokio::test]
 async fn spiice_lexical_functions_return_their_single_pass_rows() {
     let db_name = format!("proxiima_test_{}", Uuid::now_v7().simple());
@@ -828,9 +829,21 @@ async fn spiice_lexical_functions_return_their_single_pass_rows() {
             render_bands: Some(overlapping_bands),
             ..docs_projection()
         };
+        let mut enclosed_bands = overlapping_bands;
+        enclosed_bands.exact.floor = 0.30;
+        enclosed_bands.exact.ceiling = 0.30;
+        let enclosed = MemorySearchProjection {
+            render_bands: Some(enclosed_bands),
+            ..docs_projection()
+        };
         let scope = owner_scope_for_tests(&[owner]);
         let owners = [owner.into_inner()];
-        for (projection, staged) in [(per_row, true), (pinned, true), (overlapping, false)] {
+        for (projection, staged) in [
+            (per_row, true),
+            (pinned, true),
+            (overlapping, false),
+            (enclosed, false),
+        ] {
             let projections = std::slice::from_ref(&projection);
             assert_eq!(
                 proxiima_storage_pg::verbs::query::staged_candidate_sql_for_tests(projections)
@@ -854,6 +867,7 @@ async fn spiice_lexical_functions_return_their_single_pass_rows() {
             for query in [
                 "Antriebswelle Getriebe",
                 "Getriebe -Motor",
+                "Antriebswelle OR Getriebe",
                 "Lager",
                 "im am",
             ] {
@@ -893,6 +907,20 @@ async fn spiice_lexical_functions_return_their_single_pass_rows() {
                 "{:?}: every row naming either word",
                 projection.language
             );
+            // An exact match of one of the two words answers the whole query.
+            let either = candidates::LexicalCall {
+                query: "Antriebswelle OR Getriebe",
+                ..base.clone()
+            };
+            let bands = projection.render_bands.ok_or("docs declare render bands")?;
+            if bands.exact.ceiling < bands.rescue.ceiling {
+                let (rows, _) =
+                    candidates::lexical_and_single_pass(&pg, &scope, projections, &either).await?;
+                assert_eq!(
+                    rows.iter().map(|row| row.2).collect::<Vec<_>>(),
+                    [bands.rescue.ceiling.to_bits(); 5]
+                );
+            }
         }
         Ok(())
     }

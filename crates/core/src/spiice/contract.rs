@@ -212,7 +212,8 @@ pub const TS_RANK_NORMALIZATION_NONE: i32 = crate::ledger!(Proxiima.Search.norma
 /// which is what maps an unbounded `ts_rank` onto a `[0, 1)` band.
 pub const TS_RANK_NORMALIZATION_SCALE: i32 = crate::ledger!(Proxiima.Search.normalizationScale);
 /// Flag `1|32` — log document length, then `rank/(rank+1)`. Every rescue
-/// arm in the tree renders this one.
+/// arm in the tree declares this one for its rank in recency order; relevance
+/// order weighs the row's words instead.
 pub const TS_RANK_NORMALIZATION_LOG_LENGTH_SCALE: i32 =
     crate::ledger!(Proxiima.Search.normalizationLogLength) | TS_RANK_NORMALIZATION_SCALE;
 
@@ -230,7 +231,8 @@ pub const TS_RANK_NORMALIZATION_LOG_LENGTH_SCALE: i32 =
 ///
 /// `normalization` is a declared property of the band because it is an
 /// author of what a score means. Core's exact arm passes `32`; the code
-/// spiice's commit arm passes nothing; every rescue arm passes `1|32`.
+/// spiice's commit arm passes nothing; every rescue arm passes `1|32` in
+/// recency order and weighs the row's words in relevance order.
 /// Three renderers, three conventions, one claimed band.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Band {

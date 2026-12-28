@@ -1731,6 +1731,14 @@ impl TestDerived {
         }
     }
 
+    /// The derivation's title and body.
+    #[must_use]
+    pub fn text(mut self, title: &str, body: &str) -> Self {
+        title.clone_into(&mut self.derivation.title);
+        body.clone_into(&mut self.derivation.body);
+        self
+    }
+
     /// The derivation's tags.
     #[must_use]
     pub fn tags(mut self, tags: &[&str]) -> Self {

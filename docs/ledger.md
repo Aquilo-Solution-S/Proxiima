@@ -12372,6 +12372,8 @@ a search takes, never what it answers.
 
 **rescue ceiling percent** = 45: The rescue band ceiling as a percentage.
 
+**rescue words max** = 32: How many of a query's words weigh a rescue match in relevance order. The rarer a word is among the rescue matches, the more it counts; a word after these selects a memory and adds nothing to its score.
+
 **substring percent** = 25: The flat substring score as a percentage.
 
 **hnsw ef search min** = 1: The minimum admitted HNSW search breadth.

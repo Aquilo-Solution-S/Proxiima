@@ -465,6 +465,7 @@ fn staged_execution(stages: &StagedCandidates) -> SqlText {
     analyzed text := {analyzed};
     exact_tsq tsquery := {exact_tsq};
     rescue_tsq tsquery;
+    word_tsqs tsquery[];
     exact_count bigint := 0;
     do_rescue boolean := COALESCE(rescue, false);
     do_recency boolean := COALESCE(recency, false);
@@ -496,6 +497,7 @@ rescue_tsq := {rescue_tsq};
 IF rescue_tsq IS NULL OR tsquerysend(rescue_tsq) IS NOT DISTINCT FROM tsquerysend(exact_tsq) THEN
     RETURN;
 END IF;
+word_tsqs := {word_tsqs};
 stage_limit := candidate_limit - exact_count;
 {rescue}
 END;",
@@ -503,6 +505,7 @@ END;",
             ("{analyzed}", &stages.analyzed_sql("query_text")),
             ("{exact_tsq}", &stages.exact_tsquery_sql("analyzed")),
             ("{rescue_tsq}", &stages.rescue_tsquery_sql("analyzed")),
+            ("{word_tsqs}", &stages.rescue_words_sql("analyzed")),
             ("{merged}", &merged),
             ("{exact}", &exact),
             ("{rescue}", &rescue),
@@ -520,7 +523,7 @@ END;",
 /// `full` returns. Otherwise rows beyond the probe may belong in the window,
 /// and the stage runs `full`.
 fn stage_execution(probe: &SqlText, full: &SqlText) -> SqlText {
-    let bound = ", exact_tsq, rescue_tsq";
+    let bound = ", exact_tsq, rescue_tsq, word_tsqs";
     SqlText::fill(
         "    stage_seen := 0;
     out_t := ARRAY[]::uuid[];
@@ -750,7 +753,7 @@ mod tests {
 
     fn core_stages() -> crate::verbs::query::StagedCandidates {
         match crate::verbs::query::projection_ranked_candidates(&[core_note()]) {
-            Ok(Some(crate::verbs::query::LexicalCandidates::Staged(stages))) => stages,
+            Ok(Some(crate::verbs::query::LexicalCandidates::Staged(stages))) => *stages,
             _ => panic!("core's note projection stages its lexical search"),
         }
     }
@@ -825,7 +828,10 @@ mod tests {
         let stages = core_stages();
         let exact = stages.exact.full().body;
         let rescue = stages.rescue.full().body;
-        let merged = stages.merged.full().body;
+        let merged = stages
+            .merged
+            .full()
+            .statement(proxiima_core::verbs::query::SearchOrder::Recency);
         assert!(
             !exact.as_str().contains("CASE WHEN p.search_tsv @@"),
             "{}",
@@ -836,7 +842,8 @@ mod tests {
             "{}",
             rescue.as_str()
         );
-        assert!(!rescue.as_str().contains("CASE WHEN p.search_tsv @@"));
+        // Its words are looked up one by one; the whole query is not.
+        assert_eq!(rescue.as_str().matches("@@ $14::tsquery").count(), 1);
         assert!(
             merged
                 .as_str()
