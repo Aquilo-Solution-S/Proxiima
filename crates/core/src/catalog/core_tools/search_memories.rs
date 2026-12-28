@@ -338,6 +338,11 @@ pub struct SearchMemoryOutput {
     /// readable turn follows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_turn: Option<NextTurn>,
+    /// Where `next_turn` is the agent's: the first line of the next turn the
+    /// person said, so that a suggestion shows what they made of it. Absent
+    /// when they said no more, and on a hit from another store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person_reply: Option<String>,
     /// Mode score. Local lexical and semantic searches retain their raw scores;
     /// hybrid and federated relevance searches use reciprocal ranks
     /// (`Proxiima.Search.rankOffset`, k=20), comparable within this result list.
@@ -928,6 +933,8 @@ fn remote_hit_output(
         next_turn: hit
             .next_turn
             .map(|next| NextTurn::of(next.speaker, &next.line)),
+        // Another store names the next line alone.
+        person_reply: None,
         score: 0.0,
         lexical_score: 0.0,
         similarity_score: 0.0,
@@ -3331,6 +3338,7 @@ fn ranked_hit(
         .and_then(|payload| payload.turn.as_ref())
         .map(|words| Turn::of(words, row.occurred_at, row.created_at));
     let next_turn = payload.and_then(|payload| payload.next_turn.clone());
+    let person_reply = payload.and_then(|payload| payload.person_reply.clone());
     let hydrated = include_body
         .then(|| {
             payload
@@ -3347,6 +3355,7 @@ fn ranked_hit(
         output: SearchMemoryOutput {
             turn,
             next_turn,
+            person_reply,
             ..search_memory_output(space, row, tags, title, body, body_truncated, citation)
         },
         turn_text: None,
@@ -3378,6 +3387,7 @@ fn search_memory_output(
         title,
         turn: None,
         next_turn: None,
+        person_reply: None,
         score: row.score,
         lexical_score: row.lexical_score,
         similarity_score: row.similarity_score,

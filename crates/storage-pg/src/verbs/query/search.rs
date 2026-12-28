@@ -2705,24 +2705,32 @@ fn dated_turns_sql() -> SqlText {
     sql
 }
 
-/// The first line of the turn after each of `turns` in its conversation: the
-/// next one a read of that conversation from the turn would list, in the same
-/// order (`Proxiima.Query.conversationPageKeys`), so a turn that is gone is
-/// passed over. A turn with none is absent. One statement that reads each
-/// conversation of an owner once, however many of `turns` it holds.
+/// What was said after a turn in its conversation.
+pub(crate) struct SaidAfter {
+    pub(crate) next: NextTurn,
+    /// The first line of the person's next turn, where `next` is the agent's.
+    pub(crate) person_reply: Option<String>,
+}
+
+/// What was said after each of `turns` in its conversation: the first line of
+/// the next turn a read of that conversation from the turn would list, in the
+/// same order (`Proxiima.Query.conversationPageKeys`), so a turn that is gone
+/// is passed over, and of the person's next one where the agent spoke first. A
+/// turn with none is absent. One statement that reads each conversation of an
+/// owner once, however many of `turns` it holds.
 pub(crate) async fn load_next_turns_on_connection(
     connection: &mut PgConnection,
     turns: &[MemoryId],
-) -> Result<HashMap<MemoryId, NextTurn>, StorageError> {
+) -> Result<HashMap<MemoryId, SaidAfter>, StorageError> {
     let ids: Vec<uuid::Uuid> = turns.iter().map(|turn| turn.into_inner()).collect();
-    let rows = sqlx::query_as::<_, (uuid::Uuid, String, String)>(next_turns_sql())
+    let rows = sqlx::query_as::<_, (uuid::Uuid, String, String, Option<String>)>(next_turns_sql())
         .bind(ids)
         .bind(UtteranceV1::SCHEMA_ID)
         .fetch_all(connection)
         .await
         .map_err(map_err)?;
     rows.into_iter()
-        .map(|(turn, speaker, text)| {
+        .map(|(turn, speaker, text, reply)| {
             let speaker = match speaker.as_str() {
                 "user" => Speaker::User,
                 "agent" => Speaker::Agent,
@@ -2732,19 +2740,24 @@ pub(crate) async fn load_next_turns_on_connection(
                     )));
                 }
             };
-            Ok((MemoryId::new(turn), NextTurn::of(speaker, &text)))
+            let after = SaidAfter {
+                next: NextTurn::of(speaker, &text),
+                person_reply: reply.map(|text| NextTurn::of(Speaker::User, &text).line),
+            };
+            Ok((MemoryId::new(turn), after))
         })
         .collect()
 }
 
-/// Binds `$1` the turns and `$2` their schema. The turn named and the one
-/// after it have one owner. Each conversation is read once, from the earliest
-/// turn named in it, through the hash index on its ID, and one window hands
-/// every row the head nearest after it. Each `LATERAL … OFFSET 0` fixes which
-/// side drives a read, so that no plan reads turns outside the conversations
-/// named, or one of them again for each turn named. A key is cast before the
-/// read that looks it up: under row security a cast in the condition, which is
-/// not leakproof, would keep it from the index.
+/// Binds `$1` the turns and `$2` their schema. A turn named and those after it
+/// have one owner. Each conversation is read once, from the earliest turn named
+/// in it, through the hash index on its ID, and one window hands every row the
+/// head nearest after it and the person's nearest one. Where the person spoke
+/// next, the two are one turn, and nothing is read for the reply. Each
+/// `LATERAL … OFFSET 0` fixes which side drives a read, so that no plan reads
+/// turns outside the conversations named, or one of them again for each turn
+/// named. A key is cast before the read that looks it up: under row security a
+/// cast in the condition, which is not leakproof, would keep it from the index.
 fn next_turns_sql() -> SqlText {
     let mut sql = SqlText::new(
         "WITH talk AS (
@@ -2758,10 +2771,11 @@ fn next_turns_sql() -> SqlText {
               WHERE named.t = ANY($1::uuid[])
               GROUP BY named.owner_id, u.conversation_id
          ), said AS (
-             SELECT talk.owner_id, talk.conversation_id, turn.t, turn.occurred_at, turn.head
+             SELECT talk.owner_id, talk.conversation_id, c.speaker,
+                    turn.t, turn.occurred_at, turn.head
                FROM talk
               CROSS JOIN LATERAL (
-                    SELECT t FROM proxiima_core.utterance_v1
+                    SELECT t, speaker FROM proxiima_core.utterance_v1
                      WHERE conversation_id = talk.conversation_id
                     OFFSET 0
               ) c
@@ -2776,7 +2790,7 @@ fn next_turns_sql() -> SqlText {
                     OFFSET 0
               ) turn
          ), placed AS (
-             SELECT owner_id, conversation_id, t, head,
+             SELECT owner_id, conversation_id, speaker, t, head,
                     row_number() OVER (
                         PARTITION BY owner_id, conversation_id ORDER BY occurred_at, t
                     ) AS place
@@ -2784,19 +2798,28 @@ fn next_turns_sql() -> SqlText {
          ), followed AS (
              -- Read backwards, the least place passed is the nearest one after.
              SELECT t,
-                    (min(ARRAY[lpad(place::text, 19, '0'), t::text]) FILTER (WHERE head) OVER (
+                    (min(ARRAY[lpad(place::text, 19, '0'), t::text])
+                        FILTER (WHERE head) OVER later)[2]::uuid AS after,
+                    (min(ARRAY[lpad(place::text, 19, '0'), t::text])
+                        FILTER (WHERE head AND speaker = 'user') OVER later)[2]::uuid AS reply
+               FROM placed
+             WINDOW later AS (
                         PARTITION BY owner_id, conversation_id ORDER BY place DESC
                         ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
-                    ))[2]::uuid AS after
-               FROM placed
+                    )
          )
-         SELECT followed.t, v.speaker, v.text
+         SELECT followed.t, v.speaker, v.text, r.text
            FROM followed
           CROSS JOIN LATERAL (
                 SELECT speaker, text FROM proxiima_core.utterance_v1
                  WHERE t = followed.after
                 OFFSET 0
           ) v
+           LEFT JOIN LATERAL (
+                SELECT text FROM proxiima_core.utterance_v1
+                 WHERE t = followed.reply AND followed.reply <> followed.after
+                OFFSET 0
+          ) r ON true
           WHERE followed.t = ANY($1::uuid[])",
     );
     sql

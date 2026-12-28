@@ -443,6 +443,9 @@ pub struct MemoryGraphPayloadRow {
     pub turn: Option<crate::TurnWords>,
     /// The first line of the turn after this one, when the read asked for it.
     pub next_turn: Option<crate::NextTurn>,
+    /// The first line of the person's next turn, where `next_turn` is the
+    /// agent's.
+    pub person_reply: Option<String>,
     /// The object a Fact cites.
     pub citation: Option<crate::verbs::query::FactCitationReadback>,
 }

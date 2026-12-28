@@ -12306,7 +12306,7 @@ a search takes, never what it answers.
 
 **copies read per hit** = 4: Turns read for each one shown, so that copies are merged before the list is cut.
 
-**next turn line max chars** = 160: Maximum characters of the line a found turn carries of the turn after it.
+**next turn line max chars** = 160: Maximum characters of each line a found turn carries of what was said after it.
 
 **spaces max** = 16: The maximum number of search space selectors before deduplication.
 
@@ -12455,7 +12455,7 @@ a search takes, never what it answers.
 | no | yes | no |
 | no | no | no |
 
-- shows next turn: Whether a turn a search or a recall found carries the first line of the turn after it in its conversation, in the order `Proxiima.Query.conversationPageKeys`: the next one the caller reads there, so a turn that is gone is passed over.
+- shows next turn: Whether a turn a search or a recall found carries the first line of the turn after it in its conversation, in the order `Proxiima.Query.conversationPageKeys`: the next one the caller reads there, so a turn that is gone is passed over. Where the agent said it, the person's next turn after it is their reply, and its first line comes with it, except on a turn from another store.
 
 | candidate bound | candidate bound | combine bounds |
 | --- | --- | --- |

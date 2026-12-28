@@ -2887,7 +2887,7 @@ async fn a_conversation_page_reads_the_conversation_index() {
         .await?;
         sqlx::query(
             "INSERT INTO proxiima_core.utterance_v1 (t, speaker, conversation_id, text)
-             SELECT m.t, 'user',
+             SELECT m.t, CASE WHEN m.n % 3 = 0 THEN 'user' ELSE 'agent' END,
                     CASE WHEN m.n <= $2 THEN 'long talk' ELSE 'conversation ' || m.n % 180 END,
                     'said'
                FROM (SELECT t, row_number() OVER (ORDER BY t) AS n
@@ -2952,9 +2952,10 @@ async fn a_conversation_page_reads_the_conversation_index() {
             .bind("core/utterance-v1")
             .fetch_one(&mut *tx)
             .await?;
-        // The conversation once, and each hit and the turn after it by key.
+        // The conversation once, and by key each hit, the turn after it and
+        // the person's next one.
         let turns = turns_read(&run[0]["Plan"]);
-        let by_key = 2.0 * f64::from(u32::try_from(hits.len())?);
+        let by_key = 3.0 * f64::from(u32::try_from(hits.len())?);
         assert!(
             turns <= f64::from(LONG_TALK_TURNS) + by_key,
             "no node reads turns outside the conversation ({turns} rows): {run}"

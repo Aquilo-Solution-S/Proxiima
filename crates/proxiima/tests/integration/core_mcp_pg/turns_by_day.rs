@@ -297,6 +297,56 @@ async fn a_found_turn_carries_the_line_after_it() -> TestResult {
     Ok(())
 }
 
+/// A decision is often the person's answer to what the agent suggested, and
+/// names nothing of the question: a found question carries it too.
+#[tokio::test]
+async fn a_found_turn_carries_what_the_person_said_to_the_agent() -> TestResult {
+    let env = Env::new("proxiima_turns_person_reply").await?;
+    let mut said = Vec::new();
+    for (speaker, text, minutes) in [
+        ("user", "Which ferry for the harbour trip?", -9),
+        ("agent", "I suggest the morning ferry.", -8),
+        ("agent", "It costs less.", -7),
+        ("user", "\n The noon one then. \nAnd bring a coat.", -6),
+        ("user", "Two seats.", -5),
+    ] {
+        said.push(say(&env, "codex/trip", speaker, text, Some(minutes)).await?);
+    }
+    let suggested = json!({"speaker": "agent", "line": "I suggest the morning ferry."});
+    let search = |query: &str| json!({"query": query, "mode": "lexical"});
+    let found = env.call(SEARCH, search("harbour trip")).await?;
+    let paged = with(search("harbour trip"), &json!({"schema_id": TURNS}));
+    let paged = env.call(SEARCH, paged).await?;
+    let recalled = env.call(RECALL, json!({"query": "harbour trip"})).await?;
+    for (hit, answer) in [
+        (&found["conversations"]["turns"][0], &found),
+        (&paged["memories"][0], &paged),
+        (&recalled["conversations"]["turns"][0], &recalled),
+    ] {
+        assert_eq!(hit["next_turn"], suggested, "{answer}");
+        assert_eq!(hit["person_reply"], "The noon one then.", "{answer}");
+    }
+
+    // Where the person spoke next, `next_turn` is the reply.
+    let costs = env.call(SEARCH, search("costs less")).await?;
+    let hit = &costs["conversations"]["turns"][0];
+    assert_eq!(hit["next_turn"]["line"], "The noon one then.", "{costs}");
+    assert_eq!(hit.get("person_reply"), None, "{costs}");
+
+    // A forgotten reply is passed over, and with the last one the field goes.
+    env.call("core_forget", json!({"memory": said[3]})).await?;
+    let found = env.call(SEARCH, search("harbour trip")).await?;
+    let hit = &found["conversations"]["turns"][0];
+    assert_eq!(hit["person_reply"], "Two seats.", "{found}");
+    env.call("core_forget", json!({"memory": said[4]})).await?;
+    let found = env.call(SEARCH, search("harbour trip")).await?;
+    let hit = &found["conversations"]["turns"][0];
+    assert_eq!(hit["next_turn"], suggested, "{found}");
+    assert_eq!(hit.get("person_reply"), None, "{found}");
+    env.shutdown().await;
+    Ok(())
+}
+
 /// A reader of two spaces holds a turn of each under one conversation ID.
 /// The other space's turn is not the next one of theirs.
 #[tokio::test]
@@ -331,6 +381,24 @@ async fn another_owners_turn_is_no_next_turn() -> TestResult {
     assert!(hit.is_object(), "{own}");
     assert_eq!(hit.get("next_turn"), None, "{own}");
     assert!(!own.to_string().contains("boathouse"), "{own}");
+    // Nor is what a person said there the reply to their own agent.
+    say(
+        &env,
+        "codex/team",
+        "user",
+        "Behind the boathouse.",
+        Some(-1),
+    )
+    .await?;
+    let answer = turn("codex/team", "agent", "I do not know.", Some(-2));
+    env.call_as_with_role(member, Role::admin(), SAY, answer)
+        .await?;
+    let own = env
+        .call_as_member(member, &authz, SEARCH, ask("anchor"))
+        .await?;
+    let hit = &own["conversations"]["turns"][0];
+    assert_eq!(hit["next_turn"]["line"], "I do not know.", "{own}");
+    assert_eq!(hit.get("person_reply"), None, "{own}");
     env.shutdown().await;
     Ok(())
 }
@@ -369,7 +437,8 @@ async fn statements_of<T>(read: impl Future<Output = T>) -> (T, usize) {
     (answer, STATEMENTS.get() - before)
 }
 
-/// The next turns of every hit are read in one statement.
+/// The next turns of every hit and the person's replies are read in one
+/// statement.
 #[tokio::test]
 async fn the_next_turns_cost_one_statement() -> TestResult {
     use proxiima_core::storage::MemoryGraphIdentity;
@@ -379,11 +448,13 @@ async fn the_next_turns_cost_one_statement() -> TestResult {
     let mut said = Vec::new();
     say(&env, "codex/one", "user", "solitary lantern", Some(-9)).await?;
     say(&env, "codex/one", "agent", "yes", Some(-8)).await?;
+    say(&env, "codex/one", "user", "good", Some(-7)).await?;
     for number in 0..8 {
         let conversation = format!("codex/many-{number}");
         let text = format!("common lantern {number}");
         said.push(say(&env, &conversation, "user", &text, Some(-7)).await?);
         say(&env, &conversation, "agent", "yes", Some(-6)).await?;
+        say(&env, &conversation, "user", "good", Some(-5)).await?;
     }
 
     let search = |query: &str| {
@@ -403,7 +474,12 @@ async fn the_next_turns_cost_one_statement() -> TestResult {
     for (answer, hits) in [(one?, 1), (eight?, 8)] {
         let found = answer["memories"].as_array().ok_or("memories")?;
         assert_eq!(found.len(), hits, "{answer}");
-        assert!(found.iter().all(|hit| hit["next_turn"]["line"] == "yes"));
+        assert!(
+            found
+                .iter()
+                .all(|hit| hit["next_turn"]["line"] == "yes" && hit["person_reply"] == "good"),
+            "{answer}"
+        );
     }
     assert!(of_one > 0, "the statements are counted");
     assert_eq!(of_eight, of_one, "no statement per hit");
@@ -443,11 +519,18 @@ async fn the_next_turns_cost_one_statement() -> TestResult {
     };
     read(8).await?;
     let (rows, none) = statements_of(read(0)).await;
-    assert!(rows?.iter().all(|row| row.next_turn.is_none()));
+    assert!(
+        rows?
+            .iter()
+            .all(|row| row.next_turn.is_none() && row.person_reply.is_none())
+    );
     for next in [1, 8] {
         let (rows, sent) = statements_of(read(next)).await;
-        let answered = rows?.iter().filter(|row| row.next_turn.is_some()).count();
-        assert_eq!(answered, next);
+        for row in rows? {
+            let asked = turns[..next].contains(&row.memory_id);
+            assert_eq!(row.next_turn.is_some(), asked);
+            assert_eq!(row.person_reply.is_some(), asked);
+        }
         assert_eq!(
             sent,
             none + 1,

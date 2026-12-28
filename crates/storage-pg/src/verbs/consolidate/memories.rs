@@ -256,6 +256,7 @@ pub(crate) async fn load_memory_graph_payloads_on_connection(
                     .flatten(),
                 turn: display.as_ref().and_then(|display| display.turn.clone()),
                 next_turn: None,
+                person_reply: None,
                 citation: by_id[&identity.memory_id.into_inner()].citation(),
             })
         })

@@ -341,6 +341,7 @@ fn note_payload(title: &str) -> crate::MemoryGraphPayloadRow {
         body: None,
         turn: None,
         next_turn: None,
+        person_reply: None,
         citation: None,
     }
 }
@@ -2421,6 +2422,7 @@ mod other_stores {
         SearchMemoryOutput {
             turn: None,
             next_turn: None,
+            person_reply: None,
             series: uuid::Uuid::nil(),
             is_current: true,
             memory: memory_id,
