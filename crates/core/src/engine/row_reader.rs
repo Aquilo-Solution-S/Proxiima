@@ -168,9 +168,35 @@ impl RowReader<'_> {
     /// This reader, for the rows of `owner` alone. The context's scope stays
     /// whole, its Goal audience included, so the rows of `owner` that a Goal
     /// shows remain.
-    pub(crate) fn of_owner(mut self, owner: OwnerId) -> Self {
-        self.owners.retain(|candidate| *candidate == owner);
-        self
+    ///
+    /// # Errors
+    ///
+    /// `Forbidden` when the context reads nothing of `owner`, or a host's veto
+    /// withholds it: no rows would say that the owner has none.
+    pub(crate) fn of_owner(self, owner: OwnerId) -> Result<Self, ProtocolError> {
+        if !self.owners.contains(&owner) {
+            return Err(ProtocolError::forbidden("requires a read on this owner"));
+        }
+        Ok(Self {
+            owners: vec![owner],
+            ..self
+        })
+    }
+
+    /// [`Engine::memory_counts`] over this reader's rows.
+    pub(crate) async fn memory_counts(
+        &self,
+    ) -> Result<crate::read_models::MemoryCounts, ProtocolError> {
+        if self.owners.is_empty() {
+            return Ok(crate::read_models::MemoryCounts::default());
+        }
+        self.engine
+            .storage
+            .read_verb
+            .memory_read
+            .count_memories(self.authz.owner_scope(), &self.owners)
+            .await
+            .map_err(|err| storage_error("count_memories", &err))
     }
 
     /// Other-store edges recorded for `memory_ids` (#480), read under the

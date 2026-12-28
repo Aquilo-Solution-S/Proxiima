@@ -38,7 +38,7 @@ impl Tool for MemorySpacesTool {
     const OPEN_WORLD: bool = false;
     const NAME: &'static str = protocol_tool::CORE_MEMORY_SPACES;
     const TITLE: &'static str = "Memory spaces";
-    const DESCRIPTION: &'static str = "List the memory spaces you can use and their keys (`current` or an owner's `<uuid>`) for other tools' space/spaces arguments.";
+    const DESCRIPTION: &'static str = "Memory spaces you can use: keys (`current` or `<uuid>`) for other tools' space/spaces. Count one: proxiima://memories/counts?space=<key>.";
     const EFFECT: Option<ToolEffect> = Some(ToolEffect::ReadOnly);
     type Args = MemorySpacesArgs;
     type Output = MemorySpacesOutput;

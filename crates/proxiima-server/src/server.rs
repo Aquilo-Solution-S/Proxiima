@@ -12,7 +12,7 @@ use proxiima_core::catalog::core_tools::{
     goal_surroundings::{GoalSurroundingsArgs, goal_surroundings},
     list_schemas::{ListSchemasArgs, get_schema, list_schemas},
     list_substrate_tools::{ListSubstrateToolsArgs, list_substrate_tools},
-    memory_counts::memory_counts,
+    memory_counts::{MemoryCountsArgs, memory_counts},
     memory_impact::{MemoryImpactArgs, memory_impact},
     memory_why::{MemoryWhyArgs, memory_why},
     retracted_grounds::{RetractedGroundsArgs, retracted_grounds},
@@ -866,7 +866,9 @@ async fn dispatch_resource(
         ParsedResource::Conversation(args) => {
             resource_output_value(get_conversation(ctx, args).await?)
         }
-        ParsedResource::MemoryCounts => resource_output_value(memory_counts(ctx).await?),
+        ParsedResource::MemoryCounts(args) => {
+            resource_output_value(memory_counts(ctx, args).await?)
+        }
         ParsedResource::MemoryRetractedGrounds(args) => {
             resource_output_value(retracted_grounds(ctx, args).await?)
         }
@@ -995,7 +997,7 @@ enum ParsedResource {
     Memory(GetMemoryArgs),
     Memories(GetMemoriesArgs),
     Conversation(ConversationArgs),
-    MemoryCounts,
+    MemoryCounts(MemoryCountsArgs),
     MemoryRetractedGrounds(RetractedGroundsArgs),
     MemoryImpact(MemoryImpactArgs),
     MemoryWhy(MemoryWhyArgs),
@@ -1016,7 +1018,7 @@ impl ParsedResource {
             Self::Memory(_) => protocol_resource::MEMORY,
             Self::Memories(_) => protocol_resource::MEMORIES,
             Self::Conversation(_) => protocol_resource::CONVERSATION,
-            Self::MemoryCounts => protocol_resource::MEMORY_COUNTS,
+            Self::MemoryCounts(_) => protocol_resource::MEMORY_COUNTS,
             Self::MemoryRetractedGrounds(_) => protocol_resource::MEMORY_RETRACTED_GROUNDS,
             Self::MemoryImpact(_) => protocol_resource::MEMORY_IMPACT,
             Self::MemoryWhy(_) => protocol_resource::MEMORY_WHY,
@@ -1113,7 +1115,7 @@ fn parse_resource_uri(uri: &str) -> Result<ParsedResource, ResourceUriError> {
         path if resource_path::tail(path, resource_path::MEMORIES)
             == Some(resource_path::MEMORY_COUNTS_TAIL) =>
         {
-            Ok(ParsedResource::MemoryCounts)
+            query_args_with_id(None, &query).map(ParsedResource::MemoryCounts)
         }
         path if resource_path::tail(path, resource_path::MEMORIES)
             == Some(resource_path::MEMORY_RETRACTED_GROUNDS_TAIL) =>

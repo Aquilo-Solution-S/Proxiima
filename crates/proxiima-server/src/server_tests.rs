@@ -493,15 +493,20 @@ fn parse_resource_uri_projects_known_resources() {
 #[test]
 fn parse_resource_uri_serves_memories_batch_and_counts() {
     let counts = parse_resource_uri("proxiima://memories/counts").expect("counts resource");
-    assert!(matches!(counts, ParsedResource::MemoryCounts));
+    assert!(matches!(
+        counts,
+        ParsedResource::MemoryCounts(MemoryCountsArgs { space: None })
+    ));
     assert_eq!(counts.scope_key(), protocol_resource::MEMORY_COUNTS);
 
-    // Parameterless like `proxiima://tools`: a query is not read, and a
-    // malformed one is still refused by the shared query parser.
+    // A space alone narrows it: another parameter would count something else
+    // than its sender asked for.
     assert!(matches!(
-        parse_resource_uri("proxiima://memories/counts?ids=unused"),
-        Ok(ParsedResource::MemoryCounts)
+        parse_resource_uri("proxiima://memories/counts?space=current"),
+        Ok(ParsedResource::MemoryCounts(MemoryCountsArgs { space: Some(space) }))
+            if space == "current"
     ));
+    parse_resource_uri("proxiima://memories/counts?ids=unused").unwrap_err();
     assert_eq!(
         parse_resource_uri("proxiima://memories/counts?ids").unwrap_err(),
         ResourceUriError::MalformedQueryPair { pair: "ids".into() }
@@ -573,7 +578,7 @@ fn memory_counts_tail_is_the_contract_template() {
     assert_eq!(
         core_resource(protocol_resource::MEMORY_COUNTS).uri_template,
         format!(
-            "proxiima://{}/{}",
+            "proxiima://{}/{}{{?space}}",
             resource_path::MEMORIES,
             resource_path::MEMORY_COUNTS_TAIL
         )

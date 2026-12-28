@@ -7,12 +7,22 @@
 //! pages one.
 
 use schemars::JsonSchema;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
+use super::memory_spaces::{SpaceDefault, resolve_space_owner};
 use crate::read_models::MemoryCounts;
 use crate::{ToolCtx, ToolError};
 
-#[derive(Debug, Serialize, serde::Deserialize, JsonSchema)]
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryCountsArgs {
+    /// Space key from `core_memory_spaces`: counts what the caller reads in it
+    /// alone. Omit to count every readable space together, with the Goals and
+    /// memories shared from elsewhere.
+    pub space: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct MemoryCountsOutput {
     /// Every kind is present, zero when the caller can read none of it.
     pub counts: MemoryCounts,
@@ -20,10 +30,17 @@ pub struct MemoryCountsOutput {
 
 /// # Errors
 ///
-/// Returns authorization (`Forbidden` for a context that reads nothing) or
-/// storage failures.
-pub async fn memory_counts(ctx: ToolCtx) -> Result<MemoryCountsOutput, ToolError> {
-    let engine = ctx.engine();
-    let counts = engine.memory_counts(ctx.authz()).await?;
+/// Returns an unknown space, authorization (`Forbidden` for a context that
+/// reads nothing, there or in `space`) or storage failures.
+pub async fn memory_counts(
+    ctx: ToolCtx,
+    args: MemoryCountsArgs,
+) -> Result<MemoryCountsOutput, ToolError> {
+    let mut reader = ctx.engine().row_reader(ctx.authz()).await?;
+    if let Some(space) = args.space.as_deref() {
+        let space = resolve_space_owner(&ctx, Some(space), SpaceDefault::Current)?;
+        reader = reader.of_owner(space.owner)?;
+    }
+    let counts = reader.memory_counts().await?;
     Ok(MemoryCountsOutput { counts })
 }

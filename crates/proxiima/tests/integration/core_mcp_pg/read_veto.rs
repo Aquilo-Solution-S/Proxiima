@@ -190,6 +190,9 @@ async fn a_host_read_veto_hides_an_owner_from_every_read_and_citation_path() {
         let think_handles = |page: &serde_json::Value| handles(page, "visits", "handle");
         let recall_handles = |page: &serde_json::Value| handles(page, "sketches", "handle");
 
+        let lists_of_the_group =
+            ["memories/counts", "goals"].map(|list| format!("proxiima://{list}?space={shared}"));
+
         // Control: without the veto every path reaches the group's memories,
         // so the assertions below are about the veto and not the fixture.
         let mut control = turns_apart(&call("core_search_memories", everywhere.clone()).await?);
@@ -199,6 +202,9 @@ async fn a_host_read_veto_hides_an_owner_from_every_read_and_citation_path() {
             read(format!("proxiima://memory/{m_g}")).await?["memory"],
             m_g
         );
+        for list in &lists_of_the_group {
+            read(list.clone()).await?;
+        }
         let both = read(format!("proxiima://memories?ids={m_p},{m_g}")).await?;
         assert_eq!(handles(&both, "memories", "memory").len(), 2, "{both}");
         let lineage = read(lineage_uri.clone()).await?;
@@ -255,6 +261,10 @@ async fn a_host_read_veto_hides_an_owner_from_every_read_and_citation_path() {
         )
         .await;
         assert!(asked.is_err(), "recall over a vetoed space: {asked:?}");
+        for list in &lists_of_the_group {
+            let asked = read(list.clone()).await.expect_err("a vetoed space");
+            assert_eq!(asked.kind(), CoreMcpErrorKind::InvalidRequest, "{asked:?}");
+        }
 
         // 2. By-id read: identical to an id that does not exist.
         let vetoed = read(format!("proxiima://memory/{m_g}"))

@@ -143,6 +143,8 @@ mod goal_replay_identity;
 
 #[path = "core_mcp_pg/membership_refusal.rs"]
 mod membership_refusal;
+#[path = "core_mcp_pg/memory_counts.rs"]
+mod memory_counts;
 
 #[path = "core_mcp_pg/forget_by_handle.rs"]
 mod forget_by_handle;

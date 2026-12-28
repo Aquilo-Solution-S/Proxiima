@@ -304,7 +304,7 @@ pub async fn list_goals(ctx: ToolCtx, args: ListGoalsArgs) -> Result<ListGoalsOu
     req.include_payloads = false;
     req.supersession = SupersessionStatus::HeadsOnly;
     let response = match target_owner {
-        Some(owner) => reader.of_owner(owner).query(&req).await?,
+        Some(owner) => reader.of_owner(owner)?.query(&req).await?,
         None => reader.query(&req).await?,
     };
 

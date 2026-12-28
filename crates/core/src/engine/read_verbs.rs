@@ -387,16 +387,7 @@ impl Engine {
     ///
     /// `Forbidden` when the context reads no owner; `Internal` on storage.
     pub async fn memory_counts(&self, authz: &AuthzContext) -> Result<MemoryCounts, ProtocolError> {
-        let read_owners = self.authorize_row_read(authz).await?;
-        if read_owners.is_empty() {
-            return Ok(MemoryCounts::default());
-        }
-        self.storage
-            .read_verb
-            .memory_read
-            .count_memories(authz.owner_scope(), &read_owners)
-            .await
-            .map_err(|err| storage_error("count_memories", &err))
+        self.row_reader(authz).await?.memory_counts().await
     }
 
     /// Page live head Abstractions and Perspectives whose direct grounds

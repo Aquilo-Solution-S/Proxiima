@@ -258,7 +258,9 @@ impl Shop {
                 "proxiima://goal/{id}/surroundings{?depth,limit,cursor}" => {
                     vec![format!("proxiima://goal/{goal}/surroundings")]
                 }
-                "proxiima://memories/counts" => vec!["proxiima://memories/counts".to_owned()],
+                "proxiima://memories/counts{?space}" => {
+                    vec!["proxiima://memories/counts".to_owned()]
+                }
                 "proxiima://memories/retracted-grounds{?space,kind,limit,cursor}" => {
                     vec!["proxiima://memories/retracted-grounds".to_owned()]
                 }
