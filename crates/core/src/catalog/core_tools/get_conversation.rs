@@ -22,6 +22,7 @@ use super::super::cursor as wire_cursor;
 use super::memory_spaces::{SpaceDefault, resolve_space_owner, space_key_for_owner};
 use super::search_memories::truncate_body;
 use super::turn::Turn;
+use super::written_by::{Asker, WrittenBy};
 
 const DEFAULT_LIMIT: u32 = crate::ledger!(Proxiima.Query.conversationPageDefault);
 const MAX_LIMIT: u32 = crate::ledger!(Proxiima.Query.conversationPageMax);
@@ -69,6 +70,10 @@ pub struct ConversationOutput {
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct ConversationTurnOutput {
     pub memory: String,
+    /// Present where somebody else wrote it, so that its "I" and "my" are not
+    /// the caller's. Absent on the caller's own words and in their own space.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub written_by: Option<WrittenBy>,
     pub turn: Turn,
     /// When the turn was stored.
     #[serde(with = "time::serde::rfc3339")]
@@ -249,6 +254,7 @@ pub async fn get_conversation(
         .into_iter()
         .map(|payload| (payload.memory_id, payload))
         .collect();
+    let asker = Asker::of(&ctx);
     let mut turns = Vec::with_capacity(page.memories.len());
     for row in page.memories {
         let (words, body) = payloads
@@ -258,6 +264,7 @@ pub async fn get_conversation(
         let (text, text_truncated) = truncate_body(&body, crate::MAX_TEXT_CAP_CHARS);
         turns.push(ConversationTurnOutput {
             memory: row.memory_id.into_inner().to_string(),
+            written_by: asker.written_by(row.kind, row.owner_id, row.writer.by),
             turn: Turn::of(&words, row.occurred_at, row.created_at),
             created_at: row.created_at,
             text,

@@ -22,6 +22,7 @@ use super::memory::search::{NeighborEdge, neighbor_edges_from_rows};
 use super::memory::util::{MAX_TAGS, not_a_timestamp};
 use super::memory_spaces::ResolvedMemorySpace;
 use super::turn::{Listed, StoredTurn, Turn, TurnCopy, TurnPlace, choose, merge_copies};
+use super::written_by::{Asker, WrittenBy};
 
 const EMBEDDING_PROVIDER_UNAVAILABLE: &str =
     "semantic search unavailable: embedding provider error";
@@ -307,6 +308,10 @@ pub struct SearchMemoryOutput {
     /// The authoritative owner UUID, independent of the selected space key
     /// and the principal that wrote this memory.
     pub owner: uuid::Uuid,
+    /// Present where somebody else wrote it, so that its "I" and "my" are not
+    /// the caller's. Absent on the caller's own words and in their own space.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub written_by: Option<WrittenBy>,
     pub by: uuid::Uuid,
     pub via: Option<uuid::Uuid>,
     pub kind: crate::EntityKind,
@@ -487,6 +492,7 @@ impl Tool for SearchMemoriesTool {
                 .await?
             } else {
                 Page {
+                    asker: Asker::of(&ctx),
                     memories: Vec::new(),
                     turns: turn_search.as_ref().map(|_| OnlyPage::default()),
                     output: remote_only_output(&args, query.is_some()),
@@ -583,6 +589,7 @@ impl OnlyPage {
 /// An answer in the making: `output` without its lists, whose entries still
 /// know the turns they stand for.
 struct Page {
+    asker: Asker,
     memories: Vec<Hit>,
     turns: Option<OnlyPage>,
     output: SearchMemoriesOutput,
@@ -847,6 +854,7 @@ fn fuse_store_hits(
                 .into_iter()
                 .map(|hit| {
                     Listed::new(remote_hit_output(
+                        page.asker,
                         store,
                         hit,
                         request.include_body,
@@ -908,6 +916,7 @@ fn keep_touching_edges(output: &mut SearchMemoriesOutput, hits: &[Hit], edges: S
 }
 
 fn remote_hit_output(
+    asker: Asker,
     store: u16,
     hit: crate::storage_ports::other_stores::RemoteHit,
     include_body: bool,
@@ -927,6 +936,7 @@ fn remote_hit_output(
         // As a read of another store's memory reports it: the owner's UUID.
         space: hit.owner.to_string(),
         owner: hit.owner.into_inner(),
+        written_by: asker.written_by(hit.kind, hit.owner, hit.writer.by),
         by: hit.writer.by,
         via: hit.writer.via,
         kind: hit.kind,
@@ -1121,6 +1131,7 @@ async fn search_local(
     };
 
     let mut page = Page {
+        asker: Asker::of(ctx),
         memories,
         turns,
         output: SearchMemoriesOutput {
@@ -2566,6 +2577,7 @@ async fn search_statement(
         })?;
     let rows = response.memories;
     let mut citations = response.citations;
+    let asker = Asker::of(ctx);
     let payloads = response
         .payloads
         .into_iter()
@@ -2597,12 +2609,12 @@ async fn search_statement(
                 })?;
             let payload = payloads.get(&memory_id.into_inner());
             let mut hit = ranked_hit(
+                asker,
                 recency_at,
                 space,
                 row,
                 payload,
-                args.include_body,
-                prepared.body_max_chars,
+                args.include_body.then_some(prepared.body_max_chars),
                 citation.as_ref(),
             );
             hit.turn_text = payload
@@ -3331,12 +3343,12 @@ fn effective_body_max_chars(requested: Option<usize>) -> usize {
 }
 
 fn ranked_hit(
+    asker: Asker,
     recency_at: time::OffsetDateTime,
     space: &ResolvedMemorySpace,
     row: crate::verbs::query::MemorySearchResult,
     payload: Option<&crate::MemoryGraphPayloadRow>,
-    include_body: bool,
-    body_max_chars: usize,
+    body_max_chars: Option<usize>,
     citation: Option<&crate::verbs::query::FactCitationReadback>,
 ) -> RankedMemoryOutput {
     let tags = payload
@@ -3348,44 +3360,39 @@ fn ranked_hit(
         .map(|words| Turn::of(words, row.occurred_at, row.created_at));
     let next_turn = payload.and_then(|payload| payload.next_turn.clone());
     let person_reply = payload.and_then(|payload| payload.person_reply.clone());
-    let hydrated = include_body
-        .then(|| {
-            payload
-                .and_then(|payload| payload.body.clone())
-                .map(|body| truncate_body(&body, body_max_chars))
-        })
-        .flatten();
-    let (body, body_truncated) = match hydrated {
-        Some((text, truncated)) => (Some(text), Some(truncated)),
-        None => (None, None),
-    };
+    let body = payload
+        .and_then(|payload| payload.body.as_deref())
+        .zip(body_max_chars)
+        .map(|(body, max_chars)| truncate_body(body, max_chars));
     RankedMemoryOutput {
         recency_at,
         output: SearchMemoryOutput {
             turn,
             next_turn,
             person_reply,
-            ..search_memory_output(space, row, tags, title, body, body_truncated, citation)
+            ..search_memory_output(asker, space, row, tags, title, body, citation)
         },
         turn_text: None,
     }
 }
 
 fn search_memory_output(
+    asker: Asker,
     space: &ResolvedMemorySpace,
     row: crate::verbs::query::MemorySearchResult,
     tags: Vec<String>,
     title: Option<String>,
-    body: Option<String>,
-    body_truncated: Option<bool>,
+    body: Option<(String, bool)>,
     citation: Option<&crate::verbs::query::FactCitationReadback>,
 ) -> SearchMemoryOutput {
+    let (body, body_truncated) = body.unzip();
     SearchMemoryOutput {
         memory: row.memory_id.into_inner(),
         series: row.series,
         is_current: row.is_current,
         space: space.key.clone(),
         owner: space.owner.into_inner(),
+        written_by: asker.written_by(row.kind, space.owner, row.writer.by),
         by: row.writer.by,
         via: row.writer.via,
         kind: row.kind,

@@ -390,7 +390,7 @@ pub fn how_to_markdown(
                 ", except in a `core_recall` query, which then asks every space you may read",
             );
         }
-        out.push_str(". Space keys are selectors only; every write/read is re-authorized by the server. A cross-space derivation or interpretation may ground in readable handles outside the selected write space.\n\n");
+        out.push_str(". Space keys are selectors only; every write/read is re-authorized by the server. A cross-space derivation or interpretation may ground in readable handles outside the selected write space. A memory `written_by` another member is theirs: its \"I\" and \"my\" are not your user's.\n\n");
     }
     push_capture_table(&mut out, s);
     push_deciding(&mut out, s);

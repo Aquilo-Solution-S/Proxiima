@@ -121,6 +121,7 @@ pub async fn get_memories(
         .collect();
     let readable_goals = goals_to_read(&ctx, &reader, &absent).await;
 
+    let asker = super::written_by::Asker::of(&ctx);
     let mut memories = Vec::with_capacity(requested.len());
     let mut goals = Vec::new();
     let mut missing = Vec::new();
@@ -129,7 +130,7 @@ pub async fn get_memories(
         if crate::memory_store_number(id.into_inner()) != engine.store_number() {
             match remote.remove(&id) {
                 Some(RemoteAnswer::Found(memory)) => {
-                    memories.push(project_remote_memory(*memory));
+                    memories.push(project_remote_memory(asker, *memory));
                 }
                 Some(RemoteAnswer::Unanswered) => unanswered.push(raw.to_string()),
                 None => missing.push(raw.to_string()),

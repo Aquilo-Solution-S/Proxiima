@@ -11,6 +11,9 @@ pub struct MemorySketch {
     /// Also says when the version was written: [`MemoryId::created_at`].
     pub id: MemoryId,
     pub owner: OwnerId,
+    /// The person who wrote it, or for whom an agent did; `None` for a Goal,
+    /// whose versions are written by whoever changes it.
+    pub by: Option<uuid::Uuid>,
     pub kind: EntityKind,
     pub text: String,
     /// When a Fact was observed; `None` for every other kind.

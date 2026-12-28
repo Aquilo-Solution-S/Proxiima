@@ -41,6 +41,11 @@ def spaceLabel : ReadOwner → Option Proxiima.OwnerAuthority.SpaceKey
   | .otherLocal | .remote => some .ownerUuid
   | .unknown => none
 
+/-- An answer says of a memory that another member wrote it, so that its "I" and "my" are not taken for the asker's. What stands in the asker's own space is theirs, whoever stored it for them. -/
+def writtenByAnother : (inOwnSpace : Bool) → (askerWroteIt : Bool) → Bool
+  | false, false => true
+  | true, true | true, false | false, true => false
+
 /-- The result of looking up a requested version through its issuing store. -/
 inductive RemoteOutcome where
   | found

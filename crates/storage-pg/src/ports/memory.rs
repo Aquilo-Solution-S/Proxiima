@@ -238,6 +238,7 @@ impl MemoryReadPort for PgStorage {
             .map(|row| proxiima_core::read_models::MemorySketch {
                 id: row.id,
                 owner: row.owner,
+                by: row.by,
                 kind: row.kind,
                 text: row.text,
                 occurred_at: row.occurred_at,

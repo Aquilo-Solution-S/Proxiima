@@ -14,6 +14,8 @@ pub const SKETCH_CHARS: usize = proxiima_core::ledger!(Proxiima.Query.sketchChar
 pub struct SketchRow {
     pub id: MemoryId,
     pub owner: OwnerId,
+    /// `None` for a Goal.
+    pub by: Option<Uuid>,
     pub kind: EntityKind,
     pub text: String,
     /// When a Fact was observed; `None` for every other kind.
@@ -128,6 +130,16 @@ pub async fn load_sketch_texts_on_connection(
     Ok(rows.into_iter().collect())
 }
 
+/// `t`, owner, writer, kind, text and time of observation.
+type StoredSketch = (
+    Uuid,
+    Uuid,
+    Option<Uuid>,
+    PgSketchKind,
+    String,
+    Option<time::OffsetDateTime>,
+);
+
 pub async fn load_sketches_on_connection(
     connection: &mut PgConnection,
     read_owners: &[OwnerId],
@@ -143,14 +155,8 @@ pub async fn load_sketches_on_connection(
         .map(OwnerId::into_inner)
         .collect();
     // A left join: a Goal's sketch has no memory row.
-    let rows: Vec<(
-        Uuid,
-        Uuid,
-        PgSketchKind,
-        String,
-        Option<time::OffsetDateTime>,
-    )> = sqlx::query_as(concat!(
-        "SELECT s.t, s.owner_id, s.kind, s.text, parent.occurred_at \
+    let rows: Vec<StoredSketch> = sqlx::query_as(concat!(
+        "SELECT s.t, s.owner_id, parent.by, s.kind, s.text, parent.occurred_at \
            FROM proxiima_core.sketch s \
            LEFT JOIN proxiima_core.live_memory parent ON parent.t = s.t \
           WHERE s.t = ANY($1::uuid[]) AND s.owner_id = ANY($2::uuid[]) AND ",
@@ -163,9 +169,10 @@ pub async fn load_sketches_on_connection(
     .map_err(map_err)?;
     Ok(rows
         .into_iter()
-        .map(|(t, oid, kind, text, occurred_at)| SketchRow {
+        .map(|(t, oid, by, kind, text, occurred_at)| SketchRow {
             id: MemoryId::new(t),
             owner: OwnerId::new(oid),
+            by,
             kind: kind.into(),
             text,
             occurred_at,

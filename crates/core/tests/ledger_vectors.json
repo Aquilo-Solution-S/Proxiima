@@ -506,6 +506,11 @@
   {"out": "skip", "in": [false, true, false]},
   {"out": "refuse", "in": [false, false, true]},
   {"out": "refuse", "in": [false, false, false]}],
+ "Proxiima.Query.writtenByAnother":
+ [{"out": false, "in": [true, true]},
+  {"out": false, "in": [true, false]},
+  {"out": false, "in": [false, true]},
+  {"out": true, "in": [false, false]}],
  "Proxiima.Query.validateReadSpace":
  [{"out": true, "in": [true, true]},
   {"out": true, "in": [true, false]},

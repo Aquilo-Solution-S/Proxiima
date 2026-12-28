@@ -15,7 +15,8 @@ order.
    Judgment: when the question is about one space, name its key from
    `core_memory_spaces`. Why: with several spaces, the matches of one can push
    out those of another. Example: "what did the team decide" is a recall in
-   the team's space.
+   the team's space. A match `written_by` another member is that member's:
+   say so, and do not take its "I" and "my" for your user's.
 2. **Choose the read by what you hold.**
    - A question or a situation, and no handle yet: `core_recall`. It returns
      what the situation is about, each memory by a short sketch and the start

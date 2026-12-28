@@ -11153,6 +11153,15 @@ stateDiagram-v2
 
 - space label: Label the stored owner with its key, or use null when the owner is unknown.
 
+| in own space | asker wrote it | written by another |
+| --- | --- | --- |
+| yes | yes | no |
+| yes | no | no |
+| no | yes | no |
+| no | no | yes |
+
+- written by another: An answer says of a memory that another member wrote it, so that its "I" and "my" are not taken for the asker's. What stands in the asker's own space is theirs, whoever stored it for them.
+
 | remote outcome | batch answer |
 | --- | --- |
 | found | found |

@@ -36,6 +36,7 @@ pub mod turn;
 pub mod upload;
 pub mod walk_memory_lineage;
 pub(crate) mod wire_ref;
+pub mod written_by;
 
 pub use crate::storage_ports::other_stores::{NodeStatus, UnavailableReason};
 pub use episode::EpisodeCommitTool;

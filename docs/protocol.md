@@ -240,6 +240,19 @@ retains the stored payload and a Fact's occurrence time, just as local reads
 do. Its `neighbor_edges` and an ancestors walk from it come from that
 store, which admits them to the caller as it admits the read.
 
+A recall sketch or turn, a search hit, a memory read and a conversation turn carry
+`written_by` with the value `another member, not your user` where somebody else
+wrote that memory ([`Proxiima.Query.writtenByAnother`](ledger.md#query)). Its "I"
+and "my" are then not the user's, so an agent that reads past it answers with a
+colleague's rule or date. It names who stored the memory, not whom it is about, and
+`turn.speaker` is the role recorded with a turn: the `user` of such a turn need not
+be the caller. The field is absent on what the caller
+wrote and on all that stands in their own space, whoever stored it there. It speaks
+of that memory alone: a `next_turn` or `person_reply` beside it can be somebody
+else's where two people wrote one conversation. A Goal names in `by` who last
+changed it, not whose words it holds, so it has no `written_by`, and a
+`core_think` visit has none either: read the memory.
+
 A lineage node, a `core_think` visit and a `core_recall` sketch carry the same
 `space` label, always present, and every memory answer type parses back from
 its JSON. It is `null` only when the owner is unknown: a node or visit with a

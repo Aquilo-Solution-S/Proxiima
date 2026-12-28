@@ -145,6 +145,7 @@ fn another_stores_hit_names_the_owner_its_store_reported() {
 
     let owner = crate::OwnerId::new(uuid::Uuid::from_u128(7));
     let hit = super::remote_hit_output(
+        crate::catalog::core_tools::written_by::Asker::person(1),
         1,
         RemoteHit {
             series: uuid::Uuid::from_u128(9),
@@ -179,6 +180,7 @@ fn local_and_remote_search_outputs_keep_the_recorded_writer() {
             via,
         };
         let local = super::search_memory_output(
+            crate::catalog::core_tools::written_by::Asker::person(1),
             &crate::catalog::core_tools::memory_spaces::ResolvedMemorySpace {
                 key: "current".into(),
                 label: "Your own space".into(),
@@ -203,9 +205,9 @@ fn local_and_remote_search_outputs_keep_the_recorded_writer() {
             None,
             None,
             None,
-            None,
         );
         let remote = super::remote_hit_output(
+            crate::catalog::core_tools::written_by::Asker::person(1),
             store,
             RemoteHit {
                 writer,
@@ -218,6 +220,7 @@ fn local_and_remote_search_outputs_keep_the_recorded_writer() {
             let wire = serde_json::to_value(output).expect("wire output");
             assert_eq!(wire["by"], serde_json::json!(writer.by));
             assert_eq!(wire.get("via"), Some(&serde_json::json!(writer.via)));
+            assert_eq!(wire["written_by"], "another member, not your user");
         }
     }
 }
@@ -238,6 +241,7 @@ fn a_citing_hit_names_its_cited_object_and_an_uncited_hit_has_no_citation() {
     };
     let local = |citation: Option<&FactCitationReadback>| {
         super::search_memory_output(
+            crate::catalog::core_tools::written_by::Asker::person(1),
             &crate::catalog::core_tools::memory_spaces::ResolvedMemorySpace {
                 key: "current".into(),
                 label: "Your own space".into(),
@@ -261,12 +265,12 @@ fn a_citing_hit_names_its_cited_object_and_an_uncited_hit_has_no_citation() {
             Vec::new(),
             None,
             None,
-            None,
             citation,
         )
     };
     let remote = |citation: Option<FactCitationReadback>| {
         super::remote_hit_output(
+            crate::catalog::core_tools::written_by::Asker::person(1),
             1,
             RemoteHit {
                 citation,
@@ -301,6 +305,7 @@ fn ranked_note_hit(
     use crate::verbs::query::{EntityKind, MemorySearchResult};
 
     super::ranked_hit(
+        crate::catalog::core_tools::written_by::Asker::person(1),
         time::OffsetDateTime::UNIX_EPOCH,
         &crate::catalog::core_tools::memory_spaces::ResolvedMemorySpace {
             key: "current".into(),
@@ -326,8 +331,7 @@ fn ranked_note_hit(
             similarity_score: 0.0,
         },
         Some(payload),
-        false,
-        crate::MAX_TEXT_CAP_CHARS,
+        None,
         None,
     )
 }
@@ -1637,6 +1641,7 @@ fn ranked_row(owner: u128, id: u128, score: f32) -> super::RankedMemoryOutput {
     super::RankedMemoryOutput {
         recency_at: time::OffsetDateTime::UNIX_EPOCH,
         output: super::search_memory_output(
+            crate::catalog::core_tools::written_by::Asker::person(1),
             &space,
             MemorySearchResult {
                 series: uuid::Uuid::nil(),
@@ -1657,7 +1662,6 @@ fn ranked_row(owner: u128, id: u128, score: f32) -> super::RankedMemoryOutput {
                 similarity_score: score,
             },
             Vec::new(),
-            None,
             None,
             None,
             None,
@@ -2429,6 +2433,7 @@ mod other_stores {
             memory: memory_id,
             space: "current".into(),
             owner: uuid::Uuid::from_u128(4),
+            written_by: None,
             by: uuid::Uuid::from_u128(10),
             via: None,
             kind: crate::EntityKind::Fact,
@@ -2494,6 +2499,7 @@ mod other_stores {
     fn page_of(mut output: SearchMemoriesOutput) -> Page {
         let memories = std::mem::take(&mut output.memories);
         Page {
+            asker: crate::catalog::core_tools::written_by::Asker::person(1),
             memories: memories.into_iter().map(super::super::Hit::new).collect(),
             turns: None,
             output,

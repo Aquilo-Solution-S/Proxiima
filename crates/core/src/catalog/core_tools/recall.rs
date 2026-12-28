@@ -24,6 +24,7 @@ use super::memory_why::why_uri;
 use super::search_memories::SearchConversations;
 use super::search_memories::recall_question::RecallQuestion;
 use super::turn::{Turn, TurnCopy, newest_first};
+use super::written_by::{Asker, WrittenBy};
 
 const DEFAULT_LIMIT: u32 = crate::ledger!(Proxiima.Query.defaultRecallLimit);
 const MAX_LIMIT: u32 = crate::ledger!(Proxiima.Query.maxRecallLimit);
@@ -113,6 +114,10 @@ pub struct RecallTurn {
     pub handle: String,
     /// The space the turn is in, as on a [`RecallSketch`].
     pub space: String,
+    /// Present where somebody else wrote it, so that its "I" and "my" are not
+    /// the caller's. Absent on the caller's own words and in their own space.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub written_by: Option<WrittenBy>,
     pub sketch: String,
     pub turn: Turn,
     /// The first line of the turn after this one in its conversation. Absent
@@ -140,6 +145,11 @@ pub struct RecallSketch {
     /// A missing `space` is refused, never read as unknown.
     #[serde(deserialize_with = "Option::deserialize")]
     pub space: Option<String>,
+    /// Present where somebody else wrote it, so that its "I" and "my" are not
+    /// the caller's. Absent on the caller's own words, in their own space and
+    /// on a Goal, whose versions are written by whoever changes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub written_by: Option<WrittenBy>,
     pub kind: EntityKind,
     /// When this version was written, as in `core_search_memories`; for a
     /// Goal, its last change. Absent only in an answer stored before
@@ -491,6 +501,7 @@ fn recalled_turns(
                     ctx,
                     crate::OwnerId::new(hit.owner),
                 ),
+                written_by: hit.written_by,
                 sketch: truncate_sketch(&text),
                 turn,
                 next_turn: hit.next_turn,
@@ -657,6 +668,7 @@ struct Entry {
     owner: crate::OwnerId,
     /// `owner`'s space key, built once where the owner is read.
     space: String,
+    written_by: Option<WrittenBy>,
     is_head: bool,
     text: Option<String>,
     turn: Option<Turn>,
@@ -669,6 +681,7 @@ impl Entry {
         RecallSketch {
             handle: self.handle.to_string(),
             space: Some(self.space),
+            written_by: self.written_by,
             kind: self.kind,
             created_at: Some(MemoryId::new(self.handle).created_at()),
             occurred_at: self.occurred_at,
@@ -781,6 +794,9 @@ impl Packet {
             sketch: truncate_sketch(&sketch.text),
             owner: sketch.owner,
             space: super::memory_spaces::space_key_for_owner(ctx, sketch.owner),
+            written_by: sketch
+                .by
+                .and_then(|by| Asker::of(ctx).written_by(kind, sketch.owner, by)),
             is_head,
             text: None,
             turn: None,
@@ -988,6 +1004,7 @@ mod tests {
         crate::read_models::MemorySketch {
             id: MemoryId::new(Uuid::from_u128(n)),
             owner: crate::UserId::new(Uuid::from_u128(1)).into(),
+            by: None,
             kind,
             text: text.into(),
             occurred_at: None,
@@ -1218,6 +1235,7 @@ mod wire_tests {
         let sketch = RecallSketch {
             handle: "h".into(),
             space: Some("current".into()),
+            written_by: None,
             kind: EntityKind::Fact,
             created_at: Some(time::OffsetDateTime::UNIX_EPOCH + time::Duration::days(1)),
             occurred_at: Some(time::OffsetDateTime::UNIX_EPOCH),
