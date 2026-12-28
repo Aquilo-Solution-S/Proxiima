@@ -37,19 +37,40 @@ impl std::fmt::Debug for StoreVectors {
     }
 }
 
-/// Read up to `window` nearest memories on the caller's connection. The schema
-/// list must contain a participating projection. An empty list admits nothing
-/// (`Proxiima.Search.vectorSchemaEligible`).
+/// Which of its owners' memories a search asks for. The candidate function
+/// applies it before it takes a window, so a memory the search leaves out spends
+/// no candidate; only tags that more memories carry than its scan budget holds
+/// are left to the search's own check.
+pub(crate) struct Narrowing<'a> {
+    /// The participating schemas. None admits nothing
+    /// (`Proxiima.Search.vectorSchemaEligible`).
+    pub(crate) schema_ids: Vec<&'a str>,
+    pub(crate) heads_only: bool,
+    pub(crate) kind: Option<&'static str>,
+    pub(crate) window: TimeWindow,
+    /// The tags to match, and whether a memory needs all of them.
+    pub(crate) tags: Option<(&'a [String], bool)>,
+}
+
+/// A search's `since` and `until` on the clock they are read by.
+pub(crate) enum TimeWindow {
+    /// When a memory was stored, which its id says: the first id inside and the
+    /// first one after.
+    Stored(Option<uuid::Uuid>, Option<uuid::Uuid>),
+    /// When a Fact was observed. It holds no turn that was sent without a time
+    /// (`Proxiima.Search.windowHoldsTurn`).
+    Observed(Option<time::OffsetDateTime>, Option<time::OffsetDateTime>),
+}
+
+/// Read up to `window` nearest memories on the caller's connection.
 pub(crate) async fn local_nearest(
     connection: &mut PgConnection,
     owners: &[OwnerId],
     query: &SpaceVector,
     window: u32,
-    supersession: proxiima_core::verbs::query::SupersessionStatus,
-    schema_ids: &[&str],
-    kind: Option<&str>,
+    narrowing: &Narrowing<'_>,
 ) -> Result<VectorCandidatePage, StorageError> {
-    let nothing_eligible = owners.is_empty() || schema_ids.is_empty();
+    let nothing_eligible = owners.is_empty() || narrowing.schema_ids.is_empty();
     if nothing_eligible || window == 0 {
         let bound = if nothing_eligible {
             CandidateBound::Complete
@@ -66,18 +87,25 @@ pub(crate) async fn local_nearest(
            FROM proxiima_core.",
     );
     sql.push_ident(&function)
-        .push("($1, $2, $3, $4, $5, $6, $7)");
+        .push("($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)");
+    let (stored_from, stored_before, observed_since, observed_until) = match narrowing.window {
+        TimeWindow::Stored(from, before) => (from, before, None, None),
+        TimeWindow::Observed(since, until) => (None, None, since, until),
+    };
     let rows: Vec<(uuid::Uuid, f32)> = sqlx::query_as(sql)
         .bind(owner_ids)
         .bind(query.space().model_id())
         .bind(vector(query.values())?)
         .bind(i64::from(window))
-        .bind(matches!(
-            supersession,
-            proxiima_core::verbs::query::SupersessionStatus::HeadsOnly
-        ))
-        .bind(schema_ids)
-        .bind(kind)
+        .bind(narrowing.heads_only)
+        .bind(&narrowing.schema_ids)
+        .bind(narrowing.kind)
+        .bind(stored_from)
+        .bind(stored_before)
+        .bind(observed_since)
+        .bind(observed_until)
+        .bind(narrowing.tags.map(|(tags, _)| tags))
+        .bind(narrowing.tags.is_some_and(|(_, all)| all))
         .fetch_all(connection)
         .await
         .map_err(map_err)?;
@@ -105,8 +133,8 @@ pub(crate) async fn local_nearest(
 
 /// Candidate functions for every supported width, with their inverses.
 ///
-/// The schema list (`$6`) and kind (`$7`) default to NULL. Drop the earlier
-/// overloads so five-argument calls resolve unambiguously.
+/// What a call narrows by, from the schema list (`$6`) on, defaults to nothing
+/// asked. Drop the earlier overloads so shorter calls resolve unambiguously.
 /// Provision `proxiima_search` before installing these artifacts. Memory RLS remains enabled for that role. Runtime roles need
 /// explicit execution grants; no candidate function is public.
 /// # Errors
@@ -121,20 +149,27 @@ pub fn vector_candidate_artifacts() -> Result<Vec<Artifact>, StorageError> {
             let mut signature = SqlText::new("");
             signature
                 .push_ident(&name)
-                .push("(uuid[], text, public.vector, bigint, boolean, text[], text)");
+                .push("(uuid[], text, public.vector, bigint, boolean, text[], text, uuid, uuid, timestamp with time zone, timestamp with time zone, text[], boolean)");
             let body = nearest_sql(lane);
             let mut ddl = SqlText::new("DROP FUNCTION IF EXISTS ");
             ddl.push_ident(&name)
                 .push("(uuid[], text, public.vector, bigint), ")
                 .push_ident(&name)
                 .push(
-                    "(uuid[], text, public.vector, bigint, boolean);
+                    "(uuid[], text, public.vector, bigint, boolean), ",
+                )
+                .push_ident(&name)
+                .push(
+                    "(uuid[], text, public.vector, bigint, boolean, text[], text);
                  CREATE OR REPLACE FUNCTION ",
                 )
                 .push_ident(&name)
                 .push(
                     "(uuid[], text, public.vector, bigint, boolean,
-                   text[] DEFAULT NULL, text DEFAULT NULL)
+                   text[] DEFAULT NULL, text DEFAULT NULL,
+                   uuid DEFAULT NULL, uuid DEFAULT NULL,
+                   timestamptz DEFAULT NULL, timestamptz DEFAULT NULL,
+                   text[] DEFAULT NULL, boolean DEFAULT false)
                  RETURNS TABLE(memory_id uuid, similarity_score real)
                  LANGUAGE plpgsql STABLE SECURITY DEFINER
                  SET search_path = pg_catalog, pg_temp
@@ -170,8 +205,9 @@ pub fn vector_candidate_artifacts() -> Result<Vec<Artifact>, StorageError> {
 const EXACT_SCAN_RATIO: u32 = 108;
 
 /// The most owner chunks scanned before the walk takes over, whatever the
-/// lane's size. It bounds the count that decides and the time a scan takes:
-/// about 30 ms here when it ranks, and twice that for twice the chunks.
+/// lane's size; after a filter, the most memories, each with all its chunks. It
+/// bounds the count that decides and the time a scan takes: about 30 ms here
+/// when it ranks, and twice that for twice the chunks.
 const EXACT_SCAN_BUDGET_CAP: u32 = 32_000;
 
 /// How many chunks the first signature window holds for each memory asked for.
@@ -200,8 +236,9 @@ const EXACT_WINDOWS: u32 = 4;
 /// differ from the query in more signs than its farther ones would lose them.
 const SIGNATURE_FAR_PERCENT: u32 = 4;
 
-/// `exact_budget`, the most owner chunks `nearest_sql` ranks without the
-/// index, and `owned`, the owners' chunks counted up to one past it.
+/// `exact_budget`, the most owner chunks `nearest_sql` ranks without the index,
+/// or memories when it gathers by a filter first, and `owned`, the owners'
+/// chunks counted up to one past it.
 fn exact_budget_sql(lane: Lane, width: &SqlText) -> SqlText {
     let mut sql = SqlText::new("    SELECT LEAST(floor(sqrt(");
     sql.push_u64(u64::from(EXACT_SCAN_RATIO))
@@ -239,11 +276,25 @@ fn exact_budget_sql(lane: Lane, width: &SqlText) -> SqlText {
 /// index, so another width's rows do not count; and when the walk's chunk
 /// window cannot fill `target` memories.
 ///
+/// A kind, a time window or tags can leave a large owner few memories, and the
+/// walk then visits most of the graph to find them. So a call that names one
+/// gathers first, up to one memory past the budget, and walks only when more
+/// are left. It counts memories, not their chunks, because the memories
+/// are what it needs next.
+///
 /// A scan gathers the memories the call asks for ([`gather_sql`]). As many as
 /// `EXACT_WINDOWS` signature windows hold are all scored, like the memories a
 /// walk found; more are ranked first ([`ranked_scan_sql`]). Every statement is
 /// planned for the call's owners, because a plan cached for one owner set
 /// serves no other.
+///
+/// That walk runs with `enable_sort` off: the planner sees a filter leave few
+/// rows, and would answer the walk's statement by reading and sorting every full
+/// vector asked for.
+#[allow(
+    clippy::too_many_lines,
+    reason = "the statement text is the length of the function"
+)]
 pub(crate) fn nearest_sql(lane: Lane) -> SqlText {
     let mut cap = SqlText::new("");
     cap.push_u64(u64::from(SEMANTIC_SCAN_CAP));
@@ -265,6 +316,11 @@ DECLARE
     fetched bigint;
     exact_budget bigint;
     owned bigint;
+    walks boolean;
+    gathers_first boolean;
+    tagged uuid[];
+    tagged_sql text;
+    sorts text := current_setting('enable_sort');
     signature_window bigint := GREATEST(target * ",
         )
         .push_u64(u64::from(SIGNATURE_OVERSAMPLING))
@@ -302,16 +358,33 @@ BEGIN
 ",
         )
         .push_text(&budget)
+        .push(TAGGED_SQL)
+        .push(
+            "
+    walks := owned > exact_budget;
+    gathers_first := tagged IS NOT NULL OR num_nonnulls($7, $8, $9, $10, $11) > 0;
+    LOOP
+        IF walks AND NOT gathers_first THEN
+",
+        )
         .push_text(&graph_walk_sql(lane, &cap))
         .push(
             "
-    IF cardinality(candidate_ids) < target THEN
+            PERFORM set_config('enable_sort', sorts, true);
+            EXIT WHEN cardinality(candidate_ids) >= target;
+            walks := false;
+        END IF;
 ",
         )
         .push_text(&gather_sql())
         .push(
             "
-        IF cardinality(candidate_ids) > ",
+        EXIT WHEN NOT walks OR cardinality(candidate_ids) <= exact_budget;
+        gathers_first := false;
+        PERFORM set_config('enable_sort', 'off', true);
+        candidate_ids := '{}'::uuid[];
+    END LOOP;
+    IF cardinality(candidate_ids) > ",
         )
         .push_u64(u64::from(EXACT_WINDOWS))
         .push(
@@ -321,8 +394,7 @@ BEGIN
         .push_text(&ranked_scan_sql(lane))
         .push(
             "
-            RETURN;
-        END IF;
+        RETURN;
     END IF;
     RETURN QUERY
 ",
@@ -336,14 +408,11 @@ END;
     sql
 }
 
-/// Walk the lane's graph when the owners' chunks pass the exact budget: ask for
-/// twice the chunks until `target` memories are found, the graph has no more, or
-/// the window reaches `cap`.
+/// Walk the lane's graph: ask for twice the chunks until `target` memories are
+/// found, the graph has no more, or the window reaches `cap`.
 fn graph_walk_sql(lane: Lane, cap: &SqlText) -> SqlText {
     let mut sql = SqlText::new(
-        "
-    IF owned > exact_budget THEN
-        LOOP
+        "        LOOP
             WITH scanned AS MATERIALIZED (
 ",
     );
@@ -367,20 +436,70 @@ fn graph_walk_sql(lane: Lane, cap: &SqlText) -> SqlText {
         .push_text(cap)
         .push(
             ");
-        END LOOP;
-    END IF;",
+        END LOOP;",
         );
     sql
 }
 
-/// The owner, schema and kind a call asks for, over any relation `m` that
-/// carries them. The graph walk and the scan restrict by them before the
-/// limit (`Proxiima.Search.vectorSchemaEligible`). NULL skips the corresponding
-/// schema or kind restriction.
+/// The memories that carry the tags asked for, into `tagged`, or NULL when they
+/// are more than `exact_budget`: tags that many memories carry narrow little, and
+/// the caller drops what lacks them.
+///
+/// Tags are on the projections, one table for each spiice, and row security
+/// keeps a reader from their tag index. The projections are the relations with
+/// a tag column whose candidates this function's role may read
+/// ([`crate::search_candidates::installation_sql`]). A tag only narrows: what is
+/// answered meets every check in [`readable_sql`]. `OFFSET 0` leaves the read to
+/// the index on owner and tag: beside it the planner scans a primary key for the
+/// schema, over the memories of every owner.
+const TAGGED_SQL: &str = "
+    IF $12 IS NOT NULL THEN
+        SELECT string_agg(format(
+                   'SELECT t.memory_id
+                      FROM (SELECT p.memory_id, p.schema_id FROM %s p
+                             WHERE p.owner_id = ANY($1)
+                               AND CASE WHEN $4 THEN p.tag @> $3 ELSE p.tag && $3 END
+                            OFFSET 0) t
+                     WHERE ($2 IS NULL OR t.schema_id = ANY($2))
+                       AND ($5 IS NULL OR t.memory_id >= $5)
+                       AND ($6 IS NULL OR t.memory_id < $6)', projection.attrelid::regclass),
+                   ' UNION ALL ')
+          INTO tagged_sql
+          FROM pg_catalog.pg_attribute projection
+          JOIN pg_catalog.pg_policy candidates ON candidates.polrelid = projection.attrelid
+         WHERE projection.attname = 'tag'
+           AND candidates.polname = 'proxiima_search_candidates';
+        EXECUTE 'SELECT ARRAY(SELECT memory_id FROM (' || tagged_sql || ') t LIMIT $7)'
+           INTO tagged USING $1, $6, $12, $13, $8, $9, exact_budget + 1;
+        IF cardinality(tagged) > exact_budget THEN
+            tagged := NULL;
+        END IF;
+    END IF;";
+
+/// The owner, schema, kind and time of storing a call asks for, over any
+/// relation `m` that carries them. The graph walk and the scan restrict by them
+/// before the limit (`Proxiima.Search.vectorSchemaEligible`). NULL skips the
+/// corresponding restriction.
 const MEMORY_SCOPE: &str = "
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
-           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)";
+           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
+           AND ($8::uuid IS NULL OR m.t >= $8)
+           AND ($9::uuid IS NULL OR m.t < $9)";
+
+/// The time of observing a call asks for, over a memory `m`; its head does not
+/// carry one.
+fn observed_sql() -> SqlText {
+    let mut sql = SqlText::new(
+        "
+           AND (num_nonnulls($10, $11) = 0
+                OR (($10 IS NULL OR m.occurred_at >= $10)
+                    AND ($11 IS NULL OR m.occurred_at <= $11)",
+    );
+    sql.push_text(&crate::verbs::query::dated_turns_sql())
+        .push("))");
+    sql
+}
 
 /// With `heads_only`, a Goal can expose an older version as the caller's
 /// visible head. A series shares one owner (`Proxiima.Identity.seriesContract`),
@@ -448,6 +567,7 @@ fn readable_sql(lane: Lane, scores: &SqlText, target: &'static str) -> SqlText {
                   AND head.embedding_version = s.embedding_version",
         )
         .push(MEMORY_SCOPE)
+        .push_text(&observed_sql())
         .push(VISIBLE_HEAD)
         .push(
             "
@@ -460,19 +580,34 @@ fn readable_sql(lane: Lane, scores: &SqlText, target: &'static str) -> SqlText {
 }
 
 /// Gather the memories the call asks for into `candidate_ids`, an array because
-/// the planner knows its length. Heads narrow what is ranked, so a schema or
-/// kind the call leaves out never fills a window. They only narrow it: what is
+/// the planner knows its length: all of them, or one past `exact_budget` while a
+/// walk is still the other choice. Heads narrow what is ranked, so a schema or
+/// kind the call leaves out never fills a window; a time of observing is on the
+/// versions alone, and tags have gathered theirs, which the rest narrows. They only narrow it: what is
 /// answered meets every check in [`readable_sql`]. Each branch is its own
 /// statement, because planning a read of `memory` that never runs costs more
 /// than reading a small owner's heads.
 fn gather_sql() -> SqlText {
+    const LIMIT: &str = "
+                 LIMIT CASE WHEN walks THEN exact_budget + 1 END";
     let mut sql = SqlText::new(
-        "        IF $5::boolean THEN
+        "        IF tagged IS NOT NULL THEN
+            candidate_ids := ARRAY(
+                SELECT m.t FROM proxiima_core.live_memory m
+                 WHERE m.t = ANY(tagged)",
+    );
+    sql.push(MEMORY_SCOPE)
+        .push_text(&observed_sql())
+        .push(VISIBLE_HEAD)
+        .push(
+            ");
+        ELSIF $5::boolean AND num_nonnulls($10, $11) = 0 THEN
             candidate_ids := ARRAY(
                 SELECT m.t FROM proxiima_core.memory_head m
                  WHERE true",
-    );
-    sql.push(MEMORY_SCOPE)
+        )
+        .push(MEMORY_SCOPE)
+        .push(LIMIT)
         .push(
             ");
             IF NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL THEN
@@ -493,6 +628,9 @@ fn gather_sql() -> SqlText {
                  WHERE true",
         )
         .push(MEMORY_SCOPE)
+        .push_text(&observed_sql())
+        .push(VISIBLE_HEAD)
+        .push(LIMIT)
         .push(
             ");
         END IF;",
@@ -636,6 +774,7 @@ fn candidate_scan_sql(lane: Lane, limit: &'static str) -> SqlText {
                     WHERE m.t = emb.entity_id",
         )
         .push(MEMORY_SCOPE)
+        .push_text(&observed_sql())
         .push(VISIBLE_HEAD)
         .push(
             "
@@ -653,7 +792,8 @@ fn candidate_scan_sql(lane: Lane, limit: &'static str) -> SqlText {
     sql
 }
 
-/// Bind the chunk budget at four, the schema list at six and the kind at seven.
+/// Bind the chunk budget at four and what narrows from five on as the function
+/// does.
 #[cfg(any(test, feature = "testkit"))]
 #[doc(hidden)]
 #[must_use]
@@ -666,14 +806,14 @@ pub fn candidate_scan_sql_for_tests(dim: EmbeddingDim) -> SqlText {
 #[doc(hidden)]
 pub const EXACT_SCAN_RATIO_FOR_TESTS: u32 = EXACT_SCAN_RATIO;
 
-/// The exact scores a call answers with. Bind the target at four, the schema
-/// list at six, the kind at seven and the memories to score at eight.
+/// The exact scores a call answers with. Bind the target at four, what narrows
+/// from five on as the function does, and the memories to score at twelve.
 #[cfg(any(test, feature = "testkit"))]
 #[doc(hidden)]
 #[must_use]
 pub fn exact_scores_sql_for_tests(dim: EmbeddingDim) -> SqlText {
     let lane = Lane::of(dim);
-    readable_sql(lane, &chunk_scores_sql(lane, "$8::uuid[]"), "$4")
+    readable_sql(lane, &chunk_scores_sql(lane, "$12::uuid[]"), "$4")
 }
 
 mod debt;

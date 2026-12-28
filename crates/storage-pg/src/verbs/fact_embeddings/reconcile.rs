@@ -1729,7 +1729,7 @@ struct ReconcilePage {
 /// millisecond `since` falls in, rounded up, in a key's first 48 bits and
 /// nothing after them. A memory key carries its version after those bits, so
 /// no memory has this key.
-pub(super) fn since_floor(since: time::OffsetDateTime) -> uuid::Uuid {
+pub(crate) fn since_floor(since: time::OffsetDateTime) -> uuid::Uuid {
     const MILLIS_MAX: i128 = (1 << 48) - 1;
     let millis = (since.unix_timestamp_nanos() + 999_999).div_euclid(1_000_000);
     let millis = u128::try_from(millis.clamp(0, MILLIS_MAX)).unwrap_or_default();

@@ -58,6 +58,7 @@ pub use retracted_grounds::{
 pub(crate) use retracted_grounds::{
     list_retracted_grounds_on_connection, retracted_grounds_for_ids_on_connection,
 };
+pub(crate) use search::dated_turns_sql;
 pub(crate) use search::load_next_turns_on_connection;
 pub(crate) use search::search_memories;
 pub(crate) use search::{

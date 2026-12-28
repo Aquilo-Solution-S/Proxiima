@@ -595,7 +595,7 @@ fn assert_definer_path(
 }
 
 // Stores that switched to a host index skip vector.sql and may retain the
-// five-argument functions. Recognize both signatures with the same checks.
+// functions of an earlier release. Recognize each signature with the same checks.
 async fn definers(
     conn: &mut PgConnection,
     schemas: &[String],
@@ -652,8 +652,8 @@ async fn definers(
                      AND p.proargtypes[0] = 'uuid[]'::regtype AND p.proargtypes[1] = 'text'::regtype
                      AND p.proargtypes[2] = to_regtype('public.vector')
                      AND p.proargtypes[3] = 'bigint'::regtype AND p.proargtypes[4] = 'boolean'::regtype
-                     AND (p.pronargs = 5 OR (p.pronargs = 7
-                          AND p.proargtypes[5] = 'text[]'::regtype AND p.proargtypes[6] = 'text'::regtype))
+                     AND p.pronargs IN (5, 7, 13) AND ARRAY(SELECT argument FROM unnest(p.proargtypes[5:]) argument)
+                         = ('{text[],text,uuid,uuid,timestamptz,timestamptz,text[],boolean}'::regtype[]::oid[])[:p.pronargs - 5]
                      AND shape.table_result
                      AND shape.output_types = ARRAY['uuid'::regtype::oid, 'real'::regtype::oid]
                      AND shape.output_names = ARRAY['memory_id', 'similarity_score']::text[]

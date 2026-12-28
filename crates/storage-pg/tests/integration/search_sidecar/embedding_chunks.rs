@@ -1,6 +1,6 @@
 use super::*;
 use proxiima_core::test_fixtures::owner_scope_for_tests;
-use proxiima_core::verbs::query::SearchCursor;
+use proxiima_core::verbs::query::{SearchCursor, SearchTimeBasis};
 use proxiima_core::{EmbeddingDim, EmbeddingSpace, SpaceVector};
 use proxiima_storage_pg::begin_owner_transaction;
 use proxiima_storage_pg::test_fixtures::{create_user, fresh_pg};
@@ -704,5 +704,203 @@ async fn a_relevance_search_pages_past_rows_a_wider_window_finds_before_its_curs
     }
     assert_eq!(shown, first[..shown.len()], "no page shows {late:?}");
     assert_eq!(shown.len(), 980, "every row the widest window holds");
+    Ok(())
+}
+
+/// A search's window or tags leave five of an owner's notes, behind 1,200 nearer
+/// ones on either side of them in time: more than the widest candidate window
+/// holds. The search finds the five, in order.
+#[tokio::test]
+async fn a_filter_narrows_the_memories_before_the_candidate_window() -> TestResult {
+    const NEARER: i32 = 1_200;
+    let (pg, _guard) = fresh_pg("vector_filter_first").await;
+    let pool = pg.pool_for_tests();
+    let user = UserId::new(Uuid::now_v7());
+    let owner = OwnerId::from(user);
+    create_user(pool, user).await?;
+    let note = "core/agent-note-v1";
+    // An id holds the time of storing in whole milliseconds.
+    let apart = || tokio::time::sleep(std::time::Duration::from_millis(5));
+    seed_fan(&pg, owner, note, NEARER, (1.0, 0.001), 8).await?;
+    apart().await;
+    let left = seed_fan(&pg, owner, note, 5, (20.0, 2.0), 8).await?;
+    apart().await;
+    seed_fan(&pg, owner, note, NEARER, (1.0, 0.001), 8).await?;
+    // The nearer ones carry one of the two tags.
+    sqlx::query(
+        "UPDATE proxiima_core.projection
+            SET tag = CASE WHEN memory_id = ANY($1) THEN '{amber,brass}' ELSE '{brass}' END::text[]",
+    )
+    .bind(&left)
+    .execute(pool)
+    .await?;
+    let (first, last, said): (
+        time::OffsetDateTime,
+        time::OffsetDateTime,
+        time::OffsetDateTime,
+    ) = sqlx::query_as(
+        "SELECT min(proxiima_core.memory_created_at(t)), max(proxiima_core.memory_created_at(t)),
+                min(occurred_at)
+           FROM unnest($1::uuid[]) t JOIN proxiima_core.memory USING (t)",
+    )
+    .bind(&left)
+    .fetch_one(pool)
+    .await?;
+    sqlx::query("ANALYZE proxiima_core.embeddings, proxiima_core.memory, proxiima_core.memory_head, proxiima_core.projection")
+        .execute(pool)
+        .await?;
+
+    let all = MemorySearchRequest {
+        kind: None,
+        mode: SearchMode::Semantic,
+        semantic: Some(fan_query()),
+        limit: 5,
+        ..search_req(owner, "absent-query-phrase")
+    };
+    let tags = |tags: &[&str], tag_match| MemorySearchRequest {
+        tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
+        tag_match,
+        ..all.clone()
+    };
+    let observed = MemorySearchRequest {
+        time_basis: SearchTimeBasis::Observed,
+        kind: Some(EntityKind::Fact),
+        ..all.clone()
+    };
+    for (label, req) in [
+        ("any tag", tags(&["amber", "chalk"], TagMatch::Any)),
+        ("all tags", tags(&["amber", "brass"], TagMatch::All)),
+        (
+            "stored within",
+            MemorySearchRequest {
+                since: Some(first),
+                until: Some(last),
+                ..all.clone()
+            },
+        ),
+        (
+            "observed within",
+            MemorySearchRequest {
+                since: Some(said),
+                until: Some(said),
+                ..observed.clone()
+            },
+        ),
+    ] {
+        let page = pg
+            .search_memories(
+                Some(&owner_scope_for_tests(&[owner])),
+                &req,
+                &[note_projection()],
+            )
+            .await?;
+        let found: Vec<Uuid> = page
+            .results
+            .iter()
+            .map(|hit| hit.memory_id.into_inner())
+            .collect();
+        assert_eq!(found, left, "{label}");
+    }
+    Ok(())
+}
+
+/// The rows of `embeddings` the transaction has read, by index or by scan.
+async fn chunks_read(connection: &mut sqlx::PgConnection) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT seq_tup_read + idx_tup_fetch FROM pg_stat_xact_user_tables
+          WHERE schemaname = 'proxiima_core' AND relname = 'embeddings'",
+    )
+    .fetch_one(connection)
+    .await
+}
+
+/// An owner past the scan budget has few memories of a kind, a window or a tag:
+/// the call reads their chunks, not the graph's or the owner's. A window or a
+/// tag that holds most of them narrows nothing: the call walks the graph, and a
+/// search for the tag still answers with none but them.
+#[tokio::test]
+async fn a_filter_that_leaves_few_memories_reads_their_chunks_alone() -> TestResult {
+    let (pg, _guard) = fresh_pg("vector_filter_reads").await;
+    let pool = pg.pool_for_tests();
+    let user = UserId::new(Uuid::now_v7());
+    let owner = OwnerId::from(user);
+    create_user(pool, user).await?;
+    let note = "core/agent-note-v1";
+    let many = seed_fan(&pg, owner, note, 3_000, (1.0, 0.01), 8).await?;
+    seed_fan(&pg, owner, note, 40, (0.1, 0.01), 8).await?;
+    let few = seed_fan(&pg, owner, note, 20, (50.0, 0.5), 8).await?;
+    sqlx::query(
+        "UPDATE proxiima_core.projection
+            SET tag = CASE WHEN memory_id = ANY($1) THEN '{few}'
+                           WHEN memory_id = ANY($2) THEN '{many}' ELSE '{}' END::text[]",
+    )
+    .bind(&few)
+    .bind(&many)
+    .execute(pool)
+    .await?;
+    sqlx::raw_sql("VACUUM (ANALYZE) proxiima_core.embeddings, proxiima_core.memory_head, proxiima_core.memory, proxiima_core.projection")
+        .execute(pool)
+        .await?;
+    let runtime = pg.clone_pool_for_backend();
+    for (label, from, tag, walks) in [
+        ("few stored since", few.iter().min(), None, false),
+        ("many stored since", many.iter().min(), None, true),
+        ("few tagged", None, Some("few"), false),
+    ] {
+        let mut tx = begin_owner_transaction(&runtime, &owner_scope_for_tests(&[owner])).await?;
+        sqlx::raw_sql(set_hnsw_search_sql_for_tests(&PgTuning::default()))
+            .execute(tx.as_mut())
+            .await?;
+        let before = chunks_read(tx.as_mut()).await?;
+        let got: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT memory_id FROM proxiima_core.vector_candidates_d384(
+                 $1, 'test-embed', $2, 10, true, NULL, NULL, $3, NULL, NULL, NULL, $4, false)",
+        )
+        .bind(vec![owner.into_inner()])
+        .bind(pgvector::Vector::from(fan_query().values().to_vec()))
+        .bind(from)
+        .bind(tag.map(|tag| vec![tag]))
+        .fetch_all(tx.as_mut())
+        .await?;
+        let read = chunks_read(tx.as_mut()).await? - before;
+        let sorts: String = sqlx::query_scalar("SELECT current_setting('enable_sort')")
+            .fetch_one(tx.as_mut())
+            .await?;
+        tx.rollback().await?;
+        assert_eq!(
+            sorts, "on",
+            "{label}: the call leaves the planner as it was"
+        );
+        // Counting them up to the budget may read 1,818 of them, by how much
+        // the last vacuum could mark.
+        assert!(read < 2_000, "{label} read {read} chunks of 3,060");
+        assert_eq!(got.len(), 10, "{label}");
+        // More are left than the budget of ten holds, and a walk is approximate.
+        if !walks {
+            assert_eq!(got, &few[..10], "{label}");
+        }
+    }
+    let page = pg
+        .search_memories(
+            Some(&owner_scope_for_tests(&[owner])),
+            &MemorySearchRequest {
+                mode: SearchMode::Semantic,
+                semantic: Some(fan_query()),
+                limit: 10,
+                tags: vec!["many".into()],
+                ..search_req(owner, "absent-query-phrase")
+            },
+            &[note_projection()],
+        )
+        .await?;
+    // The walk is approximate; what it finds carries the tag.
+    assert_eq!(page.results.len(), 10);
+    assert!(
+        page.results
+            .iter()
+            .all(|hit| many.contains(&hit.memory_id.into_inner())),
+        "{:?}",
+        page.results
+    );
     Ok(())
 }

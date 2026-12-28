@@ -310,13 +310,36 @@ async fn explain_vector_candidates(
     query.execute(pool).await.map(drop)
 }
 
-/// A switch to a host index can leave the old functions in place. Both
-/// boot guards must accept them. When local definitions run again, only
-/// the new function may remain. Runtime grants and calls with either
-/// argument count must work after that upgrade.
 #[tokio::test]
 async fn definitions_replace_the_five_argument_vector_candidates() {
-    let Some((name, migration, _guard)) = migration_db("vec5", VectorStorage::Local).await else {
+    replaces_the_earlier_vector_candidates(
+        "vec5",
+        "uuid[], text, public.vector, bigint, boolean",
+        "uuid[], text, public.vector, bigint, boolean",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn definitions_replace_the_seven_argument_vector_candidates() {
+    replaces_the_earlier_vector_candidates(
+        "vec7",
+        "uuid[], text, public.vector, bigint, boolean, text[] DEFAULT NULL, text DEFAULT NULL",
+        "uuid[], text, public.vector, bigint, boolean, text[], text",
+    )
+    .await;
+}
+
+/// A switch to a host index can leave an earlier release's functions in place,
+/// which take `arguments`. Both boot guards must accept them. When local
+/// definitions run again, only the new function may remain. Runtime grants and
+/// calls with any earlier argument count must work after that upgrade.
+async fn replaces_the_earlier_vector_candidates(
+    label: &str,
+    arguments: &'static str,
+    types: &'static str,
+) {
+    let Some((name, migration, _guard)) = migration_db(label, VectorStorage::Local).await else {
         return;
     };
     migration.run_migrations().await.expect("first migration");
@@ -325,19 +348,23 @@ async fn definitions_replace_the_five_argument_vector_candidates() {
     let runtime = sqlx::PgPool::connect(&runtime_url)
         .await
         .expect("runtime connection");
-    sqlx::raw_sql(
+    sqlx::raw_sql(SqlText::fill(
         "BEGIN;
          GRANT CREATE ON SCHEMA proxiima_core TO proxiima_search;
          SET LOCAL ROLE proxiima_search;
-         CREATE FUNCTION proxiima_core.vector_candidates_d384(uuid[], text, public.vector, bigint, boolean)
+         CREATE FUNCTION proxiima_core.vector_candidates_d384({arguments})
          RETURNS TABLE(memory_id uuid, similarity_score real)
          LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
          AS $$ SELECT NULL::uuid, NULL::real WHERE false $$;
-         REVOKE ALL ON FUNCTION proxiima_core.vector_candidates_d384(uuid[], text, public.vector, bigint, boolean) FROM PUBLIC;
+         REVOKE ALL ON FUNCTION proxiima_core.vector_candidates_d384({types}) FROM PUBLIC;
          RESET ROLE;
          REVOKE CREATE ON SCHEMA proxiima_core FROM proxiima_search;
          COMMIT;",
-    )
+        &[
+            ("{arguments}", &SqlText::new(arguments)),
+            ("{types}", &SqlText::new(types)),
+        ],
+    ))
     .execute(&pool)
     .await
     .expect("the earlier release's function");
@@ -355,7 +382,8 @@ async fn definitions_replace_the_five_argument_vector_candidates() {
     sqlx::raw_sql(
         "BEGIN;
          SET LOCAL ROLE proxiima_search;
-         DROP FUNCTION proxiima_core.vector_candidates_d384(uuid[], text, public.vector, bigint, boolean, text[], text);
+         DROP FUNCTION proxiima_core.vector_candidates_d384(uuid[], text, public.vector, bigint, boolean, text[], text,
+             uuid, uuid, timestamptz, timestamptz, text[], boolean);
          COMMIT;",
     )
     .execute(&pool)
@@ -363,7 +391,7 @@ async fn definitions_replace_the_five_argument_vector_candidates() {
     .expect("leave only the earlier release's function");
     let earlier = vector_candidate_executors(&pool).await;
     assert!(!earlier.contains(&"PUBLIC".to_owned()), "{earlier:?}");
-    assert_guards_accept(&platform_url, &runtime, "only the five-argument function").await;
+    assert_guards_accept(&platform_url, &runtime, "only the earlier function").await;
     sqlx::raw_sql(definitions_record_sql(
         "deadbeef",
         proxiima_core::RELEASE_VERSION,
@@ -382,8 +410,8 @@ async fn definitions_replace_the_five_argument_vector_candidates() {
     .expect("signatures");
     assert_eq!(
         arities,
-        vec![(7, 2)],
-        "one function, its last two defaulted"
+        vec![(13, 8)],
+        "one function, what narrows a call defaulted"
     );
     assert_eq!(
         vector_candidate_executors(&pool).await,
@@ -396,7 +424,7 @@ async fn definitions_replace_the_five_argument_vector_candidates() {
     explain_vector_candidates(&runtime, true)
         .await
         .expect("the seven-argument call resolves");
-    assert_guards_accept(&platform_url, &runtime, "only the seven-argument function").await;
+    assert_guards_accept(&platform_url, &runtime, "only the current function").await;
     runtime.close().await;
 }
 
