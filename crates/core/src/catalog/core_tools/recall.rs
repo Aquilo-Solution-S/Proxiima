@@ -3,7 +3,7 @@
 use crate::PinTargetKind;
 use crate::catalog::ToolEffect;
 use crate::engine::row_reader::RowReader;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use futures::future::BoxFuture;
 use schemars::JsonSchema;
@@ -13,8 +13,10 @@ use crate::MemoryId;
 use crate::engine::GetMemoriesReadRequest;
 use crate::protocol::tool as protocol_tool;
 use crate::verbs::goal_write::GoalState;
-use crate::verbs::query::{EntityKind, GoalMotivationFilter, QueryRequest, SupersessionStatus};
-use crate::{NextTurn, Tool, ToolCtx, ToolError};
+use crate::verbs::query::{
+    EntityKind, GoalMotivationFilter, QueryRequest, SeriesHead, SupersessionStatus,
+};
+use crate::{MemoryKind, NextTurn, Tool, ToolCtx, ToolError};
 use uuid::Uuid;
 
 use super::memory_why::why_uri;
@@ -46,7 +48,7 @@ pub struct RecallArgs {
     pub subjects: Vec<String>,
     #[serde(default)]
     #[schemars(
-        description = "Perspective also keeps the selected space's Active/InProgress Goals: those of its returned Perspectives and the unassigned."
+        description = "Goal finds Goals by their words, in any state, then lists Active/InProgress ones. Perspective keeps these Goals too."
     )]
     pub kind: Option<EntityKind>,
     #[serde(default = "default_limit")]
@@ -56,9 +58,7 @@ pub struct RecallArgs {
     )]
     pub limit: u32,
     #[serde(default)]
-    #[schemars(
-        description = "Key from core_memory_spaces. Omit for all readable spaces (kind Goal: `current`)."
-    )]
+    #[schemars(description = "Key from core_memory_spaces. Omit for all readable spaces.")]
     pub space: Option<String>,
 }
 
@@ -70,9 +70,10 @@ fn default_limit() -> u32 {
 pub struct RecallOutput {
     /// The selected space key (`current` for the session's bound owner,
     /// otherwise the owner key from `core_memory_spaces`) for the subjects'
-    /// Perspectives and Active or `InProgress` Goals. Question matches come
-    /// from it alone when the request names it or asks for Goals, else from
-    /// every readable space; each names its own.
+    /// Perspectives and the Active or `InProgress` Goals no word of the
+    /// question names. Question matches, Goals among them, come from it alone
+    /// when the request names it, else from every readable space; each names
+    /// its own.
     pub space: String,
     pub sketches: Vec<RecallSketch>,
     /// The conversation turns that match the question, apart from `sketches`,
@@ -168,6 +169,11 @@ pub struct RecallSketch {
     /// rests on and the version it replaced. Absent on every other memory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
+    /// The state of a Goal at its current version. Absent on every other
+    /// kind, on a subject that names an earlier version of a Goal, and where
+    /// the caller loses the Goal while the recall runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<GoalState>,
 }
 
 /// Why a sketch is in the packet, in packet order.
@@ -187,7 +193,7 @@ impl Tool for RecallTool {
     const OPEN_WORLD: bool = false;
     const NAME: &'static str = protocol_tool::CORE_RECALL;
     const TITLE: &'static str = "Recall a memory";
-    const DESCRIPTION: &'static str = "Recall sketches for a query and/or subject handles. A query asks every readable space, or `space` alone if given or for kind Goal; Perspectives and Active/InProgress Goals from `space` (default current), other subjects from any. No bodies. Matching conversation turns stand apart in `conversations`, newest first and cut short: search before you rely on one, and say its tool and day where known. Use core_search_memories for filters.";
+    const DESCRIPTION: &'static str = "Sketches for a query and/or subject handles. A query asks every readable space, or `space` alone if given; Goals with its words come in any state. Perspectives and other Active/InProgress Goals from `space` (default current), other subjects from any. No bodies. Matching conversation turns stand apart in `conversations`, newest first and cut short: search before you rely on one, and say its tool and day where known. Use core_search_memories for filters.";
     const EFFECT: Option<ToolEffect> = Some(ToolEffect::ReadOnly);
     type Args = RecallArgs;
     type Output = RecallOutput;
@@ -210,7 +216,9 @@ async fn recall(ctx: ToolCtx, args: RecallArgs) -> Result<RecallOutput, ToolErro
         .query
         .as_deref()
         .map(str::trim)
-        .filter(|q| !q.is_empty());
+        .filter(|q| !q.is_empty())
+        .map(crate::validate_search_query)
+        .transpose()?;
     let limit = args.limit.min(MAX_LIMIT);
     let space = super::memory_spaces::resolve_space_owner(
         &ctx,
@@ -225,26 +233,41 @@ async fn recall(ctx: ToolCtx, args: RecallArgs) -> Result<RecallOutput, ToolErro
 
     let reader = engine.row_reader(ctx.authz()).await?;
     let mut packet = Packet::new();
-    let mut degraded_to_lexical = false;
-    let mut conversations = None;
+    let mut asked = AskedQuestion::default();
     // `Causa.situatedSelf`.
     collect_subjects(&ctx, &reader, space.owner, &subjects, &mut packet).await?;
     collect_cue_touch(&ctx, &reader, space.owner, &subjects, &mut packet).await?;
+    // A recall of Goals shows no memory. It needs the Perspectives that match,
+    // for the Goals they motivate, and those of the selected space.
+    let goals_only = args.kind == Some(EntityKind::Goal);
     if let Some(query) = question {
-        // Goals come from the selected space's Perspectives, so a question
-        // for Goals alone looks nowhere else.
-        let goals_only = args.kind == Some(EntityKind::Goal);
         let question = RecallQuestion {
             query,
-            kind: args.kind,
+            kind: args
+                .kind
+                .map(|kind| MemoryKind::of(kind).unwrap_or(MemoryKind::Perspective)),
             limit,
             space: (args.space.is_some() || goals_only).then_some(space.key.as_str()),
         };
-        (conversations, degraded_to_lexical) =
-            collect_question(&ctx, &reader, &question, &mut packet).await?;
+        asked = collect_question(&ctx, &reader, &question, &mut packet).await?;
     }
     mark_perspective_heads(&reader, &mut packet).await?;
     if includes_goals(args.kind) {
+        if let Some(words) = question
+            && packet.goal_slot(args.kind, limit) == GoalSlot::Available
+        {
+            // `Proxiima.Goals.recallGoal`. The Goals come from where the
+            // memories came from: a host can resolve a named space to another.
+            let named_space = asked.owner.filter(|_| args.space.is_some());
+            let goals = match named_space {
+                Some(owner) => reader.clone().of_owner(owner).ok(),
+                None => Some(reader.clone()),
+            };
+            if let Some(goals) = goals {
+                let named = goals.goals_by_words(words, limit).await?;
+                collect_goals(&ctx, &goals, named, RecallReason::Question, &mut packet).await?;
+            }
+        }
         let slot = packet.goal_slot(args.kind, limit);
         let perspectives = packet.head_perspective_ids(space.owner, slot);
         collect_assigned_goals(&ctx, &reader, perspectives, limit, &mut packet).await?;
@@ -256,8 +279,8 @@ async fn recall(ctx: ToolCtx, args: RecallArgs) -> Result<RecallOutput, ToolErro
     Ok(RecallOutput {
         space: space.key,
         sketches: packet.finish(args.kind, limit),
-        conversations,
-        degraded_to_lexical,
+        conversations: asked.conversations,
+        degraded_to_lexical: asked.degraded_to_lexical,
     })
 }
 
@@ -279,7 +302,41 @@ async fn collect_subjects(
         packet.insert(ctx, &sketch, RecallReason::Subject);
         packet.set_head(sketch.id, sketch.kind != EntityKind::Perspective);
     }
+    name_goals(reader, packet).await?;
     name_facts(ctx, reader, packet).await
+}
+
+/// A sketch keeps no state either: it is read for the Goals among the
+/// subjects that are named by their current version. An older version says
+/// none, since the Goal has moved on.
+async fn name_goals(reader: &RowReader<'_>, packet: &mut Packet) -> Result<(), ToolError> {
+    let versions = packet.ids_of(EntityKind::Goal);
+    if versions.is_empty() {
+        return Ok(());
+    }
+    let mut req = QueryRequest::readable();
+    req.entity_kind = Some(EntityKind::Goal);
+    req.include_payloads = false;
+    req.limit = u32::try_from(versions.len()).unwrap_or(u32::MAX);
+    let mut heads = req.clone();
+    req.goal_ids = versions
+        .into_iter()
+        .map(|goal| crate::GoalId::new(goal.into_inner()))
+        .collect();
+    heads.goal_handles = reader
+        .query(&req)
+        .await?
+        .goals
+        .iter()
+        .map(|goal| goal.handle)
+        .collect();
+    if heads.goal_handles.is_empty() {
+        return Ok(());
+    }
+    for goal in reader.query(&heads).await?.goals {
+        packet.set_goal(SeriesHead::of(&goal));
+    }
+    Ok(())
 }
 
 /// A sketch keeps no payload, so the Facts among the subjects are read to
@@ -289,7 +346,7 @@ async fn name_facts(
     reader: &RowReader<'_>,
     packet: &mut Packet,
 ) -> Result<(), ToolError> {
-    let memory_ids = packet.fact_ids();
+    let memory_ids = packet.ids_of(EntityKind::Fact);
     if memory_ids.is_empty() {
         return Ok(());
     }
@@ -350,14 +407,24 @@ async fn collect_cue_touch(
     Ok(())
 }
 
+/// What the question found beside the sketches.
+#[derive(Default)]
+struct AskedQuestion {
+    conversations: Option<RecallConversations>,
+    /// Whether a read ran lexical-only.
+    degraded_to_lexical: bool,
+    /// `RecallAnswer::owner`.
+    owner: Option<crate::OwnerId>,
+}
+
 /// Reads the question's matches into `packet`, and the conversation turns
-/// among them apart. The second value says whether either read ran lexical-only.
+/// among them apart.
 async fn collect_question(
     ctx: &ToolCtx,
     reader: &RowReader<'_>,
     question: &RecallQuestion<'_>,
     packet: &mut Packet,
-) -> Result<(Option<RecallConversations>, bool), ToolError> {
+) -> Result<AskedQuestion, ToolError> {
     let answer = question.ask(ctx).await?;
     let ids: Vec<MemoryId> = answer.memories.iter().map(|hit| hit.memory).collect();
     let sketches = load_sketches_in_order(reader, &ids).await?;
@@ -373,7 +440,11 @@ async fn collect_question(
         .map(|found| recalled_turns(ctx, found))
         .transpose()?;
     // Declared, not logged: the caller cannot see a log line.
-    Ok((conversations, answer.degraded_to_lexical))
+    Ok(AskedQuestion {
+        conversations,
+        degraded_to_lexical: answer.degraded_to_lexical,
+        owner: answer.owner,
+    })
 }
 
 /// The turns a search stands apart, as sketches, newest first.
@@ -426,7 +497,7 @@ async fn mark_perspective_heads(
     req.include_payloads = false;
     req.limit = u32::try_from(candidates.len()).unwrap_or(u32::MAX).max(1);
     let page = reader.query(&req).await?;
-    let heads: std::collections::HashSet<Uuid> = page
+    let heads: HashSet<Uuid> = page
         .memories
         .into_iter()
         .map(|row| row.id.into_inner())
@@ -448,23 +519,44 @@ async fn collect_assigned_goals(
     }
     let mut req = QueryRequest::readable();
     req.entity_kind = Some(EntityKind::Goal);
-    // `Proxiima.Goals.recallActiveGoal`.
+    // `Proxiima.Goals.recallGoal`.
     req.goal_states.insert(GoalState::Active);
     req.goal_states.insert(GoalState::InProgress);
     req.motivated_by = GoalMotivationFilter::MotivatedBy(perspectives);
     req.include_payloads = false;
     req.limit = limit;
     let page = reader.query(&req).await?;
-    let goal_ids: Vec<MemoryId> = page
-        .goals
-        .iter()
-        .map(|goal| MemoryId::new(goal.id.into_inner()))
-        .collect();
-    let sketches = load_sketches_in_order(reader, &goal_ids).await?;
-    for sketch in sketches {
-        packet.insert_goal(ctx, &sketch, RecallReason::AssignedGoal);
-    }
+    let goals = page.goals.iter().map(SeriesHead::of).collect();
+    collect_goals(ctx, reader, goals, RecallReason::AssignedGoal, packet).await?;
     Ok(())
+}
+
+/// Add the Goals the packet does not hold yet, and count them. The legs read
+/// one after another, so a Goal written between them comes back at another
+/// version: the first one stays.
+async fn collect_goals(
+    ctx: &ToolCtx,
+    reader: &RowReader<'_>,
+    goals: Vec<SeriesHead>,
+    reason: RecallReason,
+    packet: &mut Packet,
+) -> Result<usize, ToolError> {
+    let fresh = packet.goals_not_held(goals);
+    let ids: Vec<MemoryId> = fresh.iter().map(|goal| MemoryId::new(goal.head)).collect();
+    let mut sketches: HashMap<Uuid, _> = reader
+        .load_sketches(&ids)
+        .await?
+        .into_iter()
+        .map(|sketch| (sketch.id.into_inner(), sketch))
+        .collect();
+    let mut added = 0;
+    for goal in fresh {
+        if let Some(sketch) = sketches.remove(&goal.head) {
+            packet.insert_goal(ctx, &sketch, goal, reason);
+            added += 1;
+        }
+    }
+    Ok(added)
 }
 
 async fn collect_unassigned_goals(
@@ -481,7 +573,7 @@ async fn collect_unassigned_goals(
         .ok_or_else(|| ToolError::NotAuthorized("memory space read".into()))?;
     let mut req = QueryRequest::readable();
     req.entity_kind = Some(EntityKind::Goal);
-    // `Proxiima.Goals.recallActiveGoal`.
+    // `Proxiima.Goals.recallGoal`.
     req.goal_states.insert(GoalState::Active);
     req.goal_states.insert(GoalState::InProgress);
     req.motivated_by = GoalMotivationFilter::Unmotivated;
@@ -491,17 +583,9 @@ async fn collect_unassigned_goals(
     let mut collected = 0;
     loop {
         let page = reader.query(&req).await?;
-        let goal_ids: Vec<MemoryId> = page
-            .goals
-            .into_iter()
-            .map(|goal| MemoryId::new(goal.id.into_inner()))
-            .filter(|id| !packet.contains(*id))
-            .collect();
-        let sketches = load_sketches_in_order(&reader, &goal_ids).await?;
-        collected += sketches.len();
-        for sketch in sketches {
-            packet.insert_goal(ctx, &sketch, RecallReason::UnassignedGoal);
-        }
+        let goals = page.goals.iter().map(SeriesHead::of).collect();
+        collected +=
+            collect_goals(ctx, &reader, goals, RecallReason::UnassignedGoal, packet).await?;
         if collected >= limit as usize {
             break;
         }
@@ -514,9 +598,9 @@ async fn collect_unassigned_goals(
 }
 
 /// Load batch sketches and reorder them into `ids` order. Storage returns
-/// batch sketch rows in scan order; every recall leg reads through this helper
-/// so `Packet` receives sketches in each leg's authoritative order (request
-/// order for subjects, newest-first for cue-touch and goals, and search
+/// batch sketch rows in scan order; every leg of memories reads through this
+/// helper so `Packet` receives sketches in each leg's authoritative order
+/// (request order for subjects, newest-first for cue-touch, and search
 /// relevance order for question hits).
 async fn load_sketches_in_order(
     reader: &RowReader<'_>,
@@ -549,6 +633,7 @@ struct Entry {
     is_head: bool,
     turn: Option<Turn>,
     why: Option<String>,
+    state: Option<GoalState>,
 }
 
 impl Entry {
@@ -580,6 +665,8 @@ impl GoalSlot {
 struct Packet {
     entries: Vec<Entry>,
     by_id: HashMap<Uuid, usize>,
+    /// The series of the Goals held at their current version.
+    goal_series: HashSet<Uuid>,
 }
 
 impl Packet {
@@ -587,6 +674,7 @@ impl Packet {
         Self {
             entries: Vec::new(),
             by_id: HashMap::new(),
+            goal_series: HashSet::new(),
         }
     }
 
@@ -607,9 +695,25 @@ impl Packet {
         &mut self,
         ctx: &ToolCtx,
         sketch: &crate::read_models::MemorySketch,
+        goal: SeriesHead,
         reason: RecallReason,
     ) {
         self.add(ctx, sketch, EntityKind::Goal, reason, true);
+        self.set_goal(goal);
+    }
+
+    fn goals_not_held(&self, mut goals: Vec<SeriesHead>) -> Vec<SeriesHead> {
+        goals.retain(|goal| {
+            !self.goal_series.contains(&goal.handle) && !self.contains(MemoryId::new(goal.head))
+        });
+        goals
+    }
+
+    fn set_goal(&mut self, goal: SeriesHead) {
+        if let Some(&idx) = self.by_id.get(&goal.head) {
+            self.entries[idx].state = Some(goal.state);
+            self.goal_series.insert(goal.handle);
+        }
     }
 
     fn add(
@@ -636,6 +740,7 @@ impl Packet {
             is_head,
             turn: None,
             why: None,
+            state: None,
         });
         self.by_id.insert(key, idx);
     }
@@ -658,10 +763,10 @@ impl Packet {
         }
     }
 
-    fn fact_ids(&self) -> Vec<MemoryId> {
+    fn ids_of(&self, kind: EntityKind) -> Vec<MemoryId> {
         self.entries
             .iter()
-            .filter(|entry| entry.kind == EntityKind::Fact)
+            .filter(|entry| entry.kind == kind)
             .map(|entry| MemoryId::new(entry.handle))
             .collect()
     }
@@ -674,7 +779,7 @@ impl Packet {
             .collect()
     }
 
-    fn mark_heads(&mut self, heads: &std::collections::HashSet<Uuid>) {
+    fn mark_heads(&mut self, heads: &HashSet<Uuid>) {
         for entry in &mut self.entries {
             if entry.kind == EntityKind::Perspective && heads.contains(&entry.handle) {
                 entry.is_head = true;
@@ -690,15 +795,17 @@ impl Packet {
             .iter()
             .filter(|entry| entry.visible(filter))
             .nth(limit as usize - 1);
-        match last.map(|entry| entry.reason) {
-            None => GoalSlot::Available,
-            Some(RecallReason::Question) => GoalSlot::Question,
-            Some(
-                RecallReason::Subject
-                | RecallReason::CueTouch
-                | RecallReason::AssignedGoal
-                | RecallReason::UnassignedGoal,
-            ) => GoalSlot::Occupied,
+        let Some(last) = last else {
+            return GoalSlot::Available;
+        };
+        match last.reason {
+            // The place is for a Goal, and the question's own one has it.
+            RecallReason::Question if last.kind == EntityKind::Goal => GoalSlot::Occupied,
+            RecallReason::Question => GoalSlot::Question,
+            RecallReason::Subject
+            | RecallReason::CueTouch
+            | RecallReason::AssignedGoal
+            | RecallReason::UnassignedGoal => GoalSlot::Occupied,
         }
     }
 
@@ -742,6 +849,7 @@ impl Packet {
                 reason: entry.reason,
                 turn: entry.turn,
                 why: entry.why,
+                state: entry.state,
             })
             .collect()
     }
@@ -926,6 +1034,27 @@ mod tests {
         );
     }
 
+    /// A Goal written between two legs comes back at another version.
+    #[test]
+    fn a_packet_takes_no_second_version_of_a_goal() {
+        let subject = crate::UserId::new(Uuid::from_u128(1));
+        let ctx = super::super::memory_spaces::test_ctx::ctx_for(subject, vec![]);
+        let version = |series: u128, sketch: &crate::read_models::MemorySketch| SeriesHead {
+            handle: Uuid::from_u128(series),
+            head: sketch.id.into_inner(),
+            state: GoalState::Active,
+        };
+        let first = sketch(10, EntityKind::Goal, "work");
+        let later = sketch(20, EntityKind::Goal, "work, revised");
+        let other = sketch(30, EntityKind::Goal, "other work");
+        let mut packet = Packet::new();
+        packet.insert_goal(&ctx, &first, version(1, &first), RecallReason::Question);
+        assert_eq!(
+            packet.goals_not_held(vec![version(1, &later), version(2, &other)]),
+            [version(2, &other)]
+        );
+    }
+
     #[test]
     fn recall_goal_selection_matches_ledger() {
         let vectors: serde_json::Value =
@@ -960,7 +1089,12 @@ mod tests {
                 .head_perspective_ids(stance.owner, slot)
                 .contains(&stance.id)
             {
-                packet.insert_goal(&ctx, &goal, RecallReason::AssignedGoal);
+                let head = SeriesHead {
+                    handle: Uuid::now_v7(),
+                    head: goal.id.into_inner(),
+                    state: GoalState::Active,
+                };
+                packet.insert_goal(&ctx, &goal, head, RecallReason::AssignedGoal);
             }
             let kept = packet.finish(None, limit);
             assert_eq!(kept[0].reason, reason);
@@ -989,6 +1123,7 @@ mod wire_tests {
             reason: RecallReason::CueTouch,
             turn: None,
             why: None,
+            state: None,
         };
         assert_eq!(
             serde_json::to_value(&sketch).expect("serializes"),

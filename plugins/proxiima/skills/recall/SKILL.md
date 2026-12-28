@@ -10,9 +10,8 @@ named here, and what each search argument does. This skill only puts them in
 order.
 
 1. **Name a space only to leave the others out.** A `core_recall` `query`
-   without `space` is asked in every space you may read (for `kind: "Goal"` in
-   the current one), and each match names its own. `core_search_memories` does
-   the same with `all_spaces: true`.
+   without `space` is asked in every space you may read, and each match names
+   its own. `core_search_memories` does the same with `all_spaces: true`.
    Judgment: when the question is about one space, name its key from
    `core_memory_spaces`. Why: with several spaces, the matches of one can push
    out those of another. Example: "what did the team decide" is a recall in
@@ -20,8 +19,9 @@ order.
 2. **Choose the read by what you hold.**
    - A question or a situation, and no handle yet: `core_recall`. It returns
      short sketches (no bodies) of what the situation is about, the
-     Perspectives about it and the Active or InProgress Goals, and it is how your own
-     stance comes back. What was said in a conversation stands apart in
+     Perspectives about it, the Goals that hold its words, in any state, and
+     other Active or InProgress ones. It is how your own stance
+     comes back. What was said in a conversation stands apart in
      `conversations`: the best matching turns, newest first, each cut short.
    - Words, a tag, a schema or a time range: `core_search_memories`, one
      call per `kind`. Why: Abstractions and Perspectives match a question's

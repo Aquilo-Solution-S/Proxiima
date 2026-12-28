@@ -5,7 +5,7 @@ use serde_json::json;
 
 type TestResult<T> = Result<T, Box<dyn std::error::Error>>;
 
-// `Proxiima.Goals.recallActiveGoal`.
+// `Proxiima.Goals.recallGoal`.
 #[tokio::test]
 async fn recall_returns_the_goals_assigned_to_every_recalled_perspective() {
     let env = Env::new("proxiima_recall_assigned")
@@ -50,7 +50,7 @@ async fn recall_returns_the_goals_assigned_to_every_recalled_perspective() {
     result.expect("assigned goals of every recalled perspective");
 }
 
-// `Proxiima.Query.question_yields_only_to_subject` and `Proxiima.Goals.recallActiveGoal`.
+// `Proxiima.Query.question_yields_only_to_subject` and `Proxiima.Goals.recallGoal`.
 #[tokio::test]
 async fn question_matches_leave_room_for_the_subjects_assigned_goal() {
     let env = Env::new("proxiima_recall_full")

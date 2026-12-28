@@ -45,6 +45,7 @@ pub const fn follow_declarable(head: Option<GoalState>) -> bool {
     Ord,
     serde::Serialize,
     serde::Deserialize,
+    schemars::JsonSchema,
     sqlx::Type,
 )]
 #[sqlx(type_name = "proxiima_core.goal_state")]

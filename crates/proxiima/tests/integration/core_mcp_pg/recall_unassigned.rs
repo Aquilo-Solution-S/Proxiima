@@ -14,7 +14,7 @@ fn goal_args(title: &str, target: Option<&str>) -> serde_json::Value {
     args
 }
 
-// `Proxiima.Goals.recallActiveGoal`.
+// `Proxiima.Goals.recallGoal`.
 #[tokio::test]
 async fn recall_unassigned_goals_keeps_space_scope_pages_and_dedupes_subjects() {
     let split_db = clone_split_core_db("proxiima_recall_unassigned")
@@ -263,21 +263,31 @@ async fn a_question_for_goals_stays_in_the_selected_space() {
         let goal = handle_of(
             &call(personal, "core_goal", goal_args("plant it early", Some(&stance))).await?,
         )?;
-        call(
-            shared,
-            "core_remember",
-            serde_json::json!({"title": "quince", "body": "quince"}),
-        )
-        .await?;
+        let theirs = handle_of(
+            &call(
+                shared,
+                "core_remember",
+                serde_json::json!({"title": "fruit", "body": "fruit"}),
+            )
+            .await?,
+        )?;
+        let better = handle_of(
+            &call(
+                shared,
+                "core_interpret",
+                serde_json::json!({"claim": "quince", "subjects": [theirs]}),
+            )
+            .await?,
+        )?;
 
-        // Control: over both spaces the group's note is the better match.
+        // Control: over both spaces the group's stance is the better match.
         let best = call(
             personal,
             "core_recall",
-            serde_json::json!({"query": "quince", "limit": 1}),
+            serde_json::json!({"query": "quince", "kind": "Perspective", "limit": 1}),
         )
         .await?;
-        assert_eq!(best["sketches"][0]["kind"], "Fact", "{best}");
+        assert_eq!(best["sketches"][0]["handle"], better, "{best}");
         let goals = call(
             personal,
             "core_recall",

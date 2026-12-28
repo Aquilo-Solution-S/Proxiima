@@ -6,6 +6,7 @@ mod counts;
 mod edges;
 mod embedding_candidates;
 mod goal_link_rows;
+mod goal_words;
 mod goals;
 mod lineage;
 mod memories;
@@ -37,6 +38,7 @@ pub(crate) use edges::{
     load_visible_goal_ids_on_connection,
 };
 pub(crate) use goal_link_rows::goal_link_rows_on_connection;
+pub(crate) use goal_words::goals_by_words_on_connection;
 #[cfg(any(test, feature = "testkit"))]
 pub use goals::goal_page_sql_for_tests;
 #[cfg(any(test, feature = "testkit"))]

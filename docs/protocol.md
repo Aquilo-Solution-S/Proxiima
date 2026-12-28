@@ -246,9 +246,13 @@ its JSON. It is `null` only when the owner is unknown: a node or visit with a
 top-level `space` naming the selected space of its Perspective and Goal legs
 (`current` or the owner UUID, while each sketch's `space` names its own home).
 A `query` is asked in the space the request names, and without one in every
-space the caller may read; with `kind: "Goal"` the selected space alone. The
-packet preserves each leg's order (request order for `subject`, relevance for
-`question`, newest-first for `cue_touch` and Goals). Its question leg leaves
+space the caller may read. A Goal that holds words of the query is a
+`question` sketch too, one shared with the caller included, in any state and
+after the memories, where they leave a place; with `kind: "Goal"` these Goals follow the `subjects`. A Goal's sketch says its
+`state`, except that of an older version among the `subjects`; a Goal the
+caller loses while the recall runs can lack it too. The packet preserves each leg's order (request order for `subject`,
+relevance for `question`, newest-first for `cue_touch` and the other Goals).
+Its question leg leaves
 out the schemas whose contracts declare them out of recall, among them raw
 conversation turns, which it answers [apart](#conversation-turns-stand-apart).
 A `core_recall` sketch also carries a search hit's `created_at` and, on a Fact,
@@ -256,8 +260,8 @@ its `occurred_at`; a Goal's `created_at` is what Goal reads call `changed_at`.
 
 When question matches fill the packet, the first eligible Goal motivated
 by an explicitly supplied current Perspective can take the last question
-slot. The remaining matches keep their relevance order. For example, with
-one such Perspective and a limit of two, recall returns the Perspective
+slot, unless a Goal the question names stands there. The remaining matches
+keep their relevance order. For example, with one such Perspective and a limit of two, recall returns the Perspective
 and its Goal. A subject or a `cue_touch` Perspective keeps its place.
 
 Pagination uses an opaque cursor bound to the read's filters. Memory recency

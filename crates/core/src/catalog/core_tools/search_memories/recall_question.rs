@@ -7,16 +7,17 @@ use super::{
     embed_owner_routes, per_space, resolve_owner_routes, resolve_search_spaces, route_revisions,
     search_statement, shown_hits, statements,
 };
-use crate::verbs::query::{EntityKind, SearchMode, SearchOrder, SearchTimeBasis, TagMatch};
-use crate::{MemoryId, MemoryKind, NeighborEdges};
+use crate::verbs::query::{SearchMode, SearchOrder, SearchTimeBasis, TagMatch};
+use crate::{MemoryId, MemoryKind, NeighborEdges, OwnerId};
 
 use super::super::turn::{TurnPlace, turn_place};
 
 /// A question over one space, or without `space` over every space the caller
 /// may read.
 pub(in super::super) struct RecallQuestion<'a> {
+    /// As `validate_search_query` answers it.
     pub(in super::super) query: &'a str,
-    pub(in super::super) kind: Option<EntityKind>,
+    pub(in super::super) kind: Option<MemoryKind>,
     pub(in super::super) limit: u32,
     pub(in super::super) space: Option<&'a str>,
 }
@@ -33,6 +34,9 @@ pub(in super::super) struct RecallAnswer {
     /// `None` where `kind` asks for no Facts.
     pub(in super::super) turns: Option<SearchConversations>,
     pub(in super::super) degraded_to_lexical: bool,
+    /// The Owner whose memories were asked, which a host can resolve a named
+    /// space to. `None` where every readable space was asked.
+    pub(in super::super) owner: Option<OwnerId>,
 }
 
 impl RecallQuestion<'_> {
@@ -40,9 +44,9 @@ impl RecallQuestion<'_> {
         // Recall always asks for Hybrid; a space that cannot have it answers
         // lexically, and the answer says so.
         const MODE: SearchMode = SearchMode::Hybrid;
-        let query = crate::validate_search_query(self.query)?;
+        let query = self.query;
         let mut args = self.search_args(query);
-        let asks_facts = self.kind.is_none_or(|kind| kind == EntityKind::Fact);
+        let asks_facts = self.kind.is_none_or(|kind| kind == MemoryKind::Fact);
         let turn_search = (turn_place(true, false, asks_facts, false) == TurnPlace::Conversations)
             .then(|| TurnSearch::of(&args));
         // `Proxiima.Query.questionReadsSchema`: the schemas left out come from
@@ -52,6 +56,10 @@ impl RecallQuestion<'_> {
         args.include_body = false;
 
         let (spaces, authorized) = resolve_search_spaces(ctx, &args).await?;
+        let owner = self
+            .space
+            .and_then(|_| spaces.first())
+            .map(|space| space.owner);
         let routed =
             resolve_owner_routes(ctx, MODE, Some(query), spaces, args.all_spaces, false).await?;
         let revisions = route_revisions(&routed.plans);
@@ -126,6 +134,7 @@ impl RecallQuestion<'_> {
                 .collect(),
             turns,
             degraded_to_lexical: degraded,
+            owner,
         })
     }
 
@@ -135,8 +144,7 @@ impl RecallQuestion<'_> {
             mode: Some(SearchMemoriesMode::Hybrid),
             limit: self.limit,
             supersession: SearchMemoriesSupersession::HeadsOnly,
-            // A question for Goals still reads the memories that lead to them.
-            kind: self.kind.and_then(MemoryKind::of),
+            kind: self.kind,
             schema_id: None,
             exclude_schema_ids: Vec::new(),
             tags: Vec::new(),

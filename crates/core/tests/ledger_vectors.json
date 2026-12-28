@@ -1765,11 +1765,15 @@
   {"out": false, "in": [true, false]},
   {"out": false, "in": [false, true]},
   {"out": false, "in": [false, false]}],
- "Proxiima.Goals.recallActiveGoal":
- [{"out": true, "in": [true, true]},
-  {"out": false, "in": [true, false]},
-  {"out": true, "in": [false, true]},
-  {"out": true, "in": [false, false]}],
+ "Proxiima.Goals.recallGoal":
+ [{"out": true, "in": ["question", true]},
+  {"out": true, "in": ["question", false]},
+  {"out": true, "in": ["unassigned", true]},
+  {"out": false, "in": ["unassigned", false]},
+  {"out": true, "in": ["assigned", true]},
+  {"out": false, "in": ["assigned", false]},
+  {"out": false, "in": ["none", true]},
+  {"out": false, "in": ["none", false]}],
  "Proxiima.Goals.readinessLabel":
  [{"out": "Ready", "in": ["ready"]},
   {"out": "Waiting", "in": ["waiting"]},
