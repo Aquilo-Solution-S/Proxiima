@@ -11120,6 +11120,8 @@ stateDiagram-v2
 
 **sketch chars** = 160: Maximum characters in a local recall sketch.
 
+**recall text chars** = 240: Maximum characters of a memory's own text beside its sketch in a recall.
+
 | history | live | visible head | includes version |
 | --- | --- | --- | --- |
 | headsOnly | yes | yes | yes |

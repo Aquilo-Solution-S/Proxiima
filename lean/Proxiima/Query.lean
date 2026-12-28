@@ -467,6 +467,9 @@ def maxRecallSubjects : Nat := 16
 /-- Maximum characters in a local recall sketch. -/
 def sketchChars : Nat := 160
 
+/-- Maximum characters of a memory's own text beside its sketch in a recall. -/
+def recallTextChars : Nat := 240
+
 /-- Recall requires a nonblank question or at least one subject. -/
 def recallHasCue : (hasQuestion : Bool) → (hasSubjects : Bool) → Bool
   | true, true | true, false | false, true => true

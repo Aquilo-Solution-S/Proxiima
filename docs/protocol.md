@@ -203,8 +203,7 @@ said them. The read serves every other memory too, with
 A recall, a search and a memory read show a decision without its reasons, so
 there a decision of this store carries `why`: this address, filled in. No other
 memory has the field, and no memory has it for a token whose scope lacks the
-resource. A subject of a recall can lack it too when the caller loses the
-decision while the recall runs.
+resource.
 
 Before revising or forgetting a memory, read
 `proxiima://memory/{id}/impact` with its exact version UUID. For each link,
@@ -370,6 +369,12 @@ reads a few matches for each place. One that says again what the same speaker of
 the same owner says in a better one is chosen only after those that say
 something else, so a question asked on many days leaves room for its answer. A
 sketch is cut short, so search before relying on one.
+
+A recall's other `sketches` show a memory by a short `sketch` and by the
+start of its own text in `text`, at most
+[`Proxiima.Query.recallTextChars`](ledger.md#query) characters and `…` where it
+is cut. `text` is absent where `sketch` says all of it, and for a Goal. A memory
+that was forgotten before a recall reads the memories it shows is left out.
 
 With a `query`, a turn's `since`, `until` and recency are the time it was
 said, whatever `time_basis` the request sends for its other memories

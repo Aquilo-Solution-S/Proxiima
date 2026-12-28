@@ -18,8 +18,8 @@ order.
    the team's space.
 2. **Choose the read by what you hold.**
    - A question or a situation, and no handle yet: `core_recall`. It returns
-     short sketches (no bodies) of what the situation is about, the
-     Perspectives about it, the Goals that hold its words, in any state, and
+     what the situation is about, each memory by a short sketch and the start
+     of its text, the Perspectives about it, the Goals that hold its words, in any state, and
      other Active or InProgress ones. It is how your own stance
      comes back. What was said in a conversation stands apart in
      `conversations`: the best matching turns, newest first, each cut short.
@@ -39,9 +39,10 @@ order.
    Judgment: start with `core_recall`, and search when it names the subject
    but not the detail you need. Example: "how do we deploy" starts with a
    recall; "which release moved to Thursdays" is a search over Facts.
-3. **Read what you will rely on whole.** A sketch or a hit carries no full
-   text and a search body is cut at its cap. Read the few memories you will
-   act on through `proxiima://memories?ids=…` (or `proxiima://memory/{id}`
+3. **Read what you will rely on whole.** A recall cuts a long `text` (`…`), a
+   search body is cut at its cap, and a search without `include_body` shows a
+   short snippet. Read the few of these you will act on
+   through `proxiima://memories?ids=…` (or `proxiima://memory/{id}`
    where only the single read exists). Judgment: hydrate only those. Why: a
    cut body can drop the number, name or date the answer needs.
 4. **Walk down to the Facts under a conclusion.** An Abstraction keeps a

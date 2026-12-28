@@ -1339,12 +1339,12 @@ def hits(value, among: str = "") -> list[Hit]:
     if not isinstance(said, dict) and value.get("schema_id") == TURNS:
         fields = value["fields"] if isinstance(value.get("fields"), dict) else {}
         said = {**fields, "tool": first(fields, "conversation_id").partition("/")[0], "said_at": value.get("occurred_at")}
-    text, title = (" ".join(part.split()) for part in (text, first(value, "title")))
+    text, title = (" ".join(part.split()) for part in (text, first(value, "title", "sketch")))
     if isinstance(said, dict):
         tool = first(said, "tool")
         return [Hit(among, name, text, True, first(value, "owner"), first(said, "speaker"), first(said, "conversation_id"),
                     {"codex": CODEX, "claude-code": CLAUDE}.get(tool, tool), first(said, "said_at"))]
-    return [Hit(among, name, f"{title}. {text}" if text and title and not text.startswith(title[:40]) else text, False, first(value, "owner"))]
+    return [Hit(among, name, f"{title}. {text}" if text and title and not text.startswith(title.rstrip("… ")) else text, False, first(value, "owner"))]
 
 
 def moved_to(step) -> str | None:

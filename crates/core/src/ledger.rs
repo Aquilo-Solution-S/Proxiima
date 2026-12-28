@@ -1113,6 +1113,10 @@ macro_rules! ledger {
     (Proxiima.Query.sketchChars) => {
         160
     };
+    // Maximum characters of a memory's own text beside its sketch in a recall.
+    (Proxiima.Query.recallTextChars) => {
+        240
+    };
     // Minimum age in seconds for stale test clones considered by the sweeper.
     (Proxiima.Repository.cloneGraceSeconds) => {
         300

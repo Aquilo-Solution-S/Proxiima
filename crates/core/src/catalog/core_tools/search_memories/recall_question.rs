@@ -22,15 +22,9 @@ pub(in super::super) struct RecallQuestion<'a> {
     pub(in super::super) space: Option<&'a str>,
 }
 
-pub(in super::super) struct RecallMatch {
-    pub(in super::super) memory: MemoryId,
-    /// `SearchMemoryOutput::why`.
-    pub(in super::super) why: Option<String>,
-}
-
 pub(in super::super) struct RecallAnswer {
     /// Best first.
-    pub(in super::super) memories: Vec<RecallMatch>,
+    pub(in super::super) memories: Vec<MemoryId>,
     /// `None` where `kind` asks for no Facts.
     pub(in super::super) turns: Option<SearchConversations>,
     pub(in super::super) degraded_to_lexical: bool,
@@ -52,7 +46,8 @@ impl RecallQuestion<'_> {
         // `Proxiima.Query.questionReadsSchema`: the schemas left out come from
         // their contracts, so a schema written in bulk states it once.
         args.exclude_schema_ids = ctx.registry().recall_left_out_schema_ids().to_vec();
-        // Recall shows a memory by its sketch, and only a turn by its words.
+        // Recall reads the memories it shows itself; only a turn's words come
+        // from here.
         args.include_body = false;
 
         let (spaces, authorized) = resolve_search_spaces(ctx, &args).await?;
@@ -127,10 +122,7 @@ impl RecallQuestion<'_> {
             memories: found
                 .hits
                 .iter()
-                .map(|hit| RecallMatch {
-                    memory: MemoryId::new(hit.shown().memory),
-                    why: hit.shown().why.clone(),
-                })
+                .map(|hit| MemoryId::new(hit.shown().memory))
                 .collect(),
             turns,
             degraded_to_lexical: degraded,

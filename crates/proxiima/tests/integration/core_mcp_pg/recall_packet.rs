@@ -1,7 +1,85 @@
 //! `core_recall` packet ordering and resolved-space reporting.
 
-use super::goal_evidence_kinds::handle_of;
+use super::goal_evidence_kinds::{Env, handle_of};
 use super::*;
+
+/// One line names a note, and what it says stands in its text: a recall shows
+/// both, so that a short note needs no second read.
+#[tokio::test]
+async fn a_recall_shows_the_start_of_what_each_memory_says() {
+    let env = Env::new("proxiima_recall_text")
+        .await
+        .expect("PG required for tests");
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let note = |title: &str, body: &str| {
+            let args = serde_json::json!({"title": title, "body": body});
+            env.call("core_remember", args)
+        };
+        let short = handle_of(&note("Quince harvest", "The quince harvest was 40 kg.").await?)?;
+        let long_body = format!("Quince jelly: {}", "ü".repeat(400));
+        let long = handle_of(&note("Quince jelly", &long_body).await?)?;
+        let drawn = handle_of(
+            &env.call(
+                "core_derive",
+                serde_json::json!({"kind": "Abstraction", "title": "Quince year",
+                    "body": "It was a good year for quinces.", "source_handles": [short]}),
+            )
+            .await?,
+        )?;
+        let claim = env.interpret("Quince trees pay off", &drawn).await?;
+        let turn = handle_of(
+            &env.call(
+                "core_record_utterance",
+                serde_json::json!({"speaker": "user", "text": "Quince again",
+                    "conversation_id": "q"}),
+            )
+            .await?,
+        )?;
+        env.call(
+            "core_goal",
+            serde_json::json!({"action": "set", "schema_id": "core/simple-text-v1",
+                "title": "Quince press", "text": "Buy a quince press."}),
+        )
+        .await?;
+
+        let asked = env
+            .call("core_recall", serde_json::json!({"query": "quince"}))
+            .await?;
+        let named = env
+            .call(
+                "core_recall",
+                serde_json::json!({"subjects": [short, long, drawn, claim, turn]}),
+            )
+            .await?;
+        let text = |packet: &serde_json::Value, sketch: &str| {
+            packet["sketches"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|row| row["sketch"] == sketch)
+                .map(|row| row.get("text").cloned())
+                .ok_or(format!("no {sketch} in {packet}"))
+        };
+        let start: String = long_body.chars().take(240).chain(['…']).collect();
+        for packet in [&asked, &named] {
+            for (sketch, said) in [
+                ("Quince harvest", "The quince harvest was 40 kg."),
+                ("Quince jelly", start.as_str()),
+                ("Quince year", "It was a good year for quinces."),
+            ] {
+                assert_eq!(text(packet, sketch)?, Some(said.into()), "{packet}");
+            }
+            // A claim is its own line.
+            assert_eq!(text(packet, "Quince trees pay off")?, None, "{packet}");
+        }
+        assert_eq!(text(&asked, "Quince press")?, None, "{asked}");
+        assert_eq!(text(&named, "Quince again")?, None, "{named}");
+        Ok(())
+    }
+    .await;
+    env.shutdown().await;
+    result.expect("a recall shows the start of each memory's text");
+}
 
 #[tokio::test]
 async fn recall_preserves_question_rank_order_when_capped() {

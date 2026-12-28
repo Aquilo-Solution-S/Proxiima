@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::MemoryId;
 use crate::engine::GetMemoriesReadRequest;
 use crate::protocol::tool as protocol_tool;
+use crate::read_models::MemorySnapshot;
 use crate::verbs::goal_write::GoalState;
 use crate::verbs::query::{
     EntityKind, GoalMotivationFilter, QueryRequest, SeriesHead, SupersessionStatus,
@@ -28,6 +29,7 @@ const DEFAULT_LIMIT: u32 = crate::ledger!(Proxiima.Query.defaultRecallLimit);
 const MAX_LIMIT: u32 = crate::ledger!(Proxiima.Query.maxRecallLimit);
 const MAX_SUBJECTS: usize = crate::ledger!(Proxiima.Query.maxRecallSubjects);
 const SKETCH_CHARS: usize = crate::ledger!(Proxiima.Query.sketchChars);
+const TEXT_CHARS: usize = crate::ledger!(Proxiima.Query.recallTextChars);
 
 #[derive(Debug, Default)]
 pub struct RecallTool;
@@ -159,6 +161,10 @@ pub struct RecallSketch {
     #[schemars(with = "Option<String>")]
     pub occurred_at: Option<time::OffsetDateTime>,
     pub sketch: String,
+    /// The start of the memory's own text, `…` where it is cut. Absent where
+    /// `sketch` says all of it, and for a Goal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
     pub reason: RecallReason,
     /// Who said a conversation turn, where, with which tool and when. Absent
     /// when the memory is no turn. Only a subject can be one: the question's
@@ -193,7 +199,7 @@ impl Tool for RecallTool {
     const OPEN_WORLD: bool = false;
     const NAME: &'static str = protocol_tool::CORE_RECALL;
     const TITLE: &'static str = "Recall a memory";
-    const DESCRIPTION: &'static str = "Sketches for a query and/or subject handles. A query asks every readable space, or `space` alone if given; Goals with its words come in any state. Perspectives and other Active/InProgress Goals from `space` (default current), other subjects from any. No bodies. Matching conversation turns stand apart in `conversations`, newest first and cut short: search before you rely on one, and say its tool and day where known. Use core_search_memories for filters.";
+    const DESCRIPTION: &'static str = "Sketches for a query and/or subject handles, long text cut (`…`). A query asks every readable space, or only `space`; Goals with its words come in any state. Perspectives and other Active/InProgress Goals from `space` (default current), other subjects from any. Matching conversation turns stand apart in `conversations`, newest first and cut short: search before you rely on one, and say its tool and day where known. Use core_search_memories for filters.";
     const EFFECT: Option<ToolEffect> = Some(ToolEffect::ReadOnly);
     type Args = RecallArgs;
     type Output = RecallOutput;
@@ -276,9 +282,10 @@ async fn recall(ctx: ToolCtx, args: RecallArgs) -> Result<RecallOutput, ToolErro
         }
     }
 
+    let shown = read_shown(&ctx, &reader, packet.finish(args.kind, limit)).await?;
     Ok(RecallOutput {
         space: space.key,
-        sketches: packet.finish(args.kind, limit),
+        sketches: shown.into_iter().map(Entry::into_sketch).collect(),
         conversations: asked.conversations,
         degraded_to_lexical: asked.degraded_to_lexical,
     })
@@ -294,7 +301,7 @@ async fn collect_subjects(
     if subjects.is_empty() {
         return Ok(());
     }
-    let sketches = load_sketches_in_order(reader, subjects).await?;
+    let sketches = load_sketches_in_order(reader, subjects, None).await?;
     for sketch in sketches {
         if sketch.kind == EntityKind::Perspective && sketch.owner != owner {
             continue;
@@ -302,8 +309,7 @@ async fn collect_subjects(
         packet.insert(ctx, &sketch, RecallReason::Subject);
         packet.set_head(sketch.id, sketch.kind != EntityKind::Perspective);
     }
-    name_goals(reader, packet).await?;
-    name_facts(ctx, reader, packet).await
+    name_goals(reader, packet).await
 }
 
 /// A sketch keeps no state either: it is read for the Goals among the
@@ -339,34 +345,55 @@ async fn name_goals(reader: &RowReader<'_>, packet: &mut Packet) -> Result<(), T
     Ok(())
 }
 
-/// A sketch keeps no payload, so the Facts among the subjects are read to
-/// name the ones that are conversation turns or decisions.
-async fn name_facts(
+/// A sketch is short and keeps no payload, so the memories shown are read once
+/// for the rest ([`told`]).
+async fn read_shown(
     ctx: &ToolCtx,
     reader: &RowReader<'_>,
-    packet: &mut Packet,
-) -> Result<(), ToolError> {
-    let memory_ids = packet.ids_of(EntityKind::Fact);
+    shown: Vec<Entry>,
+) -> Result<Vec<Entry>, ToolError> {
+    let memory_ids: Vec<MemoryId> = shown
+        .iter()
+        .filter(|entry| entry.kind != EntityKind::Goal)
+        .map(|entry| MemoryId::new(entry.handle))
+        .collect();
     if memory_ids.is_empty() {
-        return Ok(());
+        return Ok(shown);
     }
     let read = reader
         .get_memories(&GetMemoriesReadRequest { memory_ids })
         .await?;
-    for memory in read.memories {
-        let id = memory.memory_id;
-        let why = why_uri(ctx, memory.schema_id.as_str(), id.into_inner());
-        packet.set_why(id, why);
-        let words = memory
+    Ok(told(ctx, shown, read.memories))
+}
+
+/// `shown` with what `read` says of its memories: the start of their text, who
+/// said a turn and when, and where a decision's reasons are. One that was
+/// forgotten or handed to another space since it was found is left out.
+fn told(ctx: &ToolCtx, mut shown: Vec<Entry>, read: Vec<MemorySnapshot>) -> Vec<Entry> {
+    let mut read: HashMap<(Uuid, crate::OwnerId), MemorySnapshot> = read
+        .into_iter()
+        .map(|memory| ((memory.memory_id.into_inner(), memory.owner), memory))
+        .collect();
+    shown.retain_mut(|entry| {
+        if entry.kind == EntityKind::Goal {
+            return true;
+        }
+        let Some(memory) = read.remove(&(entry.handle, entry.owner)) else {
+            return false;
+        };
+        entry.why = why_uri(ctx, memory.schema_id.as_str(), entry.handle);
+        entry.turn = memory
             .payload
             .as_ref()
-            .and_then(|payload| payload.display().turn);
-        if let Some(words) = words {
-            let turn = Turn::of(&words, memory.occurred_at, memory.created_at);
-            packet.set_turn(id, turn);
-        }
-    }
-    Ok(())
+            .and_then(|payload| payload.display().turn)
+            .map(|words| Turn::of(&words, memory.occurred_at, memory.created_at));
+        entry.text = memory
+            .text
+            .map(|text| start_of(&text))
+            .filter(|start| *start != entry.sketch);
+        true
+    });
+    shown
 }
 
 async fn collect_cue_touch(
@@ -399,7 +426,7 @@ async fn collect_cue_touch(
     if touch_ids.is_empty() {
         return Ok(());
     }
-    let sketches = load_sketches_in_order(reader, &touch_ids).await?;
+    let sketches = load_sketches_in_order(reader, &touch_ids, Some(owner)).await?;
     for sketch in sketches {
         packet.insert(ctx, &sketch, RecallReason::CueTouch);
         packet.set_head(sketch.id, true);
@@ -426,14 +453,10 @@ async fn collect_question(
     packet: &mut Packet,
 ) -> Result<AskedQuestion, ToolError> {
     let answer = question.ask(ctx).await?;
-    let ids: Vec<MemoryId> = answer.memories.iter().map(|hit| hit.memory).collect();
-    let sketches = load_sketches_in_order(reader, &ids).await?;
+    let sketches = load_sketches_in_order(reader, &answer.memories, answer.owner).await?;
     for sketch in sketches {
         packet.insert(ctx, &sketch, RecallReason::Question);
         packet.set_head(sketch.id, true);
-    }
-    for hit in answer.memories {
-        packet.set_why(hit.memory, hit.why);
     }
     let conversations = answer
         .turns
@@ -601,21 +624,25 @@ async fn collect_unassigned_goals(
 /// batch sketch rows in scan order; every leg of memories reads through this
 /// helper so `Packet` receives sketches in each leg's authoritative order
 /// (request order for subjects, newest-first for cue-touch, and search
-/// relevance order for question hits).
+/// relevance order for question hits). A leg that read one `space` keeps to it:
+/// a memory handed to another one since then is left out.
 async fn load_sketches_in_order(
     reader: &RowReader<'_>,
     ids: &[MemoryId],
+    space: Option<crate::OwnerId>,
 ) -> Result<Vec<crate::read_models::MemorySketch>, ToolError> {
     let sketches = reader.load_sketches(ids).await?;
-    Ok(ordered_sketches(ids, sketches))
+    Ok(ordered_sketches(ids, space, sketches))
 }
 
 fn ordered_sketches(
     ids: &[MemoryId],
+    space: Option<crate::OwnerId>,
     sketches: Vec<crate::read_models::MemorySketch>,
 ) -> Vec<crate::read_models::MemorySketch> {
     let mut by_id: HashMap<MemoryId, crate::read_models::MemorySketch> = sketches
         .into_iter()
+        .filter(|sketch| space.is_none_or(|space| sketch.owner == space))
         .map(|sketch| (sketch.id, sketch))
         .collect();
     ids.iter().filter_map(|id| by_id.remove(id)).collect()
@@ -631,12 +658,29 @@ struct Entry {
     /// `owner`'s space key, built once where the owner is read.
     space: String,
     is_head: bool,
+    text: Option<String>,
     turn: Option<Turn>,
     why: Option<String>,
     state: Option<GoalState>,
 }
 
 impl Entry {
+    fn into_sketch(self) -> RecallSketch {
+        RecallSketch {
+            handle: self.handle.to_string(),
+            space: Some(self.space),
+            kind: self.kind,
+            created_at: Some(MemoryId::new(self.handle).created_at()),
+            occurred_at: self.occurred_at,
+            sketch: self.sketch,
+            text: self.text,
+            reason: self.reason,
+            turn: self.turn,
+            why: self.why,
+            state: self.state,
+        }
+    }
+
     fn visible(&self, filter: Option<EntityKind>) -> bool {
         (self.kind != EntityKind::Perspective || self.is_head)
             && filter.is_none_or(|filter| kind_matches(filter, self.kind))
@@ -738,6 +782,7 @@ impl Packet {
             owner: sketch.owner,
             space: super::memory_spaces::space_key_for_owner(ctx, sketch.owner),
             is_head,
+            text: None,
             turn: None,
             why: None,
             state: None,
@@ -748,18 +793,6 @@ impl Packet {
     fn set_head(&mut self, id: MemoryId, is_head: bool) {
         if let Some(&idx) = self.by_id.get(&id.into_inner()) {
             self.entries[idx].is_head = is_head;
-        }
-    }
-
-    fn set_turn(&mut self, id: MemoryId, turn: Turn) {
-        if let Some(&idx) = self.by_id.get(&id.into_inner()) {
-            self.entries[idx].turn = Some(turn);
-        }
-    }
-
-    fn set_why(&mut self, id: MemoryId, why: Option<String>) {
-        if let Some(&idx) = self.by_id.get(&id.into_inner()) {
-            self.entries[idx].why = why;
         }
     }
 
@@ -822,7 +855,7 @@ impl Packet {
             .collect()
     }
 
-    fn finish(mut self, filter: Option<EntityKind>, limit: u32) -> Vec<RecallSketch> {
+    fn finish(mut self, filter: Option<EntityKind>, limit: u32) -> Vec<Entry> {
         self.entries.retain(|entry| entry.visible(filter));
         // Stable sort groups entries by `RecallReason` while preserving each
         // leg's insertion order inside `self.entries`.
@@ -836,22 +869,8 @@ impl Packet {
         {
             std::mem::swap(last, goal);
         }
+        self.entries.truncate(limit as usize);
         self.entries
-            .into_iter()
-            .take(limit as usize)
-            .map(|entry| RecallSketch {
-                handle: entry.handle.to_string(),
-                space: Some(entry.space),
-                kind: entry.kind,
-                created_at: Some(MemoryId::new(entry.handle).created_at()),
-                occurred_at: entry.occurred_at,
-                sketch: entry.sketch,
-                reason: entry.reason,
-                turn: entry.turn,
-                why: entry.why,
-                state: entry.state,
-            })
-            .collect()
     }
 }
 
@@ -877,6 +896,15 @@ fn truncate_sketch(text: &str) -> String {
         return trimmed.to_string();
     }
     trimmed.chars().take(SKETCH_CHARS).collect()
+}
+
+/// The first `TEXT_CHARS` characters of `body`, marked where more follows.
+fn start_of(body: &str) -> String {
+    let (mut start, cut) = super::search_memories::truncate_body(body.trim(), TEXT_CHARS);
+    if cut {
+        start.push('…');
+    }
+    start
 }
 
 fn require_cue(question: Option<&str>, subjects: &[String]) -> Result<(), ToolError> {
@@ -999,6 +1027,80 @@ mod tests {
         assert!(require_cue(None, &["00000000-0000-8000-8000-000000000001".into()]).is_ok());
     }
 
+    fn read(n: u128, owner: u128, text: &str) -> MemorySnapshot {
+        let owner = crate::UserId::new(Uuid::from_u128(owner)).into();
+        MemorySnapshot {
+            memory_id: MemoryId::new(Uuid::from_u128(n)),
+            series: crate::SeriesHandle::new(Uuid::from_u128(n)),
+            kind: EntityKind::Fact,
+            schema_id: crate::SchemaId::new("test/note-v1".into()),
+            schema_version: crate::SchemaVersion::new(1),
+            owner,
+            writer: crate::WriterAttribution {
+                by: owner.into_inner(),
+                via: None,
+            },
+            guided_by: Vec::new(),
+            created_at: time::OffsetDateTime::UNIX_EPOCH,
+            occurred_at: None,
+            text: Some(text.into()),
+            tags: Vec::new(),
+            payload: None,
+        }
+    }
+
+    #[test]
+    fn a_memory_forgotten_or_moved_since_it_was_found_is_not_shown() {
+        let subject = crate::UserId::new(Uuid::from_u128(1));
+        let ctx = super::super::memory_spaces::test_ctx::ctx_for(subject, vec![]);
+        let mut packet = Packet::new();
+        for (n, kind, title) in [
+            (10, EntityKind::Fact, "kept"),
+            (20, EntityKind::Fact, "gone"),
+            (25, EntityKind::Fact, "moved"),
+            (30, EntityKind::Goal, "goal"),
+        ] {
+            packet.insert(&ctx, &sketch(n, kind, title), RecallReason::Question);
+        }
+
+        let now = vec![read(10, 1, "its body"), read(25, 2, "in another space")];
+        let shown: Vec<_> = told(&ctx, packet.finish(None, 4), now)
+            .into_iter()
+            .map(|entry| (entry.sketch, entry.text))
+            .collect();
+
+        assert_eq!(
+            shown,
+            [
+                ("kept".into(), Some("its body".into())),
+                ("goal".into(), None)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_recall_of_one_space_leaves_out_what_was_handed_to_another() {
+        let here = sketch(10, EntityKind::Fact, "here");
+        let mut gone = sketch(20, EntityKind::Fact, "gone");
+        gone.owner = crate::UserId::new(Uuid::from_u128(2)).into();
+        let (ids, both) = ([here.id, gone.id], vec![here.clone(), gone]);
+
+        assert_eq!(ordered_sketches(&ids, None, both.clone()), both);
+        assert_eq!(ordered_sketches(&ids, Some(here.owner), both), [here]);
+    }
+
+    /// The cut keeps the first characters exactly, a space at the end too.
+    #[test]
+    fn the_start_of_a_text_is_its_first_characters() {
+        let whole = "a".repeat(TEXT_CHARS);
+        assert_eq!(start_of(&whole), whole);
+        let spaced = format!("{} b", "a".repeat(TEXT_CHARS - 1));
+        assert_eq!(
+            start_of(&spaced),
+            format!("{} …", "a".repeat(TEXT_CHARS - 1))
+        );
+    }
+
     #[test]
     fn packet_preserves_question_rank_order_under_cap() {
         let subject = crate::UserId::new(Uuid::from_u128(1));
@@ -1014,12 +1116,12 @@ mod tests {
         let mut packet = Packet::new();
         packet.insert(&ctx, &s, RecallReason::Subject);
         packet.set_head(s.id, true);
-        for hit in ordered_sketches(&ranked_ids, vec![a.clone(), b.clone(), c.clone()]) {
+        for hit in ordered_sketches(&ranked_ids, None, vec![a.clone(), b.clone(), c.clone()]) {
             packet.insert(&ctx, &hit, RecallReason::Question);
             packet.set_head(hit.id, true);
         }
 
-        let kept: Vec<(String, RecallReason)> = packet
+        let kept: Vec<(Uuid, RecallReason)> = packet
             .finish(None, 3)
             .into_iter()
             .map(|row| (row.handle, row.reason))
@@ -1027,9 +1129,9 @@ mod tests {
         assert_eq!(
             kept,
             vec![
-                (s.id.into_inner().to_string(), RecallReason::Subject),
-                (c.id.into_inner().to_string(), RecallReason::Question),
-                (a.id.into_inner().to_string(), RecallReason::Question),
+                (s.id.into_inner(), RecallReason::Subject),
+                (c.id.into_inner(), RecallReason::Question),
+                (a.id.into_inner(), RecallReason::Question),
             ]
         );
     }
@@ -1120,6 +1222,7 @@ mod wire_tests {
             created_at: Some(time::OffsetDateTime::UNIX_EPOCH + time::Duration::days(1)),
             occurred_at: Some(time::OffsetDateTime::UNIX_EPOCH),
             sketch: "s".into(),
+            text: Some("t".into()),
             reason: RecallReason::CueTouch,
             turn: None,
             why: None,
@@ -1130,7 +1233,7 @@ mod wire_tests {
             serde_json::json!({
                 "handle": "h", "space": "current", "kind": "Fact",
                 "created_at": "1970-01-02T00:00:00Z", "occurred_at": "1970-01-01T00:00:00Z",
-                "sketch": "s", "reason": "cue_touch"
+                "sketch": "s", "text": "t", "reason": "cue_touch"
             })
         );
         for (reason, word) in [
