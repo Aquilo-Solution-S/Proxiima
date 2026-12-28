@@ -1,7 +1,7 @@
 //! The question of a recall: the search's own read, without a page after it.
 
 use super::conversations::{RECALL_TURNS, TurnSearch};
-use super::later::{Asked, FirstRead, later_memory_places, with_later};
+use super::related::{Asked, FirstRead, RelatedPlaces, with_related};
 use super::{
     PreparedSearch, SearchConversations, SearchMemoriesArgs, SearchMemoriesMode,
     SearchMemoriesSupersession, StatementShared, ToolCtx, ToolError, effective_body_max_chars,
@@ -26,8 +26,8 @@ pub(in super::super) struct RecallQuestion<'a> {
 }
 
 pub(in super::super) struct RecallAnswer {
-    /// Best first, then the newer ones near the best, each with the owner it was
-    /// found with.
+    /// Best first, then those that belong to the best one, each with the owner it
+    /// was found with.
     pub(in super::super) memories: Vec<(MemoryId, crate::OwnerId)>,
     /// `None` where `kind` asks for no Facts.
     pub(in super::super) turns: Option<SearchConversations>,
@@ -128,7 +128,7 @@ impl RecallQuestion<'_> {
             degraded,
         };
         let (memories, turns, degraded) =
-            with_later(asked, memories, self.later_memories(), turns).await;
+            with_related(asked, memories, self.related_places(), turns).await?;
         Ok(RecallAnswer {
             memories: memories
                 .hits
@@ -147,12 +147,12 @@ impl RecallQuestion<'_> {
         })
     }
 
-    /// The places for memories newer than the best match.
-    fn later_memories(&self) -> u32 {
+    /// The places for memories that belong to the best match.
+    fn related_places(&self) -> RelatedPlaces {
         if self.shows_memories {
-            later_memory_places(self.limit)
+            RelatedPlaces::of(self.limit)
         } else {
-            0
+            RelatedPlaces::default()
         }
     }
 
@@ -182,5 +182,26 @@ impl RecallQuestion<'_> {
             skip: 0,
             stores: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_recall_that_shows_memories_has_places_for_related_ones() {
+        let places = |shows_memories| {
+            RecallQuestion {
+                query: "who minds the hut",
+                kind: None,
+                limit: 16,
+                shows_memories,
+                space: None,
+            }
+            .related_places()
+        };
+        assert_eq!(places(false), RelatedPlaces::default());
+        assert_eq!(places(true), RelatedPlaces::of(16));
     }
 }

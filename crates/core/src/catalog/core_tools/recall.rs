@@ -96,7 +96,8 @@ pub struct RecallOutput {
     ///
     /// Also `true` where only a second question failed, the one for the turns
     /// said later (`Proxiima.Search.laterTurnsMax`) or for the newer memories
-    /// (`Proxiima.Search.laterMemoriesMax`): then those are missing.
+    /// (`Proxiima.Search.laterMemoriesMax`): then those are missing. Those that
+    /// share a name with the best match need no vectors.
     pub degraded_to_lexical: bool,
 }
 
@@ -206,7 +207,10 @@ pub struct RecallSketch {
     pub state: Option<GoalState>,
 }
 
-/// Why a sketch is in the packet, in packet order.
+/// Why a sketch is in the packet, in packet order. `question` stands on the
+/// matches and on what belongs to the best of them: memories newer than it and
+/// near to it (`Proxiima.Search.laterMemoriesMax`), and memories that share a
+/// name with it, or a part of one (`Proxiima.Search.sameNamesMax`).
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
 )]
@@ -214,8 +218,6 @@ pub struct RecallSketch {
 pub enum RecallReason {
     Subject,
     CueTouch,
-    /// It matches the question, or is newer than the best match and near to it
-    /// (`Proxiima.Search.laterMemoriesMax`).
     Question,
     AssignedGoal,
     UnassignedGoal,

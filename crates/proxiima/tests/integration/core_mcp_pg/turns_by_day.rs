@@ -472,7 +472,7 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Statements {
 }
 
 /// `read`'s answer and the statements it sent, on a runtime of one thread.
-async fn statements_of<T>(read: impl Future<Output = T>) -> (T, usize) {
+pub(super) async fn statements_of<T>(read: impl Future<Output = T>) -> (T, usize) {
     use tracing_subscriber::layer::SubscriberExt as _;
     static COUNTING: std::sync::Once = std::sync::Once::new();
     COUNTING.call_once(|| {

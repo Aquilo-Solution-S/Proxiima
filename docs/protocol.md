@@ -265,7 +265,7 @@ space the caller may read. A Goal that holds words of the query is a
 after the memories, where they leave a place; with `kind: "Goal"` these Goals follow the `subjects`. A Goal's sketch says its
 `state`, except that of an older version among the `subjects`; a Goal the
 caller loses while the recall runs can lack it too. The packet preserves each leg's order (request order for `subject`,
-relevance for `question` with the newer memories named below after the matches,
+relevance for `question` with the related memories named below after the matches,
 newest-first for `cue_touch` and the other Goals).
 Its question leg leaves
 out the schemas whose contracts declare them out of recall, among them raw
@@ -282,8 +282,22 @@ They stand after the matches, the nearest first, and are `question` sketches too
 one that matched the question as well stands only here. A Fact's time is when it
 was observed. A recall with `limit` 1 has no place for them and one with `kind`
 `Goal` shows no memories: neither asks for them. If a space of the recall could not
-be asked by vectors, or this second question fails, the matches keep every place
+be asked by vectors, or this second question fails, the matches keep these places
 and `degraded_to_lexical` is `true`.
+
+What the best memory names, another one often says more about, and the question
+does not name it: "the van is booked through Oskar", "Oskar only reads text
+messages". So a recall also searches its spaces for the names in the best
+memory that the question does not hold, words with a capital letter or a digit
+from 0 to 9 (`or` aside, which a search takes for its own word),
+where a rarer one counts more and one with a sign inside, as `atlas-42`, is
+found by a part of it too; a piece of a longer word is no name. It gives at most
+[`Proxiima.Search.sameNamesMax`](ledger.md#search) places to what it finds, after
+the newer ones and with them never more than half. This needs no vectors. In a
+script without capital letters it looks only for what holds a digit.
+
+Related memories take their places also where fewer memories match than `limit`:
+such an answer can hold more than the matches, never more than `limit`.
 
 When question matches fill the packet, the first eligible Goal motivated
 by an explicitly supplied current Perspective can take the last question

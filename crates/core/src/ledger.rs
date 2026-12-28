@@ -1185,8 +1185,16 @@ macro_rules! ledger {
     (Proxiima.Search.laterMemoriesMax) => {
         2
     };
-    // Turns, or memories, read for the later ones a recall shows, nearest first: those from before the best one are passed over, and so is what keeps its place.
-    (Proxiima.Search.laterRead) => {
+    // The most places of a recall's sketches that go to memories holding a name that the best one holds and the question does not, the rarer the name the more it counts: the last ones, and with those for newer memories never more than half. A name is a word with a capital letter or a digit from 0 to 9, `or` aside; one with a sign inside, as `atlas-42`, is found by a part of it too, and a piece of a longer word is none. What the best one names, another memory often says more about.
+    (Proxiima.Search.sameNamesMax) => {
+        2
+    };
+    // What a recall reads for the memories that belong to the best one it found, for the newer ones and for those with its names each, best first: what keeps its place is passed over, and so is what must be newer and is not.
+    (Proxiima.Search.relatedRead) => {
+        10
+    };
+    // Turns read for the later ones a recall shows, nearest first. More than for memories, since a talk continued in another place leaves copies of its turns: they are merged, and each takes a place of the read.
+    (Proxiima.Search.laterTurnsRead) => {
         24
     };
     // Turns read for each one shown, so that copies are merged before the list is cut.

@@ -7,7 +7,9 @@ use proxiima_core::OwnerId;
 use proxiima_core::embedding::{BoundEmbeddingClient, EmbeddingClient, LlmError};
 use proxiima_core::test_fixtures::TestEmbeddingRouter;
 use serde_json::{Value, json};
+use tokio::sync::oneshot;
 
+use super::super::turns_by_day::statements_of;
 use super::{TwoOwnerFixture, call_test_model_tool, clone_split_core_db};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -20,6 +22,8 @@ struct SharedWords {
     /// Whether it refuses a text of several lines, as a talk's words are.
     refuses_talks: AtomicBool,
     hands_over: Mutex<Option<HandOver>>,
+    /// Told of the next text of several lines, which waits for the answer.
+    halts: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
 }
 
 /// The route of `owner` goes on to `next` once a text was embedded.
@@ -39,6 +43,7 @@ impl SharedWords {
             texts: Mutex::default(),
             refuses_talks: AtomicBool::new(false),
             hands_over: Mutex::default(),
+            halts: Mutex::default(),
         })
     }
 
@@ -57,6 +62,13 @@ impl EmbeddingClient for SharedWords {
                 retry_after: None,
                 message: "refused".into(),
             });
+        }
+        let halt = text
+            .contains('\n')
+            .then(|| self.halts.lock().expect("halts").take());
+        if let Some((asked, go)) = halt.flatten() {
+            asked.send(()).expect("somebody waits");
+            go.await.expect("an answer");
         }
         if let Some(HandOver {
             router,
@@ -360,28 +372,181 @@ async fn a_recall_shows_what_was_noted_later_on_the_matter_it_found() -> TestRes
 }
 
 /// A recall of Goals reads the Perspectives near the question for the Goals they
-/// motivate, and shows none of them: it asks for no newer one.
+/// motivate, and shows none of them: it asks for none that belongs to the best.
 #[tokio::test]
 async fn a_recall_of_goals_asks_once() -> TestResult {
     let split_db = clone_split_core_db("proxiima_later_goals").await?;
     let home = Home::boot(split_db.name()).await?;
     let noted = json!({"space": "current", "title": "note", "body": "a door was left open"});
     let noted = home.call("core_remember", noted).await?;
-    let claim = json!({"space": "current", "claim": "Detlef minds our hut in winter",
-        "confidence": 70, "subjects": [noted["handle"]]});
-    let stance = home.call("core_interpret", claim).await?;
-    let goal = json!({"action": "set", "space": "current",
-        "schema_id": "core/simple-text-v1", "title": "Buy a lock", "text": "Buy a lock",
-        "body": {}, "evidence": [noted["handle"]],
-        "motivated_by": [stance["handle"]]});
-    home.call("core_goal", goal).await?;
+    let stances = [
+        ("Detlef minds our hut in winter", "Buy a lock"),
+        ("our boat needs paint", "Buy a brush"),
+    ];
+    for (claim, goal) in stances {
+        let claim = json!({"space": "current", "claim": claim, "confidence": 70,
+            "subjects": [noted["handle"]]});
+        let stance = home.call("core_interpret", claim).await?;
+        let goal = json!({"action": "set", "space": "current",
+            "schema_id": "core/simple-text-v1", "title": goal, "text": goal, "body": {},
+            "evidence": [noted["handle"]], "motivated_by": [stance["handle"]]});
+        home.call("core_goal", goal).await?;
+    }
     let engine = home.fixture.built.host().engine();
     engine.drain_embedding_jobs(20).await?;
 
+    // The fewest of five, as other statements can fall among a recall's.
+    let statements = async |question: &str| -> TestResult<usize> {
+        let mut fewest = usize::MAX;
+        for _ in 0..5 {
+            let [own, group] = [&home.own, &home.group].map(|provider| provider.texts().len());
+            let recall = home.call("core_recall", json!({"query": question, "kind": "Goal"}));
+            let (answer, sent) = statements_of(recall).await;
+            let answer = answer?;
+            let goals = answer["sketches"].as_array().ok_or("sketches")?;
+            assert!(goals.iter().all(|goal| goal["kind"] == "Goal"), "{answer}");
+            let mut titles: Vec<_> = goals
+                .iter()
+                .filter_map(|goal| goal["sketch"].as_str())
+                .collect();
+            titles.sort_unstable();
+            assert_eq!(titles, ["Buy a brush", "Buy a lock"], "{answer}");
+            assert_eq!(home.own.texts()[own..], [question]);
+            assert_eq!(home.group.texts().len(), group);
+            fewest = fewest.min(sent);
+        }
+        Ok(fewest)
+    };
+    let best_names_somebody = statements(QUESTION).await?;
+    let best_names_nobody = statements("what does our boat need").await?;
+    assert!(best_names_nobody > 0, "the statements are counted");
+    assert_eq!(best_names_somebody, best_names_nobody);
+    home.fixture.shutdown().await;
+    Ok(())
+}
+
+/// Who the best note names, another note says more about, of any day and in any
+/// space of the recall. It shares no word with the question, and finding it asks
+/// no provider.
+#[tokio::test]
+async fn a_recall_shows_what_shares_a_name_with_the_best_note() -> TestResult {
+    let split_db = clone_split_core_db("proxiima_same_names").await?;
+    let home = Home::boot(split_db.name()).await?;
+    let provider = BoundEmbeddingClient::bind(home.own.clone())?;
+    let router = &home.fixture.router;
+    router.set_owner(home.fixture.shared, Some(provider));
+    let best = "Detlef minds our hut in winter";
+    let own = [
+        (9, best),
+        (1, "Detlef reads letters alone"),
+        (2, "our car"),
+        (3, "our cat"),
+        (4, "an old hut"),
+        (5, "a hut burned"),
+        (6, "in may"),
+        (7, "in june"),
+        (8, "a winter coat"),
+    ];
+    home.note("current", &own).await?;
+    let group = &home.fixture.shared_space;
+    home.note(group, &[(1, "the Detlefsens moved")]).await?;
+    let names = |shown: &[String]| {
+        let mut names: Vec<_> = shown
+            .iter()
+            .filter(|note| note.contains("Detlef"))
+            .cloned()
+            .collect();
+        names.sort();
+        names
+    };
+    let [alone, minds] = ["Detlef reads letters alone", best].map(str::to_owned);
+
     let before = home.own.texts().len();
-    let (shown, answer) = home.recall_notes(json!({"kind": "Goal"})).await?;
-    assert_eq!(shown, ["Buy a lock"], "{answer}");
-    assert_eq!(home.own.texts()[before..], [QUESTION]);
+    let (shown, answer) = home
+        .recall_notes(json!({"limit": 8, "space": "current"}))
+        .await?;
+    assert_eq!((shown.len(), &shown[0]), (8, &minds), "{answer}");
+    assert_eq!(names(&shown), [minds.clone(), alone.clone()], "{answer}");
+    let later = format!("{QUESTION}\nnote {best}");
+    assert_eq!(home.own.texts()[before..], [QUESTION, &later]);
+
+    // A piece of a longer word is no name.
+    let (shown, answer) = home.recall_notes(json!({"limit": 8})).await?;
+    assert_eq!(names(&shown), [minds.clone(), alone.clone()], "{answer}");
+    let theirs = "Detlef has no telephone";
+    home.note(group, &[(1, theirs)]).await?;
+    let (shown, answer) = home.recall_notes(json!({"limit": 8})).await?;
+    assert_eq!(names(&shown), [theirs, &minds, &alone], "{answer}");
+
+    // Half of four places are for newer notes, none is left for a name.
+    let (shown, answer) = home.recall_notes(json!({"limit": 4})).await?;
+    assert_eq!(names(&shown), [&*minds], "{answer}");
+
+    // The names of a note need no vectors.
+    for owner in [home.fixture.personal, home.fixture.shared] {
+        router.set_owner(owner, None);
+    }
+    let (shown, answer) = home.recall_notes(json!({"limit": 8})).await?;
+    assert_eq!(answer["degraded_to_lexical"], true, "{answer}");
+    assert_eq!(names(&shown), [theirs, &minds, &alone], "{answer}");
+    home.fixture.shutdown().await;
+    Ok(())
+}
+
+/// A note superseded while the recall runs is found in its first version by the
+/// question and in its second by the best note's words. It stands once.
+#[tokio::test]
+async fn a_note_superseded_during_a_recall_stands_once() -> TestResult {
+    let split_db = clone_split_core_db("proxiima_later_version").await?;
+    let home = Home::boot(split_db.name()).await?;
+    let own = [
+        (1, "Detlef minds our hut in winter"),
+        (3, "in winter we ski"),
+        (4, "our car"),
+        (5, "our cat"),
+        (6, "in may"),
+    ];
+    home.note("current", &own).await?;
+    let first = json!({"space": "current", "title": "note", "body": "Detlef has our hut key",
+        "observed_at": "2026-03-02T09:00:00Z"});
+    let first = home.call("core_remember", first).await?;
+    let engine = home.fixture.built.host().engine();
+    engine.drain_embedding_jobs(20).await?;
+
+    let ((asked, is_asked), (go, goes)) = (oneshot::channel(), oneshot::channel());
+    *home.own.halts.lock().expect("halts") = Some((asked, goes));
+    let supersede = async {
+        is_asked.await?;
+        let second = json!({"space": "current", "title": "note",
+            "body": "Detlef minds the hut key", "observed_at": "2026-03-07T09:00:00Z",
+            "supersedes": first["handle"], "idempotency_key": "second"});
+        home.call("core_remember", second).await?;
+        let drained = engine.drain_embedding_jobs(20).await?;
+        assert_eq!(
+            (drained.processed, drained.failed),
+            (1, 0),
+            "it has a vector"
+        );
+        go.send(()).map_err(|()| "the recall is gone")?;
+        TestResult::Ok(())
+    };
+    let args = json!({"limit": 6, "space": "current"});
+    let recall = async {
+        let recalled = home.recall_notes(args).await;
+        // A recall that asks nothing more would leave the other side waiting.
+        drop(home.own.halts.lock().expect("halts").take());
+        recalled
+    };
+    let (recalled, superseded) = tokio::join!(recall, supersede);
+    superseded?;
+    let (shown, answer) = recalled?;
+    assert_eq!(answer["degraded_to_lexical"], false, "{answer}");
+    let keys = shown.iter().filter(|note| note.contains("key"));
+    assert_eq!(
+        keys.collect::<Vec<_>>(),
+        ["Detlef has our hut key"],
+        "{answer}"
+    );
     home.fixture.shutdown().await;
     Ok(())
 }
