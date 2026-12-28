@@ -89,7 +89,7 @@ async fn served_hybrid_rescues_bilingual_queries_and_pages_with_raw_leg_floors()
         ] {
             let first = search(&tools, &authz, owner, query, None, None).await?;
             let hit = &first["memories"][0];
-            assert_eq!(hit["memory_id"], semantic.to_string());
+            assert_eq!(hit["memory"], semantic.to_string());
             assert!((number(hit, "score") - 0.75 / 21.0).abs() < 0.000_001);
             assert!((number(hit, "similarity_score") - 0.8).abs() < 0.000_001);
             assert_eq!(number(hit, "lexical_score").to_bits(), 0.0_f64.to_bits());
@@ -97,7 +97,7 @@ async fn served_hybrid_rescues_bilingual_queries_and_pages_with_raw_leg_floors()
             let cursor = first["next_cursor"].as_str().expect("hybrid cursor");
             let second = search(&tools, &authz, owner, query, Some(cursor), None).await?;
             let hit = &second["memories"][0];
-            assert_eq!(hit["memory_id"], lexical.to_string());
+            assert_eq!(hit["memory"], lexical.to_string());
             assert!((number(hit, "score") - 0.25 / 21.0).abs() < 0.000_001);
             assert!(number(hit, "lexical_score") > 0.0, "rescue term must contribute");
             assert_eq!(number(hit, "similarity_score").to_bits(), 0.0_f64.to_bits());
@@ -106,7 +106,7 @@ async fn served_hybrid_rescues_bilingual_queries_and_pages_with_raw_leg_floors()
             assert!(second["next_cursor"].is_null());
             let floored = search(&tools, &authz, owner, query, None, Some(0.5)).await?;
             assert_eq!(floored["memories"].as_array().expect("hits").len(), 1);
-            assert_eq!(floored["memories"][0]["memory_id"], semantic.to_string());
+            assert_eq!(floored["memories"][0]["memory"], semantic.to_string());
             assert!(number(&floored["memories"][0], "score") < 0.5);
             assert_eq!(floored["has_more"], false);
         }
@@ -176,7 +176,7 @@ async fn a_window_by_meaning_holds_no_turn_without_a_time() -> TestResult {
             .as_array()
             .expect("memories")
             .iter()
-            .map(|hit| hit["memory_id"].as_str().expect("memory").to_owned())
+            .map(|hit| hit["memory"].as_str().expect("memory").to_owned())
             .collect()
     };
 

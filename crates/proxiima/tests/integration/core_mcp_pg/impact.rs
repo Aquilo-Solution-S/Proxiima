@@ -158,10 +158,10 @@ async fn preview_predicts_the_head_across_a_forgotten_revision_without_cascading
             &preview,
             &[link(&estimate, "Abstraction", "origin", &last, 1, true)],
         );
-        assert_eq!(env.read(&head).await?["handle"], last);
+        assert_eq!(env.read(&head).await?["memory"], last);
         env.call("core_forget", json!({"memory": last})).await?;
         assert_eq!(
-            env.read(&head).await?["handle"],
+            env.read(&head).await?["memory"],
             preview["head_after_forget"]
         );
         let retained = env.read(&format!("proxiima://memory/{estimate}")).await?;

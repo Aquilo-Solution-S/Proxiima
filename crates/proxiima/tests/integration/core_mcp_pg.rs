@@ -1447,7 +1447,7 @@ async fn a_remembered_observation_reads_back_when_it_occurred() {
             .as_array()
             .expect("memories array")
             .iter()
-            .find(|hit| hit["memory_id"] == backdated_id.into_inner().to_string())
+            .find(|hit| hit["memory"] == backdated_id.into_inner().to_string())
             .unwrap_or_else(|| panic!("the backdated Fact is found: {found}"));
         assert_eq!(hit["created_at"], read_created_at);
         assert_eq!(parse(&hit["occurred_at"]), observed);

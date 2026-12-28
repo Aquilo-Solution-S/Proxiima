@@ -179,7 +179,7 @@ async fn forgetting_the_last_source_is_allowed_and_the_derived_memory_stays_read
             &format!("proxiima://memory/{perspective}"),
         )
         .await?;
-        assert_eq!(read["handle"], perspective.as_str(), "{read}");
+        assert_eq!(read["memory"], perspective.as_str(), "{read}");
         let lineage = read_test_model_resource(
             &tools,
             authz.clone(),
@@ -264,7 +264,7 @@ async fn the_owner_restores_a_forgotten_memory_through_core_restore() {
             "the memory came back"
         );
         let back = read(memory.clone()).await?;
-        assert_eq!(back["handle"], memory.as_str(), "{back}");
+        assert_eq!(back["memory"], memory.as_str(), "{back}");
 
         let again = call("core_restore", serde_json::json!({"memory": memory})).await?;
         assert_eq!(
@@ -361,7 +361,7 @@ async fn forget_and_restore_follow_an_explicit_memory_space() {
                 .any(|row| row["memory"] == memory),
             "{before}"
         );
-        assert_eq!(read(memory.clone()).await?["handle"], memory);
+        assert_eq!(read(memory.clone()).await?["memory"], memory);
 
         let key = shared.clone();
         call(
@@ -393,7 +393,7 @@ async fn forget_and_restore_follow_an_explicit_memory_space() {
                 .iter()
                 .any(|row| row["memory"] == memory)
         );
-        assert_eq!(read(memory.clone()).await?["handle"], memory);
+        assert_eq!(read(memory.clone()).await?["memory"], memory);
 
         // Selector failures use the same spring as core_remember, for both
         // lifecycle tools. A visible group without write authority is refused.
@@ -452,7 +452,7 @@ async fn forget_and_restore_follow_an_explicit_memory_space() {
         assert_eq!(viewer_remember.kind(), CoreMcpErrorKind::NotAuthorized);
         assert_eq!(viewer_forget.kind(), viewer_remember.kind());
         assert_eq!(viewer_restore.kind(), viewer_remember.kind());
-        assert_eq!(read(memory.clone()).await?["handle"], memory);
+        assert_eq!(read(memory.clone()).await?["memory"], memory);
         built.shutdown().await;
         Ok(())
     }

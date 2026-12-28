@@ -766,7 +766,7 @@ read. A listed id is a pointer: opening it is an ordinary read, which may
 answer `not_found`. `proxiima://memory/{id}` reads the version
 named (`version=exact`, the default); `?version=head` returns the newest
 version of its series the caller may read, from this store or from the store
-that issued the UUID, and the output's `handle` and `series` say which version
+that issued the UUID, and the output's `memory` and `series` say which version
 and series that is.
 
 Each Goal version reads in `change` what its write did: `kind` (`set`,

@@ -6,7 +6,7 @@ use common::{create_core_db, db_url, drop_db, storage};
 use proxiima_core::SpiiceServices;
 use proxiima_core::ToolCaller;
 use proxiima_core::test_fixtures::authenticated_context;
-use proxiima_core::{AuthPath, AuthzContext, Engine, MemoryId, OwnerId, SpiiceRegistry, UserId};
+use proxiima_core::{AuthPath, AuthzContext, Engine, OwnerId, SpiiceRegistry, UserId};
 use proxiima_server::{AuthContext, ToolHost};
 use proxiima_storage_pg::PgStorage;
 use proxiima_storage_pg::test_fixtures::{TestGoal, TestMemory};
@@ -118,7 +118,6 @@ async fn core_read_resources_return_bare_uuids_and_author() -> Result<(), Box<dy
         .await?;
     assert_eq!(fetched["memory"], format!("{derived}"));
     assert_eq!(fetched["kind"], "Abstraction");
-    assert_eq!(fetched["handle"], format!("{derived}"));
     assert_eq!(fetched["body"], "derived lineage memory");
     assert!(
         fetched.get("neighbor_edges").is_none(),
@@ -248,8 +247,6 @@ async fn search_results_expose_structured_memory_id() -> Result<(), Box<dyn std:
         .as_array()
         .and_then(|memories| memories.first())
         .expect("search returns the inserted memory");
-    let structured_id = MemoryId::new(serde_json::from_value(result["memory_id"].clone())?);
-    assert_eq!(structured_id.into_inner(), memory_id);
     assert_eq!(result["memory"], format!("{memory_id}"));
 
     drop(server);

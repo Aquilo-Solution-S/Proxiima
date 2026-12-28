@@ -543,7 +543,7 @@ async fn a_goal_read_names_the_head_of_each_bound_series() {
         let goal = read(&env, format!("proxiima://goal/{}", s.goal)).await?;
         assert_links(&goal, &[s.child_link()], &[s.work_link()]);
         let head = read(&env, format!("proxiima://memory/{}", s.work_head)).await?;
-        assert_eq!(head["handle"], serde_json::json!(s.work_head), "{head}");
+        assert_eq!(head["memory"], serde_json::json!(s.work_head), "{head}");
         assert_eq!(head["series"], serde_json::json!(s.series), "{head}");
         Ok(())
     }
