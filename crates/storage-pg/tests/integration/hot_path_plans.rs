@@ -30,11 +30,12 @@ use proxiima_storage_pg::verbs::fact_embeddings::{
 use proxiima_storage_pg::verbs::query::{
     ancestor_hop_sql_for_tests, conversation_listing_sql_for_tests, descendant_hop_sql_for_tests,
     explain_owned_head_handle_for_tests, goal_visible_memories_sql_for_tests,
-    inbound_pin_sql_for_tests, memory_page_sql_for_tests, next_turns_sql_for_tests,
-    ranked_candidate_sql_for_tests, ranked_projection_sql_for_tests, search_admit_sql_for_tests,
-    search_owners_sql_for_tests, semantic_candidate_admission_sql_for_tests,
-    set_hnsw_search_sql_for_tests, staged_candidate_sql_for_tests, staged_probe_sql_for_tests,
-    substring_candidate_sql_for_tests, substring_sql_for_tests,
+    inbound_pin_sql_for_tests, live_heads_count_sql_for_tests, memory_page_sql_for_tests,
+    next_turns_sql_for_tests, ranked_candidate_sql_for_tests, ranked_projection_sql_for_tests,
+    search_admit_sql_for_tests, search_owners_sql_for_tests,
+    semantic_candidate_admission_sql_for_tests, set_hnsw_search_sql_for_tests,
+    staged_candidate_sql_for_tests, staged_probe_sql_for_tests, substring_candidate_sql_for_tests,
+    substring_sql_for_tests,
 };
 use proxiima_storage_pg::verbs::{
     fresh_backlog_estimate_sql_for_tests, noted_sentences_sql_for_tests,
@@ -3304,4 +3305,62 @@ async fn inbound_page_probes_the_pin_index_under_rls() -> Result<(), Box<dyn std
     let observed: i64 = sqlx::query_scalar(probes).fetch_one(pool).await?;
     assert!(observed > initial, "expected a memory_refs_gin probe");
     Ok(())
+}
+
+/// The reader's notes in a store where most rows are its own, so a plan that
+/// walks the whole table looks cheap.
+const MOST_NOTES: i32 = 3_000;
+
+/// The count of a reader's current memories asks the Goal route the same few
+/// times however many notes another owner holds. The row policy asks it for
+/// each row of another owner that no cheaper condition has ruled out, and one
+/// ask costs far more than reading the row.
+#[tokio::test]
+async fn a_memory_count_asks_no_goal_route_about_other_owners_rows() {
+    let db_name = format!("proxiima_test_{}", Uuid::now_v7().simple());
+    if let Err(e) = create_core_db(&db_name).await {
+        panic!("PG required for tests but admin connect failed: {e}");
+    }
+    let url = db_url(&db_name);
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let pg = PgStorage::connect_for_tests(url.clone()).await?;
+        let pool = pg.pool_for_tests();
+        // Sessions opened from here on count function calls.
+        sqlx::raw_sql(
+            "DO $track$ BEGIN
+                 EXECUTE format('ALTER DATABASE %I SET track_functions = ''all''',
+                                current_database());
+             END $track$",
+        )
+        .execute(pool)
+        .await?;
+        let reader = Uuid::now_v7();
+        seed_owners_corpus(pool, &[(reader, MOST_NOTES)], reader, 0).await?;
+        let (runtime_url, _) = split_role_urls(&db_name).await?;
+        let mut asked = Vec::new();
+        for neighbour_notes in [100, 500] {
+            let neighbour = Uuid::now_v7();
+            seed_owners_corpus(pool, &[(neighbour, neighbour_notes)], neighbour, 0).await?;
+            sqlx::raw_sql("VACUUM (ANALYZE) proxiima_core.memory, proxiima_core.memory_head")
+                .execute(pool)
+                .await?;
+            let mut session = sqlx::PgConnection::connect(&runtime_url).await?;
+            let mut tx = session.begin().await?;
+            bind_reader_scope(&mut tx, reader, Some(&reader.to_string())).await?;
+            let counted = sqlx::query(live_heads_count_sql_for_tests())
+                .bind(vec![reader])
+                .fetch_all(&mut *tx)
+                .await?;
+            assert_eq!(counted.len(), 1, "every note is a Fact");
+            let facts: i64 = sqlx::Row::try_get(&counted[0], 1)?;
+            assert_eq!(facts, i64::from(MOST_NOTES));
+            asked.push(goal_reads(&mut tx).await?.0);
+        }
+        assert!(asked[0] > 0, "the calls are counted: {asked:?}");
+        assert_eq!(asked[0], asked[1], "calls beside 100, then 600 other notes");
+        Ok(())
+    }
+    .await;
+    let _ = drop_db(&db_name).await;
+    result.expect("memory count plan check failed");
 }

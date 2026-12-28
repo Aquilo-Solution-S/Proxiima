@@ -28,6 +28,9 @@ pub(crate) use citations::citations_of_facts_on_connection;
 pub(crate) use citations::facts_citing_object_on_connection;
 pub(crate) use counts::count_memories_on_connection;
 #[cfg(any(test, feature = "testkit"))]
+#[doc(hidden)]
+pub use counts::live_heads_count_sql_for_tests;
+#[cfg(any(test, feature = "testkit"))]
 pub use edges::inbound_pin_sql_for_tests;
 pub(crate) use edges::{
     load_inbound_pin_nodes_on_connection, load_pin_nodes_on_connection,
