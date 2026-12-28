@@ -75,6 +75,67 @@ async fn recency_upgrade_reuses_existing_core_index_names() -> Result<(), Box<dy
     Ok(())
 }
 
+/// A store with search rows filed under another schema than their memory's,
+/// beside the right row and alone, gets the memory key and keeps the right row.
+#[tokio::test]
+async fn the_memory_key_upgrade_drops_misfiled_search_rows()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (pg, _database) = proxiima_storage_pg::test_fixtures::fresh_pg("core_memory_key").await;
+    let pool = pg.pool_for_tests();
+    let user = proxiima_core::UserId::new(uuid::Uuid::now_v7());
+    proxiima_storage_pg::test_fixtures::create_user(pool, user).await?;
+    let person = proxiima_core::OwnerId::from(user);
+    let mut memories = Vec::new();
+    for _ in 0..2 {
+        let fact = proxiima_storage_pg::test_fixtures::TestMemory::fact();
+        memories.push(fact.create(&pg, person).await?.memory_id.into_inner());
+    }
+    let mut before = pool.begin().await?;
+    sqlx::raw_sql(
+        "ALTER TABLE proxiima_core.projection
+             DROP CONSTRAINT projection_pkey, ADD PRIMARY KEY (memory_id, schema_id);
+         DELETE FROM public._sqlx_migrations WHERE version = 108;",
+    )
+    .execute(&mut *before)
+    .await?;
+    let [doubled, alone] = memories[..] else {
+        unreachable!("two memories")
+    };
+    for (memory, schema) in [
+        (doubled, "core/test-fact-v1"),
+        (doubled, "core/utterance-v1"),
+        (alone, "core/utterance-v1"),
+    ] {
+        sqlx::query(
+            "INSERT INTO proxiima_core.projection (memory_id, schema_id, owner_id, search_tsv)
+             VALUES ($1, $2, $3, to_tsvector('simple', 'words'))",
+        )
+        .bind(memory)
+        .bind(schema)
+        .bind(person.into_inner())
+        .execute(&mut *before)
+        .await?;
+    }
+    before.commit().await?;
+
+    apply_current_migrations(&pg).await?;
+
+    let kept: Vec<(uuid::Uuid, String)> = sqlx::query_as(
+        "SELECT memory_id, schema_id FROM proxiima_core.projection ORDER BY memory_id",
+    )
+    .fetch_all(pool)
+    .await?;
+    assert_eq!(kept, [(doubled, "core/test-fact-v1".to_owned())]);
+    let key: i32 = sqlx::query_scalar(
+        "SELECT cardinality(conkey) FROM pg_constraint
+          WHERE conrelid = 'proxiima_core.projection'::regclass AND contype = 'p'",
+    )
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(key, 1);
+    Ok(())
+}
+
 trait DatabaseFixture {
     fn pool_for_tests(&self) -> &sqlx::PgPool;
 }

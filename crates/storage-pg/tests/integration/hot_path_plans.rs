@@ -1322,6 +1322,98 @@ async fn a_large_owner_authorizes_only_its_window() {
     result.expect("large-owner bounded admission failed");
 }
 
+/// How often two owners take turns writing their notes.
+const WRITING_TURNS: i32 = 40;
+
+/// Ranking words that most notes carry reads no row through the primary key. A
+/// primary key that also held the schema would be read whole for it, over every
+/// owner's rows.
+#[tokio::test]
+async fn a_common_word_does_not_read_the_projections_primary_key() {
+    let db_name = format!("proxiima_test_{}", Uuid::now_v7().simple());
+    if let Err(e) = create_core_db(&db_name).await {
+        panic!("PG required for tests but admin connect failed: {e}");
+    }
+    let url = db_url(&db_name);
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let pg = PgStorage::connect_for_tests(url.clone()).await?;
+        let pool = pg.pool_for_tests();
+        let reader = OwnerId::from(UserId::new(Uuid::now_v7()));
+        let neighbour = OwnerId::from(UserId::new(Uuid::now_v7()));
+        // As long as a short note is: the table then outweighs its indexes.
+        let text = (0..40).fold("needle".to_owned(), |text, word| {
+            format!("{text} filler{word}")
+        });
+        // Written in turns, as people write: neither one's rows lie together, and
+        // the planner prices the primary key, which follows the time, lowest.
+        for _ in 0..WRITING_TURNS {
+            for (owner, notes) in [
+                (reader, LARGE_OWNER_NOTES / WRITING_TURNS),
+                (neighbour, NEIGHBOUR_MATCHES / WRITING_TURNS),
+            ] {
+                seed_projection_corpus(pool, owner, &text, notes).await?;
+            }
+        }
+        // Seven in ten rows are of another schema, as a conversation's turns are.
+        sqlx::raw_sql(
+            "UPDATE proxiima_core.projection SET schema_id = 'core/utterance-v1'
+              WHERE abs(hashtext(memory_id::text) % 10) > 2;
+             CLUSTER proxiima_core.projection USING projection_pkey",
+        )
+        .execute(pool)
+        .await?;
+        sqlx::raw_sql(
+            "VACUUM (ANALYZE) proxiima_core.memory_head, proxiima_core.memory,
+                 proxiima_core.projection, proxiima_core.agent_note_v1",
+        )
+        .execute(pool)
+        .await?;
+        let mut tx = pool.begin().await?;
+        sqlx::query("SET LOCAL ROLE proxiima_search")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "SELECT set_config('app.proxiima_scope', 'owner', true),
+                    set_config('app.owner', $1, true)",
+        )
+        .bind(format!("{{{}}}", reader.into_inner()))
+        .execute(&mut *tx)
+        .await?;
+        // The prices of a store on flash, whose projection no plan reads whole.
+        sqlx::raw_sql("SET LOCAL random_page_cost = 1.1; SET LOCAL enable_seqscan = off")
+            .execute(&mut *tx)
+            .await?;
+        // No note holds `omega`: the second query ranks by its rescue stage.
+        for query in ["needle", "needle omega"] {
+            let reads = "SELECT pg_stat_get_xact_tuples_returned(
+                             'proxiima_core.projection_pkey'::regclass)";
+            let before: i64 = sqlx::query_scalar(reads).fetch_one(&mut *tx).await?;
+            let rows = sqlx::query(
+                "SELECT t FROM proxiima_core.search_lexical_candidates(
+                     $1, $2, NULL, NULL, NULL, NULL, $3, $4, true, false, true, NULL, false)",
+            )
+            .bind(query)
+            .bind(LEXICAL_WINDOW)
+            .bind(vec![reader.into_inner()])
+            .bind(vec!["core/agent-note-v1", "core/agent-derivation-v1"])
+            .fetch_all(&mut *tx)
+            .await?;
+            let after: i64 = sqlx::query_scalar(reads).fetch_one(&mut *tx).await?;
+            assert_eq!(rows.len(), usize::try_from(LEXICAL_WINDOW)?, "{query}");
+            assert_eq!(
+                after - before,
+                0,
+                "{query}: rows read through the primary key"
+            );
+        }
+        tx.rollback().await?;
+        Ok(())
+    }
+    .await;
+    let _ = drop_db(&db_name).await;
+    result.expect("common-word projection reads failed");
+}
+
 /// The lexical candidate function reads the scope's owners once per
 /// statement, not once for each row its tsquery matches: a rescue that ranks
 /// thousands of rows asks for them as often as one that ranks a few.

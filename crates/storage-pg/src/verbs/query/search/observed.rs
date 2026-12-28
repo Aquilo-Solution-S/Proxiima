@@ -13,8 +13,7 @@ use super::{
 
 /// Only the oldest id of a full batch starts another function call. The
 /// function orders by id in recency mode, independently of lexical scores.
-/// Each version belongs to one schema (see `projection_insert_sql`), so
-/// the projection key `(memory_id, schema_id)` yields one row per version.
+/// The projection is keyed by memory, so it yields one row per version.
 fn matches_sql(table: &str, substring: bool, dated: bool) -> Result<SqlText, StorageError> {
     let name = crate::search_candidates::function_name(table, substring)?;
     let mut sql = SqlText::new(

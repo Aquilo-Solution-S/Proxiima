@@ -204,15 +204,22 @@ pub fn projection_artifacts(
     }))
 }
 
-/// Install the table's recency access path on a populated spiice during
-/// migration. PostgreSQL chooses an available name; the table can already
-/// have an equivalent index from its own migrations.
-pub(crate) fn install_recency_index(table: &str) -> Result<SqlText, StorageError> {
+/// Give a populated spiice's table the recency access path and the memory key
+/// core's own table got by migration. PostgreSQL chooses an available index
+/// name; the table can already have either from its own migrations.
+pub(crate) fn install_access_paths(table: &str) -> Result<SqlText, StorageError> {
     let relation = SqlText::from(&PgIdent::table(table)?);
-    Ok(SqlText::fill(
+    let mut sql = SqlText::new("");
+    for migration in [
         include_str!("../migrations/0084_projection_owner_schema_recency.sql"),
-        &[("proxiima_core.projection", &relation)],
-    ))
+        include_str!("../migrations/0108_projection_memory_key.sql"),
+    ] {
+        sql.push_text(&SqlText::fill(
+            migration,
+            &[("proxiima_core.projection", &relation)],
+        ));
+    }
+    Ok(sql)
 }
 
 /// The `CREATE TABLE` of a projection table and, in a spiice's schema, the
@@ -241,6 +248,7 @@ fn create_table_sql(
             create.push("\n                     ").push(key.inline);
         }
     }
+    // The key as released; `install_access_paths` leaves the memory alone in it.
     create.push(",\n    PRIMARY KEY (memory_id, schema_id)\n);");
     if keys == CoreKeys::Installer {
         let schema_ident = PgIdent::name(schema)?;

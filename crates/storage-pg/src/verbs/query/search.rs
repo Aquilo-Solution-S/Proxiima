@@ -1,7 +1,7 @@
 //! `core_search_memories` — projection-first content search.
 //!
 //! **ONE ranked call per participating spiice.** Not one per schema:
-//! the projection row is keyed `(memory_id, schema_id)` and carries the
+//! a memory has one projection row, which names its schema and carries the
 //! vector, the tags and the language, so the whole of a spiice's lexical
 //! surface is a composite-index scan with `schema_id` as a row predicate.
 //!
@@ -428,9 +428,9 @@ fn core_search_spiices<'a>(
         if !req.tags.is_empty() && projection.tag_column.is_none() {
             continue;
         }
-        // Keyed by schema, not by sidecar table: the projection row is
-        // keyed `(memory_id, schema_id)` and the scan filters `schema_id`,
-        // so a table shared by two schemas must be scanned for both.
+        // Keyed by schema, not by sidecar table: the scan filters the
+        // projection row's `schema_id`, so a table shared by two schemas must
+        // be scanned for both.
         by_schema
             .entry(projection.schema_id.as_str())
             .or_insert(projection);

@@ -234,6 +234,9 @@ pub async fn stage_previous_head(
              END IF;
          END $$",
         "DROP INDEX proxiima_core.projection_owner_id_schema_id_memory_id_idx",
+        "ALTER TABLE proxiima_core.projection
+             DROP CONSTRAINT projection_pkey,
+             ADD PRIMARY KEY (memory_id, schema_id)",
         "DROP INDEX proxiima_core.memory_via_idx",
         "DROP INDEX proxiima_core.memory_forgotten_owner_t_idx",
         "DROP INDEX proxiima_core.utterance_v1_conversation_idx",

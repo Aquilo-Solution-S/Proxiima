@@ -66,6 +66,10 @@ struct Seed {
     owners: [Uuid; 2],
     // Each owner's independent oracle is fact, abstraction, perspective, Goal.
     entities: Vec<Entity>,
+    // Facts of the first owner that no core row is seeded for: the key of the
+    // row the second owner holds, and of the row the write check inserts.
+    foreign_child: Uuid,
+    unwritten: Uuid,
 }
 
 async fn seed_memory(admin: &PgPool, owner: Uuid, kind: &str, anchor: Option<Uuid>) -> Uuid {
@@ -135,7 +139,12 @@ async fn seed_entities(admin: &PgPool) -> Seed {
             .await
             .unwrap();
     assert_eq!(goal_memory_rows, 0, "Goals have no parent memory row");
-    Seed { owners, entities }
+    Seed {
+        foreign_child: seed_memory(admin, owners[0], "fact", None).await,
+        unwritten: seed_memory(admin, owners[0], "fact", None).await,
+        owners,
+        entities,
+    }
 }
 
 async fn settings(connection: &mut PgConnection) -> Vec<Option<String>> {
@@ -362,7 +371,7 @@ async fn seed_core(fixture: &Fixture, seed: &Seed) {
         insert_core_row(
             &mut admin,
             table,
-            seed.entities[0].id,
+            seed.foreign_child,
             seed.owners[1],
             "predicate/foreign",
         )
@@ -538,7 +547,7 @@ async fn assert_core_writes(fixture: &Fixture, seed: &Seed, table: &CoreTable) {
     insert_core_row(
         &mut transaction,
         table,
-        seed.entities[0].id,
+        seed.unwritten,
         seed.owners[0],
         "predicate/write",
     )

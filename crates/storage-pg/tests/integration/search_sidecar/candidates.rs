@@ -319,16 +319,31 @@ async fn migrated_spiice_presence_skips_an_owners_other_schemas() -> TestResult 
         .execute(pool).await?;
     super::super::hot_path_plans::seed_projection_corpus(pool, owner, "needle", 4_000).await?;
     super::super::hot_path_plans::seed_projection_corpus(pool, neighbour, "needle", 1).await?;
+    // The spiice's own memories: a search row carries its memory's schema.
+    let mut seeding = pool.begin().await?;
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *seeding)
+        .await?;
     sqlx::query(
-        "INSERT INTO proxiima_docs.projection (memory_id, schema_id, owner_id, search_tsv)
-         SELECT memory_id, CASE WHEN owner_id = $1 THEN 'docs/other-v1' ELSE 'docs/section-v1' END,
-                owner_id, search_tsv FROM proxiima_core.projection",
+        "WITH filed AS (
+             UPDATE proxiima_core.memory
+                SET schema_id = CASE WHEN owner_id = $1 THEN 'docs/other-v1'
+                                     ELSE 'docs/section-v1' END
+              RETURNING t, schema_id)
+         INSERT INTO proxiima_docs.projection (memory_id, schema_id, owner_id, search_tsv)
+         SELECT p.memory_id, filed.schema_id, p.owner_id, p.search_tsv
+           FROM proxiima_core.projection p JOIN filed ON filed.t = p.memory_id",
     )
     .bind(owner.into_inner())
-    .execute(pool)
+    .execute(&mut *seeding)
     .await?;
+    seeding.commit().await?;
     install_docs_candidates(pool).await?;
     install_docs_candidates(pool).await?;
+    let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM proxiima_docs.projection")
+        .fetch_one(pool)
+        .await?;
+    assert_eq!(kept, 4_001, "the installation keeps every search row");
     let indexes: Vec<String> = sqlx::query_scalar(
         "SELECT indexdef FROM pg_indexes WHERE schemaname = 'proxiima_docs'
           AND tablename = 'projection' ORDER BY indexname",
@@ -375,7 +390,7 @@ async fn migrated_spiice_presence_skips_an_owners_other_schemas() -> TestResult 
 }
 
 #[tokio::test]
-async fn migrated_spiice_keeps_an_existing_unique_recency_index() -> TestResult {
+async fn migrated_spiice_keeps_its_recency_index_and_gets_the_memory_key() -> TestResult {
     let (pg, _database) = fresh_pg("spiice_unique_recency").await;
     let pool = pg.pool_for_tests();
     create_docs_projection(pool).await?;
@@ -386,11 +401,19 @@ async fn migrated_spiice_keeps_an_existing_unique_recency_index() -> TestResult 
     .execute(pool)
     .await?;
     let indexes = "SELECT indexrelid::bigint FROM pg_index
-                    WHERE indrelid = 'proxiima_docs.projection'::regclass ORDER BY indexrelid";
+                    WHERE indrelid = 'proxiima_docs.projection'::regclass AND NOT indisprimary
+                    ORDER BY indexrelid";
     let before: Vec<i64> = sqlx::query_scalar(indexes).fetch_all(pool).await?;
     install_docs_candidates(pool).await?;
     let after: Vec<i64> = sqlx::query_scalar(indexes).fetch_all(pool).await?;
     assert_eq!(before, after);
+    let key: String = sqlx::query_scalar(
+        "SELECT pg_get_constraintdef(oid) FROM pg_constraint
+          WHERE conrelid = 'proxiima_docs.projection'::regclass AND contype = 'p'",
+    )
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(key, "PRIMARY KEY (memory_id)");
     Ok(())
 }
 

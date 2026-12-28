@@ -488,11 +488,10 @@ impl PgSidecarRegistryFrozen {
     /// filling the bind. `entries` is keyed by `(schema_id, version, kind)`, so
     /// selecting by table alone matches whichever entry for that table comes
     /// first and runs for every dumped table, including the extra sidecars a
-    /// memory may be stamped with. A memory has one `schema_id` and
-    /// `projection` is keyed `(memory_id, schema_id)`, so at most one of those
-    /// tables can produce a row: the one belonging to the memory's own schema,
-    /// which is what the write path does. Selecting on both leaves no accident
-    /// in either direction.
+    /// memory may be stamped with. A memory has one `schema_id` and one search
+    /// row, so at most one of those tables can produce it: the one belonging to
+    /// the memory's own schema, which is what the write path does. Selecting on
+    /// both leaves no accident in either direction.
     ///
     /// # Errors
     ///
@@ -720,8 +719,8 @@ impl PgSidecarRegistryFrozen {
         let mut findings = Vec::new();
 
         // Class one. Keyed on `(table, schema)` rather than on the table:
-        // sibling registrations may share one sidecar table and the
-        // projection is keyed `(memory_id, schema_id)`.
+        // sibling registrations may share one sidecar table, each with a
+        // schema of its own.
         let mut projected: Vec<(&str, &str, &str, &'static str)> = self
             .entries
             .values()

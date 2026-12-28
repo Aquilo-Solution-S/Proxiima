@@ -360,10 +360,10 @@ fn candidate_definitions_for_projection(
             .push("(")
             .push(ARGUMENT_TYPES)
             .push(");");
-        // A spiice may already have run its table migration. Its index
-        // belongs to the projection table and survives function replacement.
+        // A spiice may already have run its table migration. Its indexes
+        // belong to the projection table and survive function replacement.
         let forward = if matches!(kind, CandidateKind::Lexical) && schema != "proxiima_core" {
-            let mut sql = crate::projection::install_recency_index(table)?;
+            let mut sql = crate::projection::install_access_paths(table)?;
             sql.push("\n").push_text(&installed);
             sql
         } else {

@@ -845,7 +845,7 @@ async fn the_connect_default_resolves_surfaces_through_the_registry() {
 async fn every_declared_key_that_is_unique_is_unique_in_the_catalog() {
     /// Declared keys with no unique index behind them, and why each is
     /// tolerable. Alphabetical.
-    const NOT_UNIQUE: [&str; 11] = [
+    const NOT_UNIQUE: [&str; 10] = [
         // PK is (t, slot): one version introduces several sentences.
         // Exported; the PK breaks the ties.
         "proxiima_core.decision_sentence",
@@ -866,8 +866,6 @@ async fn every_declared_key_that_is_unique_is_unique_in_the_catalog() {
         // PK is (t, memory): one memory may have several other-store
         // origins. Exported; the PK breaks the ties.
         "proxiima_core.memory_external_origin",
-        // PK is (memory_id, schema_id): one memory projects per schema.
-        "proxiima_core.projection",
         // The declared key is the owner column, and an owner publishes many
         // Facts. ExportRule::DerivedFrom, so no bundle orders by it.
         "proxiima_core.publication_origin",
