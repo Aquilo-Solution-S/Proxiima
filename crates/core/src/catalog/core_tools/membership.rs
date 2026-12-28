@@ -21,7 +21,7 @@ const MEMBER_CURSOR: wire_cursor::FingerprintedCursor = wire_cursor::Fingerprint
     rebind_hint: "repeat the group that produced it",
 };
 
-use super::memory_spaces::MemorySpaceKey;
+use super::memory_spaces::{MemorySpaceKey, unknown_space};
 
 pub const CORE_MEMBERSHIP_ACTIONS: &[CoreActionMeta] = &[
     CoreActionMeta {
@@ -336,11 +336,7 @@ fn resolve_group(ctx: &ToolCtx, raw: &str) -> Result<GroupId, ToolError> {
     let owner = match MemorySpaceKey::parse(raw) {
         Some(MemorySpaceKey::Current) => ctx.owner(),
         Some(MemorySpaceKey::Owner(owner)) => owner,
-        None => {
-            return Err(ToolError::InvalidInput(format!(
-                "unknown memory space: {raw}"
-            )));
-        }
+        None => return Err(unknown_space(raw)),
     };
     // The caller's own id is its personal owner, never a group. Whether any
     // other id names a group is the registry's to say: a membership write

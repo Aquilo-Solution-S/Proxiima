@@ -19,7 +19,7 @@ use crate::{ToolCtx, ToolError};
 
 use super::citation_of_fact::{FactCitationOutput, fact_citation_output};
 use super::memory::search::{NeighborEdge, neighbor_edges_from_rows};
-use super::memory::util::MAX_TAGS;
+use super::memory::util::{MAX_TAGS, not_a_timestamp};
 use super::memory_spaces::ResolvedMemorySpace;
 use super::turn::{Listed, StoredTurn, Turn, TurnCopy, TurnPlace, merge_copies};
 
@@ -3416,6 +3416,8 @@ fn parse_rfc3339(
     basis: SearchTimeBasis,
 ) -> Result<Option<time::OffsetDateTime>, ToolError> {
     raw.map(|value| {
+        let at = time::OffsetDateTime::parse(value, &Rfc3339)
+            .map_err(|err| not_a_timestamp(field, err))?;
         // The RFC 3339 parser silently discards digits beyond nanoseconds.
         // Losing a nonzero digit could move an inclusive bound onto a Fact.
         if basis == SearchTimeBasis::Observed
@@ -3427,9 +3429,7 @@ fn parse_rfc3339(
                 "{field} accepts at most nine fractional second digits for observed searches"
             )));
         }
-        time::OffsetDateTime::parse(value, &Rfc3339).map_err(|err| {
-            ToolError::InvalidInput(format!("{field} must be an RFC3339 timestamp: {err}"))
-        })
+        Ok(at)
     })
     .transpose()
 }

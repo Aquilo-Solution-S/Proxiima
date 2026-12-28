@@ -5,7 +5,7 @@ use futures::future::BoxFuture;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::memory_spaces::MemorySpaceKey;
+use super::memory_spaces::{MemorySpaceKey, unknown_space};
 use crate::catalog::{Replay, ToolAudience, ToolEffect};
 use crate::protocol::tool as protocol_tool;
 use crate::{KeepDays, OwnerId, SchemaId};
@@ -129,9 +129,6 @@ fn resolve_space(ctx: &ToolCtx, raw: Option<&str>) -> Result<OwnerId, ToolError>
     match MemorySpaceKey::parse(raw.unwrap_or("current")) {
         Some(MemorySpaceKey::Current) => Ok(ctx.owner()),
         Some(MemorySpaceKey::Owner(owner)) => Ok(owner),
-        None => Err(ToolError::InvalidInput(format!(
-            "unknown memory space: {}",
-            raw.unwrap_or_default()
-        ))),
+        None => Err(unknown_space(raw.unwrap_or_default())),
     }
 }

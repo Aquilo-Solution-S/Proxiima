@@ -157,8 +157,7 @@ impl SpiiceRegistry {
                     effect,
                 });
                 let ctx = ctx.with_authz(authz);
-                let typed: T::Args = serde_json::from_value(args)
-                    .map_err(|e| ToolError::InvalidInput(e.to_string()))?;
+                let typed: T::Args = decode_args(args)?;
                 let output = T::call(ctx, typed).await?;
                 let mut result = serialize_tool_output(output)?;
                 // Only a flat IgnoreAndReport tool can have dropped anything;
@@ -192,6 +191,14 @@ impl SpiiceRegistry {
         });
         Ok(())
     }
+}
+
+/// The tool's typed arguments, or why they do not fit. The refusal names the
+/// argument, except where the arguments are an enum tagged by its action:
+/// serde buffers those before it reads them.
+fn decode_args<T: serde::de::DeserializeOwned>(args: serde_json::Value) -> Result<T, ToolError> {
+    serde_path_to_error::deserialize(args)
+        .map_err(|refused| ToolError::InvalidInput(refused.to_string()))
 }
 
 fn validate_argument_policy<T: Tool>() -> Result<(), SpiiceRegistryError> {
@@ -768,8 +775,24 @@ mod unknown_field_policy_tests {
         assert_eq!(err.kind(), ToolErrorKind::InvalidInput);
         assert!(
             matches!(err, ToolError::InvalidInput(ref message)
-                if message.contains("does not accept field(s): has_more")),
+                if message.contains("does not accept field(s): has_more; it accepts: text")),
             "got {err:?}",
         );
+    }
+
+    /// A refused value names the argument it stands in; what no single
+    /// argument is at fault for names none.
+    #[tokio::test]
+    async fn a_refused_value_names_its_argument() {
+        for (args, said) in [
+            (
+                serde_json::json!({ "text": 5 }),
+                "text: invalid type: integer `5`, expected a string",
+            ),
+            (serde_json::json!({}), "missing field `text`"),
+        ] {
+            let err = call(StrictEcho::NAME, args).await.expect_err(said);
+            assert_eq!(err.to_string(), format!("invalid input: {said}"));
+        }
     }
 }

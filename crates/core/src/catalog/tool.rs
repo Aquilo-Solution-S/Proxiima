@@ -722,8 +722,9 @@ impl ActionArgSpec {
         if !unexpected.is_empty() {
             unexpected.sort();
             return Err(ToolError::InvalidInput(format!(
-                "{tool_name} action `{action}` does not accept field(s): {}",
-                unexpected.join(", ")
+                "{tool_name} action `{action}` does not accept field(s): {}; {}",
+                unexpected.join(", "),
+                accepted_fields(self.allowed_fields)
             )));
         }
 
@@ -741,6 +742,20 @@ impl ActionArgSpec {
         }
         Ok(())
     }
+}
+
+/// What a refusal of an unknown field offers instead. The operator label is
+/// left out: no call needs it, and REST takes it from a header alone.
+fn accepted_fields<S: AsRef<str>>(fields: &[S]) -> String {
+    let names: Vec<&str> = fields
+        .iter()
+        .map(AsRef::as_ref)
+        .filter(|name| *name != super::contract::OPERATOR_LABEL_FIELD)
+        .collect();
+    if names.is_empty() {
+        return "it takes no arguments".into();
+    }
+    format!("it accepts: {}", names.join(", "))
 }
 
 #[derive(Clone, Copy)]
@@ -872,8 +887,9 @@ pub(crate) fn prepare_flat_tool_args(
     unexpected.sort();
     match policy {
         UnknownFieldPolicy::Refuse => Err(ToolError::InvalidInput(format!(
-            "{tool_name} does not accept field(s): {}",
-            unexpected.join(", ")
+            "{tool_name} does not accept field(s): {}; {}",
+            unexpected.join(", "),
+            accepted_fields(properties)
         ))),
         UnknownFieldPolicy::IgnoreAndReport => {
             for field in &unexpected {
@@ -1049,13 +1065,27 @@ mod flat_tool_tests {
         let mut args = serde_json::json!({ "query": "x", "spaces": [], "bogus": 1 });
         let err = prepare_flat_tool_args(
             "core_search_memories",
-            &["query".to_string(), "spaces".to_string()],
+            &["query", "model_id", "spaces"].map(String::from),
             &mut args,
             UnknownFieldPolicy::Refuse,
         )
         .expect_err("unknown field rejected");
         assert!(
-            matches!(err, ToolError::InvalidInput(ref m) if m.contains("does not accept field(s): bogus")),
+            matches!(err, ToolError::InvalidInput(ref m)
+                if m == "core_search_memories does not accept field(s): bogus; it accepts: query, spaces"),
+            "got {err:?}",
+        );
+    }
+
+    #[test]
+    fn a_tool_without_arguments_says_so() {
+        let mut args = serde_json::json!({ "bogus": 1 });
+        let refuse = UnknownFieldPolicy::Refuse;
+        let err = prepare_flat_tool_args("core_memory_spaces", &[], &mut args, refuse)
+            .expect_err("unknown field rejected");
+        assert!(
+            matches!(err, ToolError::InvalidInput(ref m)
+                if m == "core_memory_spaces does not accept field(s): bogus; it takes no arguments"),
             "got {err:?}",
         );
     }

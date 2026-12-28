@@ -141,11 +141,20 @@ pub fn resolve_space_owner(
     owner
         .map(|owner| space_for(ctx, own_owner(ctx), owner))
         .ok_or_else(|| {
-            ToolError::InvalidInput(raw.map_or_else(
-                || "current memory space is not accessible".to_string(),
-                |key| format!("unknown memory space: {key}"),
-            ))
+            raw.map_or_else(
+                || ToolError::InvalidInput("current memory space is not accessible".into()),
+                unknown_space,
+            )
         })
+}
+
+/// The refusal of a space key, the same whether no space has it or the caller
+/// may not use the one that does.
+pub(super) fn unknown_space(key: &str) -> ToolError {
+    ToolError::InvalidInput(format!(
+        "unknown memory space: {key}; {} lists the spaces you can use",
+        crate::protocol::tool::CORE_MEMORY_SPACES
+    ))
 }
 
 /// The caller's own space, for a call that writes there

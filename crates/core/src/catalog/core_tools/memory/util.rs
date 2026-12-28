@@ -151,13 +151,21 @@ pub(super) fn fingerprint_revised_version(
 /// Returns [`ToolError::InvalidInput`] when the value is not RFC3339.
 pub fn parse_observed_at(raw: Option<&str>) -> Result<Option<time::OffsetDateTime>, ToolError> {
     raw.map(|raw| {
-        time::OffsetDateTime::parse(raw, &time::format_description::well_known::Rfc3339).map_err(
-            |err| {
-                ToolError::InvalidInput(format!("observed_at must be an RFC3339 timestamp: {err}"))
-            },
-        )
+        time::OffsetDateTime::parse(raw, &time::format_description::well_known::Rfc3339)
+            .map_err(|err| not_a_timestamp("observed_at", err))
     })
     .transpose()
+}
+
+/// The refusal of a time argument: what it takes, by example, and why this
+/// value is none.
+pub(in crate::catalog::core_tools) fn not_a_timestamp(
+    field: &str,
+    err: time::error::Parse,
+) -> ToolError {
+    ToolError::InvalidInput(format!(
+        "{field} must be an RFC 3339 timestamp such as 2026-01-31T00:00:00Z: {err}"
+    ))
 }
 
 /// Upper bound on distinct normalized tags per memory.

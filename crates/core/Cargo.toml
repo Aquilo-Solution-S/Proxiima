@@ -21,6 +21,7 @@ testkit = []
 fluent-uri = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+serde_path_to_error = { workspace = true }
 sqlx = { workspace = true }
 uuid = { workspace = true }
 thiserror = { workspace = true }

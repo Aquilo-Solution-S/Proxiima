@@ -706,7 +706,7 @@ async fn a_remote_point_read_validates_space_and_reports_the_returned_owner() {
         .expect_err("an explicit unreadable space is refused");
     assert!(matches!(
         error,
-        ToolError::InvalidInput(message) if message == format!("unknown memory space: {unreadable}")
+        ToolError::InvalidInput(message) if message == format!("unknown memory space: {unreadable}; core_memory_spaces lists the spaces you can use")
     ));
 
     assert_eq!(store.reads.load(std::sync::atomic::Ordering::Relaxed), 0);
