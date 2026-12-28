@@ -384,7 +384,9 @@ fn owner_head_page_sql(filters: &[GoalFilter], fetch_limit: u64) -> SqlText {
 }
 
 /// Keep the indexed owner stream and merge only explicitly granted Goal heads.
-/// Goal controller owners remain selectors, never owner-role entries.
+/// Goal controller owners remain selectors, never owner-role entries. A person
+/// can hold several grants on one Goal, of their own and of their groups: they
+/// are one row before the page is cut.
 fn audience_head_page_sql(filters: &[GoalFilter], fetch_limit: u64) -> SqlText {
     let owner = owner_head_page_sql(filters, fetch_limit);
     let columns = goal_columns();
@@ -392,14 +394,14 @@ fn audience_head_page_sql(filters: &[GoalFilter], fetch_limit: u64) -> SqlText {
     guests
         .push_text(&columns)
         .push(
-            " FROM proxiima_core.goal_grants_held() a \
+            " FROM (SELECT DISTINCT goal_handle, controller_generation \
+                      FROM proxiima_core.goal_grants_held() WHERE reads_goal) a \
          JOIN proxiima_core.goal_head h ON h.handle=a.goal_handle \
          JOIN proxiima_core.goal g ON g.t=h.t",
         )
         .push(EVIDENCE_IN_FORCE)
         .push(
-            " WHERE a.reads_goal \
-           AND a.controller_generation=h.authority_generation \
+            " WHERE a.controller_generation=h.authority_generation \
            AND g.owner_id=ANY($1::uuid[])",
         );
     append_goal_filters(&mut guests, filters, GoalFilter::head_predicate);

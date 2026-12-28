@@ -1,6 +1,7 @@
 //! A listed goal, and the single-goal read, name the space the goal lives in;
 //! a goal write answers with the owner it wrote the version in.
 
+use super::decisions::{Shop, TestResult};
 use super::{
     AgentMemoryApp, GroupId, OwnerId, PgStorage, Proxiima, Relation, Role, UserId, Uuid,
     call_test_model_tool, clone_split_core_db, read_test_model_resource, seed_group_membership,
@@ -445,4 +446,65 @@ async fn a_goal_names_the_space_it_lives_in() {
     }
     .await;
     result.expect("goal space test failed");
+}
+
+/// A person holds a Goal through a grant of their own and one of their group.
+/// The list shows it once, and it takes one place of the page.
+#[tokio::test]
+async fn a_goal_granted_twice_takes_one_place_of_a_page() -> TestResult {
+    let shop = Shop::new("proxiima_goal_granted_twice").await?;
+    let result: TestResult = async {
+        let mut shared = Vec::new();
+        for title in ["one", "two", "three", "four"] {
+            let set = shop
+                .call(
+                    "core_goal",
+                    serde_json::json!({
+                        "action": "set", "schema_id": "core/simple-text-v1",
+                        "title": title, "text": title,
+                    }),
+                )
+                .await?;
+            let goal = set["goal_handle"].as_str().ok_or("goal")?.to_owned();
+            for subject in [shop.colleague, shop.group] {
+                shop.call(
+                    "core_goal",
+                    serde_json::json!({
+                        "action": "grant_access", "goal_handle": goal,
+                        "subject": subject.into_inner(),
+                        "read_ceiling": "None", "write_ceiling": "None",
+                    }),
+                )
+                .await?;
+            }
+            shared.insert(0, goal);
+        }
+
+        let page = async |after: &str| -> TestResult<(Vec<String>, serde_json::Value)> {
+            let page = shop
+                .env
+                .read_as_member(
+                    shop.colleague,
+                    &shop.theirs,
+                    &format!("proxiima://goals?limit=3{after}"),
+                )
+                .await?;
+            let goals = page["goals"].as_array().ok_or("goals")?;
+            let handles = goals.iter().filter_map(|goal| goal["handle"].as_str());
+            Ok((
+                handles.map(str::to_owned).collect(),
+                page["next_cursor"].clone(),
+            ))
+        };
+        let (first, next) = page("").await?;
+        assert_eq!(first, shared[..3], "newest first");
+        let cursor = next.as_str().ok_or("a fourth Goal follows")?;
+        let (second, next) = page(&format!("&cursor={cursor}")).await?;
+        assert_eq!(second, shared[3..]);
+        assert_eq!(next, serde_json::Value::Null);
+        Ok(())
+    }
+    .await;
+    shop.env.shutdown().await;
+    result
 }
