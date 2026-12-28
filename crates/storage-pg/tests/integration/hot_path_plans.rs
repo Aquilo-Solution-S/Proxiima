@@ -511,6 +511,10 @@ async fn hot_path_plans_use_expected_indexes() {
                     .bind(true)
                     .bind(&schema_ids)
                     .bind(Some("fact"))
+                    .bind(None::<Uuid>)
+                    .bind(None::<Uuid>)
+                    .bind(None::<time::OffsetDateTime>)
+                    .bind(None::<time::OffsetDateTime>)
                     .fetch_one(&mut *tx)
                     .await?;
             assert_plan_names(&lane_plan, &format!("embeddings_hnsw_d{}", dim.width()));
@@ -898,14 +902,16 @@ async fn candidate_head_checks_read_the_owners_heads() {
         .await?;
 
         let mut plans = Vec::new();
-        for (label, statement) in [
+        for (label, statement, memories) in [
             (
                 "vector candidates",
                 proxiima_storage_pg::vector_index::candidate_scan_sql_for_tests(EmbeddingDim::D384),
+                None,
             ),
             (
                 "exact vector scores",
                 proxiima_storage_pg::vector_index::exact_scores_sql_for_tests(EmbeddingDim::D384),
+                Some(&batch),
             ),
         ] {
             let plan: serde_json::Value = sqlx::query_scalar(explain_json(statement))
@@ -916,7 +922,11 @@ async fn candidate_head_checks_read_the_owners_heads() {
                 .bind(true)
                 .bind(&schema_ids)
                 .bind(Some("fact"))
-                .bind(&batch)
+                .bind(None::<Uuid>)
+                .bind(None::<Uuid>)
+                .bind(None::<time::OffsetDateTime>)
+                .bind(None::<time::OffsetDateTime>)
+                .bind(memories)
                 .fetch_one(&mut *tx)
                 .await?;
             plans.push((label, plan));

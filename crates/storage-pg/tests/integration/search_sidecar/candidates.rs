@@ -1607,8 +1607,9 @@ async fn local_vector_candidates_read_only_the_admitted_schemas_and_kind() -> Te
         <proxiima_core::AgentDerivationV1 as proxiima_core::AbstractionPayload>::SCHEMA_ID;
     let (pg, _database) = fresh_pg("vector_candidate_schemas").await;
     let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
-    // More owner chunks than the exact budget of a one-memory target, so that
-    // target walks the index; a target of three is scored exactly.
+    // More notes than the exact budget of a one-memory target, so a call for
+    // them walks the index; a target of three is scored exactly, and so is a
+    // kind that leaves few memories.
     let mut notes = Vec::new();
     for step in 0..150_u16 {
         let t = seed_note(&pg, owner, &format!("Note {step}"), "Near the query").await?;
@@ -1640,13 +1641,15 @@ async fn local_vector_candidates_read_only_the_admitted_schemas_and_kind() -> Te
         let mut tx = begin_owner_transaction(&runtime, &scope).await?;
         walk_small_tables(tx.as_mut()).await?;
         let before: i64 = sqlx::query_scalar(walked).fetch_one(tx.as_mut()).await?;
-        assert_eq!(
-            eligible_vector_candidates(tx.as_mut(), owner, target, &[UPLOAD], Some("fact")).await?,
-            vec![upload],
-            "target {target}: only the upload schema is read"
-        );
-        let after: i64 = sqlx::query_scalar(walked).fetch_one(tx.as_mut()).await?;
-        assert_eq!(after > before, walks, "target {target} walks: {walks}");
+        for (kind, walks) in [(Some("fact"), false), (None, walks)] {
+            assert_eq!(
+                eligible_vector_candidates(tx.as_mut(), owner, target, &[UPLOAD], kind).await?,
+                vec![upload],
+                "target {target}, kind {kind:?}: only the upload schema is read"
+            );
+            let after: i64 = sqlx::query_scalar(walked).fetch_one(tx.as_mut()).await?;
+            assert_eq!(after > before, walks, "target {target}, kind {kind:?}");
+        }
         let facts = eligible_vector_candidates(
             tx.as_mut(),
             owner,
@@ -1705,18 +1708,20 @@ async fn local_vector_candidates_read_only_the_admitted_schemas_and_kind() -> Te
     // The statements of the function that end in a limit, each limited to one
     // memory: the restriction is applied before the limit, and without it the
     // nearest of all comes first.
-    for (label, statement) in [
+    for (label, statement, memories) in [
         (
             "index walk",
             proxiima_storage_pg::vector_index::candidate_scan_sql_for_tests(
                 proxiima_core::EmbeddingDim::D1024,
             ),
+            None,
         ),
         (
             "exact scores",
             proxiima_storage_pg::vector_index::exact_scores_sql_for_tests(
                 proxiima_core::EmbeddingDim::D1024,
             ),
+            Some(vec![upload, abstraction]),
         ),
     ] {
         let mut tx = begin_owner_transaction(pg.pool_for_tests(), &scope).await?;
@@ -1736,7 +1741,11 @@ async fn local_vector_candidates_read_only_the_admitted_schemas_and_kind() -> Te
                 .bind(true)
                 .bind(schemas.as_deref())
                 .bind(kind)
-                .bind(vec![upload, abstraction])
+                .bind(None::<Uuid>)
+                .bind(None::<Uuid>)
+                .bind(None::<time::OffsetDateTime>)
+                .bind(None::<time::OffsetDateTime>)
+                .bind(memories.as_deref())
                 .fetch_one(tx.as_mut())
                 .await?;
             assert_eq!(found, expected, "{label}, schemas {schemas:?}");

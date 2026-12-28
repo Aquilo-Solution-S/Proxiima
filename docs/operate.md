@@ -556,19 +556,22 @@ Every build draws its HNSW graph at random: over 20 builds on such corpora the
 The candidate function scans the owner's memories when their chunks fit its scan
 budget (expected for the 2,000- and 20,000-row owners here) and walks the HNSW
 index past that budget, falling back to the scan when the walk returns fewer
-memories than the search asked for (here 200). A scan first gathers the memories
-of the schemas and kind asked for. Up to four signature windows of them (here
-3,200) are scored exactly outright. More are ranked by signature, one bit per
-vector component against the query rounded to eight levels, and scored exactly in
-that order, in windows that double until few of the answer lie in the far half. A
-scan that ranks is approximate, like the walk: it can miss a near memory whose
-signature is far. A search that pages asks for more as it goes on; a memory only
-the wider request finds, nearer than the last one shown, appears on no page. With
-iterative scan off, an HNSW scan at `ef_search` 100 returns at most 100 rows and
-is therefore expected to fall back to the scan; at `ef_search` 400 it can still
-underfill after owner filtering, though here the walk is expected to fill the
-window. The harness records recall and latency only and does not record which path
-ran.
+memories than the search asked for (here 200). A search that names a kind, a
+time or tags gathers the memories they leave, up to the budget, before it
+chooses: it walks only when more are left. Tags that leave more narrow nothing
+in the function: the search drops what lacks them and asks for more. A scan
+first gathers the memories the search asks for by schema, kind, time and tag. Up
+to four signature windows of them (here 3,200) are scored exactly outright. More
+are ranked by signature, one bit per vector component against the query rounded
+to eight levels, and scored exactly in that order, in windows that double until
+few of the answer lie in the far half. A scan that ranks is approximate, like
+the walk: it can miss a near memory whose signature is far. A search that pages
+asks for more as it goes on; a memory only the wider request finds, nearer than
+the last one shown, appears on no page. With iterative scan off, an HNSW scan at
+`ef_search` 100 returns at most 100 rows and is therefore expected to fall back
+to the scan; at `ef_search` 400 it can still underfill after owner filtering,
+though here the walk is expected to fill the window. The harness records recall
+and latency only and does not record which path ran.
 
 A cosine similarity below zero is reported as a score of 0, and candidates that
 tie on their score are ordered by descending id. When the retrieved candidates

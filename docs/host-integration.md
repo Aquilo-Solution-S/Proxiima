@@ -1336,17 +1336,17 @@ provider's 1,024-byte limit. Longer IDs cause publication to fail.
 
 Local pgvector reads schema IDs from memory rows. Apply the updated
 definitions before starting the new binary. The definitions replace
-the five-argument candidate functions with seven-argument functions
-whose last two arguments have defaults. If you grant execution manually,
-reapply those grants to the new signatures before restarting the runtime.
-Local vectors need no rebuild.
+the five- or seven-argument candidate functions with thirteen-argument
+functions whose last eight arguments, what narrows a call, have defaults.
+If you grant execution manually, reapply those grants to the new signatures
+before restarting the runtime. Local vectors need no rebuild.
 
 The defaults preserve SQL calls from older clients. An older binary can
 still refuse the new signatures at boot. To roll back, stop the services
 using the database and restore the previous definitions and grants,
-including removal of the seven-argument functions, before restarting the
+including removal of the thirteen-argument functions, before restarting the
 older binary. Applying the old definitions alone can leave both overloads
-in place and make five-argument calls ambiguous.
+in place and make the older calls ambiguous.
 
 `nearest` returns a `VectorCandidatePage` with an explicit `CandidateBound` and
 respects `VectorCandidateFilter::supersession` (`HeadsOnly` filters to entries

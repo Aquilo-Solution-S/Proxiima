@@ -49,6 +49,8 @@ use crate::error::map_err;
 use crate::pg_enums::PgMemoryKind;
 use crate::projection::{projection_key_ident, sidecar_text_sql};
 use crate::tuning::PgTuning;
+use crate::vector_index::{Narrowing, TimeWindow};
+use crate::verbs::fact_embeddings::since_floor;
 use proxiima_core::spiice::{
     Band, BandComparability, LanguagePolicy, SubstringArm, TS_RANK_NORMALIZATION_NONE,
 };
@@ -2890,7 +2892,7 @@ const fn window_holds_turn(ranked: bool, windowed: bool, time_sent: bool) -> boo
 }
 
 /// Keeps `m` unless it is a turn sent without a time.
-fn dated_turns_sql() -> SqlText {
+pub(crate) fn dated_turns_sql() -> SqlText {
     let mut sql = SqlText::new(" AND (m.schema_id <> '");
     sql.push(UtteranceV1::SCHEMA_ID)
         .push("' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))");
@@ -3312,10 +3314,30 @@ fn vector_schemas<'a>(spiices: &[SpiiceScan<'a>]) -> impl Iterator<Item = &'a Sc
         .flat_map(|scan| scan.schemas.iter().map(|p| &p.schema_id))
 }
 
+/// What the store's own index narrows its candidates by: every filter the
+/// admission applies to `req`.
+fn local_narrowing<'a>(req: &'a MemorySearchRequest, spiices: &[SpiiceScan<'a>]) -> Narrowing<'a> {
+    Narrowing {
+        schema_ids: vector_schemas(spiices).map(SchemaId::as_str).collect(),
+        heads_only: matches!(req.supersession, SupersessionStatus::HeadsOnly),
+        kind: kind_literal(req.kind),
+        window: match req.time_basis {
+            SearchTimeBasis::Created => TimeWindow::Stored(
+                req.since.map(since_floor),
+                // An id tells whole milliseconds, so the first one stored after
+                // `until` is the first at or past the next instant.
+                req.until
+                    .map(|until| since_floor(until.saturating_add(time::Duration::NANOSECOND))),
+            ),
+            SearchTimeBasis::Observed => TimeWindow::Observed(req.since, req.until),
+        },
+        tags: (!req.tags.is_empty())
+            .then_some((req.tags.as_slice(), matches!(req.tag_match, TagMatch::All))),
+    }
+}
+
 enum SemanticCandidates<'a> {
-    Local {
-        schema_ids: Vec<&'a str>,
-    },
+    Local(Narrowing<'a>),
     Remote {
         index: &'a dyn proxiima_core::storage_ports::VectorIndex,
         routes: Vec<VectorCandidateFilter>,
@@ -3609,9 +3631,9 @@ impl<'a> SemanticLeg<'a> {
             matches!(vectors, crate::vector_index::StoreVectors::Remote(_)),
         )?;
         let candidates = match vectors {
-            crate::vector_index::StoreVectors::Local => SemanticCandidates::Local {
-                schema_ids: vector_schemas(spiices).map(SchemaId::as_str).collect(),
-            },
+            crate::vector_index::StoreVectors::Local => {
+                SemanticCandidates::Local(local_narrowing(req, spiices))
+            }
             crate::vector_index::StoreVectors::Remote(index) => SemanticCandidates::Remote {
                 index: index.as_ref(),
                 routes: remote_candidate_routes(&mut *connection, req, spiices).await?,
@@ -3665,16 +3687,14 @@ impl<'a> SemanticLeg<'a> {
             // that committed before either fails the read, and one that comes
             // later waits on the shared route revision lock until it ends.
             let CandidateRound { page, left_out } = match &self.candidates {
-                SemanticCandidates::Local { schema_ids } => {
+                SemanticCandidates::Local(narrowing) => {
                     admit_search_route(connection, req, &mut purge_epochs).await?;
                     let page = crate::vector_index::local_nearest(
                         connection,
                         &req.read_owners,
                         self.query,
                         window,
-                        req.supersession,
-                        schema_ids,
-                        kind_literal(req.kind),
+                        narrowing,
                     )
                     .await?;
                     let left_out = CandidateRound::left_out_of(&page.candidates, window);
