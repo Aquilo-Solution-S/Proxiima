@@ -204,7 +204,7 @@ impl History {
             .set_retention(
                 &reader(user),
                 &owner,
-                &SchemaId::new("core/agent-note-v1".to_owned()),
+                &SchemaId::new("core/utterance-v1".to_owned()),
                 Some(KeepDays::new(30)?),
             )
             .await?;

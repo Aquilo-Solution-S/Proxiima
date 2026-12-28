@@ -209,7 +209,7 @@ inductive SeriesSchema where
   | otherCore
   deriving DecidableEq
 
-/-- Which schemas an access route may erase series of. Of core's schemas only the conversation turns, and only the host's system authority: the host keeps how long a person stores what was said and what they asked to delete, and no erase call of a person, an agent or a role in the space stands in for the host's. A retention row, which an owner administrator writes with `core_set_retention`, states the wish: it erases nothing until the host carries it out. -/
+/-- Which schemas an access route may erase series of. Of core's schemas only the conversation turns, and only the host's system authority: the host keeps how long a person stores what was said and what they asked to delete, and no erase call of a person, an agent or a role in the space stands in for the host's. A retention row, which an owner administrator writes with `core_set_retention`, states the wish: it erases nothing until the host carries it out, and none is set for a core schema no route erases. -/
 def admitSeriesSchema : SeriesAuthority → SeriesSchema → Bool
   | .ownerAdmin, .spiice | .system, .spiice | .system, .conversationTurn => true
   | .ownerAdmin, .conversationTurn | .ownerAdmin, .otherCore | .system, .otherCore

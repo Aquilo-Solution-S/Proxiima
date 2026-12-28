@@ -124,6 +124,61 @@ async fn failed_first_retention_rolls_back_owner_admission()
 }
 
 #[tokio::test]
+async fn days_are_refused_for_core_memory_no_erase_reaches_by_age()
+-> Result<(), Box<dyn std::error::Error>> {
+    let h = ExampleEngine::new("proxiima_retention_core", |_| {}).await;
+    let (owner, authz) = person(&[]);
+    let set = |schema_id: &'static str, keep| {
+        let (h, authz) = (&h, &authz);
+        async move {
+            h.engine
+                .set_retention(authz, &owner, &schema(schema_id), keep)
+                .await
+        }
+    };
+    // The turns age, and another store's schema is not this engine's to judge.
+    set("core/utterance-v1", Some(days(30))).await?;
+    set("elsewhere/mail-v1", Some(days(30))).await?;
+    let aging = vec![
+        row(owner, "core/utterance-v1", 30),
+        row(owner, "elsewhere/mail-v1", 30),
+    ];
+    assert_eq!(h.engine.read_retention(&authz).await?, aging);
+
+    let system = &h.system;
+    for kept in ["core/agent-note-v1", "core/simple-text-v1", "core/none-v1"] {
+        let stored = || {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM proxiima_core.retention WHERE schema_id = $1",
+            )
+            .bind(kept)
+            .fetch_one(&h.pool)
+        };
+        let refused = set(kept, Some(days(730)))
+            .await
+            .expect_err("no erase reaches it by age");
+        assert_eq!(refused.code, ErrorCode::InvalidArgument, "{kept}");
+        assert!(refused.message.contains("keeps for good"), "{refused:?}");
+        assert_eq!(stored().await?, 0, "{kept}");
+
+        // A row an earlier version stored promises nothing either.
+        sqlx::query(
+            "INSERT INTO proxiima_core.retention (owner_id, schema_id, keep_days) \
+             VALUES ($1, $2, 90)",
+        )
+        .bind(owner.into_inner())
+        .bind(kept)
+        .execute(&h.pool)
+        .await?;
+        assert_eq!(h.engine.read_retention(&authz).await?, aging, "{kept}");
+        assert_eq!(h.engine.all_retention(system).await?, aging, "{kept}");
+        set(kept, None).await?;
+        assert_eq!(stored().await?, 0, "{kept}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn a_row_is_set_by_whoever_may_erase_that_owners_memory() {
     let h = ExampleEngine::new("proxiima_retention", |_| {}).await;
