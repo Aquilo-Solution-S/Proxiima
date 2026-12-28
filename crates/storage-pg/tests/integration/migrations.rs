@@ -1779,6 +1779,11 @@ fn generator_output_is_the_migration_text() {
     for artifact in
         proxiima_storage_pg::search_candidates::candidate_artifacts(&proxiima_core::SPIICE_0)
             .expect("core candidates")
+            .into_iter()
+            .chain(
+                proxiima_storage_pg::search_candidates::goal_candidate_artifacts()
+                    .expect("Goal candidates"),
+            )
     {
         assert!(
             proxiima_storage_pg::definitions::FUNCTIONS.contains(artifact.forward.as_str()),

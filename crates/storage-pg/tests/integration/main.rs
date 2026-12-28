@@ -22,6 +22,7 @@ pub mod goal_heads;
 pub mod goal_prerequisites;
 pub mod goal_read_filters;
 pub mod goal_replay;
+pub mod goal_search;
 pub mod goal_timeseries;
 pub mod goal_tree;
 pub mod graph_pins;

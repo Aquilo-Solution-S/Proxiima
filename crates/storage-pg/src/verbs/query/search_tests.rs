@@ -208,6 +208,8 @@ fn the_core_contract_declares_its_projected_sidecars() {
         .iter()
         .map(|projection| projection.sidecar_table.as_str())
         .filter(|table| table.starts_with("proxiima_core."))
+        // A Goal's row, whose payload schemas are not spiice #0's sidecars.
+        .filter(|table| *table != "proxiima_core.goal")
         .collect::<Vec<_>>();
     by_prefix.sort_unstable();
     by_prefix.dedup();
@@ -555,7 +557,11 @@ fn every_admit_filter_is_mirrored_on_the_candidate_side() {
         ),
     ];
     for heads_only in [false, true] {
-        let admit = super::search_admit_sql(heads_only, super::SearchTimeBasis::Created);
+        let admit = super::search_admit_sql(
+            super::Searched::Memories,
+            heads_only,
+            super::SearchTimeBasis::Created,
+        );
         let admit = admit.as_str();
         for (bind, why) in MIRRORS {
             assert!(
@@ -585,14 +591,26 @@ fn every_admit_filter_is_mirrored_on_the_candidate_side() {
     }
     // …and supersession, which is not a bind but a shape.
     assert_ne!(
-        super::search_admit_sql(true, super::SearchTimeBasis::Created),
-        super::search_admit_sql(false, super::SearchTimeBasis::Created),
+        super::search_admit_sql(
+            super::Searched::Memories,
+            true,
+            super::SearchTimeBasis::Created
+        ),
+        super::search_admit_sql(
+            super::Searched::Memories,
+            false,
+            super::SearchTimeBasis::Created
+        ),
         "supersession is admit's seventh filter, spelled as a FROM clause"
     );
     assert!(
-        super::search_admit_sql(true, super::SearchTimeBasis::Created)
-            .as_str()
-            .contains("EXISTS (SELECT 1 FROM proxiima_core.memory_head h"),
+        super::search_admit_sql(
+            super::Searched::Memories,
+            true,
+            super::SearchTimeBasis::Created
+        )
+        .as_str()
+        .contains("EXISTS (SELECT 1 FROM proxiima_core.memory_head h"),
         "…and that is the shape `admit_side_restriction` mirrors"
     );
 }

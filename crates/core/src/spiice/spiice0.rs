@@ -102,6 +102,15 @@ const CORE_PROJECTION: ProjectionSpec = ProjectionSpec {
     rank_source: RankSource::Projection,
 };
 
+/// Where the words of every Goal are, whichever spiice declares its schema: one
+/// row for each version, in the shape of a projection table. Its trigger on
+/// `goal` writes it, so no Goal write can leave it out.
+pub const GOAL_PROJECTION: ProjectionSpec = ProjectionSpec {
+    table: "proxiima_core.goal_projection",
+    index: "goal_projection_owner_tsv_gin",
+    ..CORE_PROJECTION
+};
+
 /// A Goal never transfers. The refusal is held in three places, with the
 /// DDL leg in the trigger that freezes `goal_head.owner_id`.
 const GOAL_NOT_TRANSFERABLE: TransferRule = TransferRule::NotTransferable {
@@ -534,13 +543,15 @@ const INTERPRETATION_V1: SchemaContract = SchemaContract {
     natural_key_columns: crate::NaturalKeyDeclaration::EMPTY,
 };
 
+const GOAL_SEARCHED_BY_CORE: &str = "core searches the title and text of every Goal in \
+     proxiima_core.goal_projection; the payload adds no words";
+
 const SIMPLE_TEXT_GOAL_V1: SchemaContract = SchemaContract {
     id: SchemaRef::new(SPIICE_ID, "simple-text", 1),
     kind: PayloadKind::Goal,
     sidecar_table: None,
     search: SearchProjectionDecl::None {
-        why: "search_memories returns empty for EntityKind::Goal; a goal is reached \
-              through the goal read models, not the memory corpus",
+        why: GOAL_SEARCHED_BY_CORE,
         tag_column: None,
     },
     embedding: EmbeddingRecipe::Never {
@@ -557,7 +568,7 @@ const TASK_GOAL_V1: SchemaContract = SchemaContract {
     kind: PayloadKind::Goal,
     sidecar_table: Some("proxiima_core.task_goal_v1"),
     search: SearchProjectionDecl::None {
-        why: "search_memories returns empty for EntityKind::Goal",
+        why: GOAL_SEARCHED_BY_CORE,
         tag_column: None,
     },
     embedding: EmbeddingRecipe::Never {
@@ -806,6 +817,38 @@ const KERNEL_SURFACES: &[Surface] = &[
             why: "the lookup is maintained by a Goal trigger and removed by cascade",
         },
         completeness: None,
+    },
+    Surface {
+        table: GOAL_PROJECTION.table,
+        key: KeyShape::GoalT {
+            column: "memory_id",
+        },
+        owner_column: Some("owner_id"),
+        transfer: TransferRule::StaysOnKey,
+        erase: EraseRule::Cascade {
+            via: DbConstraint {
+                relation: GOAL_PROJECTION.table,
+                name: "goal_projection_memory_id_fkey",
+            },
+        },
+        export: ExportRule::DerivedFrom {
+            source: "proxiima_core.goal",
+            why: "the lexical index of the Goal's title and text",
+        },
+        import: ImportRule::NotWritten {
+            why: "the goal insert trigger writes the search row of every version",
+        },
+        forget: ForgetRule::Keep {
+            why: "the search row follows its Goal version, which has no forget verb",
+        },
+        lexical_language_column: Some("lexical_language"),
+        counter: CounterRule::Uncounted {
+            why: "a derived index, maintained by a Goal trigger and removed by cascade",
+        },
+        completeness: Some(DbConstraint {
+            relation: GOAL_PROJECTION.table,
+            name: "goal_projection_memory_id_fkey",
+        }),
     },
     Surface {
         table: "proxiima_core.memory",

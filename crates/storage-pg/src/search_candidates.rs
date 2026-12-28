@@ -9,8 +9,12 @@ use proxiima_core::{PgIdent, SqlText, StorageError, verbs::query::SearchOrder};
 
 use crate::projection::Artifact;
 use crate::verbs::query::{
-    LexicalCandidates, RankedCandidates, StagedCandidates, SubstringCandidates,
+    LexicalCandidates, RankedCandidates, Searched, StagedCandidates, SubstringCandidates,
 };
+
+/// Beside core's own projection table in core's schema, so its functions have
+/// names of their own.
+const GOAL_PROJECTION_TABLE: &str = proxiima_core::spiice::GOAL_PROJECTION.table;
 
 /// The fixed `PostgreSQL` identity arguments of both candidate functions.
 pub const ARGUMENT_TYPES: &str = "text, bigint, text[], timestamp with time zone, timestamp with time zone, uuid, uuid[], text[], boolean, boolean, boolean, text, boolean";
@@ -66,10 +70,10 @@ pub fn function_name(table: &str, substring: bool) -> Result<PgIdent, StorageErr
     let (schema, _) = table.split_once('.').ok_or_else(|| {
         StorageError::Internal("candidate projection must be schema-qualified".into())
     })?;
-    let name = if substring {
-        "search_substring_candidates"
-    } else {
-        "search_lexical_candidates"
+    let name = match (substring, table) {
+        (true, _) => "search_substring_candidates",
+        (false, GOAL_PROJECTION_TABLE) => "goal_lexical_candidates",
+        (false, _) => "search_lexical_candidates",
     };
     PgIdent::table(&format!("{schema}.{name}"))
 }
@@ -193,6 +197,19 @@ pub fn candidate_artifacts(
     candidate_artifacts_for_projection(spec.table, spec.overfetch_k, &projections)
 }
 
+/// The candidate function over the Goals of every spiice, which core installs.
+///
+/// # Errors
+/// As [`candidate_artifacts`].
+pub fn goal_candidate_artifacts() -> Result<Vec<Artifact>, StorageError> {
+    let projections =
+        proxiima_core::verbs::schema::goal_search_projections(&[&proxiima_core::SPIICE_0]);
+    let Some(head) = projections.first() else {
+        return Ok(Vec::new());
+    };
+    candidate_artifacts_for_projection(&head.projection_table, head.overfetch_k, &projections)
+}
+
 /// Generate current candidate definitions for catalog application and checks.
 pub(crate) fn candidate_definitions(
     contract: &'static SpiiceContract,
@@ -243,6 +260,12 @@ fn candidate_definitions_for_projection(
     projections: &[proxiima_core::verbs::schema::MemorySearchProjection],
 ) -> Result<Vec<CandidateDefinition>, StorageError> {
     let mut definitions = Vec::new();
+    let Some(searched) = projections
+        .first()
+        .map(|projection| Searched::declared(projection.kind))
+    else {
+        return Ok(definitions);
+    };
     for substring in [false, true] {
         let (template, candidate_tables) = if substring {
             let Some(template) = crate::verbs::query::projection_substring_candidates(projections)?
@@ -282,7 +305,10 @@ fn candidate_definitions_for_projection(
         // The name and all body identifiers are checked by the renderer.
         let mut body = SqlText::new(
             "\nBEGIN\n\
-                 PERFORM proxiima_core.assert_search_scope(requested_owners);\n\
+                 PERFORM ",
+        );
+        body.push(searched.assert_scope()).push(
+            "(requested_owners);\n\
                  IF candidate_limit IS NULL OR candidate_limit < 1 OR candidate_limit > ",
         );
         body.push_text(&cap)
@@ -327,8 +353,8 @@ fn candidate_definitions_for_projection(
             .push(ARGUMENT_TYPES)
             .push(")");
         let mut read_tables = vec![
-            "proxiima_core.memory",
-            "proxiima_core.memory_head",
+            searched.version_table(),
+            searched.heads(),
             "proxiima_core.lexical_languages",
             "proxiima_core.lexical_default",
             table,

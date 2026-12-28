@@ -9,10 +9,11 @@ use time::format_description::well_known::Rfc3339;
 use crate::EmbeddingSpace;
 use crate::embedding::BoundEmbeddingClient;
 use crate::engine::SearchReadRequest;
+use crate::engine::row_reader::RowReader;
 use crate::protocol::tool as protocol_tool;
 use crate::verbs::query::{
-    EntityKind, MemorySearchRequest, SearchCursor, SearchMode, SearchOrder, SearchTimeBasis,
-    SupersessionStatus, TagMatch, search_page_limit,
+    EntityKind, GOAL_IS_NOT_A_SEARCH_KIND, MemorySearchRequest, SearchCursor, SearchMode,
+    SearchOrder, SearchTimeBasis, SupersessionStatus, TagMatch, search_page_limit,
 };
 use crate::{MemoryId, MemoryKind, NextTurn, SchemaId, Tool};
 use crate::{ToolCtx, ToolError};
@@ -92,27 +93,17 @@ impl From<SearchMemoriesSupersession> for SupersessionStatus {
     }
 }
 
-// `Proxiima.Search.searchKind`.
-// `Proxiima.Search.searchKind_eq_memoryKind`.
-#[derive(Debug)]
-struct GoalIsNotASearchKind;
-
-impl std::fmt::Display for GoalIsNotASearchKind {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("Goal is not a search kind; find Goals with core_recall kind=Goal")
-    }
-}
-
 fn search_kind<'de, D>(deserializer: D) -> Result<Option<MemoryKind>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
+    // `Proxiima.Search.searchKind`, `Proxiima.Search.searchKind_eq_memoryKind`,
     // `Proxiima.Search.goal_is_not_a_search_kind`.
     let Some(value) = Option::<serde_json::Value>::deserialize(deserializer)? else {
         return Ok(None);
     };
     if value.as_str() == Some(EntityKind::Goal.as_str()) {
-        return Err(serde::de::Error::custom(GoalIsNotASearchKind));
+        return Err(serde::de::Error::custom(GOAL_IS_NOT_A_SEARCH_KIND));
     }
     serde_json::from_value(value)
         .map(Some)
@@ -1072,6 +1063,7 @@ async fn search_local(
         revisions: &revisions,
         // A listing is exhaustive: it shows every turn.
         merges_copies: turns_in_memories && query.is_some(),
+        goals: None,
     };
     let turn_shared = turn_search
         .zip(turn_prepared.as_ref())
@@ -1387,7 +1379,8 @@ async fn degrade_unavailable_statements(
                     return Err(ToolError::Unavailable(VECTOR_READ_UNAVAILABLE.to_string()));
                 }
             }
-            _ if matches!(statement.arm, LaneArm::Degraded) => {}
+            // On one scale with the statement that takes the place of the failed ones.
+            _ if statement.arm.semantic().is_none() => {}
             _ => {
                 kept.push((statement, result));
                 continue;
@@ -1735,6 +1728,7 @@ struct PreparedSearch {
 }
 
 /// One searched Owner and how its list is scored.
+#[derive(Clone)]
 struct OwnerLane {
     space: ResolvedMemorySpace,
     arm: LaneArm,
@@ -2541,6 +2535,9 @@ struct StatementShared<'a> {
     revisions: &'a RouteRevisions,
     /// Whether the search lists each message once, which needs its words.
     merges_copies: bool,
+    /// The reader whose Goals are searched, instead of the memories of
+    /// `authorized`.
+    goals: Option<&'a RowReader<'a>>,
 }
 
 async fn search_statement(
@@ -2555,37 +2552,37 @@ async fn search_statement(
         authorized,
         revisions,
         merges_copies,
+        goals,
     } = *shared;
-    let stmt_owners = statement.owners();
-    let stmt_authorized: Vec<crate::engine::AuthorizedSearchOwner> = stmt_owners
-        .iter()
-        .map(|owner| {
-            *authorized
-                .get(owner)
-                .expect("every statement owner came from resolve_search_spaces")
-        })
-        .collect();
-    let req = build_statement_request(args, prepared, statement, stmt_owners, revisions, after);
-    let response = ctx
-        .engine()
-        .search_authorized_owners(
-            ctx.authz(),
-            &stmt_authorized,
-            &SearchReadRequest {
-                search: req,
-                include_body: args.include_body || merges_copies,
-                neighbor_edges: crate::NeighborEdges::None,
-            },
-        )
-        .await
-        .map_err(|err| match err {
-            crate::engine::SearchReadError::Unavailable(err)
-                if statement.arm.semantic().is_some() =>
-            {
-                StatementFailure::Unavailable(ToolError::from(err))
-            }
-            err => StatementFailure::Failed(ToolError::from(crate::ProtocolError::from(err))),
-        })?;
+    let owners = statement.owners();
+    let search =
+        build_statement_request(args, prepared, statement, owners.clone(), revisions, after);
+    let response = if let Some(reader) = goals {
+        reader.search_goals(&search, &owners).await
+    } else {
+        let stmt_authorized: Vec<crate::engine::AuthorizedSearchOwner> = owners
+            .iter()
+            .map(|owner| {
+                *authorized
+                    .get(owner)
+                    .expect("every statement owner came from resolve_search_spaces")
+            })
+            .collect();
+        let req = SearchReadRequest {
+            search,
+            include_body: args.include_body || merges_copies,
+            neighbor_edges: crate::NeighborEdges::None,
+        };
+        ctx.engine()
+            .search_authorized_owners(ctx.authz(), &stmt_authorized, &req)
+            .await
+    }
+    .map_err(|err| match err {
+        crate::engine::SearchReadError::Unavailable(err) if statement.arm.semantic().is_some() => {
+            StatementFailure::Unavailable(ToolError::from(err))
+        }
+        err => StatementFailure::Failed(ToolError::from(crate::ProtocolError::from(err))),
+    })?;
     let rows = response.memories;
     let mut citations = response.citations;
     let asker = Asker::of(ctx);

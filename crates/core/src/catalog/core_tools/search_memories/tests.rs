@@ -582,7 +582,7 @@ fn score_based_spiice_warning_keeps_its_existing_contract() {
     assert!(!degraded_to_lexical(SearchMode::Lexical, false, false));
 }
 
-fn lane(owner: u128, space: Option<&str>) -> OwnerLane {
+pub(super) fn lane(owner: u128, space: Option<&str>) -> OwnerLane {
     let owner = OwnerId::from(crate::UserId::new(uuid::Uuid::from_u128(owner)));
     OwnerLane {
         space: crate::catalog::core_tools::memory_spaces::ResolvedMemorySpace {

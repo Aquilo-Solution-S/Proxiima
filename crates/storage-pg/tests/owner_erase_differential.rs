@@ -734,6 +734,9 @@ pub const DROPPED_TABLES: &[&str] = &[
     "goal_memory_publication",
     "goal_motivation_index",
     "goal_work_binding",
+    // Added after the baseline by 0110: a Goal's search row, which a trigger
+    // writes and the Goal's own deletion removes. `goal_embeddings.rs` pins it.
+    "goal_projection",
 ];
 pub const UNPAIRED_COLUMNS: &[(&str, &str)] = &[
     // 0007 added staged BLAKE3 identity after this frozen baseline;

@@ -647,8 +647,7 @@ pub use proxiima_core::{InvokingTool, TrustedModelIdError};
 /// reads take and return, with the field types those reach.
 pub use proxiima_core::{
     PinTargetKind, query::GoalLinkRows, query::PinStar, query::ResolvedSidecarHeads,
-    query::SeriesHead, query::SidecarHead, query::SidecarHeadsPage, query::SurroundingPin,
-    query::UnreadTargets,
+    query::SidecarHead, query::SidecarHeadsPage, query::SurroundingPin, query::UnreadTargets,
 };
 /// The publication extension set and plan the Fact write path carries
 /// ([`PublicationExtensions::iter`], [`AuthorizedFactWrite`]'s `publication`):

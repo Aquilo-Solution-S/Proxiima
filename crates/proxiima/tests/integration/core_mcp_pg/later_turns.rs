@@ -425,8 +425,10 @@ async fn a_recall_of_goals_asks_once() -> TestResult {
                 .collect();
             titles.sort_unstable();
             assert_eq!(titles, ["Buy a brush", "Buy a lock"], "{answer}");
+            assert_eq!(answer["degraded_to_lexical"], false, "{answer}");
+            // The group's own provider is asked for the Goals of its space.
             assert_eq!(home.own.texts()[own..], [question]);
-            assert_eq!(home.group.texts().len(), group);
+            assert_eq!(home.group.texts()[group..], [question]);
             fewest = fewest.min(sent);
         }
         Ok(fewest)
@@ -435,6 +437,12 @@ async fn a_recall_of_goals_asks_once() -> TestResult {
     let best_names_nobody = statements("what does our boat need").await?;
     assert!(best_names_nobody > 0, "the statements are counted");
     assert_eq!(best_names_somebody, best_names_nobody);
+
+    // Of the group's space only the Goals are asked, so their search alone fails.
+    *home.group.refuses.lock().expect("refuses") = Some("boat");
+    let asked = json!({"query": "what does\nour boat need", "kind": "Goal"});
+    let answer = home.call("core_recall", asked).await?;
+    assert_eq!(answer["degraded_to_lexical"], true, "{answer}");
     home.fixture.shutdown().await;
     Ok(())
 }
@@ -489,6 +497,9 @@ async fn a_recall_shows_what_shares_a_name_with_the_best_note() -> TestResult {
         "none for the name"
     );
     assert!(asked[1..].contains(&later), "{asked:?}");
+    let follow_up = format!("{QUESTION}\nnote ");
+    let follows = asked[1..].iter().all(|text| text.starts_with(&follow_up));
+    assert!(follows, "of the first two matches: {asked:?}");
 
     // A piece of a longer word is no name.
     let (shown, answer) = home.recall_notes(json!({"limit": 8})).await?;

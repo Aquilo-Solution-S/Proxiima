@@ -252,7 +252,7 @@ async fn a_recall_finds_a_goal_by_its_words() {
         let gate = transition(&env, &set_gate, "pause").await?;
         let lock = set(&env, "Mend the lock", "The upper hinge.").await?;
         let lock = transition(&env, &lock, "abandon").await?;
-        // The newer one holds the same words in its text alone.
+        // The newer one holds the same words in its text.
         let titled = set(&env, "Varnish the deck", "Before the rain.").await?;
         let texted = set(&env, "Saturday", "Varnish the deck.").await?;
         let fact = env.remember("the lamp flickers").await?;
@@ -278,9 +278,10 @@ async fn a_recall_finds_a_goal_by_its_words() {
                 vec![&*birch, &*oak, &*shelf],
             ),
             ("lantern", vec![&*motivated]),
-            ("varnish the deck", vec![&*titled, &*texted]),
-            // Paused, then abandoned: the one that goes on stands first.
-            ("hinge", vec![&*gate, &*lock]),
+            // Title and text count alike, and so do the states: the newer
+            // one stands first, as among memories.
+            ("varnish the deck", vec![&*texted, &*titled]),
+            ("hinge", vec![&*lock, &*gate]),
             ("upper hinge", vec![&*lock, &*gate]),
         ] {
             let asked = json!({"query": question, "kind": "Goal"});
@@ -308,8 +309,8 @@ async fn a_recall_finds_a_goal_by_its_words() {
             [
                 (&json!(shelf), &json!("Active")),
                 (&json!(set_gate), &Value::Null),
-                (&json!(gate), &json!("Paused")),
                 (&json!(lock), &json!("Abandoned")),
+                (&json!(gate), &json!("Paused")),
             ],
             "{asked}"
         );

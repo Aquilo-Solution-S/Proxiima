@@ -646,6 +646,50 @@ pub fn contract_search_projections(
     Ok(out)
 }
 
+/// How a search finds the Goals of every schema the contracts declare: by title
+/// and text, which every Goal has in `proxiima_core.goal` whatever its payload.
+/// So no spiice declares it. A Goal of a schema no contract declares is not
+/// searched, as no memory of one is.
+#[must_use]
+pub fn goal_search_projections(
+    contracts: &[&'static SpiiceContract],
+) -> Vec<MemorySearchProjection> {
+    const FIELD: fn(&str) -> MemorySearchProjectionField = |column| MemorySearchProjectionField {
+        column: column.to_owned(),
+        kind: SearchProjectionColumnKind::Text,
+        weight: 1.0,
+    };
+    let spec = crate::spiice::GOAL_PROJECTION;
+    contracts
+        .iter()
+        .flat_map(|contract| contract.schemas)
+        .filter(|schema| schema.kind == PayloadKind::Goal)
+        .map(|schema| MemorySearchProjection {
+            schema_id: schema.schema_id(),
+            schema_version: schema.schema_version(),
+            kind: schema.kind,
+            sidecar_table: "proxiima_core.goal".to_owned(),
+            sidecar_key_column: "t".to_owned(),
+            projection_table: spec.table.to_owned(),
+            fields: vec![FIELD("title"), FIELD("text")],
+            tag_column: None,
+            language: LanguagePolicy::PerRow {
+                column: "lexical_language",
+            },
+            rank_weights: None,
+            render_bands: Some(RenderBands {
+                exact: crate::spiice::spiice0::BAND_EXACT,
+                rescue: crate::spiice::spiice0::BAND_RESCUE,
+                substring: crate::spiice::spiice0::BAND_SUBSTRING,
+            }),
+            substring: SubstringArm::Off,
+            overfetch_k: spec.overfetch_k,
+            band_comparability: spec.band_comparability,
+            rank_source: spec.rank_source,
+        })
+        .collect()
+}
+
 /// Every stored embed-text column the memory schemas of the linked contracts
 /// declare.
 ///
@@ -752,7 +796,8 @@ impl SpiiceRegistryFrozen {
             .flat_map(|contract| contract.evolutions.iter())
             .collect();
         let schema_capability_tags = crate::spiice::schema_capability_map(&schema_capability_tags);
-        let search_projections = contract_search_projections(&contracts)?;
+        let mut search_projections = contract_search_projections(&contracts)?;
+        search_projections.extend(goal_search_projections(&contracts));
         let embed_units = contract_embed_units(&contracts)?;
         let index = FrozenIndex::build(&schemas, &protocol_ingress, &contracts, &embed_units);
         Ok(Self {

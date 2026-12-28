@@ -5,14 +5,16 @@ use super::errors::internal_storage_error as storage_error;
 use super::query::{query_authorized, walk_memory_lineage_authorized, why_rows_authorized};
 use super::read_verbs::{
     GetMemoriesReadRequest, GetMemoriesReadResponse, GetMemoryReadRequest, GetMemoryReadResponse,
-    get_memory_authorized,
+    SearchReadError, SearchReadResponse, get_memory_authorized, search_page,
+    validate_search_request,
 };
 use crate::authz::AuthzContext;
 use crate::error::ProtocolError;
 use crate::read_models::{MemorySketch, RetractedGroundsSummary};
 use crate::verbs::query::{
-    GoalLink, GoalLinks, MemoryLineageNode, MemoryLineageRequest, MemoryLineageResponse,
-    QueryRequest, QueryResponse, UnreadTargets,
+    FactCitations, GoalLink, GoalLinks, MemoryLineageNode, MemoryLineageRequest,
+    MemoryLineageResponse, MemorySearchRequest, MemorySearchScope, QueryRequest, QueryResponse,
+    UnreadTargets,
 };
 use crate::{GoalHandle, GoalId, MemoryId, MemoryKind, OwnerId};
 use std::collections::HashMap;
@@ -401,22 +403,47 @@ impl RowReader<'_> {
         Ok(GetMemoriesReadResponse { memories })
     }
 
-    /// The Goals whose words `words` names, best match first.
-    pub(crate) async fn goals_by_words(
+    /// The owners whose rows this reader reads.
+    pub(crate) fn owners(&self) -> &[OwnerId] {
+        &self.owners
+    }
+
+    /// `search` asked of the Goals of those `owners` whose rows this reader
+    /// reads, by the search of the memories.
+    pub(crate) async fn search_goals(
         &self,
-        words: &str,
-        limit: u32,
-    ) -> Result<Vec<crate::verbs::query::SeriesHead>, ProtocolError> {
-        if self.owners.is_empty() {
-            return Ok(Vec::new());
-        }
-        self.engine
-            .storage
-            .read_verb
-            .memory_read
-            .goals_by_words(self.authz.owner_scope(), &self.owners, words, limit)
-            .await
-            .map_err(|err| storage_error("goals_by_words", &err))
+        search: &MemorySearchRequest,
+        owners: &[OwnerId],
+    ) -> Result<SearchReadResponse, SearchReadError> {
+        validate_search_request(search)?;
+        let search = MemorySearchRequest {
+            kind: Some(crate::EntityKind::Goal),
+            // A Goal shared with the caller counts with its owner.
+            scope: MemorySearchScope::Readable,
+            read_owners: owners
+                .iter()
+                .filter(|owner| self.owners.contains(owner))
+                .copied()
+                .collect(),
+            ..search.clone()
+        };
+        let page = search_page(
+            &self.engine.storage.read_verb,
+            self.engine.registry.search_projections(),
+            self.authz.owner_scope(),
+            &search,
+        )
+        .await?;
+        Ok(SearchReadResponse {
+            memories: page.results,
+            has_more: page.has_more,
+            candidate_bound: page.candidate_bound,
+            recency_resume_before: page.recency_resume_before,
+            purge_epochs: page.purge_epochs,
+            payloads: Vec::new(),
+            neighbor_edges: Vec::new(),
+            citations: FactCitations::new(),
+        })
     }
 
     /// [`Engine::load_sketches`].

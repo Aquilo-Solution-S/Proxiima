@@ -438,7 +438,7 @@ async fn relations(
                             OR pg_has_role(session_user, target.oid, 'SET'))
                 ) AS dangerous_set_role,
                 ((n.nspname = 'proxiima_core' AND c.relname IN (
-                    'embeddings', 'embedding_heads',
+                    'embeddings', 'embedding_heads', 'goal_projection',
                     'agent_derivation_v1', 'agent_note_v1', 'decision_v1', 'interpretation_v1', 'upload_v1', 'utterance_v1'))
                  OR (EXISTS (SELECT 1 FROM pg_attribute a
                               WHERE a.attrelid = c.oid AND a.attname = 'search_tsv'
@@ -638,7 +638,7 @@ async fn definers(
                            ))) AS non_platform_execute,
                 p.proconfig AS settings,
                 CASE
-                    WHEN p.proname = 'search_lexical_candidates'
+                    WHEN (p.proname = 'search_lexical_candidates' OR (n.nspname = 'proxiima_core' AND p.proname = 'goal_lexical_candidates'))
                      AND shape.text_input AND shape.table_result
                      AND shape.output_types = ARRAY['uuid'::regtype::oid, 'text'::regtype::oid, 'real'::regtype::oid]
                      AND shape.output_names = ARRAY['t', 'schema_id', 'lexical_score']::text[]

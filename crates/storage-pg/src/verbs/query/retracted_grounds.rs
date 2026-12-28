@@ -30,6 +30,7 @@ use crate::sidecars::{PgSidecarKey, PgSidecarReadCtx, PgSidecarRegistryFrozen};
 use super::lineage::{
     external_edges_on_connection, load_snippets_on_connection, unread_targets_amid_live_reads,
 };
+use super::search::Searched;
 
 /// Upper bound on the caller-visible retracted target set (`forgotten` plus
 /// `erased`) passed directly into the in-SQL array overlap filter. Above this
@@ -1155,7 +1156,8 @@ async fn hydrate_entries_on_connection(
     let keys = verified
         .iter()
         .map(|(row, _)| (row.t, row.schema_id.as_str()));
-    let mut snippets = load_snippets_on_connection(connection, projections, keys).await?;
+    let mut snippets =
+        load_snippets_on_connection(connection, projections, Searched::Memories, keys).await?;
 
     let mut entries = Vec::with_capacity(verified.len());
     for (row, summary) in verified {

@@ -76,8 +76,10 @@ use super::memories::{TagSpec, tag_predicate};
 
 mod hybrid;
 mod observed;
+mod searched;
 
 use hybrid::{HYBRID_CANDIDATE_WINDOW, apply_hybrid_fusion, uses_hybrid_fusion};
+pub(crate) use searched::Searched;
 
 /// How far past the caller's `limit` one statement fetches before the merge
 /// trims. The CAP is declared — [`ProjectionSpec::overfetch_k`], a
@@ -140,7 +142,8 @@ struct AdmitRow {
     by: uuid::Uuid,
     via: Option<uuid::Uuid>,
     t: uuid::Uuid,
-    kind: PgMemoryKind,
+    /// A Goal has none.
+    kind: Option<PgMemoryKind>,
     schema_id: String,
     created_at: time::OffsetDateTime,
     occurred_at: Option<time::OffsetDateTime>,
@@ -186,11 +189,15 @@ pub(crate) async fn search_memories(
     let mut read = crate::owner_scope::begin_owner_read_with(pool, scope, &settings).await?;
     // Requested owners narrow the authenticated routes; they never add
     // authority. Goal candidates include exact admitted publications.
-    let authenticated: Vec<uuid::Uuid> = if shown_by_goals {
-        sqlx::query_scalar(SEARCH_OWNERS_SQL)
-            .fetch_one(&mut *read)
-            .await
-            .map_err(map_err)?
+    let searched = Searched::of(req.kind);
+    let authenticated: Vec<uuid::Uuid> = if shown_by_goals || searched == Searched::Goals {
+        sqlx::query_scalar(match searched {
+            Searched::Memories => SEARCH_OWNERS_SQL,
+            Searched::Goals => "SELECT proxiima_core.goal_search_owner_ids()",
+        })
+        .fetch_one(&mut *read)
+        .await
+        .map_err(map_err)?
     } else {
         crate::owner_scope::search_owners(scope)
     };
@@ -231,11 +238,14 @@ async fn search_memories_on_connection(
     projections: &[MemorySearchProjection],
     vectors: &crate::vector_index::StoreVectors,
 ) -> Result<MemorySearchPage, StorageError> {
-    if matches!(req.kind, Some(EntityKind::Goal)) || req.limit == 0 {
+    let searched = Searched::of(req.kind);
+    // Goals are listed by their own read, by state and motivation.
+    let lists_goals = req.query.is_none() && searched == Searched::Goals;
+    if lists_goals || req.limit == 0 {
         return Ok(MemorySearchPage {
             results: Vec::new(),
             has_more: false,
-            candidate_bound: if matches!(req.kind, Some(EntityKind::Goal)) {
+            candidate_bound: if lists_goals {
                 CandidateBound::Complete
             } else {
                 CandidateBound::Bounded
@@ -253,7 +263,8 @@ async fn search_memories_on_connection(
     let spiices = core_search_spiices(req, projections);
     if req.query.is_none() {
         let mut page = listing_on_connection(&mut *connection, req, &spiices, limit).await?;
-        hydrate_snippets_on_connection(&mut *connection, projections, &mut page.results).await?;
+        hydrate_snippets_on_connection(&mut *connection, projections, searched, &mut page.results)
+            .await?;
         return Ok(page);
     }
     let mut hits = SearchHits {
@@ -308,7 +319,8 @@ async fn search_memories_on_connection(
     // `Proxiima.Search.candidateStages`.
     let mut page = page_hits(req, limit, admitted, hits.bound, hits.recency_resume_before);
     page.purge_epochs = purge_epochs;
-    hydrate_snippets_on_connection(&mut *connection, projections, &mut page.results).await?;
+    hydrate_snippets_on_connection(&mut *connection, projections, searched, &mut page.results)
+        .await?;
     Ok(page)
 }
 
@@ -387,6 +399,11 @@ impl<'a> SpiiceScan<'a> {
     fn new(schemas: Vec<&'a MemorySearchProjection>) -> Option<Self> {
         let bands = schemas.first()?.render_bands?;
         Some(Self { schemas, bands })
+    }
+
+    /// A projection table holds memories or Goals, never both.
+    fn searched(&self) -> Searched {
+        Searched::declared(self.head().kind)
     }
 
     fn schema_ids(&self) -> Vec<&'a str> {
@@ -564,7 +581,9 @@ impl ListingNarrowing<'_> {
         .push("))")
         .push_text(&self.predicates("m"));
         if heads_only {
-            sql.push(" AND (").push(IS_SERIES_HEAD).push(")");
+            sql.push(" AND (")
+                .push_text(&is_series_head(Searched::Memories))
+                .push(")");
         }
         sql.push(" ORDER BY m.occurred_at, m.t OFFSET ")
             .push_u64(skip)
@@ -867,6 +886,7 @@ fn payload_kind_matches(requested: Option<EntityKind>, kind: PayloadKind) -> boo
         ) | (Some(EntityKind::Fact), PayloadKind::Fact)
             | (Some(EntityKind::Abstraction), PayloadKind::Abstraction)
             | (Some(EntityKind::Perspective), PayloadKind::Perspective)
+            | (Some(EntityKind::Goal), PayloadKind::Goal)
     )
 }
 
@@ -1850,8 +1870,11 @@ pub(crate) struct StagedStatement {
 impl StagedStatement {
     /// Every authorized matching row, before its ordering and limit.
     pub(crate) fn full(&self) -> RankedCandidates {
-        self.parts
-            .body(&candidate_authorization("p.memory_id", &SqlText::new("")))
+        self.parts.body(&candidate_authorization(
+            self.parts.searched,
+            "p.memory_id",
+            &SqlText::new(""),
+        ))
     }
 
     /// The first [`probe_limit_sql`] of `$2` matching rows in `order`, each as
@@ -2143,7 +2166,10 @@ fn ranked_projection_sql_parts(
                 {read_in_full} AS counted
            FROM {source}",
                     &[
-                        ("{read_in_full}", &SqlText::new(OWNER_READ_IN_FULL)),
+                        (
+                            "{read_in_full}",
+                            &SqlText::new(spiice.searched().owner_read_in_full()),
+                        ),
                         ("{exact_score}", &exact_score),
                         ("{words}", &words),
                         ("{source}", &source),
@@ -2182,6 +2208,7 @@ fn ranked_projection_sql_parts(
             AND ($6::uuid IS NULL OR p.memory_id < $6)",
         );
     Ok(RankedParts {
+        searched: spiice.searched(),
         ctes,
         select,
         weighed,
@@ -2191,6 +2218,7 @@ fn ranked_projection_sql_parts(
 
 /// One ranked query, split where its statements supply the owner/schema scope.
 struct RankedParts {
+    searched: Searched,
     ctes: Vec<SqlText>,
     select: SqlText,
     weighed: Option<Weighed>,
@@ -2207,7 +2235,7 @@ struct RankedParts {
 /// counts come from the rows the statement matches, in the same pass and
 /// before their authorization, so the probe and the full statement score a row
 /// alike; counted are the rescue matches of the owners the reader reads in
-/// full ([`OWNER_READ_IN_FULL`]), since the words of a row the reader may not
+/// full ([`Searched::owner_read_in_full`]), since the words of a row the reader may not
 /// read would show in the scores of others. An exact match holds the whole
 /// query: its share is one.
 struct Weighed {
@@ -2218,10 +2246,6 @@ struct Weighed {
     floor: SqlText,
     width: SqlText,
 }
-
-/// Whether the reader reads the memories of every kind of `p`'s owner.
-const OWNER_READ_IN_FULL: &str = "(p.owner_id = ANY((SELECT COALESCE(NULLIF(current_setting('app.read_abstraction', true), '')::uuid[], '{}'))::uuid[])
-                 AND p.owner_id = ANY((SELECT COALESCE(NULLIF(current_setting('app.read_perspective', true), '')::uuid[], '{}'))::uuid[]))";
 
 impl Weighed {
     /// The matching rows of `scope`, then the share of each set of words.
@@ -2381,9 +2405,15 @@ impl RankedParts {
             "
          SELECT tp.t, tp.schema_id, tp.lexical_score, (admitted.ok IS NOT NULL) AS admitted
            FROM top_proj tp
-           LEFT JOIN LATERAL (SELECT 1 AS ok FROM proxiima_core.live_memory authorized_memory WHERE ",
+           LEFT JOIN LATERAL (SELECT 1 AS ok FROM ",
         )
-        .push_text(&candidate_authorization_body("tp.t", &SqlText::new("")))
+        .push(self.searched.versions())
+        .push(" authorized_memory WHERE ")
+        .push_text(&candidate_authorization_body(
+            self.searched,
+            "tp.t",
+            &SqlText::new(""),
+        ))
         .push(
             " LIMIT 1) admitted ON true
           ORDER BY ",
@@ -2490,7 +2520,7 @@ fn candidate_statement(
     side: QuerySide,
     rows: RankedRows,
 ) -> Result<RankedCandidates, StorageError> {
-    let admit = candidate_authorization("p.memory_id", &SqlText::new(""));
+    let admit = candidate_authorization(spiice.searched(), "p.memory_id", &SqlText::new(""));
     candidate_parts(spiice, side, rows).map(|parts| parts.body(&admit))
 }
 
@@ -2511,8 +2541,9 @@ fn candidate_parts(
     // The scope's owners as one value per statement: the function's own
     // `search_path` keeps the planner from inlining it, so a bare call runs
     // once for every row the tsquery matches.
-    let mut tags = SqlText::new(
-        " AND (p.owner_id = ANY((SELECT proxiima_core.search_owner_ids())::uuid[])
+    let mut tags = SqlText::new(" AND (p.owner_id = ANY((SELECT ");
+    tags.push(spiice.searched().owner_ids()).push(
+        ")::uuid[])
                    OR (NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL
                        AND p.memory_id IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_ids() WHERE owner_id=ANY($7::uuid[]))))",
     );
@@ -2639,7 +2670,7 @@ fn substring_candidate_legs(
             leg,
             spiice.bands,
             &tags,
-            &candidate_authorization("m.t", &heads_of_leg),
+            &candidate_authorization(spiice.searched(), "m.t", &heads_of_leg),
         )?;
         Ok(CandidateLeg {
             table: leg.projection.sidecar_table.clone(),
@@ -2675,19 +2706,30 @@ fn candidate_tags(column: &SqlText) -> SqlText {
 ///
 /// A head has its versions' owner (`Proxiima.Identity.seriesContract`), so
 /// the physical head is looked up among its memory's owner's heads alone.
-fn candidate_authorization(memory_id: &'static str, head_filter: &SqlText) -> SqlText {
-    let mut sql = SqlText::new(
-        " AND EXISTS (SELECT 1 FROM proxiima_core.live_memory authorized_memory \
-         WHERE ",
-    );
-    sql.push_text(&candidate_authorization_body(memory_id, head_filter))
+fn candidate_authorization(
+    searched: Searched,
+    memory_id: &'static str,
+    head_filter: &SqlText,
+) -> SqlText {
+    let mut sql = SqlText::new(" AND EXISTS (SELECT 1 FROM ");
+    sql.push(searched.versions())
+        .push(" authorized_memory WHERE ")
+        .push_text(&candidate_authorization_body(
+            searched,
+            memory_id,
+            head_filter,
+        ))
         .push(")");
     sql
 }
 
 /// The condition [`candidate_authorization`] asks of `authorized_memory`,
 /// the live memory version `memory_id`.
-fn candidate_authorization_body(memory_id: &'static str, head_filter: &SqlText) -> SqlText {
+fn candidate_authorization_body(
+    searched: Searched,
+    memory_id: &'static str,
+    head_filter: &SqlText,
+) -> SqlText {
     let mut sql = SqlText::new("authorized_memory.t = ");
     sql
     .push(memory_id)
@@ -2705,7 +2747,9 @@ fn candidate_authorization_body(memory_id: &'static str, head_filter: &SqlText) 
          AND (NOT $10::boolean \
               OR (NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL \
                   AND authorized_memory.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads())) \
-              OR EXISTS (SELECT 1 FROM proxiima_core.memory_head authorized_head \
+              OR EXISTS (SELECT 1 FROM ")
+    .push(searched.heads())
+    .push(" authorized_head \
          WHERE authorized_head.owner_id = authorized_memory.owner_id \
          AND authorized_head.t = authorized_memory.t \
          AND authorized_head.handle = authorized_memory.handle")
@@ -2825,12 +2869,13 @@ fn admit_side_restriction(
 async fn hydrate_snippets_on_connection(
     connection: &mut PgConnection,
     projections: &[MemorySearchProjection],
+    searched: Searched,
     results: &mut [MemorySearchResult],
 ) -> Result<(), StorageError> {
     let keys = results
         .iter()
         .map(|result| (result.memory_id.into_inner(), result.schema_id.as_str()));
-    let snippets = load_snippets_on_connection(connection, projections, keys).await?;
+    let snippets = load_snippets_on_connection(connection, projections, searched, keys).await?;
     for result in results {
         if let Some(snippet) = snippets.get(&result.memory_id.into_inner()) {
             result.snippet.clone_from(snippet);
@@ -2994,7 +3039,7 @@ fn turns_around_sql() -> SqlText {
               CROSS JOIN LATERAL (
                     SELECT m.t, m.occurred_at, (",
     );
-    sql.push(IS_SERIES_HEAD).push(
+    sql.push_text(&is_series_head(Searched::Memories)).push(
         ") AS head
                       FROM proxiima_core.live_memory m
                      WHERE m.t = c.t AND m.owner_id = talk.owner_id AND m.schema_id = $2
@@ -3059,7 +3104,7 @@ pub fn turns_around_sql_for_tests() -> SqlText {
 /// [`search_admit_sql`] as `req` asks for it.
 fn request_admit_sql(req: &MemorySearchRequest) -> SqlText {
     let heads_only = matches!(req.supersession, SupersessionStatus::HeadsOnly);
-    let mut sql = search_admit_sql(heads_only, req.time_basis);
+    let mut sql = search_admit_sql(Searched::of(req.kind), heads_only, req.time_basis);
     if leaves_undated_turns_out(req) {
         sql.push_text(&dated_turns_sql());
     }
@@ -3069,20 +3114,25 @@ fn request_admit_sql(req: &MemorySearchRequest) -> SqlText {
 /// Admission of hit `t`s `$1`. A head has its versions' owner
 /// (`Proxiima.Identity.seriesContract`), so `HeadsOnly` looks the physical
 /// head up among its memory's owner's heads alone.
-fn search_admit_sql(heads_only: bool, time_basis: SearchTimeBasis) -> SqlText {
+fn search_admit_sql(searched: Searched, heads_only: bool, time_basis: SearchTimeBasis) -> SqlText {
     let clock = match time_basis {
         SearchTimeBasis::Created => "proxiima_core.memory_created_at(m.t)",
         SearchTimeBasis::Observed => "m.occurred_at",
     };
     // A heads-only admission keeps the heads alone, so the filter already
     // answers the flag; only a search over every version probes for it.
-    let is_current = if heads_only { "TRUE" } else { IS_SERIES_HEAD };
+    let is_head = is_series_head(searched);
+    let is_current = if heads_only {
+        SqlText::new("TRUE")
+    } else {
+        is_head.clone()
+    };
     let mut sql = SqlText::new(
         "SELECT m.t,
                 m.handle AS series,
                 (",
     );
-    sql.push(is_current)
+    sql.push_text(&is_current)
         .push(
             ") AS is_current,
                 m.owner_id,
@@ -3090,7 +3140,11 @@ fn search_admit_sql(heads_only: bool, time_basis: SearchTimeBasis) -> SqlText {
                 m.schema_id,
                 proxiima_core.memory_created_at(m.t) AS created_at,
                 m.occurred_at, m.\"by\", m.via
-           FROM proxiima_core.live_memory m
+           FROM ",
+        )
+        .push(searched.versions())
+        .push(
+            " m
           WHERE m.t = ANY($1::uuid[])
             AND (m.owner_id = ANY($2::uuid[])
                  OR (NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL
@@ -3107,7 +3161,7 @@ fn search_admit_sql(heads_only: bool, time_basis: SearchTimeBasis) -> SqlText {
         sql.push(" AND m.occurred_at IS NOT NULL");
     }
     if heads_only {
-        sql.push(" AND (").push(IS_SERIES_HEAD).push(")");
+        sql.push(" AND (").push_text(&is_head).push(")");
     }
     sql
 }
@@ -3115,10 +3169,16 @@ fn search_admit_sql(heads_only: bool, time_basis: SearchTimeBasis) -> SqlText {
 /// Whether `m` is a head its reader sees: its series' head, or the version a
 /// Goal publishes to the caller as the head. The one predicate a heads-only
 /// admission filters by and a search over every version reports per hit.
-const IS_SERIES_HEAD: &str = "EXISTS (SELECT 1 FROM proxiima_core.memory_head h
+fn is_series_head(searched: Searched) -> SqlText {
+    let mut sql = SqlText::new("EXISTS (SELECT 1 FROM ");
+    sql.push(searched.heads()).push(
+        " h
                         WHERE h.owner_id = m.owner_id AND h.handle = m.handle AND h.t = m.t)
                 OR (NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL
-                    AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))";
+                    AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))",
+    );
+    sql
+}
 
 /// The query side of a statement that analyzes the raw query `$1` itself:
 /// `q.analyzed`, the exact tsquery `q.tsq`, the rescue tsquery `q.any_tsq`
@@ -3349,7 +3409,10 @@ fn local_narrowing<'a>(req: &'a MemorySearchRequest, spiices: &[SpiiceScan<'a>])
     Narrowing {
         schema_ids: vector_schemas(spiices).map(SchemaId::as_str).collect(),
         heads_only: matches!(req.supersession, SupersessionStatus::HeadsOnly),
-        kind: kind_literal(req.kind),
+        kind: match Searched::of(req.kind) {
+            Searched::Memories => kind_literal(req.kind),
+            Searched::Goals => Some(crate::vector_index::GOAL_KIND),
+        },
         window: match req.time_basis {
             SearchTimeBasis::Created => TimeWindow::Stored(
                 req.since.map(since_floor),
@@ -3381,12 +3444,24 @@ async fn remote_candidate_routes(
     spiices: &[SpiiceScan<'_>],
 ) -> Result<Vec<VectorCandidateFilter>, StorageError> {
     let selectors: Vec<_> = req.read_owners.iter().map(|id| id.into_inner()).collect();
-    let mut sql = SqlText::new(
-        "SELECT ARRAY(SELECT owner_id FROM unnest(proxiima_core.search_owner_ids()) owner_id
+    let mut sql = SqlText::new("SELECT ARRAY(SELECT owner_id FROM unnest(");
+    let (read_whole, shown) = match Searched::of(req.kind) {
+        Searched::Memories => (
+            "proxiima_core.search_owner_ids()",
+            goal_visible_memories_sql(req.supersession),
+        ),
+        Searched::Goals => (
+            "NULLIF(current_setting('app.read_goal', true), '')::uuid[]",
+            SHARED_GOALS_SQL,
+        ),
+    };
+    sql.push(read_whole)
+        .push(
+            ") owner_id
                        WHERE owner_id=ANY($1::uuid[])),
                 ARRAY(",
-    );
-    sql.push(goal_visible_memories_sql(req.supersession))
+        )
+        .push(shown)
         .push(")");
     let (owners, memories): (Vec<uuid::Uuid>, Vec<uuid::Uuid>) = sqlx::query_as(sql)
         .bind(&selectors)
@@ -3436,6 +3511,11 @@ fn goal_visible_memories_sql(supersession: SupersessionStatus) -> &'static str {
         }
     }
 }
+
+/// The versions of the Goals of `$1`'s owners that are shared with the caller.
+const SHARED_GOALS_SQL: &str = "SELECT g.t FROM proxiima_core.goal_grants_held() held
+              JOIN proxiima_core.goal g ON g.handle = held.goal_handle
+             WHERE g.owner_id = ANY($1::uuid[])";
 
 /// The owners an owner search may name: the scope's own, and with a Goal
 /// subject those whose memories a Goal shows the caller.
@@ -3968,7 +4048,7 @@ fn admit_row_to_result(
             by: row.by,
             via: row.via,
         },
-        kind: EntityKind::from(row.kind),
+        kind: row.kind.map_or(EntityKind::Goal, EntityKind::from),
         schema_id: SchemaId::new(row.schema_id),
         created_at: row.created_at,
         occurred_at: row.occurred_at,
@@ -4164,7 +4244,7 @@ pub fn ranked_candidate_sql_for_tests(
     let spiice = core_band_scan(projections)
         .ok_or_else(|| StorageError::Internal("no ranked arm in the projections".into()))?;
     let parts = candidate_parts(&spiice, QuerySide::Analyzed, RankedRows::Both)?;
-    let admit = candidate_authorization("p.memory_id", &SqlText::new(""));
+    let admit = candidate_authorization(spiice.searched(), "p.memory_id", &SqlText::new(""));
     let every_match = if recency {
         let mut unweighed = parts.with(&[]);
         unweighed.push_text(&parts.matches(RankedParts::SCOPE, &admit));
@@ -4255,7 +4335,7 @@ pub fn semantic_candidate_admission_sql_for_tests(
 #[doc(hidden)]
 #[must_use]
 pub fn search_admit_sql_for_tests(heads_only: bool) -> SqlText {
-    search_admit_sql(heads_only, SearchTimeBasis::Created)
+    search_admit_sql(Searched::Memories, heads_only, SearchTimeBasis::Created)
 }
 
 /// The page of a conversation that resumes after a turn, binding `$1` the

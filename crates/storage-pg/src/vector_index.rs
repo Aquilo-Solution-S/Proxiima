@@ -12,6 +12,7 @@ use sqlx::PgConnection;
 use crate::error::map_err;
 use crate::pgvector::{Lane, vector};
 use crate::projection::Artifact;
+use crate::verbs::query::Searched;
 
 /// Maximum chunk window used by adaptive ANN scans.
 pub(crate) const SEMANTIC_SCAN_CAP: u32 = proxiima_core::ledger!(Proxiima.Search.semanticScanCap);
@@ -238,7 +239,8 @@ const SIGNATURE_FAR_PERCENT: u32 = 4;
 
 /// `exact_budget`, the most owner chunks `nearest_sql` ranks without the index,
 /// or memories when it gathers by a filter first, and `owned`, the owners'
-/// chunks counted up to one past it.
+/// chunks counted up to one past it. A search of Goals never walks, so it counts
+/// none.
 fn exact_budget_sql(lane: Lane, width: &SqlText) -> SqlText {
     let mut sql = SqlText::new("    SELECT LEAST(floor(sqrt(");
     sql.push_u64(u64::from(EXACT_SCAN_RATIO))
@@ -253,6 +255,7 @@ fn exact_budget_sql(lane: Lane, width: &SqlText) -> SqlText {
         .push_text(width)
         .push(
             "'::regclass;
+    IF $7 IS DISTINCT FROM 'goal' THEN
     SELECT count(*) INTO owned
       FROM (SELECT 1 FROM proxiima_core.embeddings emb
              WHERE emb.owner_id = ANY($1)
@@ -262,7 +265,8 @@ fn exact_budget_sql(lane: Lane, width: &SqlText) -> SqlText {
         .push(lane.predicate)
         .push(
             "
-             LIMIT exact_budget + 1) owned_chunks;",
+             LIMIT exact_budget + 1) owned_chunks;
+    END IF;",
         );
     sql
 }
@@ -293,7 +297,10 @@ fn exact_budget_sql(lane: Lane, width: &SqlText) -> SqlText {
 /// planned for the call's owners, because a plan cached for one owner set
 /// serves no other.
 ///
-/// That walk runs with `enable_sort` off: the planner sees a filter leave few
+/// Goals are always scanned. They share the graph with the memories and are few
+/// beside them, so a walk would pass thousands of memories for one Goal.
+///
+/// A walk runs with `enable_sort` off: the planner sees a filter leave few
 /// rows, and would answer the walk's statement by reading and sorting every full
 /// vector asked for.
 #[allow(
@@ -348,7 +355,11 @@ DECLARE
     best_ids uuid[];
     best_scores real[];
 BEGIN
-    PERFORM proxiima_core.assert_search_scope($1);
+    IF $7 = 'goal' THEN
+        PERFORM proxiima_core.assert_goal_search_scope($1);
+    ELSE
+        PERFORM proxiima_core.assert_search_scope($1);
+    END IF;
     IF public.vector_dims($3) IS DISTINCT FROM ",
         )
         .push_text(&width)
@@ -366,7 +377,7 @@ BEGIN
         .push(TAGGED_SQL)
         .push(
             "
-    walks := owned > exact_budget;
+    walks := $7 IS DISTINCT FROM 'goal' AND owned > exact_budget;
     gathers_first := tagged IS NOT NULL OR num_nonnulls($6, $7, $8, $9, $10, $11) > 0;
     LOOP
         IF walks AND NOT gathers_first THEN
@@ -453,7 +464,8 @@ fn graph_walk_sql(lane: Lane, cap: &SqlText) -> SqlText {
 /// Tags are on the projections, one table for each spiice, and row security
 /// keeps a reader from their tag index. The projections are the relations with
 /// a tag column whose candidates this function's role may read
-/// ([`crate::search_candidates::installation_sql`]). A tag only narrows: what is
+/// ([`crate::search_candidates::installation_sql`]), but the Goals' own: a Goal
+/// carries no tag. A tag only narrows: what is
 /// answered meets every check in [`readable_sql`]. `OFFSET 0` leaves the read to
 /// the index on owner and tag: beside it the planner scans a primary key for the
 /// schema, over the memories of every owner.
@@ -473,6 +485,7 @@ const TAGGED_SQL: &str = "
           FROM pg_catalog.pg_attribute projection
           JOIN pg_catalog.pg_policy candidates ON candidates.polrelid = projection.attrelid
          WHERE projection.attname = 'tag'
+           AND projection.attrelid <> 'proxiima_core.goal_projection'::regclass
            AND candidates.polname = 'proxiima_search_candidates';
         EXECUTE 'SELECT ARRAY(SELECT memory_id FROM (' || tagged_sql || ') t LIMIT $7)'
            INTO tagged USING $1, $6, $12, $13, $8, $9, exact_budget + 1;
@@ -481,16 +494,34 @@ const TAGGED_SQL: &str = "
         END IF;
     END IF;";
 
+/// What a caller sends as the kind to search the Goals.
+pub(crate) const GOAL_KIND: &str = "goal";
+
 /// The owner, schema, kind and time of storing a call asks for, over any
 /// relation `m` that carries them. The graph walk and the scan restrict by them
 /// before the limit (`Proxiima.Search.vectorSchemaEligible`). NULL skips the
-/// corresponding restriction.
-const MEMORY_SCOPE: &str = "
+/// corresponding restriction. Without a kind a call asks for memories, never for
+/// Goals (`Proxiima.Search.searchKind`).
+fn scope_sql(searched: Searched) -> SqlText {
+    let mut sql = SqlText::new(
+        "
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
-           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
+           AND ",
+    );
+    sql.push(match searched {
+        Searched::Memories => {
+            "($7::text IS NULL OR m.kind = NULLIF($7::text, 'goal')::proxiima_core.memory_kind)"
+        }
+        Searched::Goals => "$7 = 'goal'",
+    })
+    .push(
+        "
            AND ($8::uuid IS NULL OR m.t >= $8)
-           AND ($9::uuid IS NULL OR m.t < $9)";
+           AND ($9::uuid IS NULL OR m.t < $9)",
+    );
+    sql
+}
 
 /// The time of observing a call asks for, over a memory `m`; its head does not
 /// carry one.
@@ -506,15 +537,39 @@ fn observed_sql() -> SqlText {
     sql
 }
 
-/// With `heads_only`, a Goal can expose an older version as the caller's
-/// visible head. A series shares one owner (`Proxiima.Identity.seriesContract`),
-/// so the head lookup can use the owner's index.
-const VISIBLE_HEAD: &str = "
-           AND (NOT $5::boolean
+/// With `heads_only`, a Goal can expose an older version of a memory as the
+/// caller's visible head. A series shares one owner
+/// (`Proxiima.Identity.seriesContract`), so the head lookup can use the owner's
+/// index.
+fn visible_head_sql(searched: Searched) -> SqlText {
+    let mut sql = SqlText::new(
+        "
+           AND (NOT $5::boolean",
+    );
+    if searched == Searched::Memories {
+        sql.push(
+            "
                 OR (NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL
-                    AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
-                OR EXISTS (SELECT 1 FROM proxiima_core.memory_head mh
-                            WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle))";
+                    AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))",
+        );
+    }
+    sql.push(
+        "
+                OR EXISTS (SELECT 1 FROM ",
+    )
+    .push(searched.heads())
+    .push(
+        " mh
+                            WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle",
+    );
+    if searched == Searched::Goals {
+        // The planner answers this for all Goals at once, by reading the heads
+        // of every Owner, and their row policy is dear for those of others.
+        sql.push(" AND mh.owner_id = ANY($1)");
+    }
+    sql.push("))");
+    sql
+}
 
 /// The best chunk of each memory in `ids`, scored exactly, once per embedding
 /// version it holds. Nothing says yet that the caller may read the memory:
@@ -559,9 +614,35 @@ fn readable_sql(lane: Lane, scores: &SqlText, target: &'static str) -> SqlText {
         .push(
             "
                  ORDER BY score DESC, entity_id DESC) s
-         CROSS JOIN LATERAL (
+         CROSS JOIN LATERAL (",
+        )
+        .push_text(&eligible_sql(lane, Searched::Memories))
+        .push(
+            "
+                UNION ALL",
+        )
+        .push_text(&eligible_sql(lane, Searched::Goals))
+        .push(
+            "
+                LIMIT 1) eligible
+         ORDER BY s.score DESC, s.entity_id DESC
+         LIMIT ",
+        )
+        .push(target);
+    sql
+}
+
+/// Whether the call asks for the memory or Goal `s` and may read it at this
+/// embedding version.
+fn eligible_sql(lane: Lane, searched: Searched) -> SqlText {
+    let mut sql = SqlText::new(
+        "
                SELECT 1 FROM proxiima_core.embedding_heads head
-                 JOIN proxiima_core.live_memory m ON m.t = head.entity_id
+                 JOIN ",
+    );
+    sql.push(searched.versions())
+        .push(
+            " m ON m.t = head.entity_id
                 WHERE head.entity_id = s.entity_id
                   AND head.model_id = $2
                   AND head.dim = ",
@@ -571,16 +652,9 @@ fn readable_sql(lane: Lane, scores: &SqlText, target: &'static str) -> SqlText {
             "
                   AND head.embedding_version = s.embedding_version",
         )
-        .push(MEMORY_SCOPE)
+        .push_text(&scope_sql(searched))
         .push_text(&observed_sql())
-        .push(VISIBLE_HEAD)
-        .push(
-            "
-                LIMIT 1) eligible
-         ORDER BY s.score DESC, s.entity_id DESC
-         LIMIT ",
-        )
-        .push(target);
+        .push_text(&visible_head_sql(searched));
     sql
 }
 
@@ -596,15 +670,31 @@ fn readable_sql(lane: Lane, scores: &SqlText, target: &'static str) -> SqlText {
 fn gather_sql() -> SqlText {
     const LIMIT: &str = "
                  LIMIT CASE WHEN walks THEN exact_budget + 1 END";
+    let scope = scope_sql(Searched::Memories);
+    let visible_head = visible_head_sql(Searched::Memories);
     let mut sql = SqlText::new(
-        "        IF tagged IS NOT NULL THEN
+        "        IF $7 = 'goal' THEN
+            candidate_ids := ARRAY(
+                SELECT m.t FROM ",
+    );
+    sql.push(Searched::Goals.versions())
+        .push(
+            " m
+                 WHERE (tagged IS NULL OR m.t = ANY(tagged))",
+        )
+        .push_text(&scope_sql(Searched::Goals))
+        .push_text(&observed_sql())
+        .push_text(&visible_head_sql(Searched::Goals))
+        .push(
+            ");
+        ELSIF tagged IS NOT NULL THEN
             candidate_ids := ARRAY(
                 SELECT m.t FROM proxiima_core.live_memory m
                  WHERE m.t = ANY(tagged)",
-    );
-    sql.push(MEMORY_SCOPE)
+        )
+        .push_text(&scope)
         .push_text(&observed_sql())
-        .push(VISIBLE_HEAD)
+        .push_text(&visible_head)
         .push(
             ");
         ELSIF $5::boolean AND num_nonnulls($10, $11) = 0 THEN
@@ -612,7 +702,7 @@ fn gather_sql() -> SqlText {
                 SELECT m.t FROM proxiima_core.memory_head m
                  WHERE true",
         )
-        .push(MEMORY_SCOPE)
+        .push_text(&scope)
         .push(LIMIT)
         .push(
             ");
@@ -624,7 +714,7 @@ fn gather_sql() -> SqlText {
                       JOIN proxiima_core.live_memory m ON m.t = v.memory_t
                      WHERE true",
         )
-        .push(MEMORY_SCOPE)
+        .push_text(&scope)
         .push(LIMIT)
         .push(
             "));
@@ -634,9 +724,9 @@ fn gather_sql() -> SqlText {
                 SELECT m.t FROM proxiima_core.live_memory m
                  WHERE true",
         )
-        .push(MEMORY_SCOPE)
+        .push_text(&scope)
         .push_text(&observed_sql())
-        .push(VISIBLE_HEAD)
+        .push_text(&visible_head)
         .push(LIMIT)
         .push(
             ");
@@ -780,9 +870,9 @@ fn candidate_scan_sql(lane: Lane, limit: &'static str) -> SqlText {
                    SELECT 1 FROM proxiima_core.live_memory m
                     WHERE m.t = emb.entity_id",
         )
-        .push(MEMORY_SCOPE)
+        .push_text(&scope_sql(Searched::Memories))
         .push_text(&observed_sql())
-        .push(VISIBLE_HEAD)
+        .push_text(&visible_head_sql(Searched::Memories))
         .push(
             "
                )

@@ -307,8 +307,9 @@ impl Band {
 /// register a schema that declares neither.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SearchProjectionDecl {
-    /// No projection row is ever written for this schema. STRUCTURAL, not a
-    /// filter.
+    /// No projection row is ever written for a memory of this schema.
+    /// STRUCTURAL, not a filter. A Goal is searched by its title and text
+    /// whatever its schema declares: core keeps them in `goal_projection`.
     None {
         why: &'static str,
         /// Optional payload column containing display/filter tags. A

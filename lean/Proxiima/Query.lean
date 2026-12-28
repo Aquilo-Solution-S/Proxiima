@@ -502,7 +502,7 @@ theorem protected_recall_slot (explicitSubject : Bool) :
     recallGoalSource .occupied explicitSubject = false := by
   cases explicitSubject <;> rfl
 
-/-- The most Goals a recall that also answers memories shows for holding a word of the question, those with most of its words. Where the limit is full they stand beyond it: the memories nearest to a question fill it however far they are, so a Goal waiting for a free place would never be shown. A recall of Goals alone shows as many as its limit. -/
+/-- The most Goals a recall that also answers memories shows for its question, the best ones as the search of the memories finds and ranks them. Where the limit is full they stand beyond it: the memories nearest to a question fill it however far they are, so a Goal waiting for a free place would never be shown. A recall of Goals alone shows as many as its limit. -/
 def recallNamedGoalsMax : Nat := 4
 
 /-- Where a search answers the conversation turns it matches. -/
@@ -593,9 +593,9 @@ def standsBefore : SaidOrder → Bool
 theorem later_word_stands_first :
     standsBefore .later = true ∧ standsBefore .earlier = false := by decide
 
-/-- What a schema's search declaration says about recall's question search. -/
+/-- What a memory schema's search declaration says about recall's question search. Goals are searched by title and text whatever their schema declares. -/
 inductive RecallDeclaration where
-  /-- No search surface: no search reads it. -/
+  /-- No search surface: no search reads a memory of it. -/
   | noSurface
   /-- A search surface recall's question search reads. -/
   | searched
@@ -603,7 +603,7 @@ inductive RecallDeclaration where
   | leftOut
   deriving DecidableEq
 
-/-- Recall's question search reads a schema only when it is a search surface declared searched. -/
+/-- Recall's question search reads the memories of a schema only when it is a search surface declared searched. -/
 def questionReadsSchema : RecallDeclaration → Bool
   | .searched => true
   | .noSurface | .leftOut => false

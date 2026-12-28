@@ -11,12 +11,12 @@ fields, and the handles they take. This skill only puts them in order.
 1. **Look before you set.** List Active and InProgress Goals through
    `proxiima://goals{?state,space,limit,cursor}` (omit `space` to list every
    readable goal, shared ones included; pass a `core_memory_spaces` key to
-   narrow to one space) or find one by its words through `core_recall` with
+   narrow to one space) or find one by a question through `core_recall` with
    `kind: "Goal"` (which then lists the goals assigned to the Perspectives it
    finds in the selected space, and that space's unassigned ones). Read one goal, with its evidence, motivations, children and bound
    work, through `proxiima://goal/{id}`; walk its wider links through
    `proxiima://goal/{id}/surroundings`. Judgment: continue an existing goal
-   when an open one already names the objective; found by its words, a goal
+   when an open one already names the objective; found by a question, a goal
    can also be finished, which its `state` says. Why: a second goal for the same
    objective splits the evidence and the children between two parents.
 2. **Frame the goal so its end can be checked.** The title names the outcome;

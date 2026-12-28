@@ -1117,7 +1117,7 @@ macro_rules! ledger {
     (Proxiima.Query.recallTextChars) => {
         240
     };
-    // The most Goals a recall that also answers memories shows for holding a word of the question, those with most of its words. Where the limit is full they stand beyond it: the memories nearest to a question fill it however far they are, so a Goal waiting for a free place would never be shown. A recall of Goals alone shows as many as its limit.
+    // The most Goals a recall that also answers memories shows for its question, the best ones as the search of the memories finds and ranks them. Where the limit is full they stand beyond it: the memories nearest to a question fill it however far they are, so a Goal waiting for a free place would never be shown. A recall of Goals alone shows as many as its limit.
     (Proxiima.Query.recallNamedGoalsMax) => {
         4
     };
@@ -1193,7 +1193,7 @@ macro_rules! ledger {
     (Proxiima.Search.laterMemoriesOf) => {
         2
     };
-    // The most places of a recall's sketches that go to memories holding a name that the best one holds and the question does not, the rarer the name the more it counts, the first `rescueWordsMax` of them: the last ones, and with those for newer memories never more than half. A name is a word with a capital letter or a digit from 0 to 9, `or` aside; one with a sign inside, as `atlas-42`, is found by a part of it too, and a piece of a longer word is none. What the best one names, another memory often says more about.
+    // The most places of a recall's sketches that go to memories holding a name that the best one holds and the question does not, the rarer the name the more it counts, the first `rescueWordsMax` distinct ones of them: the last places, and with those for newer memories never more than half. A name is a word with a capital letter or a digit from 0 to 9, `or` aside; one with a sign inside, as `atlas-42`, is found by a part of it too, and a piece of a longer word is none. What the best one names, another memory often says more about.
     (Proxiima.Search.sameNamesMax) => {
         2
     };

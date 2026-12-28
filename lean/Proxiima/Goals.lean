@@ -524,7 +524,7 @@ def stateFilter : (filterOmitted : Bool) → (inCanonicalSet : Bool) → Bool
 
 /-- What brings a Goal that is no subject of its own into a recall. -/
 inductive GoalCue where
-  /-- It holds a word of the question. -/
+  /-- The question finds it as it finds a memory. -/
   | question
   /-- It has no motivation. -/
   | unassigned
@@ -534,7 +534,7 @@ inductive GoalCue where
   | none
   deriving DecidableEq
 
-/-- Besides its subjects, a recall includes a Goal the question names in any state, and the others only while they are Active or InProgress. -/
+/-- Besides its subjects, a recall includes a Goal the question finds in any state, and the others only while they are Active or InProgress. -/
 def recallGoal : GoalCue → (live : Bool) → Bool
   | .question, true | .question, false | .unassigned, true | .assigned, true => true
   | .unassigned, false | .assigned, false | .none, true | .none, false => false

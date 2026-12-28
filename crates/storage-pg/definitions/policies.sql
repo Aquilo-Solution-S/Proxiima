@@ -192,6 +192,7 @@ BEGIN
       WHEN 'memory' THEN 'proxiima_core.goal_memory_read_admitted(t)'
       WHEN 'goal' THEN 'proxiima_core.goal_read_admitted(t)'
       WHEN 'goal_head' THEN 'proxiima_core.goal_read_admitted(t)'
+      WHEN 'goal_projection' THEN 'proxiima_core.goal_read_admitted(memory_id)'
       WHEN 'content' THEN 'EXISTS (SELECT 1 FROM proxiima_core.memory m WHERE m.content_id = content.content_id AND m.owner_id = content.owner_id AND proxiima_core.goal_memory_read_admitted(m.t))'
       WHEN 'sketch' THEN 'EXISTS (SELECT 1 FROM proxiima_core.memory m WHERE m.t=sketch.t AND m.owner_id=sketch.owner_id AND proxiima_core.goal_memory_read_admitted(m.t)) OR EXISTS (SELECT 1 FROM proxiima_core.goal g WHERE g.t=sketch.t AND g.owner_id=sketch.owner_id AND proxiima_core.goal_read_admitted(g.t))'
       ELSE NULL
@@ -403,6 +404,12 @@ SELECT proxiima_core.install_core_policy('goal_motivation_index', 'ownerless',
     read_expr => $expr$(
     owner_id = ANY (COALESCE(NULLIF(current_setting('app.read_goal', true), '')::uuid[], '{}'::uuid[])
 ))$expr$);
+
+-- goal_projection: read with its Goal version, written by the Goal's trigger.
+SELECT proxiima_core.install_core_policy('goal_projection', 'ownerless',
+    read_expr => $expr$(
+    owner_id = ANY ((SELECT COALESCE((NULLIF(current_setting('app.read_goal'::text, true), ''::text))::uuid[], '{}'::uuid[]) AS "coalesce")::uuid[])
+)$expr$);
 
 -- goal_change_v1
 SELECT proxiima_core.install_core_policy('goal_change_v1', 'fk_parent');

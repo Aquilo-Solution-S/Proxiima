@@ -6996,7 +6996,7 @@ stateDiagram-v2
 
 **Goal cue**: What brings a Goal that is no subject of its own into a recall.
 
-- question: It holds a word of the question.
+- question: The question finds it as it finds a memory.
 - unassigned: It has no motivation.
 - assigned: A recalled Perspective head motivates it.
 - none: Another Perspective motivates it.
@@ -7442,7 +7442,7 @@ stateDiagram-v2
 | none | yes | no |
 | none | no | no |
 
-- recall goal: Besides its subjects, a recall includes a Goal the question names in any state, and the others only while they are Active or InProgress.
+- recall goal: Besides its subjects, a recall includes a Goal the question finds in any state, and the others only while they are Active or InProgress.
 
 | head cause | prior | current | head move shape |
 | --- | --- | --- | --- |
@@ -11072,9 +11072,9 @@ stateDiagram-v2
 - unknown: Only the other turn's time is known.
 - bothUnknown
 
-**Recall declaration**: What a schema's search declaration says about recall's question search.
+**Recall declaration**: What a memory schema's search declaration says about recall's question search. Goals are searched by title and text whatever their schema declares.
 
-- noSurface: No search surface: no search reads it.
+- noSurface: No search surface: no search reads a memory of it.
 - searched: A search surface recall's question search reads.
 - leftOut: A search surface recall's question search leaves out.
 
@@ -11122,7 +11122,7 @@ stateDiagram-v2
 
 **recall text chars** = 240: Maximum characters of a memory's own text beside its sketch in a recall.
 
-**recall named goals max** = 4: The most Goals a recall that also answers memories shows for holding a word of the question, those with most of its words. Where the limit is full they stand beyond it: the memories nearest to a question fill it however far they are, so a Goal waiting for a free place would never be shown. A recall of Goals alone shows as many as its limit.
+**recall named goals max** = 4: The most Goals a recall that also answers memories shows for its question, the best ones as the search of the memories finds and ranks them. Where the limit is full they stand beyond it: the memories nearest to a question fill it however far they are, so a Goal waiting for a free place would never be shown. A recall of Goals alone shows as many as its limit.
 
 | history | live | visible head | includes version |
 | --- | --- | --- | --- |
@@ -11593,7 +11593,7 @@ stateDiagram-v2
 | searched | yes |
 | leftOut | no |
 
-- question reads schema: Recall's question search reads a schema only when it is a search surface declared searched.
+- question reads schema: Recall's question search reads the memories of a schema only when it is a search surface declared searched.
 
 ✓ **search recency breaks ties**: Both clocks break timestamp ties by exact admission, including batched imports.
 
@@ -12336,7 +12336,7 @@ a search takes, never what it answers.
 
 **later memories of** = 2: How many of the first matches of a recall it looks for newer memories of, of those that keep their place: the best match is not always the note on the matter. The ones nearest to the question and their match, read as one text, take the places.
 
-**same names max** = 2: The most places of a recall's sketches that go to memories holding a name that the best one holds and the question does not, the rarer the name the more it counts, the first `rescueWordsMax` of them: the last ones, and with those for newer memories never more than half. A name is a word with a capital letter or a digit from 0 to 9, `or` aside; one with a sign inside, as `atlas-42`, is found by a part of it too, and a piece of a longer word is none. What the best one names, another memory often says more about.
+**same names max** = 2: The most places of a recall's sketches that go to memories holding a name that the best one holds and the question does not, the rarer the name the more it counts, the first `rescueWordsMax` distinct ones of them: the last places, and with those for newer memories never more than half. A name is a word with a capital letter or a digit from 0 to 9, `or` aside; one with a sign inside, as `atlas-42`, is found by a part of it too, and a piece of a longer word is none. What the best one names, another memory often says more about.
 
 **related read** = 10: What a recall reads for the memories that belong to its first matches: for the newer ones of each of the first `laterMemoriesOf`, and for those with the best one's names, best first. What keeps its place is passed over, and so is what must be newer and is not.
 
@@ -12455,7 +12455,7 @@ a search takes, never what it answers.
 | Perspective | Perspective |
 | Goal | — |
 
-- search kind: A search kind is a Memory layer. A Goal is not a search kind: the search statement reads Memory, and a Goal is its own spine.
+- search kind: The kind a search of memories may ask for is a Memory layer. A Goal is none of them: a recall asks the same search for Goals by itself, so they never stand among the memories of a page.
 
 | ranked | asked | turn time basis |
 | --- | --- | --- |

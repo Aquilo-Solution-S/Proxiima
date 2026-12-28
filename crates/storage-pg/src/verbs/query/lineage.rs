@@ -18,6 +18,7 @@ use crate::lifecycle_scope::PgLifecycleScope;
 use crate::pg_enums::PgMemoryKind;
 use crate::pin_fields;
 use crate::projection::{projection_key_ident, snippet_sql};
+use crate::verbs::query::search::Searched;
 use proxiima_core::{PgIdent, SqlText};
 
 /// Storage-level ancestor hops over memory pin columns (`origins`, plus `reads`
@@ -326,7 +327,8 @@ async fn lineage_node_rows_on_connection(
         .map(|(id, kind, schema)| (id, kind.into(), schema))
         .collect();
     let keys = rows.iter().map(|(id, _, schema)| (*id, schema.as_str()));
-    let snippets = load_snippets_on_connection(connection, projections, keys).await?;
+    let snippets =
+        load_snippets_on_connection(connection, projections, Searched::Memories, keys).await?;
     Ok((rows, snippets))
 }
 
@@ -659,14 +661,16 @@ struct SnippetRow {
     snippet: Option<String>,
 }
 
-/// The declared snippet of each of `rows` (`t`, schema) whose schema has a
-/// search projection, by its sidecar key: one statement for the page.
+/// The declared snippet of each of `rows` (`t`, schema), all memories or all
+/// Goals, whose schema has a search projection, by its sidecar key: one
+/// statement for the page. A memory's schema and a Goal's can have one ID.
 ///
 /// Lineage, search and retracted grounds all read it here, so the snippet
 /// expression has one place.
 pub(super) async fn load_snippets_on_connection<'a>(
     connection: &mut PgConnection,
     projections: &[MemorySearchProjection],
+    searched: Searched,
     rows: impl IntoIterator<Item = (Uuid, &'a str)>,
 ) -> Result<HashMap<Uuid, String>, StorageError> {
     let mut by_schema = BTreeMap::<&str, Vec<Uuid>>::new();
@@ -676,9 +680,10 @@ pub(super) async fn load_snippets_on_connection<'a>(
     let legs: Vec<(&MemorySearchProjection, Vec<Uuid>)> = by_schema
         .into_iter()
         .filter_map(|(schema, ts)| {
-            let projection = projections
-                .iter()
-                .find(|projection| projection.schema_id.as_str() == schema)?;
+            let projection = projections.iter().find(|projection| {
+                Searched::declared(projection.kind) == searched
+                    && projection.schema_id.as_str() == schema
+            })?;
             Some((projection, ts))
         })
         .collect();

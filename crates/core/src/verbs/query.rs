@@ -345,6 +345,10 @@ pub struct ConversationListing {
     pub from: ConversationFrom,
 }
 
+/// Why a memory search refuses [`EntityKind::Goal`].
+pub(crate) const GOAL_IS_NOT_A_SEARCH_KIND: &str =
+    "Goal is not a search kind; find Goals with core_recall kind=Goal";
+
 /// Memory search. Semantic modes require the engine/tool layer to populate
 /// [`MemorySearchRequest::semantic`] before dispatching to storage.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -1260,25 +1264,6 @@ pub struct GoalLinks {
 pub struct GoalLink {
     pub handle: uuid::Uuid,
     pub head: uuid::Uuid,
-}
-
-/// One Goal series' current version and its state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SeriesHead {
-    pub handle: uuid::Uuid,
-    pub head: uuid::Uuid,
-    pub state: GoalState,
-}
-
-impl SeriesHead {
-    #[must_use]
-    pub const fn of(goal: &GoalRow) -> Self {
-        Self {
-            handle: goal.handle,
-            head: goal.id.into_inner(),
-            state: goal.state,
-        }
-    }
 }
 
 /// What storage holds for [`GoalLinks`], before the ordinary read admits it:

@@ -59,6 +59,6 @@ pub use evolution::SchemaEvolution;
 pub use freeze::host_schema_reserved_keyword;
 pub use prefix::schema_id_has_prefix;
 pub use registry::SpiiceRegistry;
-pub use spiice0::SPIICE_0;
+pub use spiice0::{GOAL_PROJECTION, SPIICE_0};
 
 pub(crate) use freeze::schema_capability_map;

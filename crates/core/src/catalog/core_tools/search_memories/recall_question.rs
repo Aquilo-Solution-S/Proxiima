@@ -1,17 +1,19 @@
 //! The question of a recall: the search's own read, without a page after it.
 
-use super::conversations::{RECALL_TURNS, TurnSearch};
+use super::conversations::{RECALL_TURNS, TurnSearch, only_page};
 use super::related::{Asked, FirstRead, RelatedPlaces, with_related};
 use super::{
-    Hit, PreparedSearch, SearchConversations, SearchMemoriesArgs, SearchMemoriesMode,
-    SearchMemoriesSupersession, StatementShared, ToolCtx, ToolError, effective_body_max_chars,
-    embed_owner_routes, per_space, resolve_owner_routes, resolve_search_spaces, route_revisions,
-    search_statement, shown_hits, statements,
+    Hit, LaneArm, OnlyPage, OwnerLane, PreparedSearch, RouteRevisions, SearchConversations,
+    SearchMemoriesArgs, SearchMemoriesMode, SearchMemoriesSupersession, Statement, StatementShared,
+    ToolCtx, ToolError, effective_body_max_chars, embed_owner_routes, per_space,
+    resolve_owner_routes, resolve_search_spaces, route_revisions, search_statement, shown_hits,
+    statements,
 };
 use crate::engine::row_reader::RowReader;
-use crate::verbs::query::{SearchMode, SearchOrder, SearchTimeBasis, SeriesHead, TagMatch};
-use crate::{MemoryId, MemoryKind, NeighborEdges, OwnerId};
+use crate::verbs::query::{SearchMode, SearchOrder, SearchTimeBasis, TagMatch};
+use crate::{GoalHandle, GoalId, MemoryId, MemoryKind, NeighborEdges, OwnerId};
 
+use super::super::memory_spaces::{ResolvedMemorySpace, readable_spaces, space_of};
 use super::super::turn::{TurnPlace, turn_place};
 
 /// A question over one space, or without `space` over every space the caller
@@ -28,7 +30,7 @@ pub(in super::super) struct RecallQuestion<'a> {
     pub(in super::super) space: Option<&'a str>,
 }
 
-/// Whose Goals are compared with the question's words, and by which reader.
+/// Whose Goals the question is asked of, and by which reader.
 pub(in super::super) enum NamedGoals<'a> {
     /// The recall shows no Goals.
     None,
@@ -45,43 +47,74 @@ pub(in super::super) struct RecallAnswer {
     /// `None` where `kind` asks for no Facts.
     pub(in super::super) turns: Option<SearchConversations>,
     pub(in super::super) degraded_to_lexical: bool,
-    /// The Goals with the question's words, those with most of them first.
-    pub(in super::super) goals: Vec<SeriesHead>,
+    /// The Goals that match, best first, each with the version that does.
+    pub(in super::super) goals: Vec<(GoalHandle, GoalId)>,
+}
+
+impl RecallAnswer {
+    fn of(memories: &OnlyPage, turns: Option<OnlyPage>, goals: &OnlyPage, degraded: bool) -> Self {
+        Self {
+            memories: memories
+                .hits
+                .iter()
+                .map(Hit::shown)
+                .map(|hit| (MemoryId::new(hit.memory), OwnerId::new(hit.owner)))
+                .collect(),
+            turns: turns.map(|turns| SearchConversations {
+                has_more: turns.has_more,
+                turns: shown_hits(turns.hits),
+            }),
+            degraded_to_lexical: degraded,
+            goals: goals
+                .hits
+                .iter()
+                .map(Hit::shown)
+                .map(|hit| (GoalHandle::new(hit.series), GoalId::new(hit.memory)))
+                .collect(),
+        }
+    }
+}
+
+/// What a question asks, each list once for every embedding space.
+struct Routed {
+    statements: Vec<Statement>,
+    goal_statements: Vec<Statement>,
+    revisions: RouteRevisions,
 }
 
 impl RecallQuestion<'_> {
     pub(in super::super) async fn ask(&self, ctx: &ToolCtx) -> Result<RecallAnswer, ToolError> {
-        // Recall always asks for Hybrid; a space that cannot have it answers
-        // lexically, and the answer says so.
-        const MODE: SearchMode = SearchMode::Hybrid;
         let query = self.query;
-        let mut args = self.search_args(query);
+        let asked = self.search_args(query);
         let asks_facts = self.kind.is_none_or(|kind| kind == MemoryKind::Fact);
         let turn_search = (turn_place(true, false, asks_facts, false) == TurnPlace::Conversations)
-            .then(|| TurnSearch::of(&args, RECALL_TURNS));
+            .then(|| TurnSearch::of(&asked, RECALL_TURNS));
+        // Recall reads what it shows itself; only a turn's words come from here.
+        let goal_args = SearchMemoriesArgs {
+            include_body: false,
+            ..asked
+        };
         // `Proxiima.Query.questionReadsSchema`: the schemas left out come from
-        // their contracts, so a schema written in bulk states it once.
-        args.exclude_schema_ids = ctx.registry().recall_left_out_schema_ids().to_vec();
-        // Recall reads the memories it shows itself; only a turn's words come
-        // from here.
-        args.include_body = false;
+        // their contracts, so a schema written in bulk states it once. They are
+        // memories' schemas, and a Goal's may have the ID of one.
+        let args = SearchMemoriesArgs {
+            exclude_schema_ids: ctx.registry().recall_left_out_schema_ids().to_vec(),
+            ..goal_args.clone()
+        };
 
         let (spaces, authorized) = resolve_search_spaces(ctx, &args).await?;
         let owner = self
             .space
             .and_then(|_| spaces.first())
             .map(|space| space.owner);
-        let routed = resolve_owner_routes(
-            ctx,
-            MODE,
-            Some(query),
-            spaces.clone(),
-            args.all_spaces,
-            false,
-        )
-        .await?;
-        let revisions = route_revisions(&routed.plans);
-        let statements = statements(embed_owner_routes(MODE, Some(query), routed).await?);
+        let goals = self.goal_reader(owner);
+        let Routed {
+            statements,
+            goal_statements,
+            revisions,
+        } = self
+            .routed(ctx, &spaces, goals.as_ref(), args.all_spaces)
+            .await?;
 
         let prepared = PreparedSearch {
             query: Some(query.to_owned()),
@@ -97,6 +130,17 @@ impl RecallQuestion<'_> {
             authorized: &authorized,
             revisions: &revisions,
             merges_copies: false,
+            goals: None,
+        };
+        let goal_prepared = PreparedSearch {
+            limit: self.goals_read,
+            ..prepared.clone()
+        };
+        let goals = StatementShared {
+            args: &goal_args,
+            prepared: &goal_prepared,
+            goals: goals.as_ref(),
+            ..memories
         };
         let turn_prepared = turn_search.as_ref().map(|turns| PreparedSearch {
             limit: turns.args.limit,
@@ -112,18 +156,17 @@ impl RecallQuestion<'_> {
                 ..memories
             });
         let asked = std::iter::once(&memories).chain(&turns);
-        let results = per_space(
+        let mut results = per_space(
             asked
-                .flat_map(|shared| {
-                    statements
-                        .iter()
-                        .map(move |statement| search_statement(shared, statement, None))
-                })
+                .flat_map(|shared| statements.iter().map(move |statement| (shared, statement)))
+                .chain(goal_statements.iter().map(|statement| (&goals, statement)))
+                .map(|(shared, statement)| search_statement(shared, statement, None))
                 .collect::<Vec<_>>(),
-        );
-        let (mut results, goals) =
-            futures::future::join(results, self.goals_with_its_words(owner)).await;
+        )
+        .await;
+        let goal_results = results.split_off(results.len() - goal_statements.len());
         let turn_results = results.split_off(statements.len());
+        let (goals, goals_degraded) = only_page(&goals, goal_statements, goal_results).await?;
         let (memories, mut degraded) =
             FirstRead::of(memories, statements.clone(), results, self.limit).await?;
         let turns = match (turns, &turn_search) {
@@ -142,38 +185,57 @@ impl RecallQuestion<'_> {
         };
         let (memories, turns, degraded) =
             with_related(asked, memories, self.related_places(), turns).await?;
-        Ok(RecallAnswer {
-            memories: memories
-                .hits
-                .iter()
-                .map(Hit::shown)
-                .map(|hit| (MemoryId::new(hit.memory), OwnerId::new(hit.owner)))
-                .collect(),
-            turns: turns.map(|turns| SearchConversations {
-                has_more: turns.has_more,
-                turns: shown_hits(turns.hits),
-            }),
-            degraded_to_lexical: degraded,
-            goals: goals?,
+        // Last: the memories' own second reads do not depend on the Goals'.
+        let degraded = degraded || goals_degraded;
+        Ok(RecallAnswer::of(&memories, turns, &goals, degraded))
+    }
+
+    /// The statements for the memories of `spaces` and for the Goals `goals`
+    /// reads. The question is embedded once for both, though a space can be
+    /// asked for its Goals alone.
+    async fn routed(
+        &self,
+        ctx: &ToolCtx,
+        spaces: &[ResolvedMemorySpace],
+        goals: Option<&RowReader<'_>>,
+        every_space: bool,
+    ) -> Result<Routed, ToolError> {
+        // Recall always asks for Hybrid; a space that cannot have it answers
+        // lexically, and the answer says so.
+        const MODE: SearchMode = SearchMode::Hybrid;
+        let query = Some(self.query);
+        let asked = |owner| spaces.iter().any(|space| space.owner == owner);
+        let mut routed = spaces.to_vec();
+        if let Some(reader) = goals {
+            let mut others = readable_spaces(ctx, reader.owners());
+            others.retain(|space| !asked(space.owner));
+            routed.extend(others);
+        }
+        let routed = resolve_owner_routes(ctx, MODE, query, routed, every_space, false).await?;
+        let revisions = route_revisions(&routed.plans);
+        let mut lanes = embed_owner_routes(MODE, query, routed).await?;
+        let goal_statements = goals.map_or_else(Vec::new, |reader| {
+            statements(goal_lanes(reader.owners(), &lanes, |owner| {
+                space_of(ctx, owner)
+            }))
+        });
+        lanes.retain(|lane| asked(lane.space.owner));
+        Ok(Routed {
+            statements: statements(lanes),
+            goal_statements,
+            revisions,
         })
     }
 
     /// `asked` is the Owner whose memories are asked: a host can resolve a named
     /// space to another.
-    async fn goals_with_its_words(
-        &self,
-        asked: Option<OwnerId>,
-    ) -> Result<Vec<SeriesHead>, ToolError> {
-        let reader = match self.goals {
+    fn goal_reader(&self, asked: Option<OwnerId>) -> Option<RowReader<'_>> {
+        match self.goals {
             NamedGoals::None => None,
             NamedGoals::OfAllSpaces(reader) => Some(reader.clone()),
             NamedGoals::OfItsSpace(reader) => {
                 asked.and_then(|owner| reader.clone().of_owner(owner).ok())
             }
-        };
-        match reader {
-            Some(reader) => Ok(reader.goals_by_words(self.query, self.goals_read).await?),
-            None => Ok(Vec::new()),
         }
     }
 
@@ -215,6 +277,33 @@ impl RecallQuestion<'_> {
     }
 }
 
+/// The lanes of `owners` for their Goals. An Owner that only shares a Goal with
+/// the caller is asked by words alone: the question goes to the embedding
+/// provider of no space the caller does not read. Its lane has the arm of the
+/// spaces that are asked by words too, so one statement ranks them
+/// (`Proxiima.Search.statementKeys`).
+fn goal_lanes(
+    owners: &[OwnerId],
+    read: &[OwnerLane],
+    space_of: impl Fn(OwnerId) -> ResolvedMemorySpace,
+) -> Vec<OwnerLane> {
+    let by_words = read
+        .iter()
+        .map(|lane| &lane.arm)
+        .find(|arm| arm.semantic().is_none())
+        .unwrap_or(&LaneArm::Lexical);
+    owners
+        .iter()
+        .map(|owner| {
+            let read = read.iter().find(|lane| lane.space.owner == *owner);
+            read.cloned().unwrap_or_else(|| OwnerLane {
+                space: space_of(*owner),
+                arm: by_words.clone(),
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -235,5 +324,35 @@ mod tests {
         };
         assert_eq!(places(false), RelatedPlaces::default());
         assert_eq!(places(true), RelatedPlaces::of(16));
+    }
+
+    #[test]
+    fn one_statement_ranks_every_goal_that_is_searched_by_words() {
+        let lane = |owner, arm| OwnerLane {
+            arm,
+            ..super::super::tests::lane(owner, None)
+        };
+        let vectors = || {
+            let LaneArm::Semantic { query, wording } = super::super::tests::lane(1, Some("m")).arm
+            else {
+                unreachable!("a semantic lane")
+            };
+            LaneArm::Hybrid { query, wording }
+        };
+        let asked = |read: &[OwnerLane]| {
+            let owners = [1, 2, 3].map(|owner| lane(owner, LaneArm::Lexical).space.owner);
+            let shared = |owner| ResolvedMemorySpace {
+                owner,
+                ..lane(3, LaneArm::Lexical).space
+            };
+            let of = |statement: &Statement| (statement.arm.mode(), statement.spaces.len());
+            let asked = statements(goal_lanes(&owners, read, shared));
+            asked.iter().map(of).collect::<Vec<_>>()
+        };
+        let (by_vectors, by_words) = (SearchMode::Hybrid, SearchMode::Lexical);
+        let without_route = [lane(1, vectors()), lane(2, LaneArm::Degraded)];
+        assert_eq!(asked(&without_route), [(by_vectors, 1), (by_words, 2)]);
+        let routed = [lane(1, vectors()), lane(2, vectors())];
+        assert_eq!(asked(&routed), [(by_vectors, 2), (by_words, 1)]);
     }
 }

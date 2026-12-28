@@ -673,11 +673,13 @@ pub async fn dump_database(
         if matches!(
             table.as_str(),
             // These four tables were introduced after the pinned baseline. Their dedicated transfer
-            // and export tests cover the new contracts.
+            // and export tests cover the new contracts. No Goal is transferred, so neither is its
+            // search row, `goal_projection`.
             "goal_access_grant"
                 | "goal_memory_publication"
                 | "goal_motivation_index"
                 | "goal_work_binding"
+                | "goal_projection"
                 | "publication_consumer"
                 | "publication_delivery"
                 | "memory_external_origin"

@@ -51,7 +51,11 @@ DECLARE
     best_ids uuid[];
     best_scores real[];
 BEGIN
-    PERFORM proxiima_core.assert_search_scope($1);
+    IF $7 = 'goal' THEN
+        PERFORM proxiima_core.assert_goal_search_scope($1);
+    ELSE
+        PERFORM proxiima_core.assert_search_scope($1);
+    END IF;
     IF public.vector_dims($3) IS DISTINCT FROM 384 THEN
         RAISE EXCEPTION 'query vector does not match index width'
             USING ERRCODE = 'PX002';
@@ -63,12 +67,14 @@ BEGIN
       INTO exact_budget
       FROM pg_catalog.pg_class c
      WHERE c.oid = 'proxiima_core.embeddings_hnsw_d384'::regclass;
+    IF $7 IS DISTINCT FROM 'goal' THEN
     SELECT count(*) INTO owned
       FROM (SELECT 1 FROM proxiima_core.embeddings emb
              WHERE emb.owner_id = ANY($1)
                AND emb.model_id = $2
                AND emb.dim = 384
              LIMIT exact_budget + 1) owned_chunks;
+    END IF;
     IF $12 IS NOT NULL THEN
         SELECT string_agg(format(
                    'SELECT t.memory_id
@@ -84,6 +90,7 @@ BEGIN
           FROM pg_catalog.pg_attribute projection
           JOIN pg_catalog.pg_policy candidates ON candidates.polrelid = projection.attrelid
          WHERE projection.attname = 'tag'
+           AND projection.attrelid <> 'proxiima_core.goal_projection'::regclass
            AND candidates.polname = 'proxiima_search_candidates';
         EXECUTE 'SELECT ARRAY(SELECT memory_id FROM (' || tagged_sql || ') t LIMIT $7)'
            INTO tagged USING $1, $6, $12, $13, $8, $9, exact_budget + 1;
@@ -91,7 +98,7 @@ BEGIN
             tagged := NULL;
         END IF;
     END IF;
-    walks := owned > exact_budget;
+    walks := $7 IS DISTINCT FROM 'goal' AND owned > exact_budget;
     gathers_first := tagged IS NOT NULL OR num_nonnulls($6, $7, $8, $9, $10, $11) > 0;
     LOOP
         IF walks AND NOT gathers_first THEN
@@ -114,7 +121,7 @@ BEGIN
                     WHERE m.t = emb.entity_id
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
-           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
+           AND ($7::text IS NULL OR m.kind = NULLIF($7::text, 'goal')::proxiima_core.memory_kind)
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
@@ -142,13 +149,28 @@ BEGIN
             EXIT WHEN cardinality(candidate_ids) >= target;
             walks := false;
         END IF;
-        IF tagged IS NOT NULL THEN
+        IF $7 = 'goal' THEN
+            candidate_ids := ARRAY(
+                SELECT m.t FROM (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.goal) m
+                 WHERE (tagged IS NULL OR m.t = ANY(tagged))
+           AND m.owner_id = ANY($1)
+           AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
+           AND $7 = 'goal'
+           AND ($8::uuid IS NULL OR m.t >= $8)
+           AND ($9::uuid IS NULL OR m.t < $9)
+           AND (num_nonnulls($10, $11) = 0
+                OR (($10 IS NULL OR m.occurred_at >= $10)
+                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+           AND (NOT $5::boolean
+                OR EXISTS (SELECT 1 FROM proxiima_core.goal_head mh
+                            WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle AND mh.owner_id = ANY($1))));
+        ELSIF tagged IS NOT NULL THEN
             candidate_ids := ARRAY(
                 SELECT m.t FROM proxiima_core.live_memory m
                  WHERE m.t = ANY(tagged)
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
-           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
+           AND ($7::text IS NULL OR m.kind = NULLIF($7::text, 'goal')::proxiima_core.memory_kind)
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
@@ -165,7 +187,7 @@ BEGIN
                  WHERE true
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
-           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
+           AND ($7::text IS NULL OR m.kind = NULLIF($7::text, 'goal')::proxiima_core.memory_kind)
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
                  LIMIT CASE WHEN walks THEN exact_budget + 1 END);
@@ -178,7 +200,7 @@ BEGIN
                      WHERE true
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
-           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
+           AND ($7::text IS NULL OR m.kind = NULLIF($7::text, 'goal')::proxiima_core.memory_kind)
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
                  LIMIT CASE WHEN walks THEN exact_budget + 1 END));
@@ -189,7 +211,7 @@ BEGIN
                  WHERE true
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
-           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
+           AND ($7::text IS NULL OR m.kind = NULLIF($7::text, 'goal')::proxiima_core.memory_kind)
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
@@ -266,7 +288,7 @@ BEGIN
                   AND head.embedding_version = s.embedding_version
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
-           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
+           AND ($7::text IS NULL OR m.kind = NULLIF($7::text, 'goal')::proxiima_core.memory_kind)
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
@@ -277,6 +299,24 @@ BEGIN
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
                 OR EXISTS (SELECT 1 FROM proxiima_core.memory_head mh
                             WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle))
+                UNION ALL
+               SELECT 1 FROM proxiima_core.embedding_heads head
+                 JOIN (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.goal) m ON m.t = head.entity_id
+                WHERE head.entity_id = s.entity_id
+                  AND head.model_id = $2
+                  AND head.dim = 384
+                  AND head.embedding_version = s.embedding_version
+           AND m.owner_id = ANY($1)
+           AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
+           AND $7 = 'goal'
+           AND ($8::uuid IS NULL OR m.t >= $8)
+           AND ($9::uuid IS NULL OR m.t < $9)
+           AND (num_nonnulls($10, $11) = 0
+                OR (($10 IS NULL OR m.occurred_at >= $10)
+                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+           AND (NOT $5::boolean
+                OR EXISTS (SELECT 1 FROM proxiima_core.goal_head mh
+                            WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle AND mh.owner_id = ANY($1)))
                 LIMIT 1) eligible
          ORDER BY s.score DESC, s.entity_id DESC
          LIMIT target) best;
@@ -310,7 +350,7 @@ BEGIN
                   AND head.embedding_version = s.embedding_version
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
-           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
+           AND ($7::text IS NULL OR m.kind = NULLIF($7::text, 'goal')::proxiima_core.memory_kind)
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
@@ -321,6 +361,24 @@ BEGIN
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
                 OR EXISTS (SELECT 1 FROM proxiima_core.memory_head mh
                             WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle))
+                UNION ALL
+               SELECT 1 FROM proxiima_core.embedding_heads head
+                 JOIN (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.goal) m ON m.t = head.entity_id
+                WHERE head.entity_id = s.entity_id
+                  AND head.model_id = $2
+                  AND head.dim = 384
+                  AND head.embedding_version = s.embedding_version
+           AND m.owner_id = ANY($1)
+           AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
+           AND $7 = 'goal'
+           AND ($8::uuid IS NULL OR m.t >= $8)
+           AND ($9::uuid IS NULL OR m.t < $9)
+           AND (num_nonnulls($10, $11) = 0
+                OR (($10 IS NULL OR m.occurred_at >= $10)
+                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+           AND (NOT $5::boolean
+                OR EXISTS (SELECT 1 FROM proxiima_core.goal_head mh
+                            WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle AND mh.owner_id = ANY($1)))
                 LIMIT 1) eligible
          ORDER BY s.score DESC, s.entity_id DESC
          LIMIT target;
@@ -380,7 +438,11 @@ DECLARE
     best_ids uuid[];
     best_scores real[];
 BEGIN
-    PERFORM proxiima_core.assert_search_scope($1);
+    IF $7 = 'goal' THEN
+        PERFORM proxiima_core.assert_goal_search_scope($1);
+    ELSE
+        PERFORM proxiima_core.assert_search_scope($1);
+    END IF;
     IF public.vector_dims($3) IS DISTINCT FROM 768 THEN
         RAISE EXCEPTION 'query vector does not match index width'
             USING ERRCODE = 'PX002';
@@ -392,12 +454,14 @@ BEGIN
       INTO exact_budget
       FROM pg_catalog.pg_class c
      WHERE c.oid = 'proxiima_core.embeddings_hnsw_d768'::regclass;
+    IF $7 IS DISTINCT FROM 'goal' THEN
     SELECT count(*) INTO owned
       FROM (SELECT 1 FROM proxiima_core.embeddings emb
              WHERE emb.owner_id = ANY($1)
                AND emb.model_id = $2
                AND emb.dim = 768
              LIMIT exact_budget + 1) owned_chunks;
+    END IF;
     IF $12 IS NOT NULL THEN
         SELECT string_agg(format(
                    'SELECT t.memory_id
@@ -413,6 +477,7 @@ BEGIN
           FROM pg_catalog.pg_attribute projection
           JOIN pg_catalog.pg_policy candidates ON candidates.polrelid = projection.attrelid
          WHERE projection.attname = 'tag'
+           AND projection.attrelid <> 'proxiima_core.goal_projection'::regclass
            AND candidates.polname = 'proxiima_search_candidates';
         EXECUTE 'SELECT ARRAY(SELECT memory_id FROM (' || tagged_sql || ') t LIMIT $7)'
            INTO tagged USING $1, $6, $12, $13, $8, $9, exact_budget + 1;
@@ -420,7 +485,7 @@ BEGIN
             tagged := NULL;
         END IF;
     END IF;
-    walks := owned > exact_budget;
+    walks := $7 IS DISTINCT FROM 'goal' AND owned > exact_budget;
     gathers_first := tagged IS NOT NULL OR num_nonnulls($6, $7, $8, $9, $10, $11) > 0;
     LOOP
         IF walks AND NOT gathers_first THEN
@@ -443,7 +508,7 @@ BEGIN
                     WHERE m.t = emb.entity_id
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
-           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
+           AND ($7::text IS NULL OR m.kind = NULLIF($7::text, 'goal')::proxiima_core.memory_kind)
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
@@ -471,13 +536,28 @@ BEGIN
             EXIT WHEN cardinality(candidate_ids) >= target;
             walks := false;
         END IF;
-        IF tagged IS NOT NULL THEN
+        IF $7 = 'goal' THEN
+            candidate_ids := ARRAY(
+                SELECT m.t FROM (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.goal) m
+                 WHERE (tagged IS NULL OR m.t = ANY(tagged))
+           AND m.owner_id = ANY($1)
+           AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
+           AND $7 = 'goal'
+           AND ($8::uuid IS NULL OR m.t >= $8)
+           AND ($9::uuid IS NULL OR m.t < $9)
+           AND (num_nonnulls($10, $11) = 0
+                OR (($10 IS NULL OR m.occurred_at >= $10)
+                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+           AND (NOT $5::boolean
+                OR EXISTS (SELECT 1 FROM proxiima_core.goal_head mh
+                            WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle AND mh.owner_id = ANY($1))));
+        ELSIF tagged IS NOT NULL THEN
             candidate_ids := ARRAY(
                 SELECT m.t FROM proxiima_core.live_memory m
                  WHERE m.t = ANY(tagged)
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
-           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
+           AND ($7::text IS NULL OR m.kind = NULLIF($7::text, 'goal')::proxiima_core.memory_kind)
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
@@ -494,7 +574,7 @@ BEGIN
                  WHERE true
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
-           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
+           AND ($7::text IS NULL OR m.kind = NULLIF($7::text, 'goal')::proxiima_core.memory_kind)
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
                  LIMIT CASE WHEN walks THEN exact_budget + 1 END);
@@ -507,7 +587,7 @@ BEGIN
                      WHERE true
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
-           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
+           AND ($7::text IS NULL OR m.kind = NULLIF($7::text, 'goal')::proxiima_core.memory_kind)
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
                  LIMIT CASE WHEN walks THEN exact_budget + 1 END));
@@ -518,7 +598,7 @@ BEGIN
                  WHERE true
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
-           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
+           AND ($7::text IS NULL OR m.kind = NULLIF($7::text, 'goal')::proxiima_core.memory_kind)
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
@@ -595,7 +675,7 @@ BEGIN
                   AND head.embedding_version = s.embedding_version
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
-           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
+           AND ($7::text IS NULL OR m.kind = NULLIF($7::text, 'goal')::proxiima_core.memory_kind)
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
@@ -606,6 +686,24 @@ BEGIN
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
                 OR EXISTS (SELECT 1 FROM proxiima_core.memory_head mh
                             WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle))
+                UNION ALL
+               SELECT 1 FROM proxiima_core.embedding_heads head
+                 JOIN (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.goal) m ON m.t = head.entity_id
+                WHERE head.entity_id = s.entity_id
+                  AND head.model_id = $2
+                  AND head.dim = 768
+                  AND head.embedding_version = s.embedding_version
+           AND m.owner_id = ANY($1)
+           AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
+           AND $7 = 'goal'
+           AND ($8::uuid IS NULL OR m.t >= $8)
+           AND ($9::uuid IS NULL OR m.t < $9)
+           AND (num_nonnulls($10, $11) = 0
+                OR (($10 IS NULL OR m.occurred_at >= $10)
+                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+           AND (NOT $5::boolean
+                OR EXISTS (SELECT 1 FROM proxiima_core.goal_head mh
+                            WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle AND mh.owner_id = ANY($1)))
                 LIMIT 1) eligible
          ORDER BY s.score DESC, s.entity_id DESC
          LIMIT target) best;
@@ -639,7 +737,7 @@ BEGIN
                   AND head.embedding_version = s.embedding_version
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
-           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
+           AND ($7::text IS NULL OR m.kind = NULLIF($7::text, 'goal')::proxiima_core.memory_kind)
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
@@ -650,6 +748,24 @@ BEGIN
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
                 OR EXISTS (SELECT 1 FROM proxiima_core.memory_head mh
                             WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle))
+                UNION ALL
+               SELECT 1 FROM proxiima_core.embedding_heads head
+                 JOIN (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.goal) m ON m.t = head.entity_id
+                WHERE head.entity_id = s.entity_id
+                  AND head.model_id = $2
+                  AND head.dim = 768
+                  AND head.embedding_version = s.embedding_version
+           AND m.owner_id = ANY($1)
+           AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
+           AND $7 = 'goal'
+           AND ($8::uuid IS NULL OR m.t >= $8)
+           AND ($9::uuid IS NULL OR m.t < $9)
+           AND (num_nonnulls($10, $11) = 0
+                OR (($10 IS NULL OR m.occurred_at >= $10)
+                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+           AND (NOT $5::boolean
+                OR EXISTS (SELECT 1 FROM proxiima_core.goal_head mh
+                            WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle AND mh.owner_id = ANY($1)))
                 LIMIT 1) eligible
          ORDER BY s.score DESC, s.entity_id DESC
          LIMIT target;
@@ -709,7 +825,11 @@ DECLARE
     best_ids uuid[];
     best_scores real[];
 BEGIN
-    PERFORM proxiima_core.assert_search_scope($1);
+    IF $7 = 'goal' THEN
+        PERFORM proxiima_core.assert_goal_search_scope($1);
+    ELSE
+        PERFORM proxiima_core.assert_search_scope($1);
+    END IF;
     IF public.vector_dims($3) IS DISTINCT FROM 1024 THEN
         RAISE EXCEPTION 'query vector does not match index width'
             USING ERRCODE = 'PX002';
@@ -721,12 +841,14 @@ BEGIN
       INTO exact_budget
       FROM pg_catalog.pg_class c
      WHERE c.oid = 'proxiima_core.embeddings_hnsw_d1024'::regclass;
+    IF $7 IS DISTINCT FROM 'goal' THEN
     SELECT count(*) INTO owned
       FROM (SELECT 1 FROM proxiima_core.embeddings emb
              WHERE emb.owner_id = ANY($1)
                AND emb.model_id = $2
                AND emb.dim = 1024
              LIMIT exact_budget + 1) owned_chunks;
+    END IF;
     IF $12 IS NOT NULL THEN
         SELECT string_agg(format(
                    'SELECT t.memory_id
@@ -742,6 +864,7 @@ BEGIN
           FROM pg_catalog.pg_attribute projection
           JOIN pg_catalog.pg_policy candidates ON candidates.polrelid = projection.attrelid
          WHERE projection.attname = 'tag'
+           AND projection.attrelid <> 'proxiima_core.goal_projection'::regclass
            AND candidates.polname = 'proxiima_search_candidates';
         EXECUTE 'SELECT ARRAY(SELECT memory_id FROM (' || tagged_sql || ') t LIMIT $7)'
            INTO tagged USING $1, $6, $12, $13, $8, $9, exact_budget + 1;
@@ -749,7 +872,7 @@ BEGIN
             tagged := NULL;
         END IF;
     END IF;
-    walks := owned > exact_budget;
+    walks := $7 IS DISTINCT FROM 'goal' AND owned > exact_budget;
     gathers_first := tagged IS NOT NULL OR num_nonnulls($6, $7, $8, $9, $10, $11) > 0;
     LOOP
         IF walks AND NOT gathers_first THEN
@@ -772,7 +895,7 @@ BEGIN
                     WHERE m.t = emb.entity_id
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
-           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
+           AND ($7::text IS NULL OR m.kind = NULLIF($7::text, 'goal')::proxiima_core.memory_kind)
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
@@ -800,13 +923,28 @@ BEGIN
             EXIT WHEN cardinality(candidate_ids) >= target;
             walks := false;
         END IF;
-        IF tagged IS NOT NULL THEN
+        IF $7 = 'goal' THEN
+            candidate_ids := ARRAY(
+                SELECT m.t FROM (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.goal) m
+                 WHERE (tagged IS NULL OR m.t = ANY(tagged))
+           AND m.owner_id = ANY($1)
+           AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
+           AND $7 = 'goal'
+           AND ($8::uuid IS NULL OR m.t >= $8)
+           AND ($9::uuid IS NULL OR m.t < $9)
+           AND (num_nonnulls($10, $11) = 0
+                OR (($10 IS NULL OR m.occurred_at >= $10)
+                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+           AND (NOT $5::boolean
+                OR EXISTS (SELECT 1 FROM proxiima_core.goal_head mh
+                            WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle AND mh.owner_id = ANY($1))));
+        ELSIF tagged IS NOT NULL THEN
             candidate_ids := ARRAY(
                 SELECT m.t FROM proxiima_core.live_memory m
                  WHERE m.t = ANY(tagged)
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
-           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
+           AND ($7::text IS NULL OR m.kind = NULLIF($7::text, 'goal')::proxiima_core.memory_kind)
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
@@ -823,7 +961,7 @@ BEGIN
                  WHERE true
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
-           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
+           AND ($7::text IS NULL OR m.kind = NULLIF($7::text, 'goal')::proxiima_core.memory_kind)
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
                  LIMIT CASE WHEN walks THEN exact_budget + 1 END);
@@ -836,7 +974,7 @@ BEGIN
                      WHERE true
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
-           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
+           AND ($7::text IS NULL OR m.kind = NULLIF($7::text, 'goal')::proxiima_core.memory_kind)
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
                  LIMIT CASE WHEN walks THEN exact_budget + 1 END));
@@ -847,7 +985,7 @@ BEGIN
                  WHERE true
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
-           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
+           AND ($7::text IS NULL OR m.kind = NULLIF($7::text, 'goal')::proxiima_core.memory_kind)
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
@@ -924,7 +1062,7 @@ BEGIN
                   AND head.embedding_version = s.embedding_version
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
-           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
+           AND ($7::text IS NULL OR m.kind = NULLIF($7::text, 'goal')::proxiima_core.memory_kind)
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
@@ -935,6 +1073,24 @@ BEGIN
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
                 OR EXISTS (SELECT 1 FROM proxiima_core.memory_head mh
                             WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle))
+                UNION ALL
+               SELECT 1 FROM proxiima_core.embedding_heads head
+                 JOIN (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.goal) m ON m.t = head.entity_id
+                WHERE head.entity_id = s.entity_id
+                  AND head.model_id = $2
+                  AND head.dim = 1024
+                  AND head.embedding_version = s.embedding_version
+           AND m.owner_id = ANY($1)
+           AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
+           AND $7 = 'goal'
+           AND ($8::uuid IS NULL OR m.t >= $8)
+           AND ($9::uuid IS NULL OR m.t < $9)
+           AND (num_nonnulls($10, $11) = 0
+                OR (($10 IS NULL OR m.occurred_at >= $10)
+                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+           AND (NOT $5::boolean
+                OR EXISTS (SELECT 1 FROM proxiima_core.goal_head mh
+                            WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle AND mh.owner_id = ANY($1)))
                 LIMIT 1) eligible
          ORDER BY s.score DESC, s.entity_id DESC
          LIMIT target) best;
@@ -968,7 +1124,7 @@ BEGIN
                   AND head.embedding_version = s.embedding_version
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
-           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
+           AND ($7::text IS NULL OR m.kind = NULLIF($7::text, 'goal')::proxiima_core.memory_kind)
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
@@ -979,6 +1135,24 @@ BEGIN
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
                 OR EXISTS (SELECT 1 FROM proxiima_core.memory_head mh
                             WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle))
+                UNION ALL
+               SELECT 1 FROM proxiima_core.embedding_heads head
+                 JOIN (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.goal) m ON m.t = head.entity_id
+                WHERE head.entity_id = s.entity_id
+                  AND head.model_id = $2
+                  AND head.dim = 1024
+                  AND head.embedding_version = s.embedding_version
+           AND m.owner_id = ANY($1)
+           AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
+           AND $7 = 'goal'
+           AND ($8::uuid IS NULL OR m.t >= $8)
+           AND ($9::uuid IS NULL OR m.t < $9)
+           AND (num_nonnulls($10, $11) = 0
+                OR (($10 IS NULL OR m.occurred_at >= $10)
+                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+           AND (NOT $5::boolean
+                OR EXISTS (SELECT 1 FROM proxiima_core.goal_head mh
+                            WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle AND mh.owner_id = ANY($1)))
                 LIMIT 1) eligible
          ORDER BY s.score DESC, s.entity_id DESC
          LIMIT target;
@@ -1038,7 +1212,11 @@ DECLARE
     best_ids uuid[];
     best_scores real[];
 BEGIN
-    PERFORM proxiima_core.assert_search_scope($1);
+    IF $7 = 'goal' THEN
+        PERFORM proxiima_core.assert_goal_search_scope($1);
+    ELSE
+        PERFORM proxiima_core.assert_search_scope($1);
+    END IF;
     IF public.vector_dims($3) IS DISTINCT FROM 1536 THEN
         RAISE EXCEPTION 'query vector does not match index width'
             USING ERRCODE = 'PX002';
@@ -1050,12 +1228,14 @@ BEGIN
       INTO exact_budget
       FROM pg_catalog.pg_class c
      WHERE c.oid = 'proxiima_core.embeddings_hnsw_d1536'::regclass;
+    IF $7 IS DISTINCT FROM 'goal' THEN
     SELECT count(*) INTO owned
       FROM (SELECT 1 FROM proxiima_core.embeddings emb
              WHERE emb.owner_id = ANY($1)
                AND emb.model_id = $2
                AND emb.dim = 1536
              LIMIT exact_budget + 1) owned_chunks;
+    END IF;
     IF $12 IS NOT NULL THEN
         SELECT string_agg(format(
                    'SELECT t.memory_id
@@ -1071,6 +1251,7 @@ BEGIN
           FROM pg_catalog.pg_attribute projection
           JOIN pg_catalog.pg_policy candidates ON candidates.polrelid = projection.attrelid
          WHERE projection.attname = 'tag'
+           AND projection.attrelid <> 'proxiima_core.goal_projection'::regclass
            AND candidates.polname = 'proxiima_search_candidates';
         EXECUTE 'SELECT ARRAY(SELECT memory_id FROM (' || tagged_sql || ') t LIMIT $7)'
            INTO tagged USING $1, $6, $12, $13, $8, $9, exact_budget + 1;
@@ -1078,7 +1259,7 @@ BEGIN
             tagged := NULL;
         END IF;
     END IF;
-    walks := owned > exact_budget;
+    walks := $7 IS DISTINCT FROM 'goal' AND owned > exact_budget;
     gathers_first := tagged IS NOT NULL OR num_nonnulls($6, $7, $8, $9, $10, $11) > 0;
     LOOP
         IF walks AND NOT gathers_first THEN
@@ -1101,7 +1282,7 @@ BEGIN
                     WHERE m.t = emb.entity_id
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
-           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
+           AND ($7::text IS NULL OR m.kind = NULLIF($7::text, 'goal')::proxiima_core.memory_kind)
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
@@ -1129,13 +1310,28 @@ BEGIN
             EXIT WHEN cardinality(candidate_ids) >= target;
             walks := false;
         END IF;
-        IF tagged IS NOT NULL THEN
+        IF $7 = 'goal' THEN
+            candidate_ids := ARRAY(
+                SELECT m.t FROM (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.goal) m
+                 WHERE (tagged IS NULL OR m.t = ANY(tagged))
+           AND m.owner_id = ANY($1)
+           AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
+           AND $7 = 'goal'
+           AND ($8::uuid IS NULL OR m.t >= $8)
+           AND ($9::uuid IS NULL OR m.t < $9)
+           AND (num_nonnulls($10, $11) = 0
+                OR (($10 IS NULL OR m.occurred_at >= $10)
+                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+           AND (NOT $5::boolean
+                OR EXISTS (SELECT 1 FROM proxiima_core.goal_head mh
+                            WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle AND mh.owner_id = ANY($1))));
+        ELSIF tagged IS NOT NULL THEN
             candidate_ids := ARRAY(
                 SELECT m.t FROM proxiima_core.live_memory m
                  WHERE m.t = ANY(tagged)
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
-           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
+           AND ($7::text IS NULL OR m.kind = NULLIF($7::text, 'goal')::proxiima_core.memory_kind)
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
@@ -1152,7 +1348,7 @@ BEGIN
                  WHERE true
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
-           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
+           AND ($7::text IS NULL OR m.kind = NULLIF($7::text, 'goal')::proxiima_core.memory_kind)
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
                  LIMIT CASE WHEN walks THEN exact_budget + 1 END);
@@ -1165,7 +1361,7 @@ BEGIN
                      WHERE true
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
-           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
+           AND ($7::text IS NULL OR m.kind = NULLIF($7::text, 'goal')::proxiima_core.memory_kind)
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
                  LIMIT CASE WHEN walks THEN exact_budget + 1 END));
@@ -1176,7 +1372,7 @@ BEGIN
                  WHERE true
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
-           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
+           AND ($7::text IS NULL OR m.kind = NULLIF($7::text, 'goal')::proxiima_core.memory_kind)
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
@@ -1253,7 +1449,7 @@ BEGIN
                   AND head.embedding_version = s.embedding_version
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
-           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
+           AND ($7::text IS NULL OR m.kind = NULLIF($7::text, 'goal')::proxiima_core.memory_kind)
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
@@ -1264,6 +1460,24 @@ BEGIN
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
                 OR EXISTS (SELECT 1 FROM proxiima_core.memory_head mh
                             WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle))
+                UNION ALL
+               SELECT 1 FROM proxiima_core.embedding_heads head
+                 JOIN (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.goal) m ON m.t = head.entity_id
+                WHERE head.entity_id = s.entity_id
+                  AND head.model_id = $2
+                  AND head.dim = 1536
+                  AND head.embedding_version = s.embedding_version
+           AND m.owner_id = ANY($1)
+           AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
+           AND $7 = 'goal'
+           AND ($8::uuid IS NULL OR m.t >= $8)
+           AND ($9::uuid IS NULL OR m.t < $9)
+           AND (num_nonnulls($10, $11) = 0
+                OR (($10 IS NULL OR m.occurred_at >= $10)
+                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+           AND (NOT $5::boolean
+                OR EXISTS (SELECT 1 FROM proxiima_core.goal_head mh
+                            WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle AND mh.owner_id = ANY($1)))
                 LIMIT 1) eligible
          ORDER BY s.score DESC, s.entity_id DESC
          LIMIT target) best;
@@ -1297,7 +1511,7 @@ BEGIN
                   AND head.embedding_version = s.embedding_version
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
-           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
+           AND ($7::text IS NULL OR m.kind = NULLIF($7::text, 'goal')::proxiima_core.memory_kind)
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
@@ -1308,6 +1522,24 @@ BEGIN
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
                 OR EXISTS (SELECT 1 FROM proxiima_core.memory_head mh
                             WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle))
+                UNION ALL
+               SELECT 1 FROM proxiima_core.embedding_heads head
+                 JOIN (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.goal) m ON m.t = head.entity_id
+                WHERE head.entity_id = s.entity_id
+                  AND head.model_id = $2
+                  AND head.dim = 1536
+                  AND head.embedding_version = s.embedding_version
+           AND m.owner_id = ANY($1)
+           AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
+           AND $7 = 'goal'
+           AND ($8::uuid IS NULL OR m.t >= $8)
+           AND ($9::uuid IS NULL OR m.t < $9)
+           AND (num_nonnulls($10, $11) = 0
+                OR (($10 IS NULL OR m.occurred_at >= $10)
+                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+           AND (NOT $5::boolean
+                OR EXISTS (SELECT 1 FROM proxiima_core.goal_head mh
+                            WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle AND mh.owner_id = ANY($1)))
                 LIMIT 1) eligible
          ORDER BY s.score DESC, s.entity_id DESC
          LIMIT target;
@@ -1367,7 +1599,11 @@ DECLARE
     best_ids uuid[];
     best_scores real[];
 BEGIN
-    PERFORM proxiima_core.assert_search_scope($1);
+    IF $7 = 'goal' THEN
+        PERFORM proxiima_core.assert_goal_search_scope($1);
+    ELSE
+        PERFORM proxiima_core.assert_search_scope($1);
+    END IF;
     IF public.vector_dims($3) IS DISTINCT FROM 2048 THEN
         RAISE EXCEPTION 'query vector does not match index width'
             USING ERRCODE = 'PX002';
@@ -1379,12 +1615,14 @@ BEGIN
       INTO exact_budget
       FROM pg_catalog.pg_class c
      WHERE c.oid = 'proxiima_core.embeddings_hnsw_d2048'::regclass;
+    IF $7 IS DISTINCT FROM 'goal' THEN
     SELECT count(*) INTO owned
       FROM (SELECT 1 FROM proxiima_core.embeddings emb
              WHERE emb.owner_id = ANY($1)
                AND emb.model_id = $2
                AND emb.dim = 2048
              LIMIT exact_budget + 1) owned_chunks;
+    END IF;
     IF $12 IS NOT NULL THEN
         SELECT string_agg(format(
                    'SELECT t.memory_id
@@ -1400,6 +1638,7 @@ BEGIN
           FROM pg_catalog.pg_attribute projection
           JOIN pg_catalog.pg_policy candidates ON candidates.polrelid = projection.attrelid
          WHERE projection.attname = 'tag'
+           AND projection.attrelid <> 'proxiima_core.goal_projection'::regclass
            AND candidates.polname = 'proxiima_search_candidates';
         EXECUTE 'SELECT ARRAY(SELECT memory_id FROM (' || tagged_sql || ') t LIMIT $7)'
            INTO tagged USING $1, $6, $12, $13, $8, $9, exact_budget + 1;
@@ -1407,7 +1646,7 @@ BEGIN
             tagged := NULL;
         END IF;
     END IF;
-    walks := owned > exact_budget;
+    walks := $7 IS DISTINCT FROM 'goal' AND owned > exact_budget;
     gathers_first := tagged IS NOT NULL OR num_nonnulls($6, $7, $8, $9, $10, $11) > 0;
     LOOP
         IF walks AND NOT gathers_first THEN
@@ -1430,7 +1669,7 @@ BEGIN
                     WHERE m.t = emb.entity_id
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
-           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
+           AND ($7::text IS NULL OR m.kind = NULLIF($7::text, 'goal')::proxiima_core.memory_kind)
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
@@ -1458,13 +1697,28 @@ BEGIN
             EXIT WHEN cardinality(candidate_ids) >= target;
             walks := false;
         END IF;
-        IF tagged IS NOT NULL THEN
+        IF $7 = 'goal' THEN
+            candidate_ids := ARRAY(
+                SELECT m.t FROM (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.goal) m
+                 WHERE (tagged IS NULL OR m.t = ANY(tagged))
+           AND m.owner_id = ANY($1)
+           AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
+           AND $7 = 'goal'
+           AND ($8::uuid IS NULL OR m.t >= $8)
+           AND ($9::uuid IS NULL OR m.t < $9)
+           AND (num_nonnulls($10, $11) = 0
+                OR (($10 IS NULL OR m.occurred_at >= $10)
+                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+           AND (NOT $5::boolean
+                OR EXISTS (SELECT 1 FROM proxiima_core.goal_head mh
+                            WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle AND mh.owner_id = ANY($1))));
+        ELSIF tagged IS NOT NULL THEN
             candidate_ids := ARRAY(
                 SELECT m.t FROM proxiima_core.live_memory m
                  WHERE m.t = ANY(tagged)
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
-           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
+           AND ($7::text IS NULL OR m.kind = NULLIF($7::text, 'goal')::proxiima_core.memory_kind)
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
@@ -1481,7 +1735,7 @@ BEGIN
                  WHERE true
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
-           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
+           AND ($7::text IS NULL OR m.kind = NULLIF($7::text, 'goal')::proxiima_core.memory_kind)
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
                  LIMIT CASE WHEN walks THEN exact_budget + 1 END);
@@ -1494,7 +1748,7 @@ BEGIN
                      WHERE true
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
-           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
+           AND ($7::text IS NULL OR m.kind = NULLIF($7::text, 'goal')::proxiima_core.memory_kind)
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
                  LIMIT CASE WHEN walks THEN exact_budget + 1 END));
@@ -1505,7 +1759,7 @@ BEGIN
                  WHERE true
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
-           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
+           AND ($7::text IS NULL OR m.kind = NULLIF($7::text, 'goal')::proxiima_core.memory_kind)
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
@@ -1582,7 +1836,7 @@ BEGIN
                   AND head.embedding_version = s.embedding_version
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
-           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
+           AND ($7::text IS NULL OR m.kind = NULLIF($7::text, 'goal')::proxiima_core.memory_kind)
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
@@ -1593,6 +1847,24 @@ BEGIN
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
                 OR EXISTS (SELECT 1 FROM proxiima_core.memory_head mh
                             WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle))
+                UNION ALL
+               SELECT 1 FROM proxiima_core.embedding_heads head
+                 JOIN (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.goal) m ON m.t = head.entity_id
+                WHERE head.entity_id = s.entity_id
+                  AND head.model_id = $2
+                  AND head.dim = 2048
+                  AND head.embedding_version = s.embedding_version
+           AND m.owner_id = ANY($1)
+           AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
+           AND $7 = 'goal'
+           AND ($8::uuid IS NULL OR m.t >= $8)
+           AND ($9::uuid IS NULL OR m.t < $9)
+           AND (num_nonnulls($10, $11) = 0
+                OR (($10 IS NULL OR m.occurred_at >= $10)
+                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+           AND (NOT $5::boolean
+                OR EXISTS (SELECT 1 FROM proxiima_core.goal_head mh
+                            WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle AND mh.owner_id = ANY($1)))
                 LIMIT 1) eligible
          ORDER BY s.score DESC, s.entity_id DESC
          LIMIT target) best;
@@ -1626,7 +1898,7 @@ BEGIN
                   AND head.embedding_version = s.embedding_version
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
-           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
+           AND ($7::text IS NULL OR m.kind = NULLIF($7::text, 'goal')::proxiima_core.memory_kind)
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
@@ -1637,6 +1909,24 @@ BEGIN
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
                 OR EXISTS (SELECT 1 FROM proxiima_core.memory_head mh
                             WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle))
+                UNION ALL
+               SELECT 1 FROM proxiima_core.embedding_heads head
+                 JOIN (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.goal) m ON m.t = head.entity_id
+                WHERE head.entity_id = s.entity_id
+                  AND head.model_id = $2
+                  AND head.dim = 2048
+                  AND head.embedding_version = s.embedding_version
+           AND m.owner_id = ANY($1)
+           AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
+           AND $7 = 'goal'
+           AND ($8::uuid IS NULL OR m.t >= $8)
+           AND ($9::uuid IS NULL OR m.t < $9)
+           AND (num_nonnulls($10, $11) = 0
+                OR (($10 IS NULL OR m.occurred_at >= $10)
+                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+           AND (NOT $5::boolean
+                OR EXISTS (SELECT 1 FROM proxiima_core.goal_head mh
+                            WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle AND mh.owner_id = ANY($1)))
                 LIMIT 1) eligible
          ORDER BY s.score DESC, s.entity_id DESC
          LIMIT target;
@@ -1696,7 +1986,11 @@ DECLARE
     best_ids uuid[];
     best_scores real[];
 BEGIN
-    PERFORM proxiima_core.assert_search_scope($1);
+    IF $7 = 'goal' THEN
+        PERFORM proxiima_core.assert_goal_search_scope($1);
+    ELSE
+        PERFORM proxiima_core.assert_search_scope($1);
+    END IF;
     IF public.vector_dims($3) IS DISTINCT FROM 3072 THEN
         RAISE EXCEPTION 'query vector does not match index width'
             USING ERRCODE = 'PX002';
@@ -1708,12 +2002,14 @@ BEGIN
       INTO exact_budget
       FROM pg_catalog.pg_class c
      WHERE c.oid = 'proxiima_core.embeddings_hnsw_d3072'::regclass;
+    IF $7 IS DISTINCT FROM 'goal' THEN
     SELECT count(*) INTO owned
       FROM (SELECT 1 FROM proxiima_core.embeddings emb
              WHERE emb.owner_id = ANY($1)
                AND emb.model_id = $2
                AND emb.dim = 3072
              LIMIT exact_budget + 1) owned_chunks;
+    END IF;
     IF $12 IS NOT NULL THEN
         SELECT string_agg(format(
                    'SELECT t.memory_id
@@ -1729,6 +2025,7 @@ BEGIN
           FROM pg_catalog.pg_attribute projection
           JOIN pg_catalog.pg_policy candidates ON candidates.polrelid = projection.attrelid
          WHERE projection.attname = 'tag'
+           AND projection.attrelid <> 'proxiima_core.goal_projection'::regclass
            AND candidates.polname = 'proxiima_search_candidates';
         EXECUTE 'SELECT ARRAY(SELECT memory_id FROM (' || tagged_sql || ') t LIMIT $7)'
            INTO tagged USING $1, $6, $12, $13, $8, $9, exact_budget + 1;
@@ -1736,7 +2033,7 @@ BEGIN
             tagged := NULL;
         END IF;
     END IF;
-    walks := owned > exact_budget;
+    walks := $7 IS DISTINCT FROM 'goal' AND owned > exact_budget;
     gathers_first := tagged IS NOT NULL OR num_nonnulls($6, $7, $8, $9, $10, $11) > 0;
     LOOP
         IF walks AND NOT gathers_first THEN
@@ -1759,7 +2056,7 @@ BEGIN
                     WHERE m.t = emb.entity_id
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
-           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
+           AND ($7::text IS NULL OR m.kind = NULLIF($7::text, 'goal')::proxiima_core.memory_kind)
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
@@ -1787,13 +2084,28 @@ BEGIN
             EXIT WHEN cardinality(candidate_ids) >= target;
             walks := false;
         END IF;
-        IF tagged IS NOT NULL THEN
+        IF $7 = 'goal' THEN
+            candidate_ids := ARRAY(
+                SELECT m.t FROM (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.goal) m
+                 WHERE (tagged IS NULL OR m.t = ANY(tagged))
+           AND m.owner_id = ANY($1)
+           AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
+           AND $7 = 'goal'
+           AND ($8::uuid IS NULL OR m.t >= $8)
+           AND ($9::uuid IS NULL OR m.t < $9)
+           AND (num_nonnulls($10, $11) = 0
+                OR (($10 IS NULL OR m.occurred_at >= $10)
+                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+           AND (NOT $5::boolean
+                OR EXISTS (SELECT 1 FROM proxiima_core.goal_head mh
+                            WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle AND mh.owner_id = ANY($1))));
+        ELSIF tagged IS NOT NULL THEN
             candidate_ids := ARRAY(
                 SELECT m.t FROM proxiima_core.live_memory m
                  WHERE m.t = ANY(tagged)
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
-           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
+           AND ($7::text IS NULL OR m.kind = NULLIF($7::text, 'goal')::proxiima_core.memory_kind)
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
@@ -1810,7 +2122,7 @@ BEGIN
                  WHERE true
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
-           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
+           AND ($7::text IS NULL OR m.kind = NULLIF($7::text, 'goal')::proxiima_core.memory_kind)
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
                  LIMIT CASE WHEN walks THEN exact_budget + 1 END);
@@ -1823,7 +2135,7 @@ BEGIN
                      WHERE true
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
-           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
+           AND ($7::text IS NULL OR m.kind = NULLIF($7::text, 'goal')::proxiima_core.memory_kind)
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
                  LIMIT CASE WHEN walks THEN exact_budget + 1 END));
@@ -1834,7 +2146,7 @@ BEGIN
                  WHERE true
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
-           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
+           AND ($7::text IS NULL OR m.kind = NULLIF($7::text, 'goal')::proxiima_core.memory_kind)
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
@@ -1911,7 +2223,7 @@ BEGIN
                   AND head.embedding_version = s.embedding_version
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
-           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
+           AND ($7::text IS NULL OR m.kind = NULLIF($7::text, 'goal')::proxiima_core.memory_kind)
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
@@ -1922,6 +2234,24 @@ BEGIN
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
                 OR EXISTS (SELECT 1 FROM proxiima_core.memory_head mh
                             WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle))
+                UNION ALL
+               SELECT 1 FROM proxiima_core.embedding_heads head
+                 JOIN (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.goal) m ON m.t = head.entity_id
+                WHERE head.entity_id = s.entity_id
+                  AND head.model_id = $2
+                  AND head.dim = 3072
+                  AND head.embedding_version = s.embedding_version
+           AND m.owner_id = ANY($1)
+           AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
+           AND $7 = 'goal'
+           AND ($8::uuid IS NULL OR m.t >= $8)
+           AND ($9::uuid IS NULL OR m.t < $9)
+           AND (num_nonnulls($10, $11) = 0
+                OR (($10 IS NULL OR m.occurred_at >= $10)
+                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+           AND (NOT $5::boolean
+                OR EXISTS (SELECT 1 FROM proxiima_core.goal_head mh
+                            WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle AND mh.owner_id = ANY($1)))
                 LIMIT 1) eligible
          ORDER BY s.score DESC, s.entity_id DESC
          LIMIT target) best;
@@ -1955,7 +2285,7 @@ BEGIN
                   AND head.embedding_version = s.embedding_version
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
-           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
+           AND ($7::text IS NULL OR m.kind = NULLIF($7::text, 'goal')::proxiima_core.memory_kind)
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
@@ -1966,6 +2296,24 @@ BEGIN
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
                 OR EXISTS (SELECT 1 FROM proxiima_core.memory_head mh
                             WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle))
+                UNION ALL
+               SELECT 1 FROM proxiima_core.embedding_heads head
+                 JOIN (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.goal) m ON m.t = head.entity_id
+                WHERE head.entity_id = s.entity_id
+                  AND head.model_id = $2
+                  AND head.dim = 3072
+                  AND head.embedding_version = s.embedding_version
+           AND m.owner_id = ANY($1)
+           AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
+           AND $7 = 'goal'
+           AND ($8::uuid IS NULL OR m.t >= $8)
+           AND ($9::uuid IS NULL OR m.t < $9)
+           AND (num_nonnulls($10, $11) = 0
+                OR (($10 IS NULL OR m.occurred_at >= $10)
+                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+           AND (NOT $5::boolean
+                OR EXISTS (SELECT 1 FROM proxiima_core.goal_head mh
+                            WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle AND mh.owner_id = ANY($1)))
                 LIMIT 1) eligible
          ORDER BY s.score DESC, s.entity_id DESC
          LIMIT target;

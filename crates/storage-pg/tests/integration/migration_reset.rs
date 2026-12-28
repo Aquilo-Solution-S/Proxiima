@@ -1090,6 +1090,15 @@ async fn an_earlier_releases_change_record_is_not_copied_into_its_version() {
     .await
     .expect("the change record stays");
     assert_eq!(record, ("pause".to_owned(), Some("keep".to_owned())));
+    // 0110 gives each stored version its search row.
+    let words: String = sqlx::query_scalar(
+        "SELECT search_tsv::text FROM proxiima_core.goal_projection WHERE memory_id = $1",
+    )
+    .bind(goal)
+    .fetch_one(&admin)
+    .await
+    .expect("the version's search row");
+    assert!(words.contains("paus"), "{words}");
     admin.close().await;
 }
 

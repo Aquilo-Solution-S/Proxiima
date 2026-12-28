@@ -1128,13 +1128,13 @@ fn push_reading(out: &mut String, s: Surface) {
             out,
             "{n}. `core_recall` — cue packet (`query` ∪ `subjects`): query matches come from \
              every space you may read, or from the one you name, up to two newer memories near \
-             the best two, two that share a name with the best, and Goals with the query's words, in any `state`; `kind: \"Goal\"` shows \
+             the best two, two that share a name with the best, and the Goals it finds, in any `state`; `kind: \"Goal\"` shows \
              Goals alone. The subjects' Perspectives and other Active or InProgress Goals come \
              from the selected space (default `current`, echoed in `space`). Each sketch's \
              `space` names its own home; `text`, where it says more, is the start of a memory, \
              `…` where cut. This is how Self is retrieved. When query matches fill the packet, \
              the first eligible Goal motivated by a supplied current Perspective takes the last \
-             of their slots, unless a Goal with the query's words stands there. Conversation \
+             of their slots, unless a Goal the query found stands there. Conversation \
              turns stand apart in `conversations`, newest first: the best few and up to two later ones near the best.{search_first}"
         );
         n += 1;

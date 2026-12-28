@@ -261,20 +261,23 @@ its JSON. It is `null` only when the owner is unknown: a node or visit with a
 top-level `space` naming the selected space of its Perspective and Goal legs
 (`current` or the owner UUID, while each sketch's `space` names its own home).
 A `query` is asked in the space the request names, and without one in every
-space the caller may read. A Goal that holds words of the query is a
-`question` sketch too, one shared with the caller included, in any state and
-after the memories. At most
-[`Proxiima.Query.recallNamedGoalsMax`](ledger.md#query) of them are, those with
-most of its words, and where `limit` is full they stand beyond it, so an answer
-can hold that many sketches more. With `kind: "Goal"` they follow the `subjects`,
-as many as `limit` leaves places for. A Goal's sketch says its
-`state`, except that of an older version among the `subjects`; a Goal the
-caller loses while the recall runs can lack it too. The packet preserves each leg's order (request order for `subject`,
-relevance for `question` with the related memories named below after the matches,
-newest-first for `cue_touch` and the other Goals).
-Its question leg leaves
-out the schemas whose contracts declare them out of recall, among them raw
-conversation turns, which it answers [apart](#conversation-turns-stand-apart).
+space the caller may read. The same search finds and ranks the Goals, by the
+words and the meaning of their title and text, with a host vector index by the
+words alone: a match is a `question` sketch
+too, one shared with the caller included, in any state and after the memories.
+A space that only shares a Goal with the caller is asked by words alone, so the
+question reaches no embedding provider of a space the caller does not read. At
+most [`Proxiima.Query.recallNamedGoalsMax`](ledger.md#query) Goals are shown for
+the question, and where `limit` is full they stand beyond it, so an answer can
+hold that many sketches more. With `kind: "Goal"` they follow the `subjects`, as
+many as `limit` leaves places for. A Goal's sketch says its `state`, except that
+of an older version among the `subjects`. The sketch of a memory or a Goal that
+the caller can read no more at the last read of the recall is left out. The
+packet preserves each leg's order (request order for `subject`, relevance for
+`question` with the related memories named below after the matches, newest-first
+for `cue_touch` and the other Goals). Its question leg leaves out the memories of the schemas whose contracts
+declare them out of recall, among them raw conversation turns, which it answers
+[apart](#conversation-turns-stand-apart).
 A `core_recall` sketch also carries a search hit's `created_at` and, on a Fact,
 its `occurred_at`; a Goal's `created_at` is what Goal reads call `changed_at`.
 

@@ -182,6 +182,11 @@ pub(crate) fn own_space_to_write(ctx: &ToolCtx) -> Result<OwnerId, ToolError> {
     Ok(own.owner())
 }
 
+/// The space of `owner`, whether or not the caller reads it.
+pub(super) fn space_of(ctx: &ToolCtx, owner: OwnerId) -> ResolvedMemorySpace {
+    space_for(ctx, own_owner(ctx), owner)
+}
+
 fn space_for(ctx: &ToolCtx, own: Option<OwnerId>, owner: OwnerId) -> ResolvedMemorySpace {
     ResolvedMemorySpace {
         key: space_key_for_owner(ctx, owner),

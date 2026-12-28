@@ -707,6 +707,12 @@ pub(super) fn validate_search_request(search: &MemorySearchRequest) -> Result<()
         .time_basis
         .search_kind(search.kind)
         .map_err(|why| ProtocolError::invalid_argument("kind", why))?;
+    if search.kind == Some(crate::EntityKind::Goal) {
+        return Err(ProtocolError::invalid_argument(
+            "kind",
+            crate::verbs::query::GOAL_IS_NOT_A_SEARCH_KIND,
+        ));
+    }
     if search.query.is_none() {
         if !matches!(search.order, SearchOrder::Recency) {
             return Err(ProtocolError::invalid_argument(
@@ -797,6 +803,27 @@ pub(super) fn validate_search_request(search: &MemorySearchRequest) -> Result<()
     }
 }
 
+pub(super) async fn search_page(
+    ports: &ReadVerbStoragePorts,
+    search_projections: &[MemorySearchProjection],
+    owner_scope: Option<&crate::OwnerScope>,
+    search: &MemorySearchRequest,
+) -> Result<crate::verbs::query::MemorySearchPage, SearchReadError> {
+    crate::stage_timing::timed(
+        "storage_search",
+        ports
+            .memory_read
+            .search_memories(owner_scope, search, search_projections),
+    )
+    .await
+    .map_err(|err| match err {
+        StorageError::Unavailable(_) | StorageError::RouteRevisionStale(_) => {
+            SearchReadError::Unavailable(storage_error("search_memories", &err))
+        }
+        err => SearchReadError::Protocol(storage_error("search_memories", &err)),
+    })
+}
+
 pub(in crate::engine) async fn search_authorized(
     ports: &ReadVerbStoragePorts,
     search_projections: &[MemorySearchProjection],
@@ -808,19 +835,7 @@ pub(in crate::engine) async fn search_authorized(
     let owner_scope = authz.owner_scope();
     let mut effective = req.search.clone();
     effective.read_owners = read_owners.to_vec();
-    let page = crate::stage_timing::timed(
-        "storage_search",
-        ports
-            .memory_read
-            .search_memories(owner_scope, &effective, search_projections),
-    )
-    .await
-    .map_err(|err| match err {
-        StorageError::Unavailable(_) | StorageError::RouteRevisionStale(_) => {
-            SearchReadError::Unavailable(storage_error("search_memories", &err))
-        }
-        err => SearchReadError::Protocol(storage_error("search_memories", &err)),
-    })?;
+    let page = search_page(ports, search_projections, owner_scope, &effective).await?;
     let mut memories = page.results;
 
     let identities = memories

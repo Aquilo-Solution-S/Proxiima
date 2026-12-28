@@ -2482,6 +2482,7 @@ const TABLES: &[(&str, Rows)] = &[
     ("goal_access_grant", Rows::GoalPlatformOnly),
     ("goal_memory_publication", Rows::GoalPlatformOnly),
     ("goal_motivation_index", Rows::GoalPlatformOnly),
+    ("goal_projection", Rows::GoalPlatformOnly),
     ("goal_replay_declaration", Rows::Goal),
     ("goal_work_binding", Rows::GoalPlatformOnly),
     ("group_edges", Rows::NoKind),

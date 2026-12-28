@@ -1129,6 +1129,17 @@ async fn finish_goal_evolution(finish: GoalEvolutionFinish) {
 
 /// The old and the new sidecar table hold `old` and `new` rows.
 async fn assert_sidecar_rows(admin: &sqlx::PgPool, old: i64, new: i64) {
+    // A Goal's search row names the schema the Goal has.
+    let astray: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM proxiima_core.goal g
+           LEFT JOIN proxiima_core.goal_projection p
+             ON p.memory_id = g.t AND p.schema_id = g.schema_id
+          WHERE p.memory_id IS NULL",
+    )
+    .fetch_one(admin)
+    .await
+    .expect("search rows");
+    assert_eq!(astray, 0);
     let old_count: i64 = sqlx::query_scalar("SELECT count(*) FROM evolution_goal_test.goal_v1")
         .fetch_one(admin)
         .await

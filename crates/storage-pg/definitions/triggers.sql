@@ -135,6 +135,9 @@ CREATE OR REPLACE TRIGGER goal_stamp_schema
 CREATE OR REPLACE TRIGGER goal_motivation_index_sync_update
     AFTER UPDATE OF motivated_by ON proxiima_core.goal
     FOR EACH ROW EXECUTE FUNCTION proxiima_core.sync_goal_motivation_index();
+CREATE OR REPLACE TRIGGER goal_projection_sync
+    AFTER INSERT OR UPDATE OF title, text, schema_id ON proxiima_core.goal
+    FOR EACH ROW EXECUTE FUNCTION proxiima_core.sync_goal_projection();
 -- A series keeps its handle; each admission appends an immutable, time-ordered ID.
 CREATE OR REPLACE TRIGGER goal_append_only BEFORE UPDATE ON proxiima_core.goal FOR EACH ROW EXECUTE FUNCTION proxiima_core.schema_evolution_goal_guard();
 CREATE OR REPLACE TRIGGER goal_erased_pin_target BEFORE DELETE ON proxiima_core.goal FOR EACH ROW EXECUTE FUNCTION proxiima_core.goal_erase_witness();

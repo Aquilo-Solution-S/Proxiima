@@ -37,8 +37,8 @@
 //! in a shared multi-owner deployment, runs DDL once per process start.
 
 use proxiima_core::spiice::{
-    KeyShape, LanguagePolicy, SchemaContract, SearchProjectionDecl, SpiiceContract,
-    TSVECTOR_WEIGHT_CLASSES,
+    GOAL_PROJECTION, KeyShape, LanguagePolicy, SchemaContract, SearchProjectionDecl,
+    SpiiceContract, TSVECTOR_WEIGHT_CLASSES,
 };
 use proxiima_core::{SearchProjectionColumnKind, verbs::schema::MemorySearchProjection};
 use proxiima_core::{SqlText, StorageError};
@@ -757,8 +757,8 @@ pub(crate) fn projection_key_ident(
 /// # Errors
 ///
 /// [`StorageError::Internal`] when a declared projection table, its index or
-/// one of its columns is missing, or when a `<schema>.projection` table
-/// exists that no linked spiice declares.
+/// one of its columns is missing, the Goals' own table included, or when a
+/// `<schema>.projection` table exists that no linked spiice declares.
 pub async fn ensure_projection_schema(
     pool: &sqlx::PgPool,
     contracts: &[&'static proxiima_core::spiice::SpiiceContract],
@@ -781,11 +781,11 @@ pub async fn ensure_projection_schema(
         )));
     }
 
-    for contract in contracts {
-        let Some(spec) = contract.projection.spec() else {
-            continue;
-        };
-        let (schema, _) = split_qualified(spec.table)?;
+    let linked = contracts
+        .iter()
+        .filter_map(|contract| contract.projection.spec());
+    for spec in linked.chain([&GOAL_PROJECTION]) {
+        let (schema, table) = split_qualified(spec.table)?;
         let columns: Vec<String> = sqlx::query_scalar(
             "SELECT column_name::text
                FROM information_schema.columns
@@ -794,7 +794,7 @@ pub async fn ensure_projection_schema(
               ORDER BY 1",
         )
         .bind(schema)
-        .bind(proxiima_core::spiice::PROJECTION_TABLE_NAME)
+        .bind(table)
         .fetch_all(pool)
         .await
         .map_err(crate::error::map_err)?;

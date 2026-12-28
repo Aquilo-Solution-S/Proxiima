@@ -21,11 +21,14 @@ order.
    - A question or a situation, and no handle yet: `core_recall`. It returns
      what the situation is about, each memory by a short sketch and the start
      of its text, with up to two newer ones near the best two and two that
-     share a name with the best, the Perspectives about it, the Goals that
-     hold its words, in any state, and other Active or InProgress ones. It is
+     share a name with the best, the Perspectives about it, the Goals
+     nearest to it, in any state, and other Active or InProgress ones. It is
      how your own stance comes back. What was said in a conversation stands apart in
      `conversations`: the best matching turns, and up to two said later that
      are near to the talk of the best one, newest first, each cut short.
+   - What your user is working on, should do next, has open, paused or
+     finished: the list `proxiima://goals?state=…` with the states asked for.
+     Such a question names no Goal, so a recall shows a few by chance.
    - Words, a tag, a schema or a time range: `core_search_memories`, one
      call per `kind`. Why: Abstractions and Perspectives match a question's
      words more broadly than the dated Facts under them, so in one small

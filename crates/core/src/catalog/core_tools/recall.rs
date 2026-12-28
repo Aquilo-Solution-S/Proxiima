@@ -15,9 +15,9 @@ use crate::protocol::tool as protocol_tool;
 use crate::read_models::MemorySnapshot;
 use crate::verbs::goal_write::GoalState;
 use crate::verbs::query::{
-    EntityKind, GoalMotivationFilter, GoalRow, QueryRequest, SeriesHead, SupersessionStatus,
+    EntityKind, GoalMotivationFilter, GoalRow, QueryRequest, SupersessionStatus,
 };
-use crate::{GoalId, MemoryKind, NextTurn, Tool, ToolCtx, ToolError};
+use crate::{GoalHandle, GoalId, MemoryKind, NextTurn, Tool, ToolCtx, ToolError};
 use uuid::Uuid;
 
 use super::memory_why::why_uri;
@@ -53,7 +53,7 @@ pub struct RecallArgs {
     pub subjects: Vec<String>,
     #[serde(default)]
     #[schemars(
-        description = "Goal finds Goals by their words, then lists Active/InProgress ones. Perspective keeps these Goals too."
+        description = "Goal finds Goals for the query, then lists Active/InProgress ones. Perspective keeps these Goals too."
     )]
     pub kind: Option<EntityKind>,
     #[serde(default = "default_limit")]
@@ -75,8 +75,8 @@ fn default_limit() -> u32 {
 pub struct RecallOutput {
     /// The selected space key (`current` for the session's bound owner,
     /// otherwise the owner key from `core_memory_spaces`) for the subjects'
-    /// Perspectives and the Active or `InProgress` Goals no word of the
-    /// question names. Question matches, Goals among them, come from it alone
+    /// Perspectives and the Active or `InProgress` Goals the question did
+    /// not find. Question matches, Goals among them, come from it alone
     /// when the request names it, else from every readable space; each names
     /// its own.
     pub space: String,
@@ -203,8 +203,7 @@ pub struct RecallSketch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
     /// The state of a Goal at its current version. Absent on every other
-    /// kind, on a subject that names an earlier version of a Goal, and where
-    /// the caller loses the Goal while the recall runs.
+    /// kind and on a subject that names an earlier version of a Goal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<GoalState>,
 }
@@ -230,7 +229,7 @@ impl Tool for RecallTool {
     const OPEN_WORLD: bool = false;
     const NAME: &'static str = protocol_tool::CORE_RECALL;
     const TITLE: &'static str = "Recall a memory";
-    const DESCRIPTION: &'static str = "Sketches for a query and/or subject handles, long text cut (`…`). A query asks every readable space, or only `space`; Goals with its words come in any state. Perspectives and other Active/InProgress Goals from `space` (default current), other subjects from any. Matching conversation turns and later ones on the matter stand apart in `conversations`, newest first and cut short: search before you rely on one, and say its tool and day where known. Use core_search_memories for filters. For what the user is working on, should do next, has open, paused, finished or gave up, do not query: read the list `proxiima://goals?state=Active,InProgress,Paused,Achieved,Abandoned` with the states asked for, `&space=` for one space.";
+    const DESCRIPTION: &'static str = "Sketches for a query and/or subject handles, long text cut (`…`). A query asks every readable space, or only `space`; Goals it matches come in any state. Perspectives and other Active/InProgress Goals from `space` (default current), other subjects from any. Matching conversation turns and later ones on the matter stand apart in `conversations`, newest first and cut short: search before you rely on one, and say its tool and day where known. Use core_search_memories for filters. For what the user is working on, should do next, has open, paused, finished or gave up, do not query: read the list `proxiima://goals?state=Active,InProgress,Paused,Achieved,Abandoned` with the states asked for, `&space=` for one space.";
     const EFFECT: Option<ToolEffect> = Some(ToolEffect::ReadOnly);
     type Args = RecallArgs;
     type Output = RecallOutput;
@@ -394,10 +393,10 @@ async fn read_shown(
     Ok(told(ctx, shown, memories, goals))
 }
 
-/// `shown` with what `read` says of its memories: the start of their text, who
-/// said a turn and when, and where a decision's reasons are. One that was
-/// forgotten or handed to another space since it was found is left out. A Goal
-/// gets the start of its text from `goals`, and stays without where they lack it.
+/// `shown` with what `read` says of its memories and `goals` of its Goals: the
+/// start of their text, who said a turn and when, and where a decision's reasons
+/// are. A memory that was forgotten or handed to another space since it was found
+/// is left out, and so is a Goal the caller can read no more.
 fn told(
     ctx: &ToolCtx,
     mut shown: Vec<Entry>,
@@ -414,8 +413,10 @@ fn told(
         .collect();
     shown.retain_mut(|entry| {
         if entry.kind == EntityKind::Goal {
-            let goal = goals.remove(&entry.handle);
-            entry.text = entry.beside_sketch(goal.and_then(|goal| goal.text));
+            let Some(goal) = goals.remove(&entry.handle) else {
+                return false;
+            };
+            entry.text = entry.beside_sketch(goal.text);
             return true;
         }
         let Some(memory) = read.remove(&(entry.handle, entry.owner)) else {
@@ -502,7 +503,8 @@ async fn collect_question(
     // `Proxiima.Goals.recallGoal`. One that is not among the first can still come
     // in for another reason.
     let reason = RecallReason::Question;
-    collect_goals(ctx, reader, answer.goals, reason, named_goals, packet).await?;
+    let goals = goals_in_order(reader, answer.goals).await?;
+    collect_goals(ctx, reader, goals, reason, named_goals, packet).await?;
     let conversations = answer
         .turns
         .map(|found| recalled_turns(ctx, found))
@@ -512,6 +514,41 @@ async fn collect_question(
         conversations,
         degraded_to_lexical: answer.degraded_to_lexical,
     })
+}
+
+/// The Goals `found`, in its order, without those the caller can read no more.
+async fn goals_in_order(
+    reader: &RowReader<'_>,
+    found: Vec<(GoalHandle, GoalId)>,
+) -> Result<Vec<SeriesHead>, ToolError> {
+    if found.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut req = QueryRequest::readable();
+    req.entity_kind = Some(EntityKind::Goal);
+    req.include_payloads = false;
+    req.limit = u32::try_from(found.len()).unwrap_or(u32::MAX);
+    req.goal_handles = found
+        .iter()
+        .map(|(series, _)| series.into_inner())
+        .collect();
+    let read = reader.goals(&req).await?;
+    let current = read.goals.iter().map(SeriesHead::of).collect::<Vec<_>>();
+    Ok(as_found(&found, &current))
+}
+
+/// Those of `current` that still stand at the version `found`, in its order. One
+/// revised since then says something else than what matched.
+fn as_found(found: &[(GoalHandle, GoalId)], current: &[SeriesHead]) -> Vec<SeriesHead> {
+    let at: HashMap<(Uuid, Uuid), SeriesHead> = current
+        .iter()
+        .map(|goal| ((goal.handle, goal.head), *goal))
+        .collect();
+    found
+        .iter()
+        .filter_map(|(series, version)| at.get(&(series.into_inner(), version.into_inner())))
+        .copied()
+        .collect()
 }
 
 /// The turns a search stands apart, as sketches, newest first.
@@ -753,6 +790,24 @@ impl Entry {
     fn visible(&self, filter: Option<EntityKind>) -> bool {
         (self.kind != EntityKind::Perspective || self.is_head)
             && filter.is_none_or(|filter| kind_matches(filter, self.kind))
+    }
+}
+
+/// One Goal series' current version and its state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SeriesHead {
+    handle: Uuid,
+    head: Uuid,
+    state: GoalState,
+}
+
+impl SeriesHead {
+    const fn of(goal: &GoalRow) -> Self {
+        Self {
+            handle: goal.handle,
+            head: goal.id.into_inner(),
+            state: goal.state,
+        }
     }
 }
 
@@ -1140,7 +1195,7 @@ mod tests {
     }
 
     #[test]
-    fn a_memory_forgotten_or_moved_since_it_was_found_is_not_shown() {
+    fn what_the_caller_can_read_no_more_since_it_was_found_is_not_shown() {
         let subject = crate::UserId::new(Uuid::from_u128(1));
         let ctx = super::super::memory_spaces::test_ctx::ctx_for(subject, vec![]);
         let mut packet = Packet::new();
@@ -1159,13 +1214,7 @@ mod tests {
             .map(|entry| (entry.sketch, entry.text))
             .collect();
 
-        assert_eq!(
-            shown,
-            [
-                ("kept".into(), Some("its body".into())),
-                ("goal".into(), None)
-            ]
-        );
+        assert_eq!(shown, [("kept".into(), Some("its body".into()))]);
     }
 
     #[test]
@@ -1251,6 +1300,21 @@ mod tests {
             packet.goals_not_held(vec![version(1, &later), version(2, &other)]),
             [version(2, &other)]
         );
+    }
+
+    #[test]
+    fn a_goal_revised_after_the_search_is_no_match() {
+        let id = Uuid::from_u128;
+        let head = |series, version| SeriesHead {
+            handle: id(series),
+            head: id(version),
+            state: GoalState::Active,
+        };
+        let found = [(3, 30), (1, 10), (2, 20), (4, 40)]
+            .map(|(series, version)| (GoalHandle::new(id(series)), GoalId::new(id(version))));
+        // The first one was revised, and the caller reads the last no more.
+        let current = [head(1, 10), head(2, 20), head(3, 31)];
+        assert_eq!(as_found(&found, &current), [head(1, 10), head(2, 20)]);
     }
 
     #[test]

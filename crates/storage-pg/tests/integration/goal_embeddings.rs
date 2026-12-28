@@ -155,6 +155,7 @@ impl World {
     /// The ids `table` holds a row of, in id order.
     async fn entities(&self, table: Rows) -> TestResult<Vec<Uuid>> {
         let sql = match table {
+            Rows::Words => "SELECT memory_id FROM proxiima_core.goal_projection ORDER BY memory_id",
             Rows::Goals => "SELECT t FROM proxiima_core.goal ORDER BY t",
             Rows::Jobs => "SELECT entity_id FROM proxiima_core.embedding_jobs ORDER BY entity_id",
             Rows::Heads => "SELECT entity_id FROM proxiima_core.embedding_heads ORDER BY entity_id",
@@ -168,6 +169,7 @@ impl World {
 
 #[derive(Clone, Copy)]
 enum Rows {
+    Words,
     Goals,
     Jobs,
     Heads,
@@ -402,13 +404,14 @@ async fn a_goal_written_without_a_space_is_queued_once_the_route_names_one() -> 
 }
 
 #[tokio::test]
-async fn an_owner_erase_leaves_no_vector_or_job_of_a_goal() -> TestResult {
+async fn an_owner_erase_leaves_no_words_vector_or_job_of_a_goal() -> TestResult {
     let w = World::new("goal_embed_erase").await;
     let embedded = w.set("embedded", "Embedded before").await?;
     w.engine.drain_embedding_jobs(20).await?;
     let queued = w.set("queued", "Queued still").await?;
     assert_eq!(w.entities(Rows::Vectors).await?, ids(&[embedded]));
     assert_eq!(w.entities(Rows::Jobs).await?, ids(&[queued]));
+    assert_eq!(w.entities(Rows::Words).await?, ids(&[embedded, queued]));
 
     let auth = EraseAuthorization::new_for_tests(OwnerEraseTarget::PersonalOwner {
         user_id: w.user,
@@ -418,7 +421,14 @@ async fn an_owner_erase_leaves_no_vector_or_job_of_a_goal() -> TestResult {
     let erased = w.pg.erase_personal_owner(&auth, w.user, &surfaces).await?;
     assert!(matches!(erased, OwnerEraseOutcome::Completed { .. }));
 
-    for rows in [Rows::Goals, Rows::Jobs, Rows::Heads, Rows::Vectors] {
+    let left = [
+        Rows::Words,
+        Rows::Goals,
+        Rows::Jobs,
+        Rows::Heads,
+        Rows::Vectors,
+    ];
+    for rows in left {
         assert!(w.entities(rows).await?.is_empty());
     }
     Ok(())

@@ -183,6 +183,16 @@ async fn observed_search_rejects_non_facts_before_dispatch() {
 }
 
 #[tokio::test]
+async fn a_memory_search_refuses_goals() {
+    let owner = owner();
+    let mut req = search_req(&owner);
+    req.search.kind = Some(crate::EntityKind::Goal);
+    let refused = engine().search(&granted_authz(&owner), &req).await;
+    let refused = refused.expect_err("a page of memories holds no Goal");
+    assert_eq!(refused.code, ErrorCode::InvalidArgument);
+}
+
+#[tokio::test]
 async fn search_cursors_keep_their_time_basis_across_pages() {
     use crate::verbs::query::{SearchCursor, SearchTimeBasis};
 
