@@ -31,8 +31,8 @@ use proxiima_storage_pg::verbs::query::{
     ancestor_hop_sql_for_tests, conversation_listing_sql_for_tests, descendant_hop_sql_for_tests,
     explain_owned_head_handle_for_tests, goal_visible_memories_sql_for_tests,
     inbound_pin_sql_for_tests, live_heads_count_sql_for_tests, memory_page_sql_for_tests,
-    next_turns_sql_for_tests, ranked_candidate_sql_for_tests, ranked_projection_sql_for_tests,
-    search_admit_sql_for_tests, search_owners_sql_for_tests,
+    next_turns_sql_for_tests, observed_listing_sql_for_tests, ranked_candidate_sql_for_tests,
+    ranked_projection_sql_for_tests, search_admit_sql_for_tests, search_owners_sql_for_tests,
     semantic_candidate_admission_sql_for_tests, set_hnsw_search_sql_for_tests,
     staged_candidate_sql_for_tests, staged_probe_sql_for_tests, substring_candidate_sql_for_tests,
     substring_sql_for_tests,
@@ -3243,7 +3243,7 @@ async fn no_old_turns_reads_no_history() -> Result<(), Box<dyn std::error::Error
         let root = &plan[0]["Plan"];
         assert_eq!(root["Actual Rows"].as_f64(), Some(0.0));
         assert!(relation_rows_read(root, "memory") == 0.0, "{plan}");
-        assert_plan_names(root, "memory_utterance_age_idx");
+        assert_plan_names(root, "memory_owner_schema_occurred_idx");
     }
     Ok(())
 }
@@ -3363,4 +3363,61 @@ async fn a_memory_count_asks_no_goal_route_about_other_owners_rows() {
     .await;
     let _ = drop_db(&db_name).await;
     result.expect("memory count plan check failed");
+}
+
+/// A listing of current notes on the observation clock reads the rows it
+/// lists, each with its head: seven times as many observations of the reader's
+/// own leave it reading the same number, for the newest ones and for the last
+/// ones before a day long ago.
+#[tokio::test]
+async fn an_observed_listing_reads_the_rows_it_lists() {
+    let db_name = format!("proxiima_test_{}", Uuid::now_v7().simple());
+    if let Err(e) = create_core_db(&db_name).await {
+        panic!("PG required for tests but admin connect failed: {e}");
+    }
+    let url = db_url(&db_name);
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let pg = PgStorage::connect_for_tests(url.clone()).await?;
+        let pool = pg.pool_for_tests();
+        let (runtime_url, _) = split_role_urls(&db_name).await?;
+        let reader = OwnerId::from(UserId::new(Uuid::now_v7()));
+        for notes in [500, 3_000] {
+            seed_projection_corpus(pool, reader, "observed", notes).await?;
+            sqlx::raw_sql("VACUUM (ANALYZE) proxiima_core.memory, proxiima_core.memory_head")
+                .execute(pool)
+                .await?;
+            let twentieth: time::OffsetDateTime = sqlx::query_scalar(
+                "SELECT occurred_at FROM proxiima_core.memory ORDER BY occurred_at OFFSET 19 LIMIT 1",
+            )
+            .fetch_one(pool)
+            .await?;
+            let mut session = sqlx::PgConnection::connect(&runtime_url).await?;
+            let mut tx = session.begin().await?;
+            let id = reader.into_inner();
+            bind_reader_scope(&mut tx, id, Some(&id.to_string())).await?;
+            for windowed in [false, true] {
+                let mut explain = SqlText::new("EXPLAIN (ANALYZE, FORMAT JSON) ");
+                explain.push_text(&observed_listing_sql_for_tests(windowed));
+                let mut run = sqlx::query_scalar(explain)
+                    .bind(vec![id])
+                    .bind(vec!["core/agent-note-v1", "core/utterance-v1"]);
+                if windowed {
+                    run = run.bind(time::OffsetDateTime::UNIX_EPOCH).bind(twentieth);
+                }
+                let plan: serde_json::Value = run.fetch_one(&mut *tx).await?;
+                let top = &plan[0]["Plan"];
+                assert_plan_names(&plan, "memory_owner_schema_occurred_idx");
+                assert_eq!(top["Actual Rows"].as_f64(), Some(9.0));
+                let read = ["memory", "memory_head"].map(|table| relation_rows_read(top, table));
+                assert!(
+                    read.iter().all(|rows| (rows - 9.0).abs() < 0.5),
+                    "{notes} more notes, windowed {windowed}: memory and head rows {read:?}"
+                );
+            }
+        }
+        Ok(())
+    }
+    .await;
+    let _ = drop_db(&db_name).await;
+    result.expect("observed listing plan check failed");
 }

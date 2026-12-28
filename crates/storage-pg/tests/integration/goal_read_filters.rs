@@ -20,7 +20,8 @@ use proxiima_core::{
 };
 use proxiima_storage_pg::pin_fields::{any_overlap, inbound_overlap};
 use proxiima_storage_pg::test_fixtures::{
-    TestGoal, create_external_origin, create_group, create_user, fresh_pg, insert_goal_grant,
+    TestGoal, TestNote, TestUpload, create_external_origin, create_group, create_user, fresh_pg,
+    insert_goal_grant,
 };
 use proxiima_storage_pg::verbs::goal_timeseries::{GoalWriteCommand, GoalWriteOutcome, write_goal};
 use proxiima_storage_pg::verbs::query::{
@@ -681,6 +682,145 @@ async fn memories_naming_returns_the_ids_its_caller_reads_and_no_other() -> Resu
     Ok(())
 }
 
+/// A listing on the observation clock answers, in the same order, the rows
+/// that the plain reading of the rule answers under the caller's row security:
+/// the Facts of the named owners that are heads to the caller, newest
+/// observation first and the newer id first within one. Asked for one space,
+/// two spaces and memories a Goal shows, for heads and for every version,
+/// whole, inside a window and past skipped rows.
+#[tokio::test]
+async fn an_observed_listing_is_the_readable_heads_in_observation_order() -> Result<(), TestError> {
+    use proxiima_core::verbs::query::{
+        MemorySearchRequest, MemorySearchScope, SearchMode, SearchOrder, SearchTimeBasis,
+    };
+    let (pg, _db) = fresh_pg("proxiima_observed_listing").await;
+    let (home, team, elsewhere, guest) = (owner(), owner(), owner(), UserId::new(Uuid::now_v7()));
+    let day = |day| time::OffsetDateTime::UNIX_EPOCH + time::Duration::days(day);
+    let note = |on| TestNote::new("Counter", "entrance reading").occurred_at(day(on));
+    // Written out of order, with observations that tie within and across spaces.
+    for (space, on) in [
+        (home, 9),
+        (team, 5),
+        (home, 3),
+        (home, 5),
+        (elsewhere, 6),
+        (team, 8),
+        (home, 5),
+        (team, 1),
+        (elsewhere, 12),
+    ] {
+        note(on).create(&pg, space).await?;
+    }
+    TestUpload::new("reading.txt").create(&pg, home).await?;
+    // The version a series left behind was observed after its head.
+    let left_behind = note(11).create(&pg, home).await?;
+    note(4).handle(left_behind.handle).create(&pg, home).await?;
+    let forgotten = note(10).create(&pg, home).await?;
+    pg.forget_memory(
+        &OwnerWritePermit::admin_for_tests(home),
+        forgotten.memory_id,
+    )
+    .await?;
+    // A Goal shows the guest one head, and a version that has had a successor
+    // since, which stays the guest's head of that series.
+    let shown = goal(&pg, home, None, GoalState::Active).await;
+    let head = note(7).create(&pg, home).await?;
+    share_with_guest(&pg, shown.handle, home, guest, head.memory_id).await?;
+    let earlier = note(2).create(&pg, home).await?;
+    publish(&pg, shown.handle, earlier.memory_id).await?;
+    note(6).handle(earlier.handle).create(&pg, home).await?;
+    note(5).create(&pg, OwnerId::from(guest)).await?;
+
+    let registry = proxiima_core::SpiiceRegistry::new().freeze_or_panic_for_tests();
+    let projections: Vec<_> = registry
+        .search_projections()
+        .iter()
+        .filter(|projection| {
+            ["core/agent-note-v1", "core/upload-v1"].contains(&projection.schema_id.as_str())
+        })
+        .cloned()
+        .collect();
+    let member = UserId::new(Uuid::now_v7());
+    let viewer = Role::viewer();
+    let own = OwnerId::from(guest);
+    let readers = [
+        (
+            "one space",
+            scope_of(member, &[(home, viewer)]),
+            vec![home],
+            8,
+        ),
+        (
+            "two spaces",
+            scope_of(member, &[(home, viewer), (team, viewer)]),
+            vec![home, team],
+            11,
+        ),
+        ("a Goal's guest", scope_of(guest, &[]), vec![own, home], 3),
+    ];
+    let pool = pg.clone_pool_for_backend();
+    for (reader, scope, owners, heads) in readers {
+        for supersession in [
+            SupersessionStatus::HeadsOnly,
+            SupersessionStatus::IncludeSuperseded,
+        ] {
+            for (since, until) in [(None, None), (Some(day(3)), Some(day(7)))] {
+                for (skip, limit) in [(0, 50), (0, 2), (2, 3)] {
+                    let mut req = MemorySearchRequest::matching(
+                        MemorySearchScope::Readable,
+                        "unused".into(),
+                        SearchMode::Lexical,
+                        limit,
+                    );
+                    req.query = None;
+                    req.kind = Some(EntityKind::Fact);
+                    req.order = SearchOrder::Recency;
+                    req.time_basis = SearchTimeBasis::Observed;
+                    req.read_owners.clone_from(&owners);
+                    (req.supersession, req.since, req.until, req.skip) =
+                        (supersession, since, until, skip);
+                    let listed: Vec<Uuid> = pg
+                        .search_memories(Some(&scope), &req, &projections)
+                        .await?
+                        .results
+                        .iter()
+                        .map(|hit| hit.memory_id.into_inner())
+                        .collect();
+                    let mut tx = begin_owner_transaction(&pool, &scope).await?;
+                    let by_rule: Vec<Uuid> = sqlx::query_scalar(
+                        "SELECT m.t FROM proxiima_core.live_memory m
+                          WHERE m.owner_id = ANY($1)
+                            AND m.schema_id = ANY(ARRAY['core/agent-note-v1', 'core/upload-v1'])
+                            AND ($2::timestamptz IS NULL OR m.occurred_at >= $2)
+                            AND ($3::timestamptz IS NULL OR m.occurred_at <= $3)
+                            AND ($4 OR m.t IN (SELECT t FROM proxiima_core.memory_head)
+                                 OR m.t IN (SELECT memory_t
+                                              FROM proxiima_core.goal_visible_memory_heads()))
+                          ORDER BY m.occurred_at DESC, m.t DESC OFFSET $5 LIMIT $6",
+                    )
+                    .bind(owners.iter().map(|id| id.into_inner()).collect::<Vec<_>>())
+                    .bind(since)
+                    .bind(until)
+                    .bind(supersession == SupersessionStatus::IncludeSuperseded)
+                    .bind(i64::from(skip))
+                    .bind(i64::from(limit))
+                    .fetch_all(&mut *tx)
+                    .await?;
+                    tx.rollback().await?;
+                    let asked = format!(
+                        "{reader}, {supersession:?}, since {since:?}, skip {skip}, limit {limit}"
+                    );
+                    assert_eq!(listed, by_rule, "{asked}");
+                    if (supersession, since, limit) == (SupersessionStatus::HeadsOnly, None, 50) {
+                        assert_eq!(listed.len(), heads, "{asked}");
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Grant `guest` the Goal series `goal` of `home` and publish `memory` there.
 async fn share_with_guest(
     pg: &PgStorage,
@@ -699,6 +839,13 @@ async fn share_with_guest(
         Role::new(AccessCeiling::Perspective, AccessCeiling::None)?.with_goals(GoalAccess::Reads),
     )
     .await?;
+    platform.commit().await?;
+    publish(pg, goal, memory).await
+}
+
+/// Publish `memory`, a head, to the Goal series `goal`.
+async fn publish(pg: &PgStorage, goal: Uuid, memory: MemoryId) -> Result<(), TestError> {
+    let mut platform = pg.platform_scope_for_host().begin().await?;
     // Raw INSERT: no write path for goal_memory_publication is reachable from
     // the test fixtures.
     sqlx::query(

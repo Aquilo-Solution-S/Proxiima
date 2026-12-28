@@ -488,34 +488,11 @@ impl ListingNarrowing<'_> {
     /// skipped rows are rows this statement lists.
     fn statement(&self, heads_only: bool, skip: u64, fetch_limit: u64) -> SqlText {
         if self.time_basis == SearchTimeBasis::Observed {
-            // memory_head lacks the occurrence. Keep head selection independent
-            // of the time window, including heads published through a Goal.
-            let mut sql = SqlText::new(
-                "SELECT m.t, m.occurred_at FROM proxiima_core.live_memory m
-                WHERE m.occurred_at IS NOT NULL AND (m.owner_id = ANY($1::uuid[])
-                OR m.t IN (",
-            );
-            sql.push(goal_visible_memories_sql(if heads_only {
-                SupersessionStatus::HeadsOnly
+            return if self.conversation.is_some() {
+                self.conversation_statement(heads_only, skip, fetch_limit)
             } else {
-                SupersessionStatus::IncludeSuperseded
-            }))
-            .push("))")
-            .push_text(&self.predicates("m"));
-            if heads_only {
-                sql.push(" AND (").push(IS_SERIES_HEAD).push(")");
-            }
-            // `Proxiima.Query.conversationPageKeys`: a conversation is read
-            // oldest first, every other listing newest first.
-            sql.push(if self.conversation.is_some() {
-                " ORDER BY m.occurred_at, m.t OFFSET "
-            } else {
-                " ORDER BY m.occurred_at DESC, m.t DESC OFFSET "
-            })
-            .push_u64(skip)
-            .push(" LIMIT ")
-            .push_u64(fetch_limit);
-            return sql;
+                self.observed_statement(heads_only, skip, fetch_limit)
+            };
         }
         let stream_limit = skip.saturating_add(fetch_limit);
         // Heads come from `memory_head`, which carries no forgotten mark, so
@@ -565,6 +542,77 @@ impl ListingNarrowing<'_> {
             sql.push(" OFFSET ").push_u64(skip);
         }
         sql.push(" LIMIT ").push_u64(fetch_limit);
+        sql
+    }
+
+    /// One conversation's turns, oldest first
+    /// (`Proxiima.Query.conversationPageKeys`). The index on the conversation
+    /// drives the read, so it needs no stream per owner and schema.
+    fn conversation_statement(&self, heads_only: bool, skip: u64, fetch_limit: u64) -> SqlText {
+        let mut sql = SqlText::new(
+            "SELECT m.t, m.occurred_at FROM proxiima_core.live_memory m
+                WHERE m.occurred_at IS NOT NULL AND (m.owner_id = ANY($1::uuid[])
+                OR m.t IN (",
+        );
+        sql.push(goal_visible_memories_sql(if heads_only {
+            SupersessionStatus::HeadsOnly
+        } else {
+            SupersessionStatus::IncludeSuperseded
+        }))
+        .push("))")
+        .push_text(&self.predicates("m"));
+        if heads_only {
+            sql.push(" AND (").push(IS_SERIES_HEAD).push(")");
+        }
+        sql.push(" ORDER BY m.occurred_at, m.t OFFSET ")
+            .push_u64(skip)
+            .push(" LIMIT ")
+            .push_u64(fetch_limit);
+        sql
+    }
+
+    /// The listing on the observation clock, newest first. `memory_head` lacks
+    /// the occurrence, so each readable owner's newest observations of each
+    /// participating schema come from `memory` through
+    /// `memory_owner_schema_occurred_idx`, which orders them, and the
+    /// Goal-visible stream joins them as in [`Self::statement`]. A window seeks
+    /// in that index and never changes which version is the head.
+    fn observed_statement(&self, heads_only: bool, skip: u64, fetch_limit: u64) -> SqlText {
+        // The head is looked up per row the stream reads: the OFFSET keeps a
+        // plan from hashing every head before the ordered stream starts. A
+        // head only a Goal shows comes from the Goal-visible stream.
+        let (head, goal_visible) = if heads_only {
+            (
+                " CROSS JOIN LATERAL (SELECT 1 FROM proxiima_core.memory_head h
+                    WHERE h.owner_id = m.owner_id AND h.handle = m.handle AND h.t = m.t
+                    OFFSET 0) head",
+                SupersessionStatus::HeadsOnly,
+            )
+        } else {
+            ("", SupersessionStatus::IncludeSuperseded)
+        };
+        let mut page = self.predicates("m");
+        page.push(" ORDER BY m.occurred_at DESC, m.t DESC LIMIT ")
+            .push_u64(skip.saturating_add(fetch_limit));
+        let mut sql = SqlText::new(
+            "SELECT t, occurred_at FROM ((SELECT page.t, page.occurred_at
+               FROM proxiima_core.owners o CROSS JOIN unnest($2::text[]) s(schema_id)
+              CROSS JOIN LATERAL (SELECT m.t, m.occurred_at FROM proxiima_core.live_memory m",
+        );
+        sql.push(head)
+            .push(
+                " WHERE m.owner_id = o.owner_id AND m.schema_id = s.schema_id
+                    AND m.occurred_at IS NOT NULL",
+            )
+            .push_text(&page)
+            .push(") page WHERE o.owner_id = ANY($1::uuid[])) UNION (SELECT m.t, m.occurred_at FROM (")
+            .push(goal_visible_memories_sql(goal_visible))
+            .push(") v JOIN proxiima_core.live_memory m ON m.t = v.memory_t WHERE m.occurred_at IS NOT NULL")
+            .push_text(&page)
+            .push(")) candidates ORDER BY occurred_at DESC, t DESC OFFSET ")
+            .push_u64(skip)
+            .push(" LIMIT ")
+            .push_u64(fetch_limit);
         sql
     }
 
@@ -3928,6 +3976,28 @@ pub fn conversation_listing_sql_for_tests() -> SqlText {
         conversation: Some(&conversation),
     }
     .statement(true, 0, 21)
+}
+
+/// The listing of a reader's Fact heads on the observation clock, newest
+/// first, binding `$1` the owners and `$2` the schemas, and with `windowed`
+/// `$3` and `$4`, the ends of its time window.
+#[cfg(any(test, feature = "testkit"))]
+#[doc(hidden)]
+#[must_use]
+pub fn observed_listing_sql_for_tests(windowed: bool) -> SqlText {
+    let end = windowed.then_some(time::OffsetDateTime::UNIX_EPOCH);
+    ListingNarrowing {
+        kind: Some("fact"),
+        since: end,
+        until: end,
+        time_basis: SearchTimeBasis::Observed,
+        before: None,
+        tag_specs: Vec::new(),
+        tags: &[],
+        tag_match: TagMatch::default(),
+        conversation: None,
+    }
+    .statement(true, 0, 9)
 }
 
 /// The remote vector filter's Goal-visible memories, binding `$1`, the owners.

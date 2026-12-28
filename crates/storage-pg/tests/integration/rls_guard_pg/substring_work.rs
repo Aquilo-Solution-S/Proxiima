@@ -162,12 +162,11 @@ fn leg_work(leg: &serde_json::Value) -> LegWork {
                 * metric(node, "Actual Loops").max(1.0);
         }
         let cond = text(node, "Index Cond");
-        // The partial index supplies the schema through its predicate, so
-        // only the owner appears in its index condition.
         work.owner_utterances |= cond.contains("owner_id")
             && match text(node, "Index Name") {
-                "memory_owner_schema_t_idx" => cond.contains("'{core/utterance-v1}'"),
-                "memory_utterance_age_idx" => true,
+                "memory_owner_schema_t_idx" | "memory_owner_schema_occurred_idx" => {
+                    cond.contains("'{core/utterance-v1}'")
+                }
                 _ => false,
             };
     });
