@@ -74,7 +74,7 @@ struct BatchTurn {
     /// Same key as for a single turn.
     #[schemars(length(min = 1, max = crate::IdempotencyKey::MAX_CHARS))]
     idempotency_key: String,
-    #[schemars(description = super::super::OBSERVED_AT_DOC)]
+    #[schemars(description = super::super::SAID_AT_DOC)]
     observed_at: Option<String>,
     #[schemars(description = super::super::LANGUAGE_DOC)]
     language: Option<String>,

@@ -39,7 +39,7 @@ pub struct RecordUtteranceArgs {
     #[schemars(description = super::SPACE_DOC)]
     pub space: Option<String>,
     #[serde(default)]
-    #[schemars(description = super::OBSERVED_AT_DOC)]
+    #[schemars(description = super::SAID_AT_DOC)]
     pub observed_at: Option<String>,
     #[serde(default)]
     #[schemars(description = super::LANGUAGE_DOC)]

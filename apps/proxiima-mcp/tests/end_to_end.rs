@@ -70,7 +70,8 @@ const OUTPUT_SCHEMA_URL: &str = "https://proxiima.test/core-fact-output.json";
 /// 40,065 when `preview` left `core_share` for its own `core_preview_share`.
 /// 40,233 when `core_search_memories` says how a query reads turns and their next line.
 /// 40,467 when `core_recall` says where to read what the user is working on.
-const TOOLS_LIST_BUDGET: usize = 40_467;
+/// 40,494 when `observed_at` says when to use it.
+const TOOLS_LIST_BUDGET: usize = 40_494;
 
 #[test]
 fn an_explicit_object_root_constrains_every_union_branch() {
