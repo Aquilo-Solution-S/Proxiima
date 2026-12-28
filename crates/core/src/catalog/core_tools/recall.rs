@@ -17,6 +17,7 @@ use crate::verbs::query::{EntityKind, GoalMotivationFilter, QueryRequest, Supers
 use crate::{NextTurn, Tool, ToolCtx, ToolError};
 use uuid::Uuid;
 
+use super::memory_why::why_uri;
 use super::search_memories::SearchConversations;
 use super::search_memories::recall_question::RecallQuestion;
 use super::turn::{Turn, TurnCopy, newest_first};
@@ -163,6 +164,10 @@ pub struct RecallSketch {
     /// turns stand in `conversations`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn: Option<Turn>,
+    /// On a decision of this store: the resource that reads the sentences it
+    /// rests on and the version it replaced. Absent on every other memory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
 }
 
 /// Why a sketch is in the packet, in packet order.
@@ -274,12 +279,16 @@ async fn collect_subjects(
         packet.insert(ctx, &sketch, RecallReason::Subject);
         packet.set_head(sketch.id, sketch.kind != EntityKind::Perspective);
     }
-    name_turns(reader, packet).await
+    name_facts(ctx, reader, packet).await
 }
 
 /// A sketch keeps no payload, so the Facts among the subjects are read to
-/// name the ones that are conversation turns.
-async fn name_turns(reader: &RowReader<'_>, packet: &mut Packet) -> Result<(), ToolError> {
+/// name the ones that are conversation turns or decisions.
+async fn name_facts(
+    ctx: &ToolCtx,
+    reader: &RowReader<'_>,
+    packet: &mut Packet,
+) -> Result<(), ToolError> {
     let memory_ids = packet.fact_ids();
     if memory_ids.is_empty() {
         return Ok(());
@@ -288,13 +297,16 @@ async fn name_turns(reader: &RowReader<'_>, packet: &mut Packet) -> Result<(), T
         .get_memories(&GetMemoriesReadRequest { memory_ids })
         .await?;
     for memory in read.memories {
+        let id = memory.memory_id;
+        let why = why_uri(ctx, memory.schema_id.as_str(), id.into_inner());
+        packet.set_why(id, why);
         let words = memory
             .payload
             .as_ref()
             .and_then(|payload| payload.display().turn);
         if let Some(words) = words {
             let turn = Turn::of(&words, memory.occurred_at, memory.created_at);
-            packet.set_turn(memory.memory_id, turn);
+            packet.set_turn(id, turn);
         }
     }
     Ok(())
@@ -347,10 +359,14 @@ async fn collect_question(
     packet: &mut Packet,
 ) -> Result<(Option<RecallConversations>, bool), ToolError> {
     let answer = question.ask(ctx).await?;
-    let sketches = load_sketches_in_order(reader, &answer.memories).await?;
+    let ids: Vec<MemoryId> = answer.memories.iter().map(|hit| hit.memory).collect();
+    let sketches = load_sketches_in_order(reader, &ids).await?;
     for sketch in sketches {
         packet.insert(ctx, &sketch, RecallReason::Question);
         packet.set_head(sketch.id, true);
+    }
+    for hit in answer.memories {
+        packet.set_why(hit.memory, hit.why);
     }
     let conversations = answer
         .turns
@@ -532,6 +548,7 @@ struct Entry {
     space: String,
     is_head: bool,
     turn: Option<Turn>,
+    why: Option<String>,
 }
 
 impl Entry {
@@ -618,6 +635,7 @@ impl Packet {
             space: super::memory_spaces::space_key_for_owner(ctx, sketch.owner),
             is_head,
             turn: None,
+            why: None,
         });
         self.by_id.insert(key, idx);
     }
@@ -631,6 +649,12 @@ impl Packet {
     fn set_turn(&mut self, id: MemoryId, turn: Turn) {
         if let Some(&idx) = self.by_id.get(&id.into_inner()) {
             self.entries[idx].turn = Some(turn);
+        }
+    }
+
+    fn set_why(&mut self, id: MemoryId, why: Option<String>) {
+        if let Some(&idx) = self.by_id.get(&id.into_inner()) {
+            self.entries[idx].why = why;
         }
     }
 
@@ -717,6 +741,7 @@ impl Packet {
                 sketch: entry.sketch,
                 reason: entry.reason,
                 turn: entry.turn,
+                why: entry.why,
             })
             .collect()
     }
@@ -963,6 +988,7 @@ mod wire_tests {
             sketch: "s".into(),
             reason: RecallReason::CueTouch,
             turn: None,
+            why: None,
         };
         assert_eq!(
             serde_json::to_value(&sketch).expect("serializes"),

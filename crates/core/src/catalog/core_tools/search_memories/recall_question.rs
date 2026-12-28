@@ -21,9 +21,15 @@ pub(in super::super) struct RecallQuestion<'a> {
     pub(in super::super) space: Option<&'a str>,
 }
 
+pub(in super::super) struct RecallMatch {
+    pub(in super::super) memory: MemoryId,
+    /// `SearchMemoryOutput::why`.
+    pub(in super::super) why: Option<String>,
+}
+
 pub(in super::super) struct RecallAnswer {
     /// Best first.
-    pub(in super::super) memories: Vec<MemoryId>,
+    pub(in super::super) memories: Vec<RecallMatch>,
     /// `None` where `kind` asks for no Facts.
     pub(in super::super) turns: Option<SearchConversations>,
     pub(in super::super) degraded_to_lexical: bool,
@@ -113,7 +119,10 @@ impl RecallQuestion<'_> {
             memories: found
                 .hits
                 .iter()
-                .map(|hit| MemoryId::new(hit.shown().memory))
+                .map(|hit| RecallMatch {
+                    memory: MemoryId::new(hit.shown().memory),
+                    why: hit.shown().why.clone(),
+                })
                 .collect(),
             turns,
             degraded_to_lexical: degraded,

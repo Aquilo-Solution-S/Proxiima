@@ -93,6 +93,10 @@ pub struct GetMemoryOutput {
     /// when the memory is no turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn: Option<Turn>,
+    /// On a decision of this store: the resource that reads the sentences it
+    /// rests on and the version it replaced. Absent on every other memory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
     pub guided_by: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub neighbor_edges: Option<Vec<NeighborEdge>>,
@@ -262,6 +266,7 @@ pub(super) fn project_remote_memory(
         body: Some(memory.body),
         tags: memory.tags,
         turn,
+        why: None,
         guided_by: Vec::new(),
         neighbor_edges: None,
         neighbor_edges_truncated: None,
@@ -292,6 +297,11 @@ pub(super) fn project_memory_snapshot(
     let turn = display
         .turn
         .map(|words| Turn::of(&words, snapshot.occurred_at, snapshot.created_at));
+    let why = super::memory_why::why_uri(
+        ctx,
+        snapshot.schema_id.as_str(),
+        snapshot.memory_id.into_inner(),
+    );
     Ok(GetMemoryOutput {
         memory: snapshot.memory_id.into_inner().to_string(),
         series: snapshot.series.into_inner().to_string(),
@@ -311,6 +321,7 @@ pub(super) fn project_memory_snapshot(
         body: snapshot.text,
         tags: snapshot.tags,
         turn,
+        why,
         guided_by: snapshot
             .guided_by
             .into_iter()

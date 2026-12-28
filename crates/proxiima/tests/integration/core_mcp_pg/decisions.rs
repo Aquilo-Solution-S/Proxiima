@@ -86,6 +86,43 @@ impl Shop {
             .await?)
     }
 
+    /// Every answer that shows these two memories without the reasons of a
+    /// decision, with the field that names each one's version.
+    async fn shown_memories(
+        &self,
+        reader: &ResolvedAuthz,
+        decision: &str,
+        note: &str,
+    ) -> TestResult<Vec<(&'static str, Vec<Value>)>> {
+        let list = |answer: &Value, name: &str| -> TestResult<Vec<Value>> {
+            Ok(answer[name].as_array().ok_or("a list")?.clone())
+        };
+        let ask = async |tool: &str, args: Value| {
+            self.env
+                .call_as_member(self.person, reader, tool, args)
+                .await
+        };
+        let read = async |uri: String| self.env.read_as_member(self.person, reader, &uri).await;
+        let mut shown = Vec::new();
+        let query = json!({"query": "pickup slots"});
+        for args in [query.clone(), json!({"subjects": [decision, note]})] {
+            let recalled = ask("core_recall", args).await?;
+            shown.push(("handle", list(&recalled, "sketches")?));
+        }
+        for args in [query, json!({"include_body": true, "order": "recency"})] {
+            let found = ask("core_search_memories", args).await?;
+            shown.push(("memory", list(&found, "memories")?));
+        }
+        let both = read(format!("proxiima://memories?ids={decision},{note}")).await?;
+        shown.push(("memory", list(&both, "memories")?));
+        let mut each = Vec::new();
+        for memory in [decision, note] {
+            each.push(read(format!("proxiima://memory/{memory}")).await?);
+        }
+        shown.push(("memory", each));
+        Ok(shown)
+    }
+
     pub(super) async fn colleague_calls(&self, tool: &str, args: Value) -> TestResult<Value> {
         Ok(self
             .env
@@ -504,6 +541,49 @@ async fn decision_why_shows_a_proven_and_a_noted_sentence() -> TestResult {
     assert_eq!(after["sentences"]["items"][0]["turn_stored"], false);
     shop.env.shutdown().await;
     Ok(())
+}
+
+/// An answer shows a decision without its reasons, so it names the resource
+/// that reads them, to a caller whose token reaches it.
+#[tokio::test]
+async fn decision_is_shown_with_the_address_of_its_reasons() -> TestResult {
+    let shop = Shop::new("proxiima_decision_address").await?;
+    let result: TestResult = async {
+        let (made, _) = shop.slots().await?;
+        let decision = handle_of(&made)?;
+        let note = shop.env.remember("Pickup slots are on the board").await?;
+        let address = json!(format!("proxiima://memory/{decision}/why"));
+        let readers = [
+            "core_recall",
+            "core_search_memories",
+            "resource:memory",
+            "resource:memories",
+        ];
+        let limited =
+            |palette: &[&str]| super::host_authz(&shop.person, super::palette_of(palette));
+        let offered = limited(&[&readers[..], &["resource:memory-why"]].concat());
+        let unoffered = limited(&readers);
+        for (reader, expected) in [
+            (&shop.me, Some(&address)),
+            (&offered, Some(&address)),
+            (&unoffered, None),
+        ] {
+            for (field, shown) in shop.shown_memories(reader, &decision, &note).await? {
+                let named = |id: &str| {
+                    shown
+                        .iter()
+                        .find(|memory| memory[field] == *id)
+                        .ok_or_else(|| format!("{id} is not in {shown:?}"))
+                };
+                assert_eq!(named(&decision)?.get("why"), expected, "{shown:?}");
+                assert_eq!(named(&note)?.get("why"), None, "{shown:?}");
+            }
+        }
+        Ok(())
+    }
+    .await;
+    shop.env.shutdown().await;
+    result
 }
 
 /// A decision goes to the caller's own space, also from a session that works in

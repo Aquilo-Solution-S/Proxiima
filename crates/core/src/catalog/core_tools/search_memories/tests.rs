@@ -2423,6 +2423,7 @@ mod other_stores {
             turn: None,
             next_turn: None,
             person_reply: None,
+            why: None,
             series: uuid::Uuid::nil(),
             is_current: true,
             memory: memory_id,

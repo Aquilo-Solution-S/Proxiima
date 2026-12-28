@@ -343,6 +343,10 @@ pub struct SearchMemoryOutput {
     /// when they said no more, and on a hit from another store.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub person_reply: Option<String>,
+    /// On a decision of this store: the resource that reads the sentences it
+    /// rests on and the version it replaced. Absent on every other memory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
     /// Mode score. Local lexical and semantic searches retain their raw scores;
     /// hybrid and federated relevance searches use reciprocal ranks
     /// (`Proxiima.Search.rankOffset`, k=20), comparable within this result list.
@@ -935,6 +939,7 @@ fn remote_hit_output(
             .map(|next| NextTurn::of(next.speaker, &next.line)),
         // Another store names the next line alone.
         person_reply: None,
+        why: None,
         score: 0.0,
         lexical_score: 0.0,
         similarity_score: 0.0,
@@ -2588,20 +2593,21 @@ async fn search_statement(
                     ))
                 })?;
             let payload = payloads.get(&memory_id.into_inner());
-            Ok(RankedMemoryOutput {
-                turn_text: payload
-                    .filter(|_| merges_copies)
-                    .and_then(|payload| payload.body.clone()),
-                ..ranked_hit(
-                    recency_at,
-                    space,
-                    row,
-                    payload,
-                    args.include_body,
-                    prepared.body_max_chars,
-                    citation.as_ref(),
-                )
-            })
+            let mut hit = ranked_hit(
+                recency_at,
+                space,
+                row,
+                payload,
+                args.include_body,
+                prepared.body_max_chars,
+                citation.as_ref(),
+            );
+            hit.turn_text = payload
+                .filter(|_| merges_copies)
+                .and_then(|payload| payload.body.clone());
+            hit.output.why =
+                super::memory_why::why_uri(ctx, &hit.output.schema_id, hit.output.memory);
+            Ok(hit)
         })
         .collect::<Result<_, ToolError>>()?;
     Ok(SpaceSearchResult {
@@ -3388,6 +3394,7 @@ fn search_memory_output(
         turn: None,
         next_turn: None,
         person_reply: None,
+        why: None,
         score: row.score,
         lexical_score: row.lexical_score,
         similarity_score: row.similarity_score,

@@ -14,8 +14,8 @@ use crate::storage_ports::other_stores::ReadAt;
 use crate::verbs::decision::{DecisionRows, PreviousVersion, SentenceRow, Shown, SpaceKind};
 use crate::verbs::query::{QueryRequest, SupersessionStatus};
 use crate::{
-    ConversationTool, DecisionV1, EdgeScope, EntityKind, InboundPinFilter, InboundPinQuery,
-    MemoryId, PinTargetKind, SentenceProof, SentenceSpeaker, ToolCtx, ToolError,
+    ConversationTool, DecisionV1, EdgeScope, EntityKind, FactPayload, InboundPinFilter,
+    InboundPinQuery, MemoryId, PinTargetKind, SentenceProof, SentenceSpeaker, ToolCtx, ToolError,
 };
 
 const CAME_OF_MAX: u32 = crate::ledger!(Proxiima.Decisions.cameOfMax);
@@ -185,6 +185,20 @@ pub struct CameOf {
     #[serde(with = "time::serde::rfc3339")]
     #[schemars(with = "String")]
     pub at: OffsetDateTime,
+}
+
+/// On an answer that shows the decision `memory` without its reasons: the
+/// address that reads them. `None` for a memory that is no decision, and for a
+/// caller whose tool scope has no such resource.
+pub(super) fn why_uri(ctx: &ToolCtx, schema_id: &str, memory: Uuid) -> Option<String> {
+    const WHY: &crate::spiice::ResourceContract =
+        crate::spiice::spiice0::resource(crate::protocol::resource::MEMORY_WHY);
+    let offered = || {
+        let why = crate::ScopeKey::Resource(WHY.key());
+        ctx.authz().tool_scope().allows(&why)
+    };
+    (schema_id == DecisionV1::SCHEMA_ID && offered())
+        .then(|| WHY.uri_template.replace("{id}", &memory.to_string()))
 }
 
 /// Read the whole why of one exact memory version.
