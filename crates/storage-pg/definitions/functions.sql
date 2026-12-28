@@ -5149,11 +5149,37 @@ $goal_reader_policies$;
 DO $save_goal_role$ BEGIN PERFORM set_config('app.goal_installer_role', current_user, true); END $save_goal_role$;
 SET LOCAL ROLE proxiima_goal_reader;
 
+-- Whom a grant reaches when it names the person of this read or a group of
+-- theirs, and what of it: a person gets all that the grant gives, a member no
+-- more than the role lets through. A NULL ceiling lowers nothing. It runs with
+-- the caller's rights and has no settings of its own, so that PostgreSQL
+-- writes it into each query that joins it and can start from one Goal.
+CREATE OR REPLACE FUNCTION proxiima_core.goal_grant_subjects()
+RETURNS TABLE(subject_id uuid,
+              read_ceiling proxiima_core.memory_ceiling, write_ceiling proxiima_core.memory_ceiling,
+              goal_access proxiima_core.goal_access, administers boolean, manage boolean,
+              reads_goal boolean)
+LANGUAGE sql STABLE
+AS $function$
+    SELECT holder.person, NULL::proxiima_core.memory_ceiling, NULL::proxiima_core.memory_ceiling,
+           NULL::proxiima_core.goal_access, true, true, true
+      FROM (SELECT NULLIF(pg_catalog.current_setting('app.goal_subject', true), '')::uuid AS person) holder
+     WHERE holder.person IS NOT NULL
+    UNION ALL
+    SELECT m.group_id, m.read_ceiling, m.write_ceiling,
+           m.goal_access, m.administers, m.manage, m.goal_access >= 'reads'
+      FROM (SELECT NULLIF(pg_catalog.current_setting('app.goal_subject', true), '')::uuid AS person) holder
+      JOIN proxiima_core.group_role_projection m ON m.member_user_id = holder.person
+     WHERE holder.person IS NOT NULL
+$function$;
+REVOKE ALL ON FUNCTION proxiima_core.goal_grant_subjects() FROM PUBLIC;
+
 -- `Causa.Grant.gives_iff` and `Causa.drop_ends_grant`.
 -- `Proxiima.GoalCollaboration.grantInForce`: filter expiry at statement time here and join the current epoch at use.
 -- On an invited group route `Proxiima.OwnerAuthority.GoalAccess.canRead` uses the member's own Goal access.
 -- Without a Goal subject no Goal route exists: this, goal_memory_read_routes and
--- the two admission checks read no table then. A malformed subject still fails its cast.
+-- the two admission checks read no table then. A malformed subject fails its
+-- cast, in every scope.
 CREATE OR REPLACE FUNCTION proxiima_core.goal_grants_held()
 RETURNS TABLE(goal_handle uuid, subject_id uuid, controller_generation bigint,
               read_ceiling proxiima_core.memory_ceiling, write_ceiling proxiima_core.memory_ceiling,
@@ -5162,24 +5188,12 @@ RETURNS TABLE(goal_handle uuid, subject_id uuid, controller_generation bigint,
 LANGUAGE sql STABLE SECURITY DEFINER
 SET search_path TO 'pg_catalog', 'pg_temp'
 AS $function$
-    WITH holder AS (
-        SELECT NULLIF(current_setting('app.goal_subject', true), '')::uuid AS person
-    )
     SELECT a.goal_handle, a.subject_id, a.controller_generation,
-           a.read_ceiling, a.write_ceiling, a.goal_access, a.administers, a.manage, true
-      FROM proxiima_core.goal_access_grant a, holder
-     WHERE NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL
-       AND a.subject_id = holder.person
-       AND (a.expires_at IS NULL OR a.expires_at > statement_timestamp())
-    UNION ALL
-    SELECT a.goal_handle, a.subject_id, a.controller_generation,
-           LEAST(a.read_ceiling, m.read_ceiling), LEAST(a.write_ceiling, m.write_ceiling),
-           LEAST(a.goal_access, m.goal_access), a.administers AND m.administers,
-           a.manage AND m.manage, m.goal_access >= 'reads'
-      FROM proxiima_core.goal_access_grant a
-      JOIN holder ON true
-      JOIN proxiima_core.group_role_projection m
-        ON m.member_user_id = holder.person AND m.group_id = a.subject_id
+           LEAST(a.read_ceiling, s.read_ceiling), LEAST(a.write_ceiling, s.write_ceiling),
+           LEAST(a.goal_access, s.goal_access), a.administers AND s.administers,
+           a.manage AND s.manage, s.reads_goal
+      FROM proxiima_core.goal_grant_subjects() s
+      JOIN proxiima_core.goal_access_grant a ON a.subject_id = s.subject_id
      WHERE NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL
        AND (a.expires_at IS NULL OR a.expires_at > statement_timestamp())
 $function$;
@@ -5287,6 +5301,8 @@ $function$;
 REVOKE ALL ON FUNCTION proxiima_core.goal_memory_read_admitted(uuid) FROM PUBLIC;
 
 -- `Causa.goal_read_admitted` supplies the audience route alongside ordinary owner reads.
+-- The row policies ask it for each Goal they do not admit otherwise, so it
+-- reads the grants of that one Goal, not all that the person holds.
 CREATE OR REPLACE FUNCTION proxiima_core.goal_read_admitted(candidate_t uuid)
 RETURNS boolean
 LANGUAGE sql STABLE SECURITY DEFINER
@@ -5295,11 +5311,13 @@ AS $function$
     SELECT NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL AND EXISTS (
         SELECT 1 FROM proxiima_core.goal g
           JOIN proxiima_core.goal_head h ON h.handle = g.handle
-          JOIN proxiima_core.goal_grants_held() a ON a.goal_handle = h.handle
+          JOIN proxiima_core.goal_access_grant a ON a.goal_handle = h.handle
            AND a.controller_generation = h.authority_generation
+          JOIN proxiima_core.goal_grant_subjects() s ON s.subject_id = a.subject_id
          WHERE current_setting('app.proxiima_scope', true) = 'owner'
            AND g.t = candidate_t
-           AND a.reads_goal
+           AND s.reads_goal
+           AND (a.expires_at IS NULL OR a.expires_at > statement_timestamp())
     )
 $function$;
 REVOKE ALL ON FUNCTION proxiima_core.goal_read_admitted(uuid) FROM PUBLIC;
