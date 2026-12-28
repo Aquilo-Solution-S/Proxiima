@@ -1301,6 +1301,10 @@ macro_rules! ledger {
     (Proxiima.Search.rescueCeilingPercent) => {
         45
     };
+    // How many of a query's words weigh a rescue match in relevance order. The rarer a word is among the rescue matches, the more it counts; a word after these selects a memory and adds nothing to its score.
+    (Proxiima.Search.rescueWordsMax) => {
+        32
+    };
     // The flat substring score as a percentage.
     (Proxiima.Search.substringPercent) => {
         25

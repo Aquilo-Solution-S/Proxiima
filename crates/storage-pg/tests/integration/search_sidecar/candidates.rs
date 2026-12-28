@@ -5,10 +5,11 @@ use std::time::Duration;
 
 use super::*;
 use proxiima_core::OwnerScope;
-use proxiima_core::{AccessCeiling, GoalAccess, Role, SqlText};
+use proxiima_core::test_fixtures::authenticated_context;
+use proxiima_core::{AccessCeiling, AuthPath, AuthzContext, GoalAccess, MemoryId, Role, SqlText};
 use proxiima_core::{StorageError, StorageRule};
 use proxiima_pg_testkit::DbGuard;
-use proxiima_storage_pg::test_fixtures::{TestGoal, fresh_pg, insert_goal_grant};
+use proxiima_storage_pg::test_fixtures::{TestDerived, TestGoal, fresh_pg, insert_goal_grant};
 use proxiima_storage_pg::verbs::query::ranked_candidate_sql_for_tests;
 use proxiima_storage_pg::{begin_owner_transaction, map_err};
 use sqlx::PgConnection;
@@ -840,6 +841,115 @@ async fn the_staged_lexical_function_returns_the_single_pass_rows() -> TestResul
     let (rows, reference) = lexical_and_single_pass(&pg, &both, projections, &call).await?;
     assert_eq!(rows.first().map(|row| row.0), Some(newest));
     assert_single_pass_rows(&rows, &reference, &call);
+    Ok(())
+}
+
+/// A name that few memories hold finds them before the many that share two of
+/// the question's other words.
+#[tokio::test]
+async fn a_rare_word_outranks_words_many_memories_hold() -> TestResult {
+    let (pg, _database) = fresh_pg("rare_word").await;
+    let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
+    let scope = owner_scope_for_tests(&[owner]);
+    let named = seed_note(&pg, owner, "card", "Ibarra takes three bar").await?;
+    let mut pressures = BTreeSet::new();
+    for n in 0..12 {
+        let title = format!("card {n}");
+        if n % 3 == 0 {
+            pressures.insert(seed_note(&pg, owner, &title, "the bike has its pressure").await?);
+        } else {
+            seed_note(&pg, owner, &title, "another bike came in").await?;
+        }
+    }
+    let registry = proxiima_core::SpiiceRegistry::new().freeze_or_panic_for_tests();
+    let owners = [owner.into_inner()];
+    let call = LexicalCall {
+        limit: 5,
+        ..LexicalCall::new(
+            "Ibarra bike tyre pressure",
+            &owners,
+            &["core/agent-note-v1"],
+            "fact",
+        )
+    };
+    let (rows, single_pass) =
+        lexical_and_single_pass(&pg, &scope, registry.search_projections(), &call).await?;
+    assert_single_pass_rows(&rows, &single_pass, &call);
+    let found: Vec<Uuid> = rows.iter().map(|row| row.0).collect();
+    assert_eq!(found[0], named);
+    assert_eq!(
+        found[1..].iter().copied().collect::<BTreeSet<_>>(),
+        pressures
+    );
+    // Held by no memory, `tyre` weighs as much as the name that one holds.
+    let scores: Vec<f32> = rows.iter().map(|row| f32::from_bits(row.2)).collect();
+    let weight = |held: f32| (1.0 + 12.0 / held).ln();
+    let all = weight(1.0) + weight(12.0) + weight(4.0) + weight(1.0);
+    for (score, words) in [
+        (scores[0], weight(1.0)),
+        (scores[1], weight(12.0) + weight(4.0)),
+    ] {
+        assert!(
+            (score - (0.25 + 0.20 * words / all)).abs() < 1e-5,
+            "{scores:?}"
+        );
+    }
+    Ok(())
+}
+
+/// A space weighs a query's words for the readers of all its memories. A
+/// reader of its Facts alone gets scores in which every word counts the same,
+/// whatever conclusions the space holds.
+#[tokio::test]
+async fn an_unreadable_kind_weighs_no_word() -> TestResult {
+    let (pg, _database) = fresh_pg("rare_word_ceiling").await;
+    let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
+    let named = seed_note(&pg, owner, "card", "Ibarra takes three bar").await?;
+    for n in 0..4 {
+        seed_note(&pg, owner, &format!("card {n}"), "another bike came in").await?;
+    }
+    let registry = proxiima_core::SpiiceRegistry::new().freeze_or_panic_for_tests();
+    let owners = [owner.into_inner()];
+    let call = LexicalCall {
+        kind: None,
+        ..LexicalCall::new(
+            "Ibarra bike",
+            &owners,
+            &["core/agent-note-v1", "core/agent-derivation-v1"],
+            "fact",
+        )
+    };
+    let facts_only = authenticated_context(AuthzContext::for_subject_with_role(
+        UserId::new(Uuid::now_v7()),
+        [(owner, Role::new(AccessCeiling::Fact, AccessCeiling::None)?)],
+        AuthPath::HostBearer,
+    ));
+    let facts_only = facts_only.owner_scope().ok_or("scope")?;
+    let everything = owner_scope_for_tests(&[owner]);
+    let projections = registry.search_projections();
+    let search = async |scope: &OwnerScope| -> TestResult<Vec<LexicalRow>> {
+        let (rows, single_pass) = lexical_and_single_pass(&pg, scope, projections, &call).await?;
+        assert_single_pass_rows(&rows, &single_pass, &call);
+        Ok(rows)
+    };
+    let before = search(facts_only).await?;
+    // One of two words of equal weight.
+    assert_eq!(
+        before.iter().map(|row| row.2).collect::<Vec<_>>(),
+        [0.35_f32.to_bits(); 5]
+    );
+    let weighed = search(&everything).await?;
+    assert_eq!(weighed.first().map(|row| row.0), Some(named));
+    for _ in 0..3 {
+        TestDerived::abstraction(MemoryId::new(named))
+            .text("Ibarra", "Ibarra rides seldom")
+            .create(&pg, owner)
+            .await?;
+    }
+    assert_eq!(search(facts_only).await?, before);
+    let all = search(&everything).await?;
+    assert_eq!(all.len(), weighed.len() + 3, "control: {all:?}");
+    assert_ne!(all.iter().find(|row| row.0 == named), weighed.first());
     Ok(())
 }
 

@@ -1767,6 +1767,7 @@ fn ranked_projection_sql(
         RankedRows::Exact
     };
     let admit = admit_side_restriction(req, RANKED_MEMORY_ID)?;
+    // This statement's admission side already holds the reader's filters.
     ranked_projection_sql_parts(spiice, QuerySide::Analyzed, rows, &tag_pred, None)
         .map(|parts| parts.body(&admit).statement(candidate_order(req)))
 }
@@ -1787,13 +1788,13 @@ impl RankedCandidates {
 
     pub(crate) fn statement(&self, order: SearchOrder) -> SqlText {
         match order {
-            SearchOrder::Relevance => self.globally_ranked(order),
+            SearchOrder::Relevance => Self::first_rows(self.body.clone(), order),
             SearchOrder::Recency => self.recency.clone(),
         }
     }
 
-    fn globally_ranked(&self, order: SearchOrder) -> SqlText {
-        let mut sql = self.body.clone();
+    /// The first `$2` rows of `sql` in `order`.
+    fn first_rows(mut sql: SqlText, order: SearchOrder) -> SqlText {
         sql.push("\n          ORDER BY ")
             .push(Self::order_sql(order))
             .push("\n          LIMIT $2");
@@ -1813,13 +1814,14 @@ pub(crate) enum LexicalCandidates {
     /// One statement analyzes the query and ranks both kinds of match.
     SinglePass(RankedCandidates),
     /// The function analyzes the query once and runs the stages it needs.
-    Staged(StagedCandidates),
+    Staged(Box<StagedCandidates>),
 }
 
 /// The stages of a spiice whose exact band renders above its rescue band.
 ///
 /// Each reads the query its function analyzed once: `$1` is the analyzed
-/// text, `$13` the exact tsquery and `$14` the rescue tsquery.
+/// text, `$13` the exact tsquery, `$14` the rescue tsquery and `$15` the
+/// rescue tsquery of each of its words.
 pub(crate) struct StagedCandidates {
     multilingual: bool,
     /// The rows the exact query matches.
@@ -1883,6 +1885,11 @@ impl StagedCandidates {
     pub(crate) fn rescue_tsquery_sql(&self, text: &'static str) -> SqlText {
         tsquery_sql(self.multilingual, RESCUE_TSQUERY, text)
     }
+
+    /// The rescue tsquery of each word of the analyzed text `text`.
+    pub(crate) fn rescue_words_sql(&self, text: &'static str) -> SqlText {
+        rescue_words_sql(self.multilingual, text)
+    }
 }
 
 /// Which of a query's matches a ranked statement selects.
@@ -1903,7 +1910,8 @@ enum QuerySide {
     /// The statement analyzes the raw query `$1` itself, in its `q` CTE.
     Analyzed,
     /// The function analyzed it before the statement: `$1` is the analyzed
-    /// text, `$13` the exact tsquery and `$14` the rescue tsquery.
+    /// text, `$13` the exact tsquery, `$14` the rescue tsquery and `$15` the
+    /// rescue tsquery of each of its words.
     Bound,
 }
 
@@ -1942,6 +1950,35 @@ impl QuerySide {
         match self {
             Self::Analyzed => ("q.analyzed", "q.tsq", "q.any_tsq"),
             Self::Bound => ("$1", "$13::tsquery", "$14::tsquery"),
+        }
+    }
+
+    /// The set of the query's words a projection row holds, one bit for each
+    /// word's place in the list. A bound list is a constant to the planner, so
+    /// the places after its last word cost nothing.
+    fn held_words(self) -> SqlText {
+        let mut sql = SqlText::new("(0::bigint");
+        for place in 0..RESCUE_WORDS_MAX {
+            sql.push(" + CASE WHEN p.search_tsv @@ ")
+                .push(match self {
+                    Self::Analyzed => "q.word_tsqs",
+                    Self::Bound => "($15::tsquery[])",
+                })
+                .push("[")
+                .push_u64(place + 1)
+                .push("] THEN ")
+                .push_u64(1 << place)
+                .push(" ELSE 0 END");
+        }
+        sql.push(")");
+        sql
+    }
+
+    /// How many words the query has.
+    fn word_count(self) -> &'static str {
+        match self {
+            Self::Analyzed => "cardinality((SELECT q.word_tsqs FROM q))",
+            Self::Bound => "cardinality($15::tsquery[])",
         }
     }
 }
@@ -2018,6 +2055,27 @@ fn ranked_projection_sql_parts(
     push_normalization(&mut rescue_score, rescue_band);
     rescue_score.push("), 0.0) * 100.0, 1.0) * ");
     push_band_width(&mut rescue_score, rescue_band)?;
+    // Ranked by relevance, a rescue match scores by the words it holds.
+    let weighed = match rows {
+        RankedRows::Exact => None,
+        RankedRows::RescueOnly => Some((SqlText::new("NULL::real"), side.held_words())),
+        RankedRows::Both => Some((
+            SqlText::fill(
+                "CASE WHEN {exact_match} THEN {exact_score} END",
+                &[
+                    ("{exact_match}", &exact_match),
+                    ("{exact_score}", &exact_score),
+                ],
+            ),
+            SqlText::fill(
+                "CASE WHEN {rescue_match} THEN {held} END",
+                &[
+                    ("{rescue_match}", &rescue_match),
+                    ("{held}", &side.held_words()),
+                ],
+            ),
+        )),
+    };
     // A row scores the higher of the arms that rank it. A statement that
     // selects one arm's rows has already matched each of them on that arm.
     let (scores, matched) = match rows {
@@ -2049,6 +2107,11 @@ fn ranked_projection_sql_parts(
             (scores, matched)
         }
     };
+    let mut source = SqlText::new("");
+    source.push_ident(&table).push(from);
+    if per_language {
+        source.push(", lang_tsq lt");
+    }
     let mut select = SqlText::new(
         "
          SELECT p.memory_id AS t,
@@ -2064,11 +2127,32 @@ fn ranked_projection_sql_parts(
                 )::real AS lexical_score
            FROM ",
         )
-        .push_ident(&table)
-        .push(from);
-    if per_language {
-        select.push(", lang_tsq lt");
-    }
+        .push_text(&source);
+    let weighed = weighed
+        .map(|(exact_score, words)| {
+            let mut floor = SqlText::new("");
+            push_band_floor(&mut floor, rescue_band)?;
+            let mut width = SqlText::new("");
+            push_band_width(&mut width, rescue_band)?;
+            Ok::<_, StorageError>(Weighed {
+                select: SqlText::fill(
+                    "SELECT p.memory_id, p.schema_id, {exact_score} AS exact_score,
+                {words} AS words,
+                {read_in_full} AS counted
+           FROM {source}",
+                    &[
+                        ("{read_in_full}", &SqlText::new(OWNER_READ_IN_FULL)),
+                        ("{exact_score}", &exact_score),
+                        ("{words}", &words),
+                        ("{source}", &source),
+                    ],
+                ),
+                word_count: side.word_count(),
+                floor,
+                width,
+            })
+        })
+        .transpose()?;
     let mut filters = SqlText::new("");
     if per_language {
         filters.push(
@@ -2098,6 +2182,7 @@ fn ranked_projection_sql_parts(
     Ok(RankedParts {
         ctes,
         select,
+        weighed,
         filters,
     })
 }
@@ -2106,12 +2191,104 @@ fn ranked_projection_sql_parts(
 struct RankedParts {
     ctes: Vec<SqlText>,
     select: SqlText,
+    weighed: Option<Weighed>,
     filters: SqlText,
 }
 
+/// What a relevance statement ranks rescue matches by: which of the query's
+/// words each row holds, a rarer word counting more.
+///
+/// A row's score is its band's floor plus the band's width times the share its
+/// words have in the weight of all the query's words. A word's weight is
+/// `ln(1 + most / held)`: `held` is how many of the counted rows hold it,
+/// `most` the count of the word most of them hold, each at least one. The
+/// counts come from the rows the statement matches, in the same pass and
+/// before their authorization, so the probe and the full statement score a row
+/// alike; counted are the rescue matches of the owners the reader reads in
+/// full ([`OWNER_READ_IN_FULL`]), since the words of a row the reader may not
+/// read would show in the scores of others. An exact match holds the whole
+/// query: its share is one.
+struct Weighed {
+    /// The matching rows as `memory_id, schema_id, exact_score, words,
+    /// counted`, before the owner/schema scope.
+    select: SqlText,
+    word_count: &'static str,
+    floor: SqlText,
+    width: SqlText,
+}
+
+/// Whether the reader reads the memories of every kind of `p`'s owner.
+const OWNER_READ_IN_FULL: &str = "(p.owner_id = ANY((SELECT COALESCE(NULLIF(current_setting('app.read_abstraction', true), '')::uuid[], '{}'))::uuid[])
+                 AND p.owner_id = ANY((SELECT COALESCE(NULLIF(current_setting('app.read_perspective', true), '')::uuid[], '{}'))::uuid[]))";
+
+impl Weighed {
+    /// The matching rows of `scope`, then the share of each set of words.
+    fn ctes(&self, scope: &SqlText) -> [SqlText; 4] {
+        let mut matched = SqlText::new("matched AS MATERIALIZED (");
+        matched.push_text(&self.select).push_text(scope).push(")");
+        let mut weights = SqlText::new(
+            "word_weights AS MATERIALIZED (
+             SELECT place, ln(1 + GREATEST(max(held) OVER (), 1)::float8 / GREATEST(held, 1)) AS weight
+               FROM (SELECT place,
+                            sum(rows) FILTER (WHERE words & (1::bigint << place) <> 0) AS held
+                       FROM word_sets CROSS JOIN generate_series(0, ",
+        );
+        weights.push(self.word_count).push(
+            " - 1) AS place
+                      GROUP BY place) counted
+         )",
+        );
+        [
+            matched,
+            SqlText::new(
+                "word_sets AS MATERIALIZED (
+             SELECT words, count(*) FILTER (WHERE counted AND exact_score IS NULL) AS rows
+               FROM matched GROUP BY words
+         )",
+            ),
+            weights,
+            SqlText::new(
+                "word_shares AS MATERIALIZED (
+             SELECT words, sum(weight) / (SELECT sum(weight) FROM word_weights) AS share
+               FROM word_sets JOIN word_weights ON words & (1::bigint << place) <> 0
+              GROUP BY words
+         )",
+            ),
+        ]
+    }
+
+    /// The scored rows that `admit` lets through.
+    fn scored(&self, admit: &SqlText) -> SqlText {
+        SqlText::fill(
+            "
+         SELECT p.memory_id AS t,
+                p.schema_id,
+                GREATEST(
+                    p.exact_score,
+                    CASE WHEN p.words IS NOT NULL
+                         THEN {floor} + CASE WHEN p.exact_score IS NULL
+                                             THEN COALESCE(s.share, 0.0)
+                                             ELSE 1.0 END * {width} END,
+                    0.0
+                )::real AS lexical_score
+           FROM matched p
+           LEFT JOIN word_shares s ON s.words = p.words
+          WHERE true{admit}",
+            &[
+                ("{floor}", &self.floor),
+                ("{width}", &self.width),
+                ("{admit}", admit),
+            ],
+        )
+    }
+}
+
 impl RankedParts {
-    /// `WITH` and the entries, the probe's `extra` last, or nothing.
-    fn with(&self, extra: Option<&SqlText>) -> SqlText {
+    /// The rows of the owners and schemas a request names.
+    const SCOPE: &str = "p.owner_id = ANY($7::uuid[]) AND p.schema_id = ANY($8::text[])";
+
+    /// `WITH` and the entries, `extra` last, or nothing.
+    fn with(&self, extra: &[SqlText]) -> SqlText {
         let mut sql = SqlText::new("");
         for (index, cte) in self.ctes.iter().chain(extra).enumerate() {
             sql.push(if index == 0 { "WITH " } else { ", " })
@@ -2122,10 +2299,14 @@ impl RankedParts {
 
     fn matches(&self, scope: &'static str, admit: &SqlText) -> SqlText {
         let mut sql = self.select.clone();
-        sql.push(" WHERE ")
-            .push(scope)
-            .push_text(&self.filters)
-            .push_text(admit);
+        sql.push_text(&self.within(scope)).push_text(admit);
+        sql
+    }
+
+    /// The `WHERE` clause of the rows of `scope`, before any authorization.
+    fn within(&self, scope: &'static str) -> SqlText {
+        let mut sql = SqlText::new(" WHERE ");
+        sql.push(scope).push_text(&self.filters);
         sql
     }
 
@@ -2152,18 +2333,24 @@ impl RankedParts {
         sql
     }
 
-    fn scoped_matches(&self, admit: &SqlText) -> SqlText {
-        self.matches(
-            "p.owner_id = ANY($7::uuid[]) AND p.schema_id = ANY($8::text[])",
-            admit,
-        )
+    /// Every match that `admit` lets through, scored for relevance order, and
+    /// the `WITH` entries it reads.
+    fn scoped_matches(&self, admit: &SqlText) -> (Vec<SqlText>, SqlText) {
+        match &self.weighed {
+            Some(weighed) => (
+                weighed.ctes(&self.within(Self::SCOPE)).into(),
+                weighed.scored(admit),
+            ),
+            None => (Vec::new(), self.matches(Self::SCOPE, admit)),
+        }
     }
 
     /// The full statement applies authorization before taking any window.
     fn body(&self, admit: &SqlText) -> RankedCandidates {
-        let mut body = self.with(None);
-        body.push_text(&self.scoped_matches(admit));
-        let mut recency = self.with(None);
+        let (ctes, matches) = self.scoped_matches(admit);
+        let mut body = self.with(&ctes);
+        body.push_text(&matches);
+        let mut recency = self.with(&[]);
         recency.push_text(&self.newest(admit, &SqlText::new("$2::bigint")));
         RankedCandidates { body, recency }
     }
@@ -2172,17 +2359,22 @@ impl RankedParts {
         let mut top = SqlText::new("top_proj AS MATERIALIZED (");
         let limit = probe_limit_sql("$2::bigint");
         let admit = SqlText::new("");
+        let (mut ctes, matches) = match order {
+            SearchOrder::Recency => (Vec::new(), self.newest(&admit, &limit)),
+            SearchOrder::Relevance => self.scoped_matches(&admit),
+        };
+        top.push_text(&matches);
         match order {
-            SearchOrder::Recency => top.push_text(&self.newest(&admit, &limit)),
+            SearchOrder::Recency => &mut top,
             SearchOrder::Relevance => top
-                .push_text(&self.scoped_matches(&admit))
                 .push(" ORDER BY ")
                 .push(RankedCandidates::order_sql(order))
                 .push(" LIMIT ")
                 .push_text(&limit),
         };
         top.push(")");
-        let mut sql = self.with(Some(&top));
+        ctes.push(top);
+        let mut sql = self.with(&ctes);
         sql.push(
             "
          SELECT tp.t, tp.schema_id, tp.lexical_score, (admitted.ok IS NOT NULL) AS admitted
@@ -2271,12 +2463,12 @@ pub(crate) fn projection_ranked_candidates(
         return Ok(None);
     };
     let candidates = if bands_are_disjoint(spiice.bands)? {
-        LexicalCandidates::Staged(StagedCandidates {
+        LexicalCandidates::Staged(Box::new(StagedCandidates {
             multilingual: multilingual(spiice.head()),
             exact: staged_statement(&spiice, RankedRows::Exact)?,
             rescue: staged_statement(&spiice, RankedRows::RescueOnly)?,
             merged: staged_statement(&spiice, RankedRows::Both)?,
-        })
+        }))
     } else {
         LexicalCandidates::SinglePass(candidate_statement(
             &spiice,
@@ -2898,8 +3090,8 @@ const IS_SERIES_HEAD: &str = "EXISTS (SELECT 1 FROM proxiima_core.memory_head h
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))";
 
 /// The query side of a statement that analyzes the raw query `$1` itself:
-/// `q.analyzed`, the exact tsquery `q.tsq` and the rescue tsquery
-/// `q.any_tsq`, each computed once.
+/// `q.analyzed`, the exact tsquery `q.tsq`, the rescue tsquery `q.any_tsq`
+/// and that of each word `q.word_tsqs`, each computed once.
 fn query_side_cte(multilingual: bool) -> SqlText {
     SqlText::fill(
         "analyzed_query AS MATERIALIZED (
@@ -2907,7 +3099,8 @@ fn query_side_cte(multilingual: bool) -> SqlText {
          ), q AS MATERIALIZED (
              SELECT s.analyzed,
                     {exact} AS tsq,
-                    {rescue} AS any_tsq
+                    {rescue} AS any_tsq,
+                    {words} AS word_tsqs
                FROM analyzed_query s
          )",
         &[
@@ -2920,6 +3113,7 @@ fn query_side_cte(multilingual: bool) -> SqlText {
                 "{rescue}",
                 &tsquery_sql(multilingual, RESCUE_TSQUERY, "s.analyzed"),
             ),
+            ("{words}", &rescue_words_sql(multilingual, "s.analyzed")),
         ],
     )
 }
@@ -2942,6 +3136,36 @@ const EXACT_TSQUERY: &str = "websearch_to_tsquery({config}, {text})";
 /// has none.
 const RESCUE_TSQUERY: &str =
     "NULLIF(replace(plainto_tsquery({config}, {text})::text, ' & ', ' | '), '')::tsquery";
+
+/// How many of a query's words a rescue match is weighed by.
+const RESCUE_WORDS_MAX: u64 = proxiima_core::ledger!(Proxiima.Search.rescueWordsMax);
+
+/// The rescue tsquery of each distinct word of the analyzed text `text`, in
+/// their order, at most [`RESCUE_WORDS_MAX`]. Two words with one tsquery, as
+/// `bike` and `bikes` have, are one. `tsquerysend` tells apart what `=` does
+/// not: a prefix or a weight.
+fn rescue_words_sql(multilingual: bool, text: &'static str) -> SqlText {
+    let mut limit = SqlText::new("");
+    limit.push_u64(RESCUE_WORDS_MAX);
+    SqlText::fill(
+        "ARRAY(SELECT word.tsq
+                             FROM (SELECT {tsq} AS tsq, split.place
+                                     FROM regexp_split_to_table({text}, '\\s+')
+                                          WITH ORDINALITY AS split(word, place)) word
+                            WHERE word.tsq IS NOT NULL
+                            GROUP BY word.tsq, tsquerysend(word.tsq)
+                            ORDER BY min(word.place)
+                            LIMIT {limit})",
+        &[
+            (
+                "{tsq}",
+                &tsquery_sql(multilingual, RESCUE_TSQUERY, "split.word"),
+            ),
+            ("{text}", &SqlText::new(text)),
+            ("{limit}", &limit),
+        ],
+    )
+}
 
 /// `template`'s tsquery of the analyzed text `text`. A
 /// `LanguagePolicy::PerRow` surface cannot know the query's language, so it
@@ -3890,15 +4114,27 @@ pub fn ranked_candidate_sql_for_tests(
 ) -> Result<SqlText, StorageError> {
     let spiice = core_band_scan(projections)
         .ok_or_else(|| StorageError::Internal("no ranked arm in the projections".into()))?;
-    candidate_statement(&spiice, QuerySide::Analyzed, RankedRows::Both)
-        .map(|query| query.globally_ranked(candidate_order_of(recency)))
+    let parts = candidate_parts(&spiice, QuerySide::Analyzed, RankedRows::Both)?;
+    let admit = candidate_authorization("p.memory_id", &SqlText::new(""));
+    let every_match = if recency {
+        let mut unweighed = parts.with(&[]);
+        unweighed.push_text(&parts.matches(RankedParts::SCOPE, &admit));
+        unweighed
+    } else {
+        parts.body(&admit).body
+    };
+    Ok(RankedCandidates::first_rows(
+        every_match,
+        candidate_order_of(recency),
+    ))
 }
 
 /// The stages of the migrated `search_lexical_candidates` function, for the
 /// plan pins: the exact and the rescue stage in relevance order, and the
 /// statement over both in recency order. They bind the function's
 /// parameters in order, except that `$1` is the analyzed query, and they add
-/// `$13`, the exact tsquery, and `$14`, the rescue tsquery.
+/// `$13`, the exact tsquery, `$14`, the rescue tsquery, and `$15`, that of each
+/// of its words.
 ///
 /// # Errors
 ///

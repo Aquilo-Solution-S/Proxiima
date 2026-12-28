@@ -13,7 +13,9 @@
 //! same requests against the pre-projection code and printing the results.
 //! They are deliberately NOT derived from anything in the current tree: a
 //! pin computed by the code under test proves only that it agrees with
-//! itself.
+//! itself. The scores below 0.50 of the relevance cases with two query words
+//! are the exception: they were taken again when the rarity of its words came
+//! to weigh a row that holds not all of them.
 //!
 //! Capturing them is the harness in reverse: a worktree at `b5fe11ad`, a copy
 //! of this file with `project()` removed (there the sidecar's generated
@@ -689,13 +691,13 @@ const EXPECTED: &[(&str, &[&str])] = &[
         "two-owners/relevance/atlas edges",
         &[
             "018bcfe5-6817-7017-8017-18191a1b1c1d 0.516129 cartography atlas cartography owner edges bucket-2",
-            "018bcfe5-6813-7013-8013-141516171819 0.450000 the owner the vector atlas substrate the vector atlas bucket-1",
-            "018bcfe5-680d-700d-800d-0e0f10111213 0.450000 substrate the substrate the vector atlas substrate the bucket-0",
-            "018bcfe5-6807-7007-8007-08090a0b0c0d 0.450000 substrate keyword substrate the vector atlas bucket-1",
-            "018bcfe5-6805-7005-8005-060708090a0b 0.450000 edges retrieval edges keyword cartography owner bucket-1",
-            "018bcfe5-6801-7001-8001-020304050607 0.450000 atlas atlas atlas substrate the bucket-0",
-            "018bcfe5-680b-700b-800b-0c0d0e0f1011 0.439958 keyword the keyword cartography owner edges keyword bucket-2",
-            "018bcfe5-6811-7011-8011-121314151617 0.418151 keyword index keyword cartography owner edges keyword cartography owner bucket-1",
+            "018bcfe5-6811-7011-8011-121314151617 0.360007 keyword index keyword cartography owner edges keyword cartography owner bucket-1",
+            "018bcfe5-680b-700b-800b-0c0d0e0f1011 0.360007 keyword the keyword cartography owner edges keyword bucket-2",
+            "018bcfe5-6805-7005-8005-060708090a0b 0.360007 edges retrieval edges keyword cartography owner bucket-1",
+            "018bcfe5-6813-7013-8013-141516171819 0.339993 the owner the vector atlas substrate the vector atlas bucket-1",
+            "018bcfe5-680d-700d-800d-0e0f10111213 0.339993 substrate the substrate the vector atlas substrate the bucket-0",
+            "018bcfe5-6807-7007-8007-08090a0b0c0d 0.339993 substrate keyword substrate the vector atlas bucket-1",
+            "018bcfe5-6801-7001-8001-020304050607 0.339993 atlas atlas atlas substrate the bucket-0",
             "has_more=false",
         ],
     ),
@@ -717,13 +719,13 @@ const EXPECTED: &[(&str, &[&str])] = &[
         "all-owners/relevance/retrieval substrate",
         &[
             "018bcfe5-6806-7006-8006-0708090a0b0c 0.583333 retrieval substrate retrieval needle index projection bucket-1",
-            "018bcfe5-6818-7018-8018-191a1b1c1d1e 0.450000 index edges index projection retrieval bucket-2",
-            "018bcfe5-6810-7010-8010-111213141516 0.450000 the vector the vector atlas substrate the vector bucket-0",
-            "018bcfe5-680d-700d-800d-0e0f10111213 0.450000 substrate the substrate the vector atlas substrate the bucket-0",
-            "018bcfe5-680a-700a-800a-0b0c0d0e0f10 0.450000 substrate needle substrate the vector atlas substrate bucket-2",
-            "018bcfe5-6809-7009-8009-0a0b0c0d0e0f 0.450000 retrieval keyword retrieval needle index projection retrieval bucket-2",
-            "018bcfe5-6807-7007-8007-08090a0b0c0d 0.450000 substrate keyword substrate the vector atlas bucket-1",
-            "018bcfe5-6804-7004-8004-05060708090a 0.450000 substrate substrate substrate the vector bucket-0",
+            "018bcfe5-6818-7018-8018-191a1b1c1d1e 0.350000 index edges index projection retrieval bucket-2",
+            "018bcfe5-6813-7013-8013-141516171819 0.350000 the owner the vector atlas substrate the vector atlas bucket-1",
+            "018bcfe5-6812-7012-8012-131415161718 0.350000 needle vector needle index projection retrieval needle index projection bucket-1",
+            "018bcfe5-6810-7010-8010-111213141516 0.350000 the vector the vector atlas substrate the vector bucket-0",
+            "018bcfe5-680f-700f-800f-101112131415 0.350000 needle index needle index projection retrieval needle index bucket-0",
+            "018bcfe5-680d-700d-800d-0e0f10111213 0.350000 substrate the substrate the vector atlas substrate the bucket-0",
+            "018bcfe5-680c-700c-800c-0d0e0f101112 0.350000 needle cartography needle index projection retrieval needle bucket-2",
             "has_more=true",
         ],
     ),
@@ -783,14 +785,14 @@ const EXPECTED: &[(&str, &[&str])] = &[
     (
         "all-owners/relevance/tagged/bucket-1",
         &[
-            "018bcfe5-6bec-73ec-80ec-edeeeff0f1f2 0.450000 atlas index substrate atlas vector bucket-1",
-            "018bcfe5-6beb-73eb-80eb-ecedeeeff0f1 0.450000 waypoint atlas index waypoint substrate bucket-1",
-            "018bcfe5-6bea-73ea-80ea-ebecedeeeff0 0.450000 vector waypoint atlas vector atlas bucket-1",
-            "018bcfe5-6814-7014-8014-15161718191a 0.450000 cartography projection cartography owner edges keyword cartography owner edges bucket-1",
-            "018bcfe5-6813-7013-8013-141516171819 0.450000 the owner the vector atlas substrate the vector atlas bucket-1",
-            "018bcfe5-6807-7007-8007-08090a0b0c0d 0.450000 substrate keyword substrate the vector atlas bucket-1",
-            "018bcfe5-6805-7005-8005-060708090a0b 0.450000 edges retrieval edges keyword cartography owner bucket-1",
-            "018bcfe5-6808-7008-8008-090a0b0c0d0e 0.439958 keyword needle keyword cartography owner edges bucket-1",
+            "018bcfe5-6814-7014-8014-15161718191a 0.357831 cartography projection cartography owner edges keyword cartography owner edges bucket-1",
+            "018bcfe5-6811-7011-8011-121314151617 0.357831 keyword index keyword cartography owner edges keyword cartography owner bucket-1",
+            "018bcfe5-6808-7008-8008-090a0b0c0d0e 0.357831 keyword needle keyword cartography owner edges bucket-1",
+            "018bcfe5-6805-7005-8005-060708090a0b 0.357831 edges retrieval edges keyword cartography owner bucket-1",
+            "018bcfe5-6bec-73ec-80ec-edeeeff0f1f2 0.342169 atlas index substrate atlas vector bucket-1",
+            "018bcfe5-6beb-73eb-80eb-ecedeeeff0f1 0.342169 waypoint atlas index waypoint substrate bucket-1",
+            "018bcfe5-6bea-73ea-80ea-ebecedeeeff0 0.342169 vector waypoint atlas vector atlas bucket-1",
+            "018bcfe5-6813-7013-8013-141516171819 0.342169 the owner the vector atlas substrate the vector atlas bucket-1",
             "has_more=true",
         ],
     ),

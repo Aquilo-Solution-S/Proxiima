@@ -376,6 +376,7 @@ async fn hot_path_plans_use_expected_indexes() {
                 .bind(false)
                 .bind("compass & harbor")
                 .bind("compass | harbor")
+                .bind("{compass,harbor}")
                 .fetch_one(&mut *tx)
                 .await?;
             let index_cond = gin_index_cond(&plan, "core_projection_owner_tsv_gin")
@@ -941,6 +942,7 @@ async fn candidate_head_checks_read_the_owners_heads() {
                 .bind(false)
                 .bind("needl & 12")
                 .bind("needl | 12")
+                .bind("{needl,12}")
                 .fetch_one(&mut *tx)
                 .await?;
             plans.push((label, plan));
@@ -1302,6 +1304,7 @@ async fn a_large_owner_authorizes_only_its_window() {
                 .bind(false)
                 .bind(exact_tsq)
                 .bind("needl | omega")
+                .bind("{needl,omega}")
                 .fetch_one(&mut *tx)
                 .await?;
             let index_cond = gin_index_cond(&plan, "core_projection_owner_tsv_gin")

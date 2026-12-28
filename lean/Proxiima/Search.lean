@@ -212,6 +212,9 @@ def rescueFloorPercent : Nat := 25
 /-- The rescue band ceiling as a percentage. -/
 def rescueCeilingPercent : Nat := 45
 
+/-- How many of a query's words weigh a rescue match in relevance order. The rarer a word is among the rescue matches, the more it counts; a word after these selects a memory and adds nothing to its score. -/
+def rescueWordsMax : Nat := 32
+
 /-- The flat substring score as a percentage. -/
 def substringPercent : Nat := 25
 
