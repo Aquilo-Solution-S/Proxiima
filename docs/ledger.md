@@ -12326,7 +12326,11 @@ a search takes, never what it answers.
 
 **conversation hits max** = 8: The most conversation turns a search answers apart from the memories.
 
-**recall turns max** = 12: The most conversation turns a recall answers apart from its sketches. Its turns are cut short, so it can show more of them than a search.
+**recall turns max** = 12: The most conversation turns matching its question that a recall answers apart from its sketches. Its turns are cut short, so it can show more of them than a search.
+
+**later turns max** = 2: The most turns a recall adds to those that were said later on the matter of the best one it found. A talk that changes a matter is often near the talk that opened it, not near the question.
+
+**later turns read** = 24: Turns read for the later ones a recall adds, nearest first: those said earlier or in a talk it shows already are passed over.
 
 **copies read per hit** = 4: Turns read for each one shown, so that copies are merged before the list is cut.
 

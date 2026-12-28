@@ -577,6 +577,11 @@ struct OnlyPage {
 }
 
 impl OnlyPage {
+    /// Every memory the hits show or name as a copy.
+    fn memories(&self) -> std::collections::HashSet<uuid::Uuid> {
+        self.hits.iter().flat_map(hit_memories).collect()
+    }
+
     fn cut(&mut self, shown: u32) {
         let shown = usize::try_from(shown).unwrap_or(usize::MAX);
         self.has_more |= self.hits.len() > shown;
@@ -3491,6 +3496,7 @@ fn parse_rfc3339(
 }
 
 mod conversations;
+mod later_turns;
 mod plan;
 pub(super) mod recall_question;
 #[cfg(test)]

@@ -1119,7 +1119,7 @@ fn push_reading(out: &mut String, s: Surface) {
     if s.recall {
         let search_first = if s.search {
             " A sketch is cut short: search before you rely on one. When `has_more`, a search over \
-             the same spaces with `schema_id: \"core/utterance-v1\"` pages through them \
+             the same spaces with `schema_id: \"core/utterance-v1\"` pages through the matches \
              (`all_spaces: true` where you named none)."
         } else {
             ""
@@ -1134,8 +1134,8 @@ fn push_reading(out: &mut String, s: Surface) {
              home; `text`, where it says more, is the start of a memory, `…` where cut. This is \
              how Self is retrieved. When query matches fill the packet, the first eligible Goal \
              motivated by a supplied current Perspective takes the last of their slots, unless a \
-             Goal with the query's words stands there. Conversation turns that match the query \
-             stand apart in `conversations`: the best few, newest first.{search_first}"
+             Goal with the query's words stands there. Conversation turns stand apart in \
+             `conversations`, newest first: the best few, and up to two later ones near the best.{search_first}"
         );
         n += 1;
     }

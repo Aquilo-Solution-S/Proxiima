@@ -45,8 +45,14 @@ def listingPageSizeMax : Nat := 1000
 /-- The most conversation turns a search answers apart from the memories. -/
 def conversationHitsMax : Nat := 8
 
-/-- The most conversation turns a recall answers apart from its sketches. Its turns are cut short, so it can show more of them than a search. -/
+/-- The most conversation turns matching its question that a recall answers apart from its sketches. Its turns are cut short, so it can show more of them than a search. -/
 def recallTurnsMax : Nat := 12
+
+/-- The most turns a recall adds to those that were said later on the matter of the best one it found. A talk that changes a matter is often near the talk that opened it, not near the question. -/
+def laterTurnsMax : Nat := 2
+
+/-- Turns read for the later ones a recall adds, nearest first: those said earlier or in a talk it shows already are passed over. -/
+def laterTurnsRead : Nat := 24
 
 /-- Turns read for each one shown, so that copies are merged before the list is cut. -/
 def copiesReadPerHit : Nat := 4

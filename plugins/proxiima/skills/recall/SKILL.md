@@ -23,7 +23,8 @@ order.
      of its text, the Perspectives about it, the Goals that hold its words, in any state, and
      other Active or InProgress ones. It is how your own stance
      comes back. What was said in a conversation stands apart in
-     `conversations`: the best matching turns, newest first, each cut short.
+     `conversations`: the best matching turns, and up to two said later that
+     are near to the talk of the best one, newest first, each cut short.
    - Words, a tag, a schema or a time range: `core_search_memories`, one
      call per `kind`. Why: Abstractions and Perspectives match a question's
      words more broadly than the dated Facts under them, so in one small

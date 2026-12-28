@@ -4,6 +4,9 @@
 
 use super::*;
 
+#[path = "later_turns.rs"]
+mod later_turns;
+
 const RETRY_RECOVERY_PATIENCE: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Holds the facade's embedding worker for a whole test, so the test's own

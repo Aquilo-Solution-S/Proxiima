@@ -1,6 +1,7 @@
 //! The question of a recall: the search's own read, without a page after it.
 
 use super::conversations::{RECALL_TURNS, TurnSearch, only_page};
+use super::later_turns::choose_with_later;
 use super::{
     PreparedSearch, SearchConversations, SearchMemoriesArgs, SearchMemoriesMode,
     SearchMemoriesSupersession, StatementShared, ToolCtx, ToolError, effective_body_max_chars,
@@ -55,8 +56,15 @@ impl RecallQuestion<'_> {
             .space
             .and_then(|_| spaces.first())
             .map(|space| space.owner);
-        let routed =
-            resolve_owner_routes(ctx, MODE, Some(query), spaces, args.all_spaces, false).await?;
+        let routed = resolve_owner_routes(
+            ctx,
+            MODE,
+            Some(query),
+            spaces.clone(),
+            args.all_spaces,
+            false,
+        )
+        .await?;
         let revisions = route_revisions(&routed.plans);
         let statements = statements(embed_owner_routes(MODE, Some(query), routed).await?);
 
@@ -100,17 +108,16 @@ impl RecallQuestion<'_> {
         )
         .await;
         let turn_results = results.split_off(statements.len());
+        let (mut found, mut degraded) = only_page(&memories, statements.clone(), results).await?;
+        found.cut(self.limit);
         let turns = match (turns, &turn_search) {
             (Some(shared), Some(search)) => {
-                let (mut page, degraded) =
-                    only_page(&shared, statements.clone(), turn_results).await?;
-                page.choose(search.shown);
-                Some((page, degraded))
+                let (page, fell_back) = only_page(&shared, statements, turn_results).await?;
+                let fell_back = degraded || fell_back;
+                Some(choose_with_later(&shared, query, spaces, page, fell_back, search.shown).await)
             }
             _ => None,
         };
-        let (mut found, mut degraded) = only_page(&memories, statements, results).await?;
-        found.cut(self.limit);
         let turns = turns.map(|(turns, turns_degraded)| {
             degraded |= turns_degraded;
             SearchConversations {

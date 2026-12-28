@@ -12,8 +12,8 @@ use super::{
 
 /// The most turns a search shows beside its memories.
 pub(super) const SEARCH_TURNS: u32 = crate::ledger!(Proxiima.Search.conversationHitsMax);
-/// The most turns a recall shows. A decision's last word often stands behind
-/// messages that repeat its subject.
+/// The most turns a recall shows of those that match its question. A decision's
+/// last word often stands behind messages that repeat its subject.
 pub(super) const RECALL_TURNS: u32 = crate::ledger!(Proxiima.Search.recallTurnsMax);
 const TURNS_READ_PER_SHOWN: u32 = crate::ledger!(Proxiima.Search.copiesReadPerHit);
 const _: () = assert!(SEARCH_TURNS * TURNS_READ_PER_SHOWN <= MAX_SEARCH_PAGE_LIMIT);

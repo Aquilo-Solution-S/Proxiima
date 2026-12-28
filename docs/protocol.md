@@ -383,6 +383,15 @@ the same owner says in a better one is chosen only after those that say
 something else, so a question asked on many days leaves room for its answer. A
 sketch is cut short, so search before relying on one.
 
+A talk that changed a matter often shares no words with the question, only with
+the talk that settled it first. So a recall asks once more with the words of the
+best turn it found, in that turn's space, and adds at most
+[`Proxiima.Search.laterTurnsMax`](ledger.md#search) turns that were said later
+and are near to them, one of each talk it does not show already. They stand
+beside the `limit`, among the others by their time. A best turn whose time is not
+known brings none. If a space of the recall could not be asked by vectors, or the
+second question fails, they are missing and `degraded_to_lexical` is `true`.
+
 A recall's other `sketches` show a memory by a short `sketch` and by the
 start of its own text in `text`, at most
 [`Proxiima.Query.recallTextChars`](ledger.md#query) characters and `…` where it

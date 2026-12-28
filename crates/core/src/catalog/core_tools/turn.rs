@@ -157,6 +157,20 @@ impl<T> Listed<T> {
         self.turns.iter().skip(1).map(|copy| copy.memory)
     }
 
+    /// The conversation of every turn it stands for, with its owner.
+    pub(super) fn conversations(&self) -> impl Iterator<Item = (OwnerId, String)> + '_ {
+        self.turns
+            .iter()
+            .map(|stored| (stored.owner, stored.turn.conversation_id.clone()))
+    }
+
+    /// Whether `other` says nothing this entry does not: a turn both stand for,
+    /// or another copy of its message.
+    pub(super) fn holds(&self, other: &Self) -> bool {
+        let named = |turn: &StoredTurn| self.turns.iter().any(|own| own.memory == turn.memory);
+        other.turns.iter().any(named) || self.same_message(other)
+    }
+
     /// Whether every turn here is the same message as every one of `other`.
     fn same_message(&self, other: &Self) -> bool {
         !self.turns.is_empty()
@@ -365,6 +379,25 @@ mod tests {
                 .map(|message| message.shown().as_u128())
                 .collect();
             assert_eq!(chosen, shown, "{places}");
+        }
+    }
+
+    /// Shared turns and copies of its message are held, whichever turns were read.
+    #[test]
+    fn an_entry_holds_its_turns_and_every_copy_of_its_message() {
+        let entry = |turns: Vec<StoredTurn>| {
+            let page = turns.into_iter().map(|stored| Listed::turn((), stored));
+            merge_copies(page.collect()).remove(0)
+        };
+        let copy = |memory, conversation| stored(memory, conversation, "Ana keeps the keys");
+        let shown = entry(vec![copy(1, "codex/a"), copy(2, "codex/b")]);
+        for (other, held) in [
+            (entry(vec![copy(2, "codex/b"), copy(3, "codex/c")]), true),
+            (entry(vec![copy(3, "codex/c"), copy(4, "codex/d")]), true),
+            (entry(vec![copy(3, "codex/a")]), false),
+            (entry(vec![stored(3, "codex/c", "Ben has them")]), false),
+        ] {
+            assert_eq!(shown.holds(&other), held, "{other:?}");
         }
     }
 

@@ -79,9 +79,10 @@ pub struct RecallOutput {
     /// its own.
     pub space: String,
     pub sketches: Vec<RecallSketch>,
-    /// The conversation turns that match the question, apart from `sketches`,
-    /// so that no turn takes a memory's place. Absent without a question, and
-    /// where `kind` asks for no Facts (`Proxiima.Query.turnPlace`).
+    /// The conversation turns that match the question and those said later on the
+    /// matter, apart from `sketches`, so that no turn takes a memory's place.
+    /// Absent without a question, and where `kind` asks for no Facts
+    /// (`Proxiima.Query.turnPlace`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversations: Option<RecallConversations>,
     /// The question leg ran lexical-only in a space it read: the space's
@@ -92,6 +93,9 @@ pub struct RecallOutput {
     /// the caller as "nothing is remembered about X" during what is actually a
     /// provider outage; `core/search_memories` already reports this case on
     /// the wire, and the two surfaces have to agree that it is declarable.
+    ///
+    /// Also `true` where only the second question failed, the one for the turns
+    /// said later (`Proxiima.Search.laterTurnsMax`): then those are missing.
     pub degraded_to_lexical: bool,
 }
 
@@ -99,12 +103,16 @@ pub struct RecallOutput {
 #[derive(Debug, Serialize, Deserialize, JsonSchema, Clone)]
 pub struct RecallConversations {
     /// The best matches, at most `limit` and never more than
-    /// `Proxiima.Search.recallTurnsMax`, newest first; turns without a
-    /// known time stand last (`Proxiima.Query.standsBefore`).
+    /// `Proxiima.Search.recallTurnsMax`, and beside them at most
+    /// `Proxiima.Search.laterTurnsMax` turns said later on the matter of the
+    /// best one, newest first; turns without a known time stand last
+    /// (`Proxiima.Query.standsBefore`).
     pub turns: Vec<RecallTurn>,
-    /// Whether more turns matched than are shown: `core_search_memories` over
-    /// the same spaces with `schema_id: "core/utterance-v1"` pages through all
-    /// of them.
+    /// Whether more turns matched the question than are shown, or may have:
+    /// what was left unread can also be copies of the shown ones.
+    /// `core_search_memories` over the same spaces with
+    /// `schema_id: "core/utterance-v1"` pages through all of them. A turn said
+    /// later that stands here need not match the question itself.
     pub has_more: bool,
 }
 
@@ -214,7 +222,7 @@ impl Tool for RecallTool {
     const OPEN_WORLD: bool = false;
     const NAME: &'static str = protocol_tool::CORE_RECALL;
     const TITLE: &'static str = "Recall a memory";
-    const DESCRIPTION: &'static str = "Sketches for a query and/or subject handles, long text cut (`…`). A query asks every readable space, or only `space`; Goals with its words come in any state. Perspectives and other Active/InProgress Goals from `space` (default current), other subjects from any. Matching conversation turns stand apart in `conversations`, newest first and cut short: search before you rely on one, and say its tool and day where known. Use core_search_memories for filters.";
+    const DESCRIPTION: &'static str = "Sketches for a query and/or subject handles, long text cut (`…`). A query asks every readable space, or only `space`; Goals with its words come in any state. Perspectives and other Active/InProgress Goals from `space` (default current), other subjects from any. Matching conversation turns and later ones on the matter stand apart in `conversations`, newest first and cut short: search before you rely on one, and say its tool and day where known. Use core_search_memories for filters.";
     const EFFECT: Option<ToolEffect> = Some(ToolEffect::ReadOnly);
     type Args = RecallArgs;
     type Output = RecallOutput;
