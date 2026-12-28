@@ -460,10 +460,10 @@ def maxBatchMemoryIds : Nat := 100
 /-- Maximum accepted query length in characters after trimming. -/
 def maxQueryChars : Nat := 512
 
-/-- Default number of sketches returned by recall. -/
+/-- Default for the most sketches a recall returns, the Goals beyond it aside. -/
 def defaultRecallLimit : Nat := 16
 
-/-- Maximum number of sketches returned by recall. -/
+/-- The most sketches a recall may be asked for, the Goals beyond it aside. -/
 def maxRecallLimit : Nat := 32
 
 /-- Maximum number of subjects in a recall cue. -/
@@ -501,6 +501,9 @@ theorem question_yields_only_to_subject (explicitSubject : Bool) :
 theorem protected_recall_slot (explicitSubject : Bool) :
     recallGoalSource .occupied explicitSubject = false := by
   cases explicitSubject <;> rfl
+
+/-- The most Goals a recall that also answers memories shows for holding a word of the question, those with most of its words. Where the limit is full they stand beyond it: the memories nearest to a question fill it however far they are, so a Goal waiting for a free place would never be shown. A recall of Goals alone shows as many as its limit. -/
+def recallNamedGoalsMax : Nat := 4
 
 /-- Where a search answers the conversation turns it matches. -/
 inductive TurnPlace where

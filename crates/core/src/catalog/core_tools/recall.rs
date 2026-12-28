@@ -2,7 +2,7 @@
 
 use crate::PinTargetKind;
 use crate::catalog::ToolEffect;
-use crate::engine::row_reader::RowReader;
+use crate::engine::row_reader::{RowReader, goal_versions};
 use std::collections::{HashMap, HashSet};
 
 use futures::future::BoxFuture;
@@ -15,14 +15,14 @@ use crate::protocol::tool as protocol_tool;
 use crate::read_models::MemorySnapshot;
 use crate::verbs::goal_write::GoalState;
 use crate::verbs::query::{
-    EntityKind, GoalMotivationFilter, QueryRequest, SeriesHead, SupersessionStatus,
+    EntityKind, GoalMotivationFilter, GoalRow, QueryRequest, SeriesHead, SupersessionStatus,
 };
-use crate::{MemoryKind, NextTurn, Tool, ToolCtx, ToolError};
+use crate::{GoalId, MemoryKind, NextTurn, Tool, ToolCtx, ToolError};
 use uuid::Uuid;
 
 use super::memory_why::why_uri;
 use super::search_memories::SearchConversations;
-use super::search_memories::recall_question::RecallQuestion;
+use super::search_memories::recall_question::{NamedGoals, RecallQuestion};
 use super::turn::{Turn, TurnCopy, newest_first};
 use super::written_by::{Asker, WrittenBy};
 
@@ -31,6 +31,8 @@ const MAX_LIMIT: u32 = crate::ledger!(Proxiima.Query.maxRecallLimit);
 const MAX_SUBJECTS: usize = crate::ledger!(Proxiima.Query.maxRecallSubjects);
 const SKETCH_CHARS: usize = crate::ledger!(Proxiima.Query.sketchChars);
 const TEXT_CHARS: usize = crate::ledger!(Proxiima.Query.recallTextChars);
+/// Goals shown for the question's words beside memories.
+const NAMED_GOALS: u32 = crate::ledger!(Proxiima.Query.recallNamedGoalsMax);
 
 #[derive(Debug, Default)]
 pub struct RecallTool;
@@ -46,22 +48,22 @@ pub struct RecallArgs {
     #[serde(default)]
     #[schemars(
         length(max = MAX_SUBJECTS),
-        description = "Memories the situation is about: memory UUIDs."
+        description = "Memories the situation is about, by UUID."
     )]
     pub subjects: Vec<String>,
     #[serde(default)]
     #[schemars(
-        description = "Goal finds Goals by their words, in any state, then lists Active/InProgress ones. Perspective keeps these Goals too."
+        description = "Goal finds Goals by their words, then lists Active/InProgress ones. Perspective keeps these Goals too."
     )]
     pub kind: Option<EntityKind>,
     #[serde(default = "default_limit")]
     #[schemars(
         range(min = 1),
-        description = "Max sketches; values above 32 are clamped."
+        description = "Max sketches, at most 32. Up to four Goals come on top unless kind is Goal."
     )]
     pub limit: u32,
     #[serde(default)]
-    #[schemars(description = "Key from core_memory_spaces. Omit for all readable spaces.")]
+    #[schemars(description = "Key from core_memory_spaces. Omit for all.")]
     pub space: Option<String>,
 }
 
@@ -186,8 +188,8 @@ pub struct RecallSketch {
     #[schemars(with = "Option<String>")]
     pub occurred_at: Option<time::OffsetDateTime>,
     pub sketch: String,
-    /// The start of the memory's own text, `…` where it is cut. Absent where
-    /// `sketch` says all of it, and for a Goal.
+    /// The start of the memory's own text, `…` where it is cut; for a Goal, of
+    /// what it asks for beside its title. Absent where `sketch` says all of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     pub reason: RecallReason,
@@ -276,6 +278,7 @@ async fn recall(ctx: ToolCtx, args: RecallArgs) -> Result<RecallOutput, ToolErro
     // for the Goals they motivate, and those of the selected space.
     let goals_only = args.kind == Some(EntityKind::Goal);
     if let Some(query) = question {
+        let named_goals = if goals_only { limit } else { NAMED_GOALS };
         let question = RecallQuestion {
             query,
             kind: args
@@ -283,27 +286,18 @@ async fn recall(ctx: ToolCtx, args: RecallArgs) -> Result<RecallOutput, ToolErro
                 .map(|kind| MemoryKind::of(kind).unwrap_or(MemoryKind::Perspective)),
             limit,
             shows_memories: !goals_only,
+            goals: match (includes_goals(args.kind), &args.space) {
+                (false, _) => NamedGoals::None,
+                (true, Some(_)) => NamedGoals::OfItsSpace(&reader),
+                (true, None) => NamedGoals::OfAllSpaces(&reader),
+            },
+            goals_read: named_goals + packet.held_goals(),
             space: (args.space.is_some() || goals_only).then_some(space.key.as_str()),
         };
-        asked = collect_question(&ctx, &reader, &question, &mut packet).await?;
+        asked = collect_question(&ctx, &reader, &question, named_goals, &mut packet).await?;
     }
     mark_perspective_heads(&reader, &mut packet).await?;
     if includes_goals(args.kind) {
-        if let Some(words) = question
-            && packet.goal_slot(args.kind, limit) == GoalSlot::Available
-        {
-            // `Proxiima.Goals.recallGoal`. The Goals come from where the
-            // memories came from: a host can resolve a named space to another.
-            let named_space = asked.owner.filter(|_| args.space.is_some());
-            let goals = match named_space {
-                Some(owner) => reader.clone().of_owner(owner).ok(),
-                None => Some(reader.clone()),
-            };
-            if let Some(goals) = goals {
-                let named = goals.goals_by_words(words, limit).await?;
-                collect_goals(&ctx, &goals, named, RecallReason::Question, &mut packet).await?;
-            }
-        }
         let slot = packet.goal_slot(args.kind, limit);
         let perspectives = packet.head_perspective_ids(space.owner, slot);
         collect_assigned_goals(&ctx, &reader, perspectives, limit, &mut packet).await?;
@@ -351,62 +345,77 @@ async fn name_goals(reader: &RowReader<'_>, packet: &mut Packet) -> Result<(), T
     if versions.is_empty() {
         return Ok(());
     }
-    let mut req = QueryRequest::readable();
-    req.entity_kind = Some(EntityKind::Goal);
-    req.include_payloads = false;
-    req.limit = u32::try_from(versions.len()).unwrap_or(u32::MAX);
-    let mut heads = req.clone();
-    req.goal_ids = versions
-        .into_iter()
-        .map(|goal| crate::GoalId::new(goal.into_inner()))
-        .collect();
-    heads.goal_handles = reader
-        .query(&req)
-        .await?
-        .goals
-        .iter()
-        .map(|goal| goal.handle)
-        .collect();
+    let version = |goal: MemoryId| GoalId::new(goal.into_inner());
+    let req = goal_versions(versions.into_iter().map(version).collect());
+    let mut heads = QueryRequest {
+        goal_ids: Vec::new(),
+        ..req.clone()
+    };
+    let read = reader.goals(&req).await?;
+    heads.goal_handles = read.goals.iter().map(|goal| goal.handle).collect();
     if heads.goal_handles.is_empty() {
         return Ok(());
     }
-    for goal in reader.query(&heads).await?.goals {
+    for goal in reader.goals(&heads).await?.goals {
         packet.set_goal(SeriesHead::of(&goal));
     }
     Ok(())
 }
 
-/// A sketch is short and keeps no payload, so the memories shown are read once
-/// for the rest ([`told`]).
+/// A sketch is short and keeps no payload, so what is shown is read once for the
+/// rest ([`told`]).
 async fn read_shown(
     ctx: &ToolCtx,
     reader: &RowReader<'_>,
     shown: Vec<Entry>,
 ) -> Result<Vec<Entry>, ToolError> {
-    let memory_ids: Vec<MemoryId> = shown
-        .iter()
-        .filter(|entry| entry.kind != EntityKind::Goal)
-        .map(|entry| MemoryId::new(entry.handle))
-        .collect();
-    if memory_ids.is_empty() {
-        return Ok(shown);
-    }
-    let read = reader
-        .get_memories(&GetMemoriesReadRequest { memory_ids })
-        .await?;
-    Ok(told(ctx, shown, read.memories))
+    let ids = |goals: bool| {
+        let shown = shown.iter();
+        let kept = shown.filter(move |entry| (entry.kind == EntityKind::Goal) == goals);
+        kept.map(|entry| entry.handle)
+    };
+    let memories = async {
+        let memory_ids: Vec<_> = ids(false).map(MemoryId::new).collect();
+        if memory_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let read = GetMemoriesReadRequest { memory_ids };
+        reader.get_memories(&read).await.map(|read| read.memories)
+    };
+    let goals = async {
+        let versions: Vec<_> = ids(true).map(GoalId::new).collect();
+        if versions.is_empty() {
+            return Ok(Vec::new());
+        }
+        let read = goal_versions(versions);
+        reader.goals(&read).await.map(|read| read.goals)
+    };
+    let (memories, goals) = futures::future::try_join(memories, goals).await?;
+    Ok(told(ctx, shown, memories, goals))
 }
 
 /// `shown` with what `read` says of its memories: the start of their text, who
 /// said a turn and when, and where a decision's reasons are. One that was
-/// forgotten or handed to another space since it was found is left out.
-fn told(ctx: &ToolCtx, mut shown: Vec<Entry>, read: Vec<MemorySnapshot>) -> Vec<Entry> {
+/// forgotten or handed to another space since it was found is left out. A Goal
+/// gets the start of its text from `goals`, and stays without where they lack it.
+fn told(
+    ctx: &ToolCtx,
+    mut shown: Vec<Entry>,
+    read: Vec<MemorySnapshot>,
+    goals: Vec<GoalRow>,
+) -> Vec<Entry> {
+    let mut goals: HashMap<Uuid, GoalRow> = goals
+        .into_iter()
+        .map(|goal| (goal.id.into_inner(), goal))
+        .collect();
     let mut read: HashMap<(Uuid, crate::OwnerId), MemorySnapshot> = read
         .into_iter()
         .map(|memory| ((memory.memory_id.into_inner(), memory.owner), memory))
         .collect();
     shown.retain_mut(|entry| {
         if entry.kind == EntityKind::Goal {
+            let goal = goals.remove(&entry.handle);
+            entry.text = entry.beside_sketch(goal.and_then(|goal| goal.text));
             return true;
         }
         let Some(memory) = read.remove(&(entry.handle, entry.owner)) else {
@@ -418,10 +427,7 @@ fn told(ctx: &ToolCtx, mut shown: Vec<Entry>, read: Vec<MemorySnapshot>) -> Vec<
             .as_ref()
             .and_then(|payload| payload.display().turn)
             .map(|words| Turn::of(&words, memory.occurred_at, memory.created_at));
-        entry.text = memory
-            .text
-            .map(|text| start_of(&text))
-            .filter(|start| *start != entry.sketch);
+        entry.text = entry.beside_sketch(memory.text);
         true
     });
     shown
@@ -471,16 +477,15 @@ struct AskedQuestion {
     conversations: Option<RecallConversations>,
     /// Whether a read ran lexical-only.
     degraded_to_lexical: bool,
-    /// `RecallAnswer::owner`.
-    owner: Option<crate::OwnerId>,
 }
 
-/// Reads the question's matches into `packet`, and the conversation turns
-/// among them apart.
+/// Reads the question's matches into `packet`, the Goals after the memories, and
+/// the conversation turns among them apart.
 async fn collect_question(
     ctx: &ToolCtx,
     reader: &RowReader<'_>,
     question: &RecallQuestion<'_>,
+    named_goals: u32,
     packet: &mut Packet,
 ) -> Result<AskedQuestion, ToolError> {
     let answer = question.ask(ctx).await?;
@@ -494,6 +499,10 @@ async fn collect_question(
         packet.insert(ctx, &sketch, RecallReason::Question);
         packet.set_head(sketch.id, true);
     }
+    // `Proxiima.Goals.recallGoal`. One that is not among the first can still come
+    // in for another reason.
+    let reason = RecallReason::Question;
+    collect_goals(ctx, reader, answer.goals, reason, named_goals, packet).await?;
     let conversations = answer
         .turns
         .map(|found| recalled_turns(ctx, found))
@@ -502,7 +511,6 @@ async fn collect_question(
     Ok(AskedQuestion {
         conversations,
         degraded_to_lexical: answer.degraded_to_lexical,
-        owner: answer.owner,
     })
 }
 
@@ -585,23 +593,25 @@ async fn collect_assigned_goals(
     req.goal_states.insert(GoalState::InProgress);
     req.motivated_by = GoalMotivationFilter::MotivatedBy(perspectives);
     req.include_payloads = false;
-    req.limit = limit;
-    let page = reader.query(&req).await?;
+    req.limit = limit + packet.held_goals();
+    let page = reader.goals(&req).await?;
     let goals = page.goals.iter().map(SeriesHead::of).collect();
-    collect_goals(ctx, reader, goals, RecallReason::AssignedGoal, packet).await?;
+    let reason = RecallReason::AssignedGoal;
+    collect_goals(ctx, reader, goals, reason, limit, packet).await?;
     Ok(())
 }
 
-/// Add the Goals the packet does not hold yet, and count them. The legs read
-/// one after another, so a Goal written between them comes back at another
-/// version: the first one stays.
+/// Add the first `most` of the Goals the packet does not hold yet, and count
+/// them. One without a sketch takes no place. The legs read one after another, so a Goal written between them comes
+/// back at another version: the first one stays.
 async fn collect_goals(
     ctx: &ToolCtx,
     reader: &RowReader<'_>,
     goals: Vec<SeriesHead>,
     reason: RecallReason,
+    most: u32,
     packet: &mut Packet,
-) -> Result<usize, ToolError> {
+) -> Result<u32, ToolError> {
     let fresh = packet.goals_not_held(goals);
     let ids: Vec<MemoryId> = fresh.iter().map(|goal| MemoryId::new(goal.head)).collect();
     let mut sketches: HashMap<Uuid, _> = reader
@@ -612,6 +622,9 @@ async fn collect_goals(
         .collect();
     let mut added = 0;
     for goal in fresh {
+        if added == most {
+            break;
+        }
         if let Some(sketch) = sketches.remove(&goal.head) {
             packet.insert_goal(ctx, &sketch, goal, reason);
             added += 1;
@@ -643,11 +656,12 @@ async fn collect_unassigned_goals(
     let reader = engine.row_reader(&authz).await?;
     let mut collected = 0;
     loop {
-        let page = reader.query(&req).await?;
+        let page = reader.goals(&req).await?;
         let goals = page.goals.iter().map(SeriesHead::of).collect();
-        collected +=
-            collect_goals(ctx, &reader, goals, RecallReason::UnassignedGoal, packet).await?;
-        if collected >= limit as usize {
+        let reason = RecallReason::UnassignedGoal;
+        let most = limit - collected;
+        collected += collect_goals(ctx, &reader, goals, reason, most, packet).await?;
+        if collected == limit {
             break;
         }
         let Some(after) = page.next_cursor else {
@@ -730,6 +744,12 @@ impl Entry {
         }
     }
 
+    /// The start of `text`, unless the sketch says all of it.
+    fn beside_sketch(&self, text: Option<String>) -> Option<String> {
+        text.map(|text| start_of(&text))
+            .filter(|start| *start != self.sketch)
+    }
+
     fn visible(&self, filter: Option<EntityKind>) -> bool {
         (self.kind != EntityKind::Perspective || self.is_head)
             && filter.is_none_or(|filter| kind_matches(filter, self.kind))
@@ -800,6 +820,11 @@ impl Packet {
             !self.goal_series.contains(&goal.handle) && !self.contains(MemoryId::new(goal.head))
         });
         goals
+    }
+
+    /// The most Goals a read must reach past to find others.
+    fn held_goals(&self) -> u32 {
+        u32::try_from(self.ids_of(EntityKind::Goal).len()).unwrap_or(u32::MAX)
     }
 
     fn set_goal(&mut self, goal: SeriesHead) {
@@ -912,16 +937,28 @@ impl Packet {
         // Stable sort groups entries by `RecallReason` while preserving each
         // leg's insertion order inside `self.entries`.
         self.entries.sort_by_key(|entry| entry.reason);
-        if let Some((page, overflow)) = self.entries.split_at_mut_checked(limit as usize)
-            && let Some(last) = page.last_mut()
-            && last.reason == RecallReason::Question
-            && let Some(goal) = overflow
-                .iter_mut()
-                .find(|e| e.reason == RecallReason::AssignedGoal)
-        {
-            std::mem::swap(last, goal);
-        }
-        self.entries.truncate(limit as usize);
+        let limit = limit as usize;
+        let named = |entry: &Entry| {
+            entry.kind == EntityKind::Goal && entry.reason == RecallReason::Question
+        };
+        // `Proxiima.Query.recallGoalSource`: the last memory that matched the
+        // question yields its place to the first assigned Goal beyond the limit.
+        let last = limit.checked_sub(1).filter(|last| {
+            let entry = self.entries.get(*last);
+            entry.is_some_and(|entry| entry.reason == RecallReason::Question && !named(entry))
+        });
+        let assigned = |entry: &Entry| entry.reason == RecallReason::AssignedGoal;
+        let yielding = last.zip(self.entries.iter().skip(limit).position(assigned));
+        let mut place = 0..;
+        self.entries.retain(|entry| {
+            let place = place.next().unwrap_or(usize::MAX);
+            match yielding {
+                Some((memory, _)) if place == memory => false,
+                Some((_, goal)) if place == limit + goal => true,
+                // `Proxiima.Query.recallNamedGoalsMax`.
+                _ => place < limit || named(entry) && filter != Some(EntityKind::Goal),
+            }
+        });
         self.entries
     }
 }
@@ -1117,7 +1154,7 @@ mod tests {
         }
 
         let now = vec![read(10, 1, "its body"), read(25, 2, "in another space")];
-        let shown: Vec<_> = told(&ctx, packet.finish(None, 4), now)
+        let shown: Vec<_> = told(&ctx, packet.finish(None, 4), now, Vec::new())
             .into_iter()
             .map(|entry| (entry.sketch, entry.text))
             .collect();

@@ -3,12 +3,13 @@
 use super::conversations::{RECALL_TURNS, TurnSearch};
 use super::related::{Asked, FirstRead, RelatedPlaces, with_related};
 use super::{
-    PreparedSearch, SearchConversations, SearchMemoriesArgs, SearchMemoriesMode,
+    Hit, PreparedSearch, SearchConversations, SearchMemoriesArgs, SearchMemoriesMode,
     SearchMemoriesSupersession, StatementShared, ToolCtx, ToolError, effective_body_max_chars,
     embed_owner_routes, per_space, resolve_owner_routes, resolve_search_spaces, route_revisions,
     search_statement, shown_hits, statements,
 };
-use crate::verbs::query::{SearchMode, SearchOrder, SearchTimeBasis, TagMatch};
+use crate::engine::row_reader::RowReader;
+use crate::verbs::query::{SearchMode, SearchOrder, SearchTimeBasis, SeriesHead, TagMatch};
 use crate::{MemoryId, MemoryKind, NeighborEdges, OwnerId};
 
 use super::super::turn::{TurnPlace, turn_place};
@@ -22,7 +23,19 @@ pub(in super::super) struct RecallQuestion<'a> {
     pub(in super::super) limit: u32,
     /// `false` where the recall reads them for the Goals they motivate alone.
     pub(in super::super) shows_memories: bool,
+    pub(in super::super) goals: NamedGoals<'a>,
+    pub(in super::super) goals_read: u32,
     pub(in super::super) space: Option<&'a str>,
+}
+
+/// Whose Goals are compared with the question's words, and by which reader.
+pub(in super::super) enum NamedGoals<'a> {
+    /// The recall shows no Goals.
+    None,
+    /// Those of the space the request names.
+    OfItsSpace(&'a RowReader<'a>),
+    /// Those of every readable space, also where the memories come from one.
+    OfAllSpaces(&'a RowReader<'a>),
 }
 
 pub(in super::super) struct RecallAnswer {
@@ -32,9 +45,8 @@ pub(in super::super) struct RecallAnswer {
     /// `None` where `kind` asks for no Facts.
     pub(in super::super) turns: Option<SearchConversations>,
     pub(in super::super) degraded_to_lexical: bool,
-    /// The Owner whose memories were asked, which a host can resolve a named
-    /// space to. `None` where every readable space was asked.
-    pub(in super::super) owner: Option<OwnerId>,
+    /// The Goals with the question's words, those with most of them first.
+    pub(in super::super) goals: Vec<SeriesHead>,
 }
 
 impl RecallQuestion<'_> {
@@ -100,7 +112,7 @@ impl RecallQuestion<'_> {
                 ..memories
             });
         let asked = std::iter::once(&memories).chain(&turns);
-        let mut results = per_space(
+        let results = per_space(
             asked
                 .flat_map(|shared| {
                     statements
@@ -108,8 +120,9 @@ impl RecallQuestion<'_> {
                         .map(move |statement| search_statement(shared, statement, None))
                 })
                 .collect::<Vec<_>>(),
-        )
-        .await;
+        );
+        let (mut results, goals) =
+            futures::future::join(results, self.goals_with_its_words(owner)).await;
         let turn_results = results.split_off(statements.len());
         let (memories, mut degraded) =
             FirstRead::of(memories, statements.clone(), results, self.limit).await?;
@@ -133,18 +146,35 @@ impl RecallQuestion<'_> {
             memories: memories
                 .hits
                 .iter()
-                .map(|hit| {
-                    let hit = hit.shown();
-                    (MemoryId::new(hit.memory), crate::OwnerId::new(hit.owner))
-                })
+                .map(Hit::shown)
+                .map(|hit| (MemoryId::new(hit.memory), OwnerId::new(hit.owner)))
                 .collect(),
             turns: turns.map(|turns| SearchConversations {
                 has_more: turns.has_more,
                 turns: shown_hits(turns.hits),
             }),
             degraded_to_lexical: degraded,
-            owner,
+            goals: goals?,
         })
+    }
+
+    /// `asked` is the Owner whose memories are asked: a host can resolve a named
+    /// space to another.
+    async fn goals_with_its_words(
+        &self,
+        asked: Option<OwnerId>,
+    ) -> Result<Vec<SeriesHead>, ToolError> {
+        let reader = match self.goals {
+            NamedGoals::None => None,
+            NamedGoals::OfAllSpaces(reader) => Some(reader.clone()),
+            NamedGoals::OfItsSpace(reader) => {
+                asked.and_then(|owner| reader.clone().of_owner(owner).ok())
+            }
+        };
+        match reader {
+            Some(reader) => Ok(reader.goals_by_words(self.query, self.goals_read).await?),
+            None => Ok(Vec::new()),
+        }
     }
 
     /// The places for memories that belong to the first matches.
@@ -197,6 +227,8 @@ mod tests {
                 kind: None,
                 limit: 16,
                 shows_memories,
+                goals: NamedGoals::None,
+                goals_read: 0,
                 space: None,
             }
             .related_places()

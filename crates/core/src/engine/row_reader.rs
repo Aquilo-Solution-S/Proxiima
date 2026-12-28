@@ -59,6 +59,16 @@ pub(crate) fn series_named(read: &HashMap<GoalId, GoalHandle>, named: GoalId) ->
         .unwrap_or_else(|| GoalHandle::new(named.into_inner()))
 }
 
+/// The Goals of `versions`, each at that version, without their payloads.
+pub(crate) fn goal_versions(versions: Vec<GoalId>) -> QueryRequest {
+    let mut req = QueryRequest::readable();
+    req.entity_kind = Some(crate::EntityKind::Goal);
+    req.limit = u32::try_from(versions.len()).unwrap_or(u32::MAX);
+    req.goal_ids = versions;
+    req.include_payloads = false;
+    req
+}
+
 impl RowReader<'_> {
     /// The series of each of `versions` this reader reads.
     ///
@@ -68,26 +78,29 @@ impl RowReader<'_> {
         &self,
         versions: &[GoalId],
     ) -> Result<HashMap<GoalId, GoalHandle>, ProtocolError> {
-        let mut req = QueryRequest::readable();
-        req.entity_kind = Some(crate::EntityKind::Goal);
-        req.limit = u32::try_from(versions.len()).unwrap_or(u32::MAX);
-        req.goal_ids = versions.to_vec();
-        req.include_payloads = false;
-        // Not `Self::query`: whether the caller may close the Goal is no part
-        // of its name.
-        let rows = query_authorized(
-            &self.engine.storage.query,
-            self.authz.owner_scope(),
-            &self.engine.memory_schema_specs(),
-            &self.owners,
-            &req,
-        )
-        .await?;
-        Ok(rows
+        let read = self.goals(&goal_versions(versions.to_vec())).await?;
+        Ok(read
             .goals
             .into_iter()
             .map(|row| (row.id, GoalHandle::new(row.handle)))
             .collect())
+    }
+
+    /// The Goals of `req`, as [`Self::query`] reads them, but without looking
+    /// up whether the caller may close each: that is no part of a Goal's name,
+    /// state or text.
+    ///
+    /// # Errors
+    /// Returns authorization or storage failures.
+    pub(crate) async fn goals(&self, req: &QueryRequest) -> Result<QueryResponse, ProtocolError> {
+        query_authorized(
+            &self.engine.storage.query,
+            self.authz.owner_scope(),
+            &self.engine.memory_schema_specs(),
+            &self.owners,
+            req,
+        )
+        .await
     }
 
     /// Read declared pins both ways around one star under the ordinary

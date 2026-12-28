@@ -46,7 +46,9 @@ order.
    search body is cut at its cap, and a search without `include_body` shows a
    short snippet. Read the few of these you will act on
    through `proxiima://memories?ids=…` (or `proxiima://memory/{id}`
-   where only the single read exists). Judgment: hydrate only those. Why: a
+   where only the single read exists), a Goal through `proxiima://goal/{id}`,
+   which answers its current version, or an earlier one through its
+   `/versions`. Judgment: hydrate only those. Why: a
    cut body can drop the number, name or date the answer needs.
 4. **Walk down to the Facts under a conclusion.** An Abstraction keeps a
    conclusion and often drops the exact names, numbers and dates of its

@@ -262,7 +262,11 @@ top-level `space` naming the selected space of its Perspective and Goal legs
 A `query` is asked in the space the request names, and without one in every
 space the caller may read. A Goal that holds words of the query is a
 `question` sketch too, one shared with the caller included, in any state and
-after the memories, where they leave a place; with `kind: "Goal"` these Goals follow the `subjects`. A Goal's sketch says its
+after the memories. At most
+[`Proxiima.Query.recallNamedGoalsMax`](ledger.md#query) of them are, those with
+most of its words, and where `limit` is full they stand beyond it, so an answer
+can hold that many sketches more. With `kind: "Goal"` they follow the `subjects`,
+as many as `limit` leaves places for. A Goal's sketch says its
 `state`, except that of an older version among the `subjects`; a Goal the
 caller loses while the recall runs can lack it too. The packet preserves each leg's order (request order for `subject`,
 relevance for `question` with the related memories named below after the matches,
@@ -298,7 +302,7 @@ the newer ones and with them never more than half. This needs no vectors. In a
 script without capital letters it looks only for what holds a digit.
 
 Related memories take their places also where fewer memories match than `limit`:
-such an answer can hold more than the matches, never more than `limit`.
+such an answer can hold more than the matches, never more memories than `limit`.
 
 When question matches fill the packet, the first eligible Goal motivated
 by an explicitly supplied current Perspective can take the last question
@@ -423,8 +427,9 @@ second question fails, they are missing and `degraded_to_lexical` is `true`.
 A recall's other `sketches` show a memory by a short `sketch` and by the
 start of its own text in `text`, at most
 [`Proxiima.Query.recallTextChars`](ledger.md#query) characters and `…` where it
-is cut. `text` is absent where `sketch` says all of it, and for a Goal. A memory
-that was forgotten before a recall reads the memories it shows is left out.
+is cut. A Goal's `text` is the start of what it asks for. `text` is absent where
+`sketch` says all of it. A memory that was forgotten before a recall reads the
+memories it shows is left out.
 
 With a `query`, a turn's `since`, `until` and recency are the time it was
 said, whatever `time_basis` the request sends for its other memories

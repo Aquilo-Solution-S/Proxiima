@@ -199,6 +199,36 @@ fn named(recall: &Value) -> TestResult<Vec<&str>> {
         .collect())
 }
 
+#[tokio::test]
+async fn a_recall_shows_the_text_of_the_goal_version_named() {
+    let env = Env::new("proxiima_goal_version_text")
+        .await
+        .expect("PG required for tests");
+    let result: TestResult<()> = async {
+        let pond = set(&env, "Dig the pond", "One metre deep.").await?;
+        let mut deeper = words("Dig the pond");
+        deeper["action"] = json!("modify");
+        deeper["goal"] = json!(pond);
+        deeper["text"] = json!("Two metres deep.");
+        let deeper = handle_of(&env.call("core_goal", deeper).await?)?;
+        let both = env
+            .call("core_recall", json!({"subjects": [pond, deeper]}))
+            .await?;
+        let said: Vec<&Value> = both["sketches"]
+            .as_array()
+            .ok_or("sketches")?
+            .iter()
+            .filter(|sketch| sketch["reason"] == "subject")
+            .map(|sketch| &sketch["text"])
+            .collect();
+        assert_eq!(said, ["One metre deep.", "Two metres deep."], "{both}");
+        Ok(())
+    }
+    .await;
+    env.shutdown().await;
+    result.expect("each version of a Goal shows its own text");
+}
+
 /// Many newer Goals stand before the one a question names: its words find it,
 /// whatever motivates it and in any state, which the sketch says.
 // `Proxiima.Goals.recallGoal`.
@@ -300,9 +330,10 @@ async fn a_recall_finds_a_goal_by_its_words() {
     result.expect("goals found by their words");
 }
 
-/// Without a kind, a Goal the question names takes only a place no memory
-/// match needs; a Goal of a matching Perspective keeps the one it has.
-// `Proxiima.Query.recallGoalSource`.
+/// Beside memories, the first four Goals the question names stand beyond the
+/// limit, so neither takes a place from the other; a Goal of a matching
+/// Perspective keeps the one it has. A recall of Goals keeps to its limit.
+// `Proxiima.Query.recallNamedGoalsMax`, `Proxiima.Query.recallGoalSource`.
 #[tokio::test]
 async fn a_named_goal_and_the_memories_share_one_recall() {
     let env = Env::new("proxiima_named_goal_places")
@@ -311,14 +342,68 @@ async fn a_named_goal_and_the_memories_share_one_recall() {
     let result: TestResult<()> = async {
         let recall = async |ask: Value| env.call("core_recall", ask).await;
         let fact = env.remember("the lamp flickers").await?;
-        env.interpret("the lamp is worn out", &fact).await?;
+        let worn = env.interpret("the lamp is worn out", &fact).await?;
+        let mut ask = words("Ask the shop");
+        ask["action"] = json!("set");
+        ask["text"] = json!("About the lamp.");
+        ask["evidence"] = json!([fact]);
+        ask["motivated_by"] = json!([worn]);
+        let ask = handle_of(&env.call("core_goal", ask).await?)?;
         let birch = set(&env, "Order birch planks", "For the counter.").await?;
-        set(&env, "Sell the lamp", "To Ines.").await?;
-        assert_eq!(named(&recall(json!({"query": "birch"})).await?)?, [&*birch]);
-        let full = recall(json!({"query": "lamp", "limit": 2})).await?;
-        let rows = full["sketches"].as_array().ok_or("sketches")?;
-        assert_eq!(rows.len(), 2, "control: the memories fill it: {full}");
-        assert!(rows.iter().all(|row| row["kind"] != "Goal"), "{full}");
+        let mut lamps = Vec::new();
+        for (title, text) in [
+            ("Buy bulbs", "For the lamp."),
+            ("Call Ines", "She takes the lamp."),
+            ("Write to Bo", "He made the lamp."),
+            ("Sell the lamp", "To Ines."),
+            ("Oil the lamp", "Before May."),
+        ] {
+            lamps.push(set(&env, title, text).await?);
+        }
+        lamps.reverse();
+        let asked = recall(json!({"query": "birch"})).await?;
+        assert_eq!(named(&asked)?, [&*birch]);
+        assert_eq!(asked["sketches"][0]["sketch"], "Order birch planks");
+        assert_eq!(asked["sketches"][0]["text"], "For the counter.", "{asked}");
+        for limit in [1, 2] {
+            let full = recall(json!({"query": "lamp", "limit": limit})).await?;
+            let rows = full["sketches"].as_array().ok_or("sketches")?;
+            let (memories, goals) = rows.split_at(limit);
+            assert!(memories.iter().all(|row| row["kind"] != "Goal"), "{full}");
+            let goals: Vec<_> = goals.iter().map(|row| &row["handle"]).collect();
+            assert_eq!(goals, lamps[..4].iter().collect::<Vec<_>>(), "{full}");
+        }
+        // With places left, those in one count among the four, and others come
+        // for a reason of their own.
+        for (limit, found) in [(3, 6), (6, 6), (7, 7)] {
+            let asked = recall(json!({"query": "lamp", "limit": limit})).await?;
+            let rows = asked["sketches"].as_array().ok_or("sketches")?;
+            assert_eq!(rows.len(), found, "limit {limit}: {asked}");
+            assert_eq!(named(&asked)?, lamps[..4], "limit {limit}: {asked}");
+        }
+        // The first four do not hide the Goal of a supplied Perspective, which
+        // holds the word too and comes after them.
+        let asked = recall(json!({"query": "lamp", "subjects": [worn], "limit": 2})).await?;
+        assert_eq!(named(&asked)?, lamps[..4], "{asked}");
+        let last = asked["sketches"].as_array().and_then(|rows| rows.last());
+        assert_eq!(last.map(|row| &row["handle"]), Some(&json!(ask)), "{asked}");
+        // A Goal among the subjects is none of the four.
+        let subject = &lamps[0];
+        let asked = recall(json!({"query": "lamp", "subjects": [subject], "limit": 1})).await?;
+        assert_eq!(asked["sketches"][0]["handle"], subject.as_str(), "{asked}");
+        assert_eq!(named(&asked)?, lamps[1..], "{asked}");
+        let goals = recall(json!({"query": "lamp", "kind": "Goal", "limit": 1})).await?;
+        assert_eq!(named(&goals)?, lamps[..1], "{goals}");
+        let ask_goals = json!({"query": "lamp", "kind": "Goal", "subjects": [subject], "limit": 2});
+        let goals = recall(ask_goals).await?;
+        assert_eq!(
+            goals["sketches"].as_array().map(Vec::len),
+            Some(2),
+            "{goals}"
+        );
+        assert_eq!(named(&goals)?, lamps[1..2], "{goals}");
+        let all = recall(json!({"query": "lamp", "kind": "Goal"})).await?;
+        assert_eq!(named(&all)?[..5], lamps[..], "{all}");
 
         // Facts that match better do not hide the Perspective a Goal follows.
         for drip in 0..3 {
@@ -339,6 +424,22 @@ async fn a_named_goal_and_the_memories_share_one_recall() {
         let asked = recall(json!({"query": "supplier", "subjects": [stance], "limit": 2})).await?;
         assert_eq!(asked["sketches"][1]["handle"], follows.as_str(), "{asked}");
         assert_eq!(asked["sketches"][1]["reason"], "question", "{asked}");
+
+        // Where the newest of its Goals stand there for their words, the next
+        // one takes the memory's place.
+        let mut pots = Vec::new();
+        for pot in 0..5 {
+            let title = format!("glaze pot {pot}");
+            let pot = env.set_goal(&[&fact], &stance, &title).await?;
+            pots.push(handle_of(&pot)?);
+        }
+        pots.reverse();
+        let asked = recall(json!({"query": "glaze", "subjects": [stance], "limit": 2})).await?;
+        let rows = asked["sketches"].as_array().ok_or("sketches")?;
+        let shown: Vec<_> = rows.iter().map(|row| &row["handle"]).collect();
+        let expected = std::iter::once(&stance).chain(&pots).collect::<Vec<_>>();
+        assert_eq!(shown, expected, "{asked}");
+        assert_eq!(rows[5]["reason"], "assigned_goal", "{asked}");
         Ok(())
     }
     .await;

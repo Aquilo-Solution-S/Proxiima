@@ -1097,11 +1097,11 @@ macro_rules! ledger {
     (Proxiima.Query.maxQueryChars) => {
         512
     };
-    // Default number of sketches returned by recall.
+    // Default for the most sketches a recall returns, the Goals beyond it aside.
     (Proxiima.Query.defaultRecallLimit) => {
         16
     };
-    // Maximum number of sketches returned by recall.
+    // The most sketches a recall may be asked for, the Goals beyond it aside.
     (Proxiima.Query.maxRecallLimit) => {
         32
     };
@@ -1116,6 +1116,10 @@ macro_rules! ledger {
     // Maximum characters of a memory's own text beside its sketch in a recall.
     (Proxiima.Query.recallTextChars) => {
         240
+    };
+    // The most Goals a recall that also answers memories shows for holding a word of the question, those with most of its words. Where the limit is full they stand beyond it: the memories nearest to a question fill it however far they are, so a Goal waiting for a free place would never be shown. A recall of Goals alone shows as many as its limit.
+    (Proxiima.Query.recallNamedGoalsMax) => {
+        4
     };
     // Minimum age in seconds for stale test clones considered by the sweeper.
     (Proxiima.Repository.cloneGraceSeconds) => {

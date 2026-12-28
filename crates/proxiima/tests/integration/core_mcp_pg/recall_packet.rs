@@ -72,7 +72,8 @@ async fn a_recall_shows_the_start_of_what_each_memory_says() {
             // A claim is its own line.
             assert_eq!(text(packet, "Quince trees pay off")?, None, "{packet}");
         }
-        assert_eq!(text(&asked, "Quince press")?, None, "{asked}");
+        let press = text(&asked, "Quince press")?;
+        assert_eq!(press, Some("Buy a quince press.".into()), "{asked}");
         assert_eq!(text(&named, "Quince again")?, None, "{named}");
         Ok(())
     }
