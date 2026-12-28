@@ -21,7 +21,7 @@ use crate::{FactPayload, NextTurn, Tool, ToolCtx, ToolError, UtteranceV1};
 use uuid::Uuid;
 
 use super::turn::{
-    Listed, StoredTurn, Turn, TurnCopy, TurnPlace, merge_copies, newest_first, turn_place,
+    Listed, StoredTurn, Turn, TurnCopy, TurnPlace, choose, merge_copies, newest_first, turn_place,
 };
 
 const DEFAULT_LIMIT: u32 = crate::ledger!(Proxiima.Query.defaultRecallLimit);
@@ -515,9 +515,8 @@ fn recalled_turns(
     let messages = merge_copies(listed);
     let shown = usize::try_from(shown).unwrap_or(usize::MAX);
     let has_more = page.has_more || messages.len() > shown;
-    let mut turns: Vec<RecallTurn> = messages
+    let mut turns: Vec<RecallTurn> = choose(messages, shown)
         .into_iter()
-        .take(shown)
         .map(|message| {
             let (recalled, copies) = message.into_parts();
             RecallTurn { copies, ..recalled }

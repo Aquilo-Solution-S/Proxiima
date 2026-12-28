@@ -197,6 +197,24 @@ pub(super) fn merge_copies<T>(page: Vec<Listed<T>>) -> Vec<Listed<T>> {
     messages
 }
 
+/// The `places` messages a list shows, in the list's order. One whose owner,
+/// speaker and words an earlier message has is chosen after those that say
+/// something else: a question said again on several days matches as well each
+/// time, and would take the place of the turn that answers it.
+pub(super) fn choose<T>(messages: Vec<Listed<T>>, places: usize) -> Vec<Listed<T>> {
+    let mut said = std::collections::HashSet::new();
+    let (mut chosen, repeated): (Vec<_>, Vec<_>) =
+        messages.into_iter().enumerate().partition(|(_, message)| {
+            message.turns.first().is_none_or(|first| {
+                said.insert((first.owner, first.turn.speaker.as_str(), first.text.clone()))
+            })
+        });
+    chosen.extend(repeated);
+    chosen.truncate(places);
+    chosen.sort_by_key(|(rank, _)| *rank);
+    chosen.into_iter().map(|(_, message)| message).collect()
+}
+
 /// Where a search or a recall answers the turns it matches
 /// (`Proxiima.Query.TurnPlace`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -314,6 +332,39 @@ mod tests {
                 .name()
                 .map(str::to_owned),
             said_at,
+        }
+    }
+
+    /// Repetitions fill the places the others leave, and the list keeps its order.
+    #[test]
+    fn a_repeated_message_is_chosen_after_the_others() {
+        let mut agent = stored(5, "codex/e", "how long is the change");
+        agent.turn.speaker = Speaker::Agent;
+        let mut other_owner = stored(6, "codex/f", "how long is the change");
+        other_owner.owner = OwnerId::new(uuid::Uuid::from_u128(2));
+        let list = [
+            stored(1, "codex/a", "how long is the change"),
+            stored(2, "codex/b", "how long is the change"),
+            stored(3, "codex/c", "the change in Ghent takes nine minutes"),
+            stored(4, "codex/d", "how long is the change"),
+            agent,
+            other_owner,
+        ];
+        for (places, shown) in [
+            (1, &[1][..]),
+            (4, &[1, 3, 5, 6]),
+            (5, &[1, 2, 3, 5, 6]),
+            (9, &[1, 2, 3, 4, 5, 6]),
+        ] {
+            let list = list
+                .iter()
+                .map(|stored| Listed::turn(stored.memory, stored.clone()))
+                .collect();
+            let chosen: Vec<_> = choose(list, places)
+                .iter()
+                .map(|message| message.shown().as_u128())
+                .collect();
+            assert_eq!(chosen, shown, "{places}");
         }
     }
 

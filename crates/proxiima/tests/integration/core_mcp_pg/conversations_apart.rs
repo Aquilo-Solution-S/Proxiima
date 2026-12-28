@@ -452,6 +452,41 @@ async fn a_recall_shows_a_later_decision_that_matches_less() -> TestResult {
     Ok(())
 }
 
+/// The same question on ten days matches better each time than the one turn
+/// that answers it. A recall shows the answer all the same, and repetitions in
+/// the places that are left.
+#[tokio::test]
+async fn a_question_asked_again_leaves_a_recall_room_for_its_answer() -> TestResult {
+    let env = Env::new("proxiima_turns_repeated").await?;
+    let question = "how long is the change of trains";
+    for day in 0..10 {
+        say(&env, &format!("codex/day-{day}"), question, Some(day)).await?;
+    }
+    let answer = say(
+        &env,
+        "codex/ghent",
+        "in ghent we have nine minutes for the change",
+        Some(3),
+    )
+    .await?;
+
+    // Control: a search lists the turns by their match, the answer not among them.
+    let ranked = env
+        .call(SEARCH, json!({"query": question, "mode": "lexical"}))
+        .await?;
+    let best = apart(&ranked, "memory");
+    assert_eq!(best.len(), 8, "{ranked}");
+    assert!(!best.contains(&answer), "{ranked}");
+
+    let recalled = env.call(RECALL, json!({"question": question})).await?;
+    let shown = apart(&recalled, "handle");
+    assert_eq!(shown.len(), 8, "{recalled}");
+    assert!(shown.contains(&answer), "{recalled}");
+    assert_eq!(recalled["conversations"]["has_more"], true, "{recalled}");
+    env.shutdown().await;
+    Ok(())
+}
+
 /// Another person stores a better match under the same conversation ID, and
 /// the reader's own message as a fork would. Neither shows anywhere.
 #[tokio::test]

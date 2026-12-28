@@ -345,8 +345,11 @@ that more turns matched than are shown.
 `conversations` too: the best matches as sketches with `handle`, `space`,
 `sketch` and `turn`, newest first, those without a known time last. It shows at
 most `limit` of them, and never more than
-[`Proxiima.Search.recallConversationsMax`](ledger.md#search). A sketch is cut
-short, so search before relying on one.
+[`Proxiima.Search.recallConversationsMax`](ledger.md#search). It
+reads a few matches for each place. One that says again what the same speaker of
+the same owner says in a better one is chosen only after those that say
+something else, so a question asked on many days leaves room for its answer. A
+sketch is cut short, so search before relying on one.
 
 With a `query`, a turn's `since`, `until` and recency are the time it was
 said, whatever `time_basis` the request sends for its other memories
