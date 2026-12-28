@@ -1,0 +1,151 @@
+//! The question of a recall: the search's own read, without a page after it.
+
+use super::conversations::{TurnSearch, only_page};
+use super::{
+    PreparedSearch, SearchConversations, SearchMemoriesArgs, SearchMemoriesMode,
+    SearchMemoriesSupersession, StatementShared, ToolCtx, ToolError, effective_body_max_chars,
+    embed_owner_routes, per_space, resolve_owner_routes, resolve_search_spaces, route_revisions,
+    search_statement, shown_hits, statements,
+};
+use crate::verbs::query::{EntityKind, SearchMode, SearchOrder, SearchTimeBasis, TagMatch};
+use crate::{MemoryId, MemoryKind, NeighborEdges};
+
+use super::super::turn::{TurnPlace, turn_place};
+
+/// A question over one space, or without `space` over every space the caller
+/// may read.
+pub(in super::super) struct RecallQuestion<'a> {
+    pub(in super::super) query: &'a str,
+    pub(in super::super) kind: Option<EntityKind>,
+    pub(in super::super) limit: u32,
+    pub(in super::super) space: Option<&'a str>,
+}
+
+pub(in super::super) struct RecallAnswer {
+    /// Best first.
+    pub(in super::super) memories: Vec<MemoryId>,
+    /// `None` where `kind` asks for no Facts.
+    pub(in super::super) turns: Option<SearchConversations>,
+    pub(in super::super) degraded_to_lexical: bool,
+}
+
+impl RecallQuestion<'_> {
+    pub(in super::super) async fn ask(&self, ctx: &ToolCtx) -> Result<RecallAnswer, ToolError> {
+        // Recall always asks for Hybrid; a space that cannot have it answers
+        // lexically, and the answer says so.
+        const MODE: SearchMode = SearchMode::Hybrid;
+        let query = crate::validate_search_query(self.query)?;
+        let mut args = self.search_args(query);
+        let asks_facts = self.kind.is_none_or(|kind| kind == EntityKind::Fact);
+        let turn_search = (turn_place(true, false, asks_facts, false) == TurnPlace::Conversations)
+            .then(|| TurnSearch::of(&args));
+        // `Proxiima.Query.questionReadsSchema`: the schemas left out come from
+        // their contracts, so a schema written in bulk states it once.
+        args.exclude_schema_ids = ctx.registry().recall_left_out_schema_ids().to_vec();
+        // Recall shows a memory by its sketch, and only a turn by its words.
+        args.include_body = false;
+
+        let (spaces, authorized) = resolve_search_spaces(ctx, &args).await?;
+        let routed =
+            resolve_owner_routes(ctx, MODE, Some(query), spaces, args.all_spaces, false).await?;
+        let revisions = route_revisions(&routed.plans);
+        let statements = statements(embed_owner_routes(MODE, Some(query), routed).await?);
+
+        let prepared = PreparedSearch {
+            query: Some(query.to_owned()),
+            since: None,
+            until: None,
+            body_max_chars: effective_body_max_chars(None),
+            limit: self.limit,
+        };
+        let memories = StatementShared {
+            ctx,
+            args: &args,
+            prepared: &prepared,
+            authorized: &authorized,
+            revisions: &revisions,
+            merges_copies: false,
+        };
+        let turn_prepared = turn_search.as_ref().map(|turns| PreparedSearch {
+            limit: turns.args.limit,
+            ..prepared.clone()
+        });
+        let turns = turn_search
+            .as_ref()
+            .zip(turn_prepared.as_ref())
+            .map(|(turns, prepared)| StatementShared {
+                args: &turns.args,
+                prepared,
+                merges_copies: true,
+                ..memories
+            });
+        let asked = std::iter::once(&memories).chain(&turns);
+        let mut results = per_space(
+            asked
+                .flat_map(|shared| {
+                    statements
+                        .iter()
+                        .map(move |statement| search_statement(shared, statement, None))
+                })
+                .collect::<Vec<_>>(),
+        )
+        .await;
+        let turn_results = results.split_off(statements.len());
+        let turns = match (turns, &turn_search) {
+            (Some(shared), Some(search)) => {
+                let (mut page, degraded) =
+                    only_page(&shared, statements.clone(), turn_results).await?;
+                page.choose(search.shown);
+                Some((page, degraded))
+            }
+            _ => None,
+        };
+        let (mut found, mut degraded) = only_page(&memories, statements, results).await?;
+        found.cut(self.limit);
+        let turns = turns.map(|(turns, turns_degraded)| {
+            degraded |= turns_degraded;
+            SearchConversations {
+                has_more: turns.has_more,
+                turns: shown_hits(turns.hits),
+            }
+        });
+        Ok(RecallAnswer {
+            memories: found
+                .hits
+                .iter()
+                .map(|hit| MemoryId::new(hit.shown().memory_id))
+                .collect(),
+            turns,
+            degraded_to_lexical: degraded,
+        })
+    }
+
+    fn search_args(&self, query: &str) -> SearchMemoriesArgs {
+        SearchMemoriesArgs {
+            query: Some(query.to_owned()),
+            mode: Some(SearchMemoriesMode::Hybrid),
+            limit: self.limit,
+            supersession: SearchMemoriesSupersession::HeadsOnly,
+            // A question for Goals still reads the memories that lead to them.
+            kind: self.kind.and_then(MemoryKind::of),
+            schema_id: None,
+            exclude_schema_ids: Vec::new(),
+            tags: Vec::new(),
+            tag_match: TagMatch::default(),
+            time_basis: SearchTimeBasis::default(),
+            since: None,
+            until: None,
+            order: SearchOrder::Relevance,
+            min_score: None,
+            semantic_weight: None,
+            neighbor_edges: NeighborEdges::None,
+            include_body: true,
+            body_max_chars: None,
+            spaces: self.space.into_iter().map(str::to_owned).collect(),
+            all_spaces: self.space.is_none(),
+            cursor: None,
+            skip: 0,
+            stores: None,
+        }
+    }
+}

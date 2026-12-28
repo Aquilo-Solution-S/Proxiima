@@ -5,8 +5,8 @@ use crate::{FactPayload, UtteranceV1};
 
 use super::super::turn::{TurnPlace, merge_copies, turn_place};
 use super::{
-    LaneArm, ListPosition, MergeKind, SearchMemoriesArgs, SpaceSearchResult, Statement,
-    StatementFailure, StatementShared, ToolError, TurnHits, degrade_unavailable_statements,
+    LaneArm, ListPosition, MergeKind, OnlyPage, SearchMemoriesArgs, SpaceSearchResult, Statement,
+    StatementFailure, StatementShared, ToolError, degrade_unavailable_statements,
     paginate_merged_outputs_with_plan, paginate_rank_fused_with_plan, ranked_lists, ranking_for,
 };
 
@@ -85,14 +85,13 @@ pub(super) fn is_turns(schema_id: &str) -> bool {
     schema_id == UtteranceV1::SCHEMA_ID
 }
 
-/// This store's turns, each message once, and whether any statement fell back
-/// to lexical.
-pub(super) async fn local_turns(
+/// The rows of every statement, best first, each message once, with no page
+/// after them, and whether any statement fell back to lexical.
+pub(super) async fn only_page(
     shared: &StatementShared<'_>,
-    shown: u32,
     mut statements: Vec<Statement>,
     mut results: Vec<Result<SpaceSearchResult, StatementFailure>>,
-) -> Result<(TurnHits, bool), ToolError> {
+) -> Result<(OnlyPage, bool), ToolError> {
     degrade_unavailable_statements(shared, &mut statements, &mut results).await?;
     let degraded = statements
         .iter()
@@ -126,12 +125,15 @@ pub(super) async fn local_turns(
             || None,
         ),
     };
-    let mut turns = TurnHits {
-        hits: merge_copies(rows),
+    let page = OnlyPage {
+        hits: if shared.merges_copies {
+            merge_copies(rows)
+        } else {
+            rows
+        },
         has_more: more_rows,
     };
-    turns.cut(shown);
-    Ok((turns, degraded))
+    Ok((page, degraded))
 }
 
 #[cfg(test)]

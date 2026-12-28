@@ -11040,7 +11040,7 @@ stateDiagram-v2
 - blank
 - tooLong
 
-**Recall goal slot**: Which Perspective heads can supply an assigned Goal for the remaining recall space.
+**Recall goal slot**: Which Perspective heads of the selected space can supply an assigned Goal for the remaining recall space.
 
 - available
 - question
@@ -11396,7 +11396,7 @@ stateDiagram-v2
 | occupied | yes | no |
 | occupied | no | no |
 
-- recall goal source: Free slots accept any recalled head. Only a supplied Perspective can displace the last question match.
+- recall goal source: Free slots accept any recalled head of the selected space. Only a supplied Perspective can displace the last question match.
 
 | ranked | named | admitted | continuation | turn place |
 | --- | --- | --- | --- | --- |
@@ -12302,9 +12302,7 @@ a search takes, never what it answers.
 
 **listing page size max** = 1000: The maximum number of memories in one page of a queryless recency listing.
 
-**conversation hits max** = 8: The most conversation turns a search answers apart from the memories.
-
-**recall conversations max** = 8: The most conversation turns a recall answers apart from its sketches.
+**conversation hits max** = 8: The most conversation turns a search or a recall answers apart from the memories.
 
 **copies read per hit** = 4: Turns read for each one shown, so that copies are merged before the list is cut.
 

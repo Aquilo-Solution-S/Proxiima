@@ -12,8 +12,8 @@ fields, and the handles they take. This skill only puts them in order.
    `proxiima://goals{?state,space,limit,cursor}` (omit `space` to list every
    readable goal, shared ones included; pass a `core_memory_spaces` key to
    narrow to one space) or recall them through `core_recall` (which returns the
-   goals assigned to the Perspectives it finds, and the owner's unassigned
-   ones). Read one goal, with its evidence, motivations, children and bound
+   goals assigned to the Perspectives it finds in the selected space, and that
+   space's unassigned ones). Read one goal, with its evidence, motivations, children and bound
    work, through `proxiima://goal/{id}`; walk its wider links through
    `proxiima://goal/{id}/surroundings`. Judgment: continue an existing goal
    when one already names the objective. Why: a second goal for the same

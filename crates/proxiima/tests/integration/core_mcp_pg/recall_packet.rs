@@ -133,21 +133,26 @@ async fn recall_output_reports_resolved_space_including_when_empty() {
             .await?,
         )?;
 
-        // Omitted `space` reads `current` and declares it even when empty.
-        let omitted_empty = call(
+        // Omitted `space` asks every readable space: the hit names its own,
+        // and the packet's stays `current`.
+        let everywhere = call(
             personal,
             "core_recall",
             serde_json::json!({"question": "quartz-signal"}),
         )
         .await?;
-        assert_eq!(omitted_empty["space"], "current", "{omitted_empty}");
+        assert_eq!(everywhere["space"], "current", "{everywhere}");
         assert_eq!(
-            omitted_empty["sketches"],
-            serde_json::json!([]),
-            "{omitted_empty}"
+            everywhere["sketches"][0]["handle"], shared_fact,
+            "{everywhere}"
+        );
+        assert_eq!(
+            everywhere["sketches"][0]["space"], shared_space,
+            "{everywhere}"
         );
 
-        // Explicit `"current"` and the session's own bare UUID both report `"current"`.
+        // Explicit `"current"` and the session's own bare UUID both read and
+        // report `"current"` alone.
         for selector in ["current".to_string(), personal.into_inner().to_string()] {
             let reply = call(
                 personal,

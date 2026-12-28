@@ -7062,8 +7062,17 @@ async fn recall_routes_the_resolved_owner_at_its_route_revision() {
             expected.push(remembered["handle"].as_str().ok_or("handle")?.to_owned());
         }
         expected.sort();
+        call_test_model_tool(
+            &tools,
+            authz.clone(),
+            owner,
+            "core_record_utterance",
+            serde_json::json!({ "conversation_id": "codex/floor", "speaker": "user",
+                "text": "the recall floor is oak" }),
+        )
+        .await?;
         let drained = engine.drain_embedding_jobs(10).await?;
-        assert_eq!((drained.processed, drained.failed), (2, 0));
+        assert_eq!((drained.processed, drained.failed), (3, 0));
         gateway.publish(7, "model-old", None);
         engine
             .fence_embedding_writes_at_revision(&owner, 7)
@@ -7092,6 +7101,12 @@ async fn recall_routes_the_resolved_owner_at_its_route_revision() {
             let packet = recall(space).await?;
             assert_eq!(packet["degraded_to_lexical"], false, "{space:?}: {packet}");
             assert_eq!(recalled(&packet), expected, "{space:?}: {packet}");
+            // A turn names the space it is in, as a sketch does, and not the
+            // alias it was asked for by.
+            assert_eq!(
+                packet["conversations"]["turns"][0]["space"], packet["sketches"][0]["space"],
+                "{space:?}: {packet}"
+            );
         }
 
         // Another replica's move to revision 8 holds the route revision lock

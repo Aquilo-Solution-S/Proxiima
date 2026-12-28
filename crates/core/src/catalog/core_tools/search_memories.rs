@@ -21,7 +21,7 @@ use super::citation_of_fact::{FactCitationOutput, fact_citation_output};
 use super::memory::search::{NeighborEdge, neighbor_edges_from_rows};
 use super::memory::util::{MAX_TAGS, not_a_timestamp};
 use super::memory_spaces::ResolvedMemorySpace;
-use super::turn::{Listed, StoredTurn, Turn, TurnCopy, TurnPlace, merge_copies};
+use super::turn::{Listed, StoredTurn, Turn, TurnCopy, TurnPlace, choose, merge_copies};
 
 const EMBEDDING_PROVIDER_UNAVAILABLE: &str =
     "semantic search unavailable: embedding provider error";
@@ -460,7 +460,7 @@ impl Tool for SearchMemoriesTool {
             } else {
                 Page {
                     memories: Vec::new(),
-                    turns: turn_search.as_ref().map(|_| TurnHits::default()),
+                    turns: turn_search.as_ref().map(|_| OnlyPage::default()),
                     output: remote_only_output(&args, query.is_some()),
                 }
             };
@@ -530,18 +530,25 @@ fn remote_search(
 /// One entry of a search's answer.
 type Hit = Listed<SearchMemoryOutput>;
 
-/// The turns that stand apart from the memories.
+/// Hits with no page after them, as the turns that stand apart are.
 #[derive(Default)]
-struct TurnHits {
+struct OnlyPage {
     hits: Vec<Hit>,
     has_more: bool,
 }
 
-impl TurnHits {
+impl OnlyPage {
     fn cut(&mut self, shown: u32) {
         let shown = usize::try_from(shown).unwrap_or(usize::MAX);
         self.has_more |= self.hits.len() > shown;
         self.hits.truncate(shown);
+    }
+
+    /// As [`Self::cut`], but words said again leave their place to other ones.
+    fn choose(&mut self, shown: u32) {
+        let shown = usize::try_from(shown).unwrap_or(usize::MAX);
+        self.has_more |= self.hits.len() > shown;
+        self.hits = choose(std::mem::take(&mut self.hits), shown);
     }
 }
 
@@ -549,7 +556,7 @@ impl TurnHits {
 /// know the turns they stand for.
 struct Page {
     memories: Vec<Hit>,
-    turns: Option<TurnHits>,
+    turns: Option<OnlyPage>,
     output: SearchMemoriesOutput,
 }
 
@@ -1074,10 +1081,11 @@ async fn search_local(
     }
     let turns = match (turn_shared, turn_statements, turn_search) {
         (Some(shared), Some(statements), Some(turns)) => {
-            let (turns, degraded) =
-                conversations::local_turns(&shared, turns.shown, statements, turn_results).await?;
+            let (mut page, degraded) =
+                conversations::only_page(&shared, statements, turn_results).await?;
             degraded_to_lexical |= degraded;
-            Some(turns)
+            page.cut(turns.shown);
+            Some(page)
         }
         _ => None,
     };
@@ -3436,5 +3444,6 @@ fn parse_rfc3339(
 
 mod conversations;
 mod plan;
+pub(super) mod recall_question;
 #[cfg(test)]
 mod tests;
