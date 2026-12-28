@@ -441,17 +441,21 @@ group's; an editor, viewer or ingest member cannot set the group's rows.
 Owner export carries the rows, owner erase takes them, and transfer leaves
 them with their owner.
 
-The host runs the clock. `RunningProxiima::retention` reads every row under
-its system authority; for each, the host erases that owner's series of that
+The host runs the clock. `RunningProxiima::retention` reads every owner's rows
+under its system authority; for each, the host erases that owner's series of that
 schema with `OccurredBefore` at `now - keep_days`, so a backfilled event ages
 by when it happened. A row is the consent: honor any hold in the host before
 calling the inverse. In its own store the host calls
 `Engine::system_unit_of_work` and `erase_own_series` in process, naming the
-spiice that declares the schema. A row for a core schema is stored, and
-`OccurredBefore` is refused for it. For a `core/utterance-v1` row the host
-calls `erase_conversation_turns` with `ConversationTurnsBefore`, the same
-cutoff, the conversations it keeps and `EraseCause::Aged`; until it does, the
-row has no effect.
+spiice that declares the schema. Of core's schemas only `core/utterance-v1`
+takes days: no erase reaches another by age, so its memory keeps for good and
+`core_set_retention` refuses the row
+([`Proxiima.ErasureExport.admitSeriesSchema`](ledger.md#erasure-and-export)).
+A row an earlier version stored for one erases nothing, and neither
+`core_retention` nor `RunningProxiima::retention` lists it. For a
+`core/utterance-v1` row the host calls `erase_conversation_turns` with
+`ConversationTurnsBefore`, the same cutoff, the conversations it keeps and
+`EraseCause::Aged`; until it does, the row has no effect.
 
 Another store it reaches through that store's stock host:
 `POST /retention/erase` (`RETENTION_ERASE_PATH`) with

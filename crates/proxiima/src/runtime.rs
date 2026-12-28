@@ -831,8 +831,8 @@ macro_rules! runtime_handle_methods {
             .map(Some)
         }
 
-        /// Every owner's retention rows, for the host's retention clock
-        /// (docs/data-and-erasure.md).
+        /// Every owner's retention rows, for the host's retention clock, without
+        /// those for core memory that never ages (docs/data-and-erasure.md).
         ///
         /// # Errors
         ///
