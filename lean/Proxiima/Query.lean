@@ -50,7 +50,7 @@ inductive RemoteOutcome where
   | unanswered
   deriving DecidableEq
 
-/-- The three outcomes of a UUID in the wire batch. -/
+/-- The three outcomes of another store's UUID in the wire batch. -/
 inductive BatchAnswer where
   | found
   | missing

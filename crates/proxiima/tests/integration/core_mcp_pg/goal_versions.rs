@@ -273,3 +273,99 @@ async fn versions_of_an_erased_series_are_not_found() {
     env.shutdown().await;
     result.expect("erased Goal versions failed");
 }
+
+/// A recall names a Goal by an id that a memory read finds nothing under: the
+/// read says that it is a Goal and where to read it, to those who may.
+#[tokio::test]
+async fn a_memory_read_names_the_goal_it_was_asked_for() {
+    let env = Env::new("proxiima_goal_by_memory_read")
+        .await
+        .expect("PG required for tests");
+    let result: TestResult<()> = async {
+        let fact = env.remember("the shelf is brown").await?;
+        let target = env.interpret("the shelf needs paint", &fact).await?;
+        let goal = handle_of(&env.set_goal(&[&fact], &target, "repaint the shelf").await?)?;
+        // One of this store, as the Goal is.
+        let absent = proxiima_core::new_memory_uuid(0).to_string();
+        let single = format!("proxiima://memory/{goal}");
+        let batch = format!("proxiima://memories?ids={goal},{fact},{absent}");
+
+        let refused = env.read(&single).await.expect_err("a Goal is no memory");
+        assert_eq!(refused.kind(), CoreMcpErrorKind::NotFound);
+        assert!(
+            refused
+                .to_string()
+                .contains(&format!("proxiima://goal/{goal}")),
+            "{refused}"
+        );
+        let found = env.read(&batch).await?;
+        assert_eq!(
+            found["goals"],
+            serde_json::json!([format!("proxiima://goal/{goal}")]),
+            "{found}"
+        );
+        assert_eq!(found["missing"], serde_json::json!([absent]), "{found}");
+        assert_eq!(
+            found["memories"].as_array().map(Vec::len),
+            Some(1),
+            "{found}"
+        );
+
+        // Nor is a caller sent to a resource their token does not reach.
+        let memories_alone = crate::core_mcp_pg::host_authz(
+            &env.owner,
+            crate::core_mcp_pg::palette_of(&["resource:memory", "resource:memories"]),
+        );
+        let refused = env
+            .read_as_member(env.owner, &memories_alone, &single)
+            .await
+            .expect_err("a Goal is no memory");
+        let unknown = env
+            .read_as_member(
+                env.owner,
+                &memories_alone,
+                &format!("proxiima://memory/{absent}"),
+            )
+            .await
+            .expect_err("absent");
+        assert_eq!(
+            refused.to_string(),
+            unknown.to_string().replace(&absent, &goal)
+        );
+        let found = env
+            .read_as_member(env.owner, &memories_alone, &batch)
+            .await?;
+        assert_eq!(
+            found["missing"],
+            serde_json::json!([goal, absent]),
+            "{found}"
+        );
+        assert_eq!(found.get("goals"), None, "{found}");
+
+        // A stranger learns nothing of the Goal.
+        let stranger = OwnerId::from(UserId::new(Uuid::now_v7()));
+        let refused = env
+            .read_as(stranger, &single)
+            .await
+            .expect_err("not the stranger's");
+        assert_eq!(
+            refused.to_string(),
+            env.read_as(stranger, &format!("proxiima://memory/{absent}"))
+                .await
+                .expect_err("absent")
+                .to_string()
+                .replace(&absent, &goal)
+        );
+        let theirs = env.read_as(stranger, &batch).await?;
+        assert_eq!(theirs.get("goals"), None, "{theirs}");
+        assert_eq!(
+            theirs["missing"],
+            serde_json::json!([goal, fact, absent]),
+            "{theirs}"
+        );
+        Ok(())
+    }
+    .await;
+    env.shutdown().await;
+    result.expect("a memory read of a Goal");
+}

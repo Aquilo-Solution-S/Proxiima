@@ -17,7 +17,9 @@ use crate::read_models::{DerivedMemoryKind, MemorySnapshot, RetractedGroundsSumm
 use crate::storage_ports::other_stores::{OtherStoresError, RemoteMemory, RemoteRead};
 use crate::{ToolCtx, ToolError};
 
-use super::get_memory::{GetMemoryOutput, project_memory_snapshot, project_remote_memory};
+use super::get_memory::{
+    GetMemoryOutput, goal_uri, goals_to_read, project_memory_snapshot, project_remote_memory,
+};
 
 pub const MAX_BATCH_GET_MEMORIES: usize = crate::ledger!(Proxiima.Query.maxBatchMemoryIds);
 
@@ -38,6 +40,12 @@ pub struct GetMemoriesOutput {
     /// (deliberately indistinguishable), in request order. Includes ids on
     /// an unknown store (no existence leak).
     pub missing: Vec<String>,
+    /// The requested ids that are Goals the caller reads, each as the
+    /// resource to read it by (`proxiima://goal/{id}`), in request order.
+    /// Absent when there is none. One that could not be told apart from an
+    /// absent memory is in `missing`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub goals: Vec<String>,
     /// Requested ids on another store that did not answer in time (failed,
     /// timed out, or answered for a different memory), in request order.
     /// Retryable: nothing is known about whether they exist.
@@ -103,7 +111,18 @@ pub async fn get_memories(
     };
     let mut remote = read_remote_memories(&ctx, &requested, engine.store_number()).await;
 
+    let absent: Vec<MemoryId> = requested
+        .iter()
+        .map(|(id, _)| *id)
+        .filter(|id| {
+            crate::memory_store_number(id.into_inner()) == engine.store_number()
+                && !by_id.contains_key(id)
+        })
+        .collect();
+    let readable_goals = goals_to_read(&ctx, &reader, &absent).await;
+
     let mut memories = Vec::with_capacity(requested.len());
+    let mut goals = Vec::new();
     let mut missing = Vec::new();
     let mut unanswered = Vec::new();
     for (id, raw) in requested {
@@ -123,12 +142,16 @@ pub async fn get_memories(
                 let badge = retracted.get(&id).and_then(RetractedGroundsSummary::counts);
                 memories.push(project_memory_snapshot(&ctx, snapshot, None, badge)?);
             }
+            None if readable_goals.contains(&id.into_inner()) => {
+                goals.push(goal_uri(id.into_inner()));
+            }
             None => missing.push(raw.to_string()),
         }
     }
     Ok(GetMemoriesOutput {
         memories,
         missing,
+        goals,
         unanswered,
     })
 }

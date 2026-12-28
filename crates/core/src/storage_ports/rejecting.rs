@@ -352,7 +352,7 @@ impl MemoryReadPort for RejectingStorage {
         _read_owners: &[OwnerId],
         _goal_ids: &[crate::GoalId],
     ) -> Result<Vec<crate::GoalId>, StorageError> {
-        Ok(Vec::new())
+        Err(StorageError::Internal("rejecting storage".into()))
     }
 
     async fn load_inbound_pin_nodes(

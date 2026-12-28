@@ -1843,6 +1843,7 @@ const RESOURCES: &[ResourceContract] = &[
         is_template: true,
         read_only: true,
         reads: &[
+            "proxiima_core.goal",
             "proxiima_core.memory",
             "proxiima_core.memory_head",
             "proxiima_core.owners",
@@ -1855,11 +1856,13 @@ const RESOURCES: &[ResourceContract] = &[
         name: "proxiima-memories",
         title: "Proxiima Memories",
         description: "Batch memory read by comma-separated bare UUIDs, \
-                      at most 100 per call; unknown or invisible ids are reported as missing.",
+                      at most 100 per call; unknown or invisible ids are reported as missing, \
+                      a Goal found among them apart, with the resource that reads it.",
         scope_key: scope::MEMORIES,
         is_template: true,
         read_only: true,
         reads: &[
+            "proxiima_core.goal",
             "proxiima_core.memory",
             "proxiima_core.memory_head",
             "proxiima_core.owners",

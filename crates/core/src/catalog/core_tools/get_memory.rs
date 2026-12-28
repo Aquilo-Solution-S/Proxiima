@@ -133,26 +133,25 @@ pub async fn get_memory(ctx: ToolCtx, args: GetMemoryArgs) -> Result<GetMemoryOu
         .await;
     }
     let reader = engine.row_reader(ctx.authz()).await?;
-    let response = reader
+    let read = reader
         .get_memory(&GetMemoryReadRequest {
             memory_id,
             neighbor_edges: args.neighbor_edges,
             at: args.version.read_at(),
         })
         .await
-        .map_err(|err| {
-            // Re-word the engine's handle-less not-found with the wire
-            // handle the caller actually passed.
-            let err = ToolError::from(err);
-            if err.kind() == crate::catalog::ToolErrorKind::NotFound {
-                ToolError::memory_not_found(&args.memory)
-            } else {
-                err
-            }
-        })?;
-    let snapshot = response
-        .memory
-        .ok_or_else(|| ToolError::memory_not_found(&args.memory))?;
+        .map_err(ToolError::from);
+    let mut response = match read {
+        Ok(response) => response,
+        // The engine's not-found names no handle.
+        Err(err) if err.kind() == crate::catalog::ToolErrorKind::NotFound => {
+            return Err(absent_memory(&ctx, &reader, memory_id, &args.memory).await);
+        }
+        Err(err) => return Err(err),
+    };
+    let Some(snapshot) = response.memory.take() else {
+        return Err(absent_memory(&ctx, &reader, memory_id, &args.memory).await);
+    };
     let neighbor_edges = response
         .neighbor_edges_truncated
         .map(|_| neighbor_edges_from_rows(&ctx, response.neighbor_edges));
@@ -168,6 +167,42 @@ pub async fn get_memory(ctx: ToolCtx, args: GetMemoryArgs) -> Result<GetMemoryOu
     let mut output = project_memory_snapshot(&ctx, snapshot, neighbor_edges, retracted_grounds)?;
     output.neighbor_edges_truncated = response.neighbor_edges_truncated;
     Ok(output)
+}
+
+/// The Goals among `ids` that the caller may read through the Goal resource.
+pub(super) async fn goals_to_read(
+    ctx: &ToolCtx,
+    reader: &crate::row_reader::RowReader<'_>,
+    ids: &[crate::MemoryId],
+) -> Vec<uuid::Uuid> {
+    let offered = crate::ScopeKey::parse(crate::protocol::resource::GOAL)
+        .is_ok_and(|goal| ctx.authz().tool_scope().allows(&goal));
+    if !offered {
+        return Vec::new();
+    }
+    reader.goals_among(ids).await
+}
+
+/// The resource that reads the Goal `goal`.
+pub(super) fn goal_uri(goal: uuid::Uuid) -> String {
+    format!("proxiima://goal/{goal}")
+}
+
+/// Why no memory answers `raw`: a Goal the caller reads is named with the
+/// resource that serves it, and anything else is not found.
+async fn absent_memory(
+    ctx: &ToolCtx,
+    reader: &crate::row_reader::RowReader<'_>,
+    memory_id: crate::MemoryId,
+    raw: &str,
+) -> ToolError {
+    match goals_to_read(ctx, reader, &[memory_id]).await.first() {
+        None => ToolError::memory_not_found(raw),
+        Some(goal) => ToolError::NotFound(format!(
+            "{raw} is a Goal, not a memory: read {}",
+            goal_uri(*goal)
+        )),
+    }
 }
 
 /// A remote UUID read through the other-stores port, as the caller.

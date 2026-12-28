@@ -337,6 +337,32 @@ impl RowReader<'_> {
             .map_err(|err| storage_error("load_sketches", &err))
     }
 
+    /// The Goals the caller reads among `ids`, whose memory read found nothing.
+    /// It only explains that answer, so a failed lookup names none.
+    pub(crate) async fn goals_among(&self, ids: &[MemoryId]) -> Vec<uuid::Uuid> {
+        if self.owners.is_empty() || ids.is_empty() {
+            return Vec::new();
+        }
+        let ids: Vec<crate::GoalId> = ids
+            .iter()
+            .map(|id| crate::GoalId::new(id.into_inner()))
+            .collect();
+        let goals = self
+            .engine
+            .storage
+            .read_verb
+            .memory_read
+            .load_visible_goal_ids(self.authz.owner_scope(), &self.owners, &ids)
+            .await;
+        match goals {
+            Ok(goals) => goals.into_iter().map(crate::GoalId::into_inner).collect(),
+            Err(err) => {
+                tracing::warn!(error = %err, "a memory read cannot tell whether an id is a Goal");
+                Vec::new()
+            }
+        }
+    }
+
     /// [`Engine::retracted_grounds_for`].
     pub(crate) async fn retracted_grounds_for(
         &self,

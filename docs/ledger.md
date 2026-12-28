@@ -10879,7 +10879,7 @@ stateDiagram-v2
 - unknownStore
 - unanswered
 
-**Batch answer**: The three outcomes of a UUID in the wire batch.
+**Batch answer**: The three outcomes of another store's UUID in the wire batch.
 
 - found
 - missing

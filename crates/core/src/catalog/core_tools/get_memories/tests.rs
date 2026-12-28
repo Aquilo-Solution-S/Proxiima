@@ -277,7 +277,8 @@ async fn slow_remote_batch_finishes_at_one_deadline() {
 #[tokio::test(start_paused = true)]
 /// #480: an answered "erased" or "not visible" is `missing`; a store that
 /// failed, or answered for a different memory, said nothing about existence,
-/// so its ids are `unanswered` (retryable), never `missing`.
+/// so its ids are `unanswered` (retryable), never `missing`. Asking whether the
+/// missing local id is a Goal fails in this fixture, and changes nothing.
 async fn batch_preserves_request_order_with_erased_missing_and_mismatched_unanswered() {
     let Fixture {
         ctx,
@@ -349,6 +350,7 @@ async fn batch_preserves_request_order_with_erased_missing_and_mismatched_unansw
             .map(ToString::to_string)
             .collect::<Vec<_>>()
     );
+    assert!(output.goals.is_empty(), "{:?}", output.goals);
     assert_eq!(
         output.unanswered,
         [mismatched, failed]
