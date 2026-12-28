@@ -183,7 +183,7 @@ async fn a_host_read_veto_hides_an_owner_from_every_read_and_citation_path() {
             format!("proxiima://memory/{m_p}/lineage?direction=descendants&depth=3&limit=50");
         // A question asks every readable space; subject cues read sketches
         // through the read set.
-        let question = serde_json::json!({"question":"vetoneedle"});
+        let question = serde_json::json!({"query":"vetoneedle"});
         let recall_args = serde_json::json!({"subjects":[m_p.clone(), m_gf.clone()],"limit":16});
         let think_args = serde_json::json!({"seeds":[m_p.clone()],"direction":"descendants",
             "depth":2,"limit":16});
@@ -251,7 +251,7 @@ async fn a_host_read_veto_hides_an_owner_from_every_read_and_citation_path() {
         assert!(!all.to_string().contains(&turn_g), "{all}");
         let asked = call(
             "core_recall",
-            serde_json::json!({"question":"vetoneedle","space":shared.clone()}),
+            serde_json::json!({"query":"vetoneedle","space":shared.clone()}),
         )
         .await;
         assert!(asked.is_err(), "recall over a vetoed space: {asked:?}");

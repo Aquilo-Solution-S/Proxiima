@@ -387,7 +387,7 @@ pub fn how_to_markdown(
         out.push_str("Omitted `space` preserves the current bound owner");
         if s.recall {
             out.push_str(
-                ", except in a `core_recall` question, which then asks every space you may read (`current` alone for `kind: \"Goal\"`)",
+                ", except in a `core_recall` query, which then asks every space you may read (`current` alone for `kind: \"Goal\"`)",
             );
         }
         out.push_str(". Space keys are selectors only; every write/read is re-authorized by the server. A cross-space derivation or interpretation may ground in readable handles outside the selected write space.\n\n");
@@ -540,8 +540,8 @@ fn push_capture_table(out: &mut String, s: Surface) {
     }
     if s.recall {
         out.push_str(
-            "| Retrieve Self / situation-conditioned sketches | `core_recall` (question ∪ \
-             subjects; no sidecar) |\n",
+            "| Retrieve Self / situation-conditioned sketches | `core_recall` (`query` ∪ \
+             `subjects`; no sidecar) |\n",
         );
     }
     if s.think {
@@ -1126,14 +1126,14 @@ fn push_reading(out: &mut String, s: Surface) {
         };
         let _ = writeln!(
             out,
-            "{n}. `core_recall` — cue packet (question ∪ subjects): question matches \
+            "{n}. `core_recall` — cue packet (`query` ∪ `subjects`): query matches \
              come from every space you may read, or from the selected space alone when you name \
              one or ask for `kind: \"Goal\"`; the subjects' Perspectives and Active or \
              InProgress Goals come from the selected space (default `current`, echoed in \
              `space`). Each sketch's `space` names its own home. This is how Self is retrieved. \
-             When question matches fill the packet, the first eligible \
-             Goal motivated by a supplied current Perspective takes the last question slot. \
-             Conversation turns that match the question stand apart in `conversations`: the \
+             When query matches fill the packet, the first eligible \
+             Goal motivated by a supplied current Perspective takes the last of their slots. \
+             Conversation turns that match the query stand apart in `conversations`: the \
              best few, newest first.{search_first}"
         );
         n += 1;
@@ -1900,7 +1900,7 @@ mod tests {
             how_to.contains(&format!(
                 "## Memory spaces\n\nIn multi-space hosts, call `core_memory_spaces` before \
                  durable memory writes. {SPACES_CLAUSE_FULL} Omitted `space` preserves the \
-                 current bound owner, except in a `core_recall` question, which then asks every \
+                 current bound owner, except in a `core_recall` query, which then asks every \
                  space you may read (`current` alone for `kind: \"Goal\"`). Space keys are selectors only;"
             )),
             "{how_to}"

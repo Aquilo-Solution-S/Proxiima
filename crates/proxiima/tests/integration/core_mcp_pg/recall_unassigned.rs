@@ -80,7 +80,7 @@ async fn recall_unassigned_goals_keeps_space_scope_pages_and_dedupes_subjects() 
             personal,
             "core_recall",
             serde_json::json!({
-                "question":"unmatchedcue", "kind":"Goal", "space":shared_space,
+                "query":"unmatchedcue", "kind":"Goal", "space":shared_space,
                 "limit":1,
             }),
         )
@@ -94,7 +94,7 @@ async fn recall_unassigned_goals_keeps_space_scope_pages_and_dedupes_subjects() 
         let current = call(
             personal,
             "core_recall",
-            serde_json::json!({"question":"unmatchedcue", "kind":"Goal", "limit":1}),
+            serde_json::json!({"query":"unmatchedcue", "kind":"Goal", "limit":1}),
         )
         .await?;
         assert_eq!(current["space"], "current", "{current}");
@@ -173,7 +173,7 @@ async fn recall_question_and_perspective_subjects_respect_the_selected_owner() {
             personal,
             "core_recall",
             serde_json::json!({
-                "question":"needle", "kind":"Fact", "space":shared_space,
+                "query":"needle", "kind":"Fact", "space":shared_space,
                 "limit":16,
             }),
         )
@@ -274,14 +274,14 @@ async fn a_question_for_goals_stays_in_the_selected_space() {
         let best = call(
             personal,
             "core_recall",
-            serde_json::json!({"question": "quince", "limit": 1}),
+            serde_json::json!({"query": "quince", "limit": 1}),
         )
         .await?;
         assert_eq!(best["sketches"][0]["kind"], "Fact", "{best}");
         let goals = call(
             personal,
             "core_recall",
-            serde_json::json!({"question": "quince", "kind": "Goal", "limit": 1}),
+            serde_json::json!({"query": "quince", "kind": "Goal", "limit": 1}),
         )
         .await?;
         assert_eq!(goals["sketches"][0]["handle"], goal, "{goals}");

@@ -295,8 +295,8 @@ impl Shop {
                            "include_body": true, "order": "recency"}),
                 ],
                 "core_recall" => vec![
-                    json!({"question": "people outside"}),
-                    json!({"question": "pickup slots", "space": self.group.into_inner()}),
+                    json!({"query": "people outside"}),
+                    json!({"query": "pickup slots", "space": self.group.into_inner()}),
                     json!({"subjects": [decision]}),
                 ],
                 "core_think" => vec![json!({"seeds": [decision]})],
@@ -413,7 +413,7 @@ async fn share_with_one_ticked_sentence_tells_nobody_the_other() -> TestResult {
     let members = r#"core_list_members {"group":"GROUP"}"#;
     // The group's space and what its Facts cite, for a reader who is not in it.
     let citation = r#"core_fact {"action":"citation_of_fact","fact":"DECISION"}"#;
-    let space = r#"core_recall {"question":"pickup slots","space":"GROUP"}"#;
+    let space = r#"core_recall {"query":"pickup slots","space":"GROUP"}"#;
     let own = shop
         .all_reads((shop.person, &shop.me), &decision, &goal)
         .await?;

@@ -346,7 +346,7 @@ mod embedding_failure_regressions {
         router.set_default(bound(Arc::new(endpoint.client.as_ref().clone())));
         let recall = call(
             "core_recall",
-            serde_json::json!({"question": "sentinel needle", "kind": "Fact"}),
+            serde_json::json!({"query": "sentinel needle", "kind": "Fact"}),
         )
         .await??;
         calls[4] = endpoint.calls.load(Ordering::SeqCst);
@@ -1951,7 +1951,7 @@ async fn facade_core_recall_returns_cue_packet_and_rejects_empty_cue() {
             owner,
             "core_recall",
             serde_json::json!({
-                "question": "recall-subject-needle",
+                "query": "recall-subject-needle",
                 "limit": 16
             }),
         )

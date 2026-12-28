@@ -70,7 +70,7 @@ async fn question_matches_leave_room_for_the_subjects_assigned_goal() {
             env.remember(&format!("zephyr reading {n}")).await?;
         }
 
-        let cue = json!({"subjects": [subject], "question": "zephyr"});
+        let cue = json!({"subjects": [subject], "query": "zephyr"});
         let mut filtered = cue.clone();
         filtered["kind"] = json!("Fact");
         let baseline = env.call("core_recall", filtered).await?;

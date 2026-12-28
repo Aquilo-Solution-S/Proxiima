@@ -452,7 +452,7 @@ async fn every_read_of_a_turn_carries_the_same_turn() {
             .collect();
         let recalled = call(
             "core_recall",
-            serde_json::json!({"question": "turnneedle", "subjects": subjects}),
+            serde_json::json!({"query": "turnneedle", "subjects": subjects}),
         )
         .await?;
         serde_json::from_value::<RecallOutput>(recalled.clone())?;
@@ -550,10 +550,7 @@ async fn a_recall_sketch_carries_the_dates_of_the_other_reads() {
             |row: &serde_json::Value| (row["created_at"].clone(), row["occurred_at"].clone());
 
         let asked = env
-            .call(
-                "core_recall",
-                serde_json::json!({"question": "datedrecall"}),
-            )
+            .call("core_recall", serde_json::json!({"query": "datedrecall"}))
             .await?;
         for memory in [&fact, &conclusion, &stance] {
             let by_id = env.read(&format!("proxiima://memory/{memory}")).await?;

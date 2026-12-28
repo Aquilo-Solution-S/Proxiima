@@ -58,7 +58,7 @@ async fn stored_turns_move_no_memory_of_a_search() -> TestResult {
     let first = json!({"query": "harbour ferry timetable", "mode": "lexical", "limit": 4,
         "include_body": true});
     let hybrid = json!({"query": "harbour ferry timetable", "limit": 4});
-    let question = json!({"question": "harbour ferry timetable"});
+    let question = json!({"query": "harbour ferry timetable"});
     let paged = async |env: &Env| -> TestResult<Vec<Value>> {
         let mut pages = vec![env.call(SEARCH, first.clone()).await?];
         while let Some(cursor) = pages[pages.len() - 1]["next_cursor"].as_str() {
@@ -155,7 +155,7 @@ async fn stored_turns_move_no_memory_of_a_search() -> TestResult {
         assert!(!page.to_string().contains(TURNS), "{filter}");
     }
     for cue in [
-        json!({"question": "harbour ferry timetable", "kind": "Perspective"}),
+        json!({"query": "harbour ferry timetable", "kind": "Perspective"}),
         json!({"subjects": [hit["memory"]]}),
     ] {
         let packet = env.call(RECALL, cue).await?;
@@ -245,7 +245,7 @@ async fn a_message_stored_more_than_once_is_shown_once() -> TestResult {
             json!({"query": query, "mode": "lexical", "limit": limit}),
         )
     };
-    let recall = |question: &'static str| env.call(RECALL, json!({"question": question}));
+    let recall = |question: &'static str| env.call(RECALL, json!({"query": question}));
 
     // A fork copies a turn with its time into a conversation of its own.
     let original = say(&env, "codex/original", "Order the walnut shelf.", Some(1)).await?;
@@ -392,7 +392,7 @@ async fn a_recall_shows_the_later_decision_first() -> TestResult {
         .await?;
     assert_eq!(apart(&ranked, "memory")[0], earlier, "{ranked}");
 
-    let recalled = env.call(RECALL, json!({"question": "shed paint"})).await?;
+    let recalled = env.call(RECALL, json!({"query": "shed paint"})).await?;
     assert_eq!(apart(&recalled, "handle"), [later, earlier, untimed]);
     let turns = &recalled["conversations"]["turns"];
     assert_eq!(turns[0]["space"], "current");
@@ -437,14 +437,14 @@ async fn a_recall_shows_a_later_decision_that_matches_less() -> TestResult {
     // Control: the later decision is not among the three best matches.
     let question = "harbour market stall day";
     let best = env
-        .call(RECALL, json!({"question": question, "limit": 3}))
+        .call(RECALL, json!({"query": question, "limit": 3}))
         .await?;
     let shown = apart(&best, "handle");
     assert_eq!(shown.len(), 3, "{best}");
     assert!(!shown.contains(&later), "{best}");
     assert_eq!(best["conversations"]["has_more"], true, "{best}");
 
-    let recalled = env.call(RECALL, json!({"question": question})).await?;
+    let recalled = env.call(RECALL, json!({"query": question})).await?;
     newest_first.insert(0, later);
     assert_eq!(apart(&recalled, "handle"), newest_first, "{recalled}");
     assert_eq!(recalled["conversations"]["has_more"], false, "{recalled}");
@@ -478,7 +478,7 @@ async fn a_question_asked_again_leaves_a_recall_room_for_its_answer() -> TestRes
     assert_eq!(best.len(), 8, "{ranked}");
     assert!(!best.contains(&answer), "{ranked}");
 
-    let recalled = env.call(RECALL, json!({"question": question})).await?;
+    let recalled = env.call(RECALL, json!({"query": question})).await?;
     let shown = apart(&recalled, "handle");
     assert_eq!(shown.len(), 8, "{recalled}");
     assert!(shown.contains(&answer), "{recalled}");
@@ -510,7 +510,7 @@ async fn another_persons_turns_stand_in_no_list_and_no_copies() -> TestResult {
     everywhere["all_spaces"] = json!(true);
     let mut named = search.clone();
     named["schema_id"] = json!(TURNS);
-    let question = json!({"question": "kiln fires"});
+    let question = json!({"query": "kiln fires"});
     for (tool, request) in [
         (SEARCH, &search),
         (SEARCH, &everywhere),
@@ -536,7 +536,7 @@ async fn another_persons_turns_stand_in_no_list_and_no_copies() -> TestResult {
     foreign["spaces"] = json!([space]);
     for (tool, request) in [
         (SEARCH, foreign),
-        (RECALL, json!({"question": "kiln fires", "space": space})),
+        (RECALL, json!({"query": "kiln fires", "space": space})),
     ] {
         let refused = env.call(tool, request).await.expect_err(tool);
         assert!(
@@ -558,7 +558,7 @@ async fn a_groups_turns_stand_apart_for_its_members_only() -> TestResult {
     let authz = env.stored_member(member, Role::viewer()).await?;
     let space = group.into_inner();
     let search = json!({"query": "anchor", "mode": "lexical", "all_spaces": true});
-    let question = json!({"question": "anchor", "space": space});
+    let question = json!({"query": "anchor", "space": space});
 
     let found = env
         .call_as_member(member, &authz, SEARCH, search.clone())
@@ -573,8 +573,8 @@ async fn a_groups_turns_stand_apart_for_its_members_only() -> TestResult {
 
     // Without `space` the question reaches the group; `current` is the
     // member's own space alone.
-    let anywhere = json!({"question": "anchor"});
-    let own = json!({"question": "anchor", "space": "current"});
+    let anywhere = json!({"query": "anchor"});
+    let own = json!({"query": "anchor", "space": "current"});
     let recalled = env
         .call_as_member(member, &authz, RECALL, anywhere.clone())
         .await?;
@@ -639,7 +639,7 @@ async fn a_turn_a_goal_shows_to_a_guest_stands_in_none_of_their_lists() -> TestR
             json!({"query": "orchard gate", "mode": "lexical", "all_spaces": true}),
             "memory",
         ),
-        (RECALL, json!({"question": "orchard gate"}), "handle"),
+        (RECALL, json!({"query": "orchard gate"}), "handle"),
     ] {
         let answer = env.call_as(guest, tool, request).await?;
         assert_eq!(apart(&answer, field), [own.as_str()], "{answer}");
@@ -683,7 +683,7 @@ async fn a_turn_that_is_gone_stands_in_no_list_and_no_copies() -> TestResult {
             let found = env
                 .call(SEARCH, json!({"query": word, "mode": "lexical"}))
                 .await?;
-            let recalled = env.call(RECALL, json!({"question": word})).await?;
+            let recalled = env.call(RECALL, json!({"query": word})).await?;
             for answer in [&found, &recalled] {
                 let shown = messages(&answer["conversations"]["turns"]);
                 assert_eq!(shown, expected, "{word}: {answer}");

@@ -1274,7 +1274,7 @@ async fn goal_in_progress_start_release_filter_and_recall_over_mcp()
             bearer,
             5,
             "core_recall",
-            json!({ "question": "queue session" }),
+            json!({ "query": "queue session" }),
         )
         .await?,
     )?;

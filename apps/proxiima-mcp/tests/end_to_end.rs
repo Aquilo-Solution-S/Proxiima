@@ -792,7 +792,7 @@ async fn assert_a_turn_stands_apart(
                 .all(|hit| hit["memory"] != turn && hit.get("turn").is_none()),
         "no turn stands among the memories: {found}"
     );
-    let recalled = call(23, "core_recall", json!({"question": "observation"})).await?;
+    let recalled = call(23, "core_recall", json!({"query": "observation"})).await?;
     let output = &recalled["result"]["structuredContent"];
     assert_reply_matches_registered_schema(registry, "core_recall", output);
     assert_eq!(

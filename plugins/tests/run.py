@@ -1114,7 +1114,7 @@ class Home:
         them: without a filter."""
         found: dict[str, dict[str, list[str]]] = {"core_recall": {}, "core_search_memories": {}}
         for key, ask in told.NOTE_QUESTIONS:
-            recalled = told.hits(self.call("core_recall", question=ask))
+            recalled = told.hits(self.call("core_recall", query=ask))
             found["core_recall"][key] = [hit.id for hit in recalled if hit.among == "sketches"][:8]
             searched = told.hits(self.call("core_search_memories", query=ask, limit=8))
             found["core_search_memories"][key] = [hit.id for hit in searched if hit.among == "memories"]

@@ -239,7 +239,7 @@ its JSON. It is `null` only when the owner is unknown: a node or visit with a
 `status`, or a memory no longer readable. `core_recall` also returns a
 top-level `space` naming the selected space of its Perspective and Goal legs
 (`current` or the owner UUID, while each sketch's `space` names its own home).
-A question is asked in the space the request names, and without one in every
+A `query` is asked in the space the request names, and without one in every
 space the caller may read; with `kind: "Goal"` the selected space alone. The
 packet preserves each leg's order (request order for `subject`, relevance for
 `question`, newest-first for `cue_touch` and Goals). Its question leg leaves
@@ -349,7 +349,7 @@ before a candidate place is spent
 hits in the shape of `memories`, in the request's `order`, and `has_more` says
 that more turns matched than are shown.
 
-`core_recall` with a `question`, and with `kind` omitted or `Fact`, answers
+`core_recall` with a `query`, and with `kind` omitted or `Fact`, answers
 `conversations` too: the best matches as sketches with `handle`, `space`,
 `sketch` and `turn`, newest first, those without a known time last. It shows at
 most `limit` of them, and never more than

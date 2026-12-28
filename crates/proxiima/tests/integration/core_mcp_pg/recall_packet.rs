@@ -73,7 +73,7 @@ async fn recall_preserves_question_rank_order_when_capped() {
             "core_recall",
             serde_json::json!({
                 "subjects": [cue_subject],
-                "question": "zephyr calibration",
+                "query": "zephyr calibration",
                 "kind": "Fact",
                 "limit": 2,
             }),
@@ -138,7 +138,7 @@ async fn recall_output_reports_resolved_space_including_when_empty() {
         let everywhere = call(
             personal,
             "core_recall",
-            serde_json::json!({"question": "quartz-signal"}),
+            serde_json::json!({"query": "quartz-signal"}),
         )
         .await?;
         assert_eq!(everywhere["space"], "current", "{everywhere}");
@@ -157,7 +157,7 @@ async fn recall_output_reports_resolved_space_including_when_empty() {
             let reply = call(
                 personal,
                 "core_recall",
-                serde_json::json!({"question": "quartz-signal", "space": selector}),
+                serde_json::json!({"query": "quartz-signal", "space": selector}),
             )
             .await?;
             assert_eq!(reply["space"], "current", "{reply}");
@@ -168,7 +168,7 @@ async fn recall_output_reports_resolved_space_including_when_empty() {
         let shared_hit = call(
             personal,
             "core_recall",
-            serde_json::json!({"question": "quartz-signal", "space": shared_space}),
+            serde_json::json!({"query": "quartz-signal", "space": shared_space}),
         )
         .await?;
         assert_eq!(shared_hit["space"], shared_space, "{shared_hit}");
@@ -180,7 +180,7 @@ async fn recall_output_reports_resolved_space_including_when_empty() {
         let shared_empty = call(
             personal,
             "core_recall",
-            serde_json::json!({"question": "unmatchedtokenxyz", "space": shared_space}),
+            serde_json::json!({"query": "unmatchedtokenxyz", "space": shared_space}),
         )
         .await?;
         assert_eq!(shared_empty["space"], shared_space, "{shared_empty}");
@@ -283,7 +283,7 @@ async fn recall_question_leaves_out_turns_that_a_schema_search_finds() {
 
         let packet = call(
             "core_recall",
-            serde_json::json!({"question": question, "limit": 16}),
+            serde_json::json!({"query": question, "limit": 16}),
         )
         .await?;
         assert_eq!(packet["degraded_to_lexical"], true, "{packet}");
@@ -315,7 +315,7 @@ async fn recall_question_leaves_out_turns_that_a_schema_search_finds() {
         // Recall by subjects reads a turn.
         let by_subject = call(
             "core_recall",
-            serde_json::json!({"subjects": [turns[0]], "question": question}),
+            serde_json::json!({"subjects": [turns[0]], "query": question}),
         )
         .await?;
         let sketches = by_subject["sketches"].as_array().ok_or("sketches")?;

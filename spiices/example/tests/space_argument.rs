@@ -269,10 +269,7 @@ async fn a_key_that_is_no_space_is_refused_as_a_core_tool_refuses_it() {
         &format!("group:{}", Uuid::now_v7()),
     ] {
         let core = caller
-            .call(
-                "core_recall",
-                json!({ "question": "anything", "space": key }),
-            )
+            .call("core_recall", json!({ "query": "anything", "space": key }))
             .await
             .expect_err("core refuses the key");
         for tool in [READ_TOOL, WRITE_TOOL] {
