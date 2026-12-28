@@ -585,7 +585,8 @@ impl MemoryInspectPort for PgStorage {
         memory_id: proxiima_core::MemoryId,
         schemas: &[MemorySchemaSpec],
     ) -> Result<Option<MemorySnapshot>, StorageError> {
-        let mut read = crate::owner_scope::begin_owner_read(&self.pool, owner_scope).await?;
+        let mut read =
+            crate::owner_scope::begin_owner_read_snapshot(&self.pool, owner_scope).await?;
         verbs::consolidate::load_memory_by_id_on_connection(
             &mut read,
             &self.sidecars,
@@ -602,7 +603,8 @@ impl MemoryInspectPort for PgStorage {
         memory_ids: &[MemoryId],
         schemas: &[MemorySchemaSpec],
     ) -> Result<Vec<MemorySnapshot>, StorageError> {
-        let mut read = crate::owner_scope::begin_owner_read(&self.pool, owner_scope).await?;
+        let mut read =
+            crate::owner_scope::begin_owner_read_snapshot(&self.pool, owner_scope).await?;
         verbs::consolidate::load_memories_by_ids_on_connection(
             &mut read,
             &self.sidecars,

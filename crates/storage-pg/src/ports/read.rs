@@ -16,7 +16,8 @@ impl CitationPort for PgStorage {
         after: Option<proxiima_core::verbs::query::FactCitationCursor>,
         limit: u32,
     ) -> Result<proxiima_core::verbs::query::FactCitationPage, StorageError> {
-        let mut read = crate::owner_scope::begin_owner_read(&self.pool, owner_scope).await?;
+        let mut read =
+            crate::owner_scope::begin_owner_read_snapshot(&self.pool, owner_scope).await?;
         verbs::query::facts_citing_object_on_connection(
             &mut read,
             &self.sidecars,

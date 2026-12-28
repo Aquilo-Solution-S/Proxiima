@@ -1001,34 +1001,15 @@ async fn a_payload_read_leaves_out_a_memory_forgotten_since_its_search() {
     assert_eq!(read, [identities[1].memory_id]);
 }
 
-/// The memory goes between the payload read's first statement and its read of
-/// the note table: a lock on that table holds the read there until the
-/// forgetting has committed. One snapshot shows the memory whole.
-#[tokio::test]
-async fn a_memory_forgotten_during_its_payload_read_is_read_whole() {
-    use proxiima_core::storage_ports::MemoryReadPort as _;
-    use proxiima_core::{AgentNoteV1, FactPayload as _, MemoryGraphIdentity, SchemaVersion};
-
-    let (pg, _db) = crate::test_fixtures::fresh_pg("payload_snapshot").await;
-    let owner = OwnerId::from(proxiima_core::UserId::new(uuid::Uuid::now_v7()));
-    let scope = proxiima_core::test_fixtures::owner_scope_for_tests(&[owner]);
-    let memory_id = crate::test_fixtures::TestNote::new("going", "body")
-        .create(&pg, owner)
-        .await
-        .unwrap()
-        .memory_id;
-    let identities = [MemoryGraphIdentity {
-        memory_id,
-        kind: EntityKind::Fact,
-        schema_id: AgentNoteV1::schema_id(),
-    }];
-    let schemas = [proxiima_core::read_models::MemorySchemaSpec::new(
-        EntityKind::Fact,
-        AgentNoteV1::schema_id(),
-        SchemaVersion::new(AgentNoteV1::SCHEMA_VERSION),
-        AgentNoteV1::sidecar_table().map(str::to_owned),
-    )];
-
+/// What `read` answers when `memory_id` is forgotten between its first
+/// statement and its read of the note table: a lock on that table holds the
+/// read there until the forgetting has committed.
+async fn forgotten_during<T>(
+    pg: &crate::PgStorage,
+    owner: OwnerId,
+    memory_id: proxiima_core::MemoryId,
+    read: impl Future<Output = T>,
+) -> T {
     let mut forgetting = pg.pool_for_tests().begin().await.unwrap();
     sqlx::query("LOCK TABLE proxiima_core.agent_note_v1 IN ACCESS EXCLUSIVE MODE")
         .execute(&mut *forgetting)
@@ -1051,25 +1032,130 @@ async fn a_memory_forgotten_during_its_payload_read_is_read_whole() {
         forgetting.commit().await.unwrap();
     };
     let (read, ()) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        tokio::join!(
-            pg.load_memory_graph_payloads(Some(&scope), &identities, &schemas, true, &[]),
-            forget_while_read_waits,
-        )
+        tokio::join!(read, forget_while_read_waits)
     })
     .await
-    .expect("the payload read reaches the note table");
+    .expect("the read reaches the note table");
+    read
+}
 
-    let rows = read.expect("a memory forgotten during the read is no error");
+/// The schema of the notes these tests forget.
+fn note_schemas() -> [proxiima_core::read_models::MemorySchemaSpec; 1] {
+    use proxiima_core::{AgentNoteV1, FactPayload as _, SchemaVersion};
+
+    [proxiima_core::read_models::MemorySchemaSpec::new(
+        EntityKind::Fact,
+        AgentNoteV1::schema_id(),
+        SchemaVersion::new(AgentNoteV1::SCHEMA_VERSION),
+        AgentNoteV1::sidecar_table().map(str::to_owned),
+    )]
+}
+
+/// One snapshot shows a memory that goes during its read whole, in a search
+/// and in a read by id.
+#[tokio::test]
+async fn a_memory_forgotten_during_its_read_is_read_whole() {
+    use proxiima_core::storage_ports::{MemoryInspectPort as _, MemoryReadPort as _};
+    use proxiima_core::{AgentNoteV1, FactPayload as _, MemoryGraphIdentity};
+
+    let (pg, _db) = crate::test_fixtures::fresh_pg("payload_snapshot").await;
+    let owner = OwnerId::from(proxiima_core::UserId::new(uuid::Uuid::now_v7()));
+    let scope = proxiima_core::test_fixtures::owner_scope_for_tests(&[owner]);
+    let schemas = note_schemas();
+
+    let found = crate::test_fixtures::TestNote::new("found", "body")
+        .create(&pg, owner)
+        .await
+        .unwrap()
+        .memory_id;
+    let identities = [MemoryGraphIdentity {
+        memory_id: found,
+        kind: EntityKind::Fact,
+        schema_id: AgentNoteV1::schema_id(),
+    }];
+    let payloads = || pg.load_memory_graph_payloads(Some(&scope), &identities, &schemas, true, &[]);
+    let rows = forgotten_during(&pg, owner, found, payloads())
+        .await
+        .expect("a memory forgotten during the read is no error");
     let [row] = rows.as_slice() else {
         panic!("the memory was there when the read began: {rows:?}")
     };
-    assert_eq!(row.memory_id, memory_id);
-    assert_eq!(row.title.as_deref(), Some("going"));
-    let after = pg
-        .load_memory_graph_payloads(Some(&scope), &identities, &schemas, true, &[])
+    assert_eq!(row.memory_id, found);
+    assert_eq!(row.title.as_deref(), Some("found"));
+    let after = payloads().await.unwrap();
+    assert!(after.is_empty(), "it was forgotten: {after:?}");
+
+    let named = crate::test_fixtures::TestNote::new("named", "body")
+        .create(&pg, owner)
+        .await
+        .unwrap()
+        .memory_id;
+    let by_id = || pg.load_memory_by_id(Some(&scope), named, &schemas);
+    let read = forgotten_during(&pg, owner, named, by_id())
+        .await
+        .expect("a memory forgotten during its read by id is no error")
+        .expect("the memory was there when the read began");
+    assert!(read.payload.is_some(), "{read:?}");
+    assert!(by_id().await.unwrap().is_none(), "it was forgotten");
+}
+
+/// The same for the reads of several, by their ids and by the object they
+/// cite: the others of the batch stay, before and after.
+#[tokio::test]
+async fn a_batch_reads_a_memory_forgotten_during_it_whole() {
+    use proxiima_core::storage_ports::{CitationPort as _, MemoryInspectPort as _};
+
+    let (pg, _db) = crate::test_fixtures::fresh_pg("batch_snapshot").await;
+    let owner = OwnerId::from(proxiima_core::UserId::new(uuid::Uuid::now_v7()));
+    let scope = proxiima_core::test_fixtures::owner_scope_for_tests(&[owner]);
+    let (owners, schemas) = ([owner], note_schemas());
+    // The owner is known from its first memory on.
+    crate::test_fixtures::TestNote::new("first", "body")
+        .create(&pg, owner)
         .await
         .unwrap();
-    assert!(after.is_empty(), "it was forgotten: {after:?}");
+    let object: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO proxiima_core.blob (owner_id, schema_id, content_hash)
+         VALUES ($1, 'core/bytes-v1', $2) RETURNING blob_id",
+    )
+    .bind(owner.into_inner())
+    .bind([7_u8; 32].as_slice())
+    .fetch_one(pg.pool_for_tests())
+    .await
+    .unwrap();
+    let citing = async |title| {
+        crate::test_fixtures::TestNote::new(title, "body")
+            .blob(object)
+            .create(&pg, owner)
+            .await
+            .unwrap()
+            .memory_id
+    };
+    let ids = |read: Vec<proxiima_core::read_models::MemorySnapshot>| {
+        assert!(
+            read.iter().all(|memory| memory.payload.is_some()),
+            "{read:?}"
+        );
+        let ids = read.iter().map(|memory| memory.memory_id);
+        ids.collect::<std::collections::HashSet<_>>()
+    };
+
+    let (kept, going) = (citing("kept").await, citing("going").await);
+    let both = [kept, going];
+    let by_ids = || pg.load_memories_by_ids(Some(&scope), &owners, &both, &schemas);
+    let read = forgotten_during(&pg, owner, going, by_ids())
+        .await
+        .expect("a memory forgotten during its read among several is no error");
+    assert_eq!(ids(read), both.into());
+    assert_eq!(ids(by_ids().await.unwrap()), [kept].into());
+
+    let going = citing("going too").await;
+    let of_object = || pg.facts_citing_object(Some(&scope), &owners, object, &schemas, None, 10);
+    let read = forgotten_during(&pg, owner, going, of_object())
+        .await
+        .expect("a Fact forgotten while the Facts of its object are read is no error");
+    assert_eq!(ids(read.facts), [kept, going].into());
+    assert_eq!(ids(of_object().await.unwrap().facts), [kept].into());
 }
 
 #[test]
