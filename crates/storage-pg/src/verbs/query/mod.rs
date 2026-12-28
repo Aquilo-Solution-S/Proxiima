@@ -61,7 +61,7 @@ pub(crate) use retracted_grounds::{
     list_retracted_grounds_on_connection, retracted_grounds_for_ids_on_connection,
 };
 pub(crate) use search::dated_turns_sql;
-pub(crate) use search::load_next_turns_on_connection;
+pub(crate) use search::load_turns_around_on_connection;
 pub(crate) use search::search_memories;
 pub(crate) use search::{
     LexicalCandidates, RankedCandidates, StagedCandidates, SubstringCandidates, probe_limit_sql,
@@ -70,10 +70,11 @@ pub(crate) use search::{
 #[cfg(any(test, feature = "testkit"))]
 pub use search::{
     conversation_listing_sql_for_tests, goal_visible_memories_sql_for_tests,
-    next_turns_sql_for_tests, observed_listing_sql_for_tests, ranked_candidate_sql_for_tests,
+    observed_listing_sql_for_tests, ranked_candidate_sql_for_tests,
     ranked_projection_sql_for_tests, search_admit_sql_for_tests, search_owners_sql_for_tests,
     semantic_candidate_admission_sql_for_tests, staged_candidate_sql_for_tests,
     staged_probe_sql_for_tests, substring_candidate_sql_for_tests, substring_sql_for_tests,
+    turns_around_sql_for_tests,
 };
 #[cfg(any(test, feature = "testkit"))]
 pub use series_handle::explain_owned_head_handle_for_tests;

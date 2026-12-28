@@ -348,6 +348,11 @@ pub struct SearchMemoryOutput {
     /// when they said no more, and on a hit from another store.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub person_reply: Option<String>,
+    /// On an agent's turn: the first line of what the person said last before
+    /// it, so that a confirmation shows what it confirms. Absent when they said
+    /// nothing before it, and on a hit from another store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replies_to: Option<String>,
     /// On a decision of this store: the resource that reads the sentences it
     /// rests on and the version it replaced. Absent on every other memory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -952,6 +957,7 @@ fn remote_hit_output(
             .map(|next| NextTurn::of(next.speaker, &next.line)),
         // Another store names the next line alone.
         person_reply: None,
+        replies_to: None,
         why: None,
         score: 0.0,
         lexical_score: 0.0,
@@ -3360,6 +3366,7 @@ fn ranked_hit(
         .map(|words| Turn::of(words, row.occurred_at, row.created_at));
     let next_turn = payload.and_then(|payload| payload.next_turn.clone());
     let person_reply = payload.and_then(|payload| payload.person_reply.clone());
+    let replies_to = payload.and_then(|payload| payload.replies_to.clone());
     let body = payload
         .and_then(|payload| payload.body.as_deref())
         .zip(body_max_chars)
@@ -3370,6 +3377,7 @@ fn ranked_hit(
             turn,
             next_turn,
             person_reply,
+            replies_to,
             ..search_memory_output(asker, space, row, tags, title, body, citation)
         },
         turn_text: None,
@@ -3404,6 +3412,7 @@ fn search_memory_output(
         turn: None,
         next_turn: None,
         person_reply: None,
+        replies_to: None,
         why: None,
         score: row.score,
         lexical_score: row.lexical_score,

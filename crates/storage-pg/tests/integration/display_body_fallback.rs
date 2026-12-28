@@ -72,6 +72,7 @@ async fn search_and_by_id_reads_fall_back_to_the_memorys_own_text()
 
     let identity = MemoryGraphIdentity {
         memory_id: id,
+        owner,
         kind: EntityKind::Fact,
         schema_id,
     };

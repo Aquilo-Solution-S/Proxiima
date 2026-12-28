@@ -982,6 +982,7 @@ async fn a_payload_read_leaves_out_a_memory_forgotten_since_its_search() {
                 .await
                 .unwrap()
                 .memory_id,
+            owner,
             kind: EntityKind::Fact,
             schema_id: AgentNoteV1::schema_id(),
         });
@@ -1070,6 +1071,7 @@ async fn a_memory_forgotten_during_its_read_is_read_whole() {
         .memory_id;
     let identities = [MemoryGraphIdentity {
         memory_id: found,
+        owner,
         kind: EntityKind::Fact,
         schema_id: AgentNoteV1::schema_id(),
     }];

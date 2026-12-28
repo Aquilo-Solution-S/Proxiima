@@ -23,8 +23,8 @@ pub(in super::super) struct RecallQuestion<'a> {
 }
 
 pub(in super::super) struct RecallAnswer {
-    /// Best first.
-    pub(in super::super) memories: Vec<MemoryId>,
+    /// Best first, each with the owner it was found with.
+    pub(in super::super) memories: Vec<(MemoryId, crate::OwnerId)>,
     /// `None` where `kind` asks for no Facts.
     pub(in super::super) turns: Option<SearchConversations>,
     pub(in super::super) degraded_to_lexical: bool,
@@ -122,7 +122,10 @@ impl RecallQuestion<'_> {
             memories: found
                 .hits
                 .iter()
-                .map(|hit| MemoryId::new(hit.shown().memory))
+                .map(|hit| {
+                    let hit = hit.shown();
+                    (MemoryId::new(hit.memory), crate::OwnerId::new(hit.owner))
+                })
                 .collect(),
             turns,
             degraded_to_lexical: degraded,

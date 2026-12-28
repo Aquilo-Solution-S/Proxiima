@@ -446,15 +446,21 @@ pub struct MemoryGraphPayloadRow {
     /// The first line of the person's next turn, where `next_turn` is the
     /// agent's.
     pub person_reply: Option<String>,
+    /// On an agent's turn, the first line of the person's last turn before it,
+    /// when the read asked for the next one.
+    pub replies_to: Option<String>,
     /// The object a Fact cites.
     pub citation: Option<crate::verbs::query::FactCitationReadback>,
 }
 
-/// Identity already admitted by a prior owner-scoped read (`t`, kind, schema).
-/// Sidecar hydrate takes this instead of re-joining `memory ⋈ memory_head`.
+/// Identity already admitted by a prior owner-scoped read (`t`, owner, kind,
+/// schema). Sidecar hydrate takes this instead of re-joining `memory ⋈
+/// memory_head`. A memory that has left `owner` since then has no row, as a
+/// forgotten one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemoryGraphIdentity {
     pub memory_id: MemoryId,
+    pub owner: OwnerId,
     pub kind: EntityKind,
     pub schema_id: SchemaId,
 }

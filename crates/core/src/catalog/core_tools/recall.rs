@@ -129,6 +129,11 @@ pub struct RecallTurn {
     /// when they said no more.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub person_reply: Option<String>,
+    /// On an agent's turn: the first line of what the person said last before
+    /// it, so that a confirmation shows what it confirms. Absent when they said
+    /// nothing before it, and on a hit from another store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replies_to: Option<String>,
     /// The other turns that store this message, as a forked conversation
     /// leaves them, by admission. Absent when there are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -311,7 +316,8 @@ async fn collect_subjects(
     if subjects.is_empty() {
         return Ok(());
     }
-    let sketches = load_sketches_in_order(reader, subjects, None).await?;
+    let named: Vec<Found> = subjects.iter().map(|id| (*id, None)).collect();
+    let sketches = load_sketches_in_order(reader, &named).await?;
     for sketch in sketches {
         if sketch.kind == EntityKind::Perspective && sketch.owner != owner {
             continue;
@@ -428,15 +434,15 @@ async fn collect_cue_touch(
             limit: MAX_LIMIT,
         })
         .await?;
-    let touch_ids: Vec<MemoryId> = inbound
+    let touching: Vec<Found> = inbound
         .into_iter()
         .filter(|node| !packet.contains(node.id))
-        .map(|node| node.id)
+        .map(|node| (node.id, Some(owner)))
         .collect();
-    if touch_ids.is_empty() {
+    if touching.is_empty() {
         return Ok(());
     }
-    let sketches = load_sketches_in_order(reader, &touch_ids, Some(owner)).await?;
+    let sketches = load_sketches_in_order(reader, &touching).await?;
     for sketch in sketches {
         packet.insert(ctx, &sketch, RecallReason::CueTouch);
         packet.set_head(sketch.id, true);
@@ -463,7 +469,12 @@ async fn collect_question(
     packet: &mut Packet,
 ) -> Result<AskedQuestion, ToolError> {
     let answer = question.ask(ctx).await?;
-    let sketches = load_sketches_in_order(reader, &answer.memories, answer.owner).await?;
+    let found: Vec<Found> = answer
+        .memories
+        .into_iter()
+        .map(|(id, owner)| (id, Some(owner)))
+        .collect();
+    let sketches = load_sketches_in_order(reader, &found).await?;
     for sketch in sketches {
         packet.insert(ctx, &sketch, RecallReason::Question);
         packet.set_head(sketch.id, true);
@@ -506,6 +517,7 @@ fn recalled_turns(
                 turn,
                 next_turn: hit.next_turn,
                 person_reply: hit.person_reply,
+                replies_to: hit.replies_to,
                 copies: hit.copies,
             })
         })
@@ -631,32 +643,41 @@ async fn collect_unassigned_goals(
     Ok(())
 }
 
-/// Load batch sketches and reorder them into `ids` order. Storage returns
+/// A memory to sketch and the owner a read found it with, none where the caller
+/// named it.
+type Found = (MemoryId, Option<crate::OwnerId>);
+
+/// Load batch sketches and reorder them into `found` order. Storage returns
 /// batch sketch rows in scan order; every leg of memories reads through this
 /// helper so `Packet` receives sketches in each leg's authoritative order
 /// (request order for subjects, newest-first for cue-touch, and search
-/// relevance order for question hits). A leg that read one `space` keeps to it:
-/// a memory handed to another one since then is left out.
+/// relevance order for question hits). A memory handed to another owner since it
+/// was found is left out.
 async fn load_sketches_in_order(
     reader: &RowReader<'_>,
-    ids: &[MemoryId],
-    space: Option<crate::OwnerId>,
+    found: &[Found],
 ) -> Result<Vec<crate::read_models::MemorySketch>, ToolError> {
-    let sketches = reader.load_sketches(ids).await?;
-    Ok(ordered_sketches(ids, space, sketches))
+    let ids: Vec<MemoryId> = found.iter().map(|(id, _)| *id).collect();
+    Ok(ordered_sketches(found, reader.load_sketches(&ids).await?))
 }
 
 fn ordered_sketches(
-    ids: &[MemoryId],
-    space: Option<crate::OwnerId>,
+    found: &[Found],
     sketches: Vec<crate::read_models::MemorySketch>,
 ) -> Vec<crate::read_models::MemorySketch> {
-    let mut by_id: HashMap<MemoryId, crate::read_models::MemorySketch> = sketches
+    let by_id: HashMap<MemoryId, crate::read_models::MemorySketch> = sketches
         .into_iter()
-        .filter(|sketch| space.is_none_or(|space| sketch.owner == space))
         .map(|sketch| (sketch.id, sketch))
         .collect();
-    ids.iter().filter_map(|id| by_id.remove(id)).collect()
+    found
+        .iter()
+        .filter_map(|(id, owner)| {
+            by_id
+                .get(id)
+                .filter(|sketch| owner.is_none_or(|owner| sketch.owner == owner))
+                .cloned()
+        })
+        .collect()
 }
 
 struct Entry {
@@ -1096,14 +1117,20 @@ mod tests {
     }
 
     #[test]
-    fn a_recall_of_one_space_leaves_out_what_was_handed_to_another() {
+    fn a_recall_leaves_out_what_was_handed_to_another_space_since_it_was_found() {
         let here = sketch(10, EntityKind::Fact, "here");
         let mut gone = sketch(20, EntityKind::Fact, "gone");
         gone.owner = crate::UserId::new(Uuid::from_u128(2)).into();
-        let (ids, both) = ([here.id, gone.id], vec![here.clone(), gone]);
+        let both = vec![here, gone];
+        let read =
+            |owner| ordered_sketches(&[(both[0].id, owner), (both[1].id, owner)], both.clone());
 
-        assert_eq!(ordered_sketches(&ids, None, both.clone()), both);
-        assert_eq!(ordered_sketches(&ids, Some(here.owner), both), [here]);
+        assert_eq!(read(None), both, "the caller named them");
+        assert_eq!(read(Some(both[0].owner)), both[..1]);
+
+        // Two spaces asked in turn can both have found one that moved between.
+        let twice = [both[0].owner, both[1].owner].map(|owner| (both[1].id, Some(owner)));
+        assert_eq!(ordered_sketches(&twice, both.clone()), both[1..]);
     }
 
     /// The cut keeps the first characters exactly, a space at the end too.
@@ -1129,11 +1156,11 @@ mod tests {
         let c = sketch(30, EntityKind::Fact, "c");
         let s = sketch(40, EntityKind::Fact, "s");
 
-        let ranked_ids = [c.id, a.id, b.id];
+        let ranked = [c.id, a.id, b.id].map(|id| (id, None));
         let mut packet = Packet::new();
         packet.insert(&ctx, &s, RecallReason::Subject);
         packet.set_head(s.id, true);
-        for hit in ordered_sketches(&ranked_ids, None, vec![a.clone(), b.clone(), c.clone()]) {
+        for hit in ordered_sketches(&ranked, vec![a.clone(), b.clone(), c.clone()]) {
             packet.insert(&ctx, &hit, RecallReason::Question);
             packet.set_head(hit.id, true);
         }

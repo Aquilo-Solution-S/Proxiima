@@ -27,6 +27,8 @@ pub(crate) struct ReadOnlyFake {
     pub(crate) searched_vectors: std::sync::Mutex<Vec<SearchedVectorRecord>>,
     pub(crate) searched_turns: std::sync::Mutex<Vec<SearchedVectorRecord>>,
     pub(crate) inbound_pins_by_owner: std::collections::BTreeMap<OwnerId, Vec<crate::PinNode>>,
+    /// The turns a payload read was asked to show the lines around.
+    pub(crate) next_of: std::sync::Mutex<Vec<crate::MemoryId>>,
     pub(crate) neighbor_read_owners: std::sync::Mutex<Vec<Vec<OwnerId>>>,
     /// The candidate links a Goal read names, and the Goal heads a read
     /// returns by series.
@@ -225,8 +227,9 @@ impl crate::MemoryReadPort for ReadOnlyFake {
         identities: &[crate::MemoryGraphIdentity],
         _schemas: &[crate::read_models::MemorySchemaSpec],
         _include_body: bool,
-        _next_of: &[crate::MemoryId],
+        next_of: &[crate::MemoryId],
     ) -> Result<Vec<crate::MemoryGraphPayloadRow>, StorageError> {
+        self.next_of.lock().expect("next lock").extend(next_of);
         Ok(identities
             .iter()
             .filter(|identity| !self.forgotten.contains(&identity.memory_id))
@@ -238,6 +241,7 @@ impl crate::MemoryReadPort for ReadOnlyFake {
                 turn: None,
                 next_turn: None,
                 person_reply: None,
+                replies_to: None,
                 citation: self.cited.clone(),
             })
             .collect())

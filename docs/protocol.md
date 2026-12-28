@@ -405,7 +405,10 @@ read from the hit would list: a forgotten one is passed over. It is absent
 when no readable turn follows, and where the caller does not read the turn's
 space. Where that turn is the agent's, `person_reply` is the first line of the
 next one the person said: a decision often is their answer to a suggestion. A
-hit from another store carries none.
+found turn of the agent also carries `replies_to`, the first line of what the
+person said last before it: an agent's "done, it is Sundays now" is often what
+matches, and the person's words before it are what was decided. A hit from another
+store carries neither of these two.
 
 A tool that forks a conversation copies its turns into the new one. A search
 with a query and a recall show such a message once on each page, by the turn

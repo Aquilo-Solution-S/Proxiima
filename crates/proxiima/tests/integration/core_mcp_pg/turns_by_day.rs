@@ -347,6 +347,53 @@ async fn a_found_turn_carries_what_the_person_said_to_the_agent() -> TestResult 
     Ok(())
 }
 
+/// What matches a question is often the agent's confirmation, which can leave
+/// out what the person decided: it shows the words it replies to.
+#[tokio::test]
+async fn a_found_turn_of_the_agent_carries_what_it_replies_to() -> TestResult {
+    let env = Env::new("proxiima_turns_replies_to").await?;
+    let mut said = Vec::new();
+    for (speaker, text, minutes) in [
+        ("agent", "Welcome to the market planner.", -9),
+        ("user", "Saturday is gone.", -8),
+        ("user", "\n sunday then \nsame spot", -7),
+        ("agent", "One moment.", -6),
+        ("agent", "The stall is moved.", -5),
+    ] {
+        said.push(say(&env, "codex/stall", speaker, text, Some(minutes)).await?);
+    }
+    let search = |query: &str| json!({"query": query, "mode": "lexical"});
+    let paged = with(search("stall"), &json!({"schema_id": TURNS}));
+    let found = env.call(SEARCH, search("stall")).await?;
+    let paged = env.call(SEARCH, paged).await?;
+    let recalled = env.call(RECALL, json!({"query": "stall"})).await?;
+    for (hit, answer) in [
+        (&found["conversations"]["turns"][0], &found),
+        (&paged["memories"][0], &paged),
+        (&recalled["conversations"]["turns"][0], &recalled),
+    ] {
+        assert_eq!(hit["replies_to"], "sunday then", "{answer}");
+        assert_eq!(hit.get("next_turn"), None, "{answer}");
+    }
+
+    // The person's own turn replies to nothing, whatever they said before it,
+    // nor does an agent's first one.
+    for query in ["sunday", "Welcome"] {
+        let found = env.call(SEARCH, search(query)).await?;
+        let hit = &found["conversations"]["turns"][0];
+        assert!(hit["next_turn"].is_object(), "{found}");
+        assert_eq!(hit.get("replies_to"), None, "{found}");
+    }
+
+    // Forgotten words are passed over, as after a turn.
+    env.call("core_forget", json!({"memory": said[2]})).await?;
+    let found = env.call(SEARCH, search("stall")).await?;
+    let hit = &found["conversations"]["turns"][0];
+    assert_eq!(hit["replies_to"], "Saturday is gone.", "{found}");
+    env.shutdown().await;
+    Ok(())
+}
+
 /// A reader of two spaces holds a turn of each under one conversation ID.
 /// The other space's turn is not the next one of theirs.
 #[tokio::test]
@@ -437,6 +484,21 @@ async fn statements_of<T>(read: impl Future<Output = T>) -> (T, usize) {
     (answer, STATEMENTS.get() - before)
 }
 
+/// `env`'s storage on a pool of one connection, so that every read meets the same
+/// one.
+async fn one_connection(env: &Env) -> TestResult<PgStorage> {
+    let platform = sqlx::PgPool::connect(env.platform_url()).await?;
+    let platform = PgPlatformScope::new(platform, &["proxiima_core"]).await?;
+    let one = PgPoolConfig {
+        max_connections: 1,
+        ..PgPoolConfig::default()
+    };
+    Ok(
+        PgStorage::connect_with_config(env.runtime_url(), one, PgTuning::default(), platform, 0)
+            .await?,
+    )
+}
+
 /// The next turns of every hit and the person's replies are read in one
 /// statement.
 #[tokio::test]
@@ -486,16 +548,7 @@ async fn the_next_turns_cost_one_statement() -> TestResult {
     assert_eq!(of_eight, of_one, "no statement per hit");
 
     // The same payload read with and without the next turns.
-    let platform = sqlx::PgPool::connect(env.platform_url()).await?;
-    let platform = PgPlatformScope::new(platform, &["proxiima_core"]).await?;
-    // One connection, so that the three reads meet the same one.
-    let one = PgPoolConfig {
-        max_connections: 1,
-        ..PgPoolConfig::default()
-    };
-    let pg =
-        PgStorage::connect_with_config(env.runtime_url(), one, PgTuning::default(), platform, 0)
-            .await?;
+    let pg = one_connection(&env).await?;
     let scope = proxiima_core::test_fixtures::owner_scope_for_tests(&[env.owner]);
     let turns: Vec<MemoryId> = said
         .iter()
@@ -505,6 +558,7 @@ async fn the_next_turns_cost_one_statement() -> TestResult {
         .iter()
         .map(|memory_id| MemoryGraphIdentity {
             memory_id: *memory_id,
+            owner: env.owner,
             kind: proxiima_core::EntityKind::Fact,
             schema_id: UtteranceV1::schema_id(),
         })
@@ -538,6 +592,25 @@ async fn the_next_turns_cost_one_statement() -> TestResult {
             "{next} next turns, {none} statements without"
         );
     }
+
+    // A turn that has left the space it was found in is as one that is gone.
+    let mut moved = identities.clone();
+    moved[0].owner = super::decisions::someone();
+    moved.push(identities[0].clone());
+    let rows = pg
+        .load_memory_graph_payloads(Some(&scope), &moved, &schemas, true, &turns)
+        .await?;
+    let kept: Vec<_> = rows.iter().map(|row| row.memory_id).collect();
+    assert_eq!(kept, [&turns[1..], &turns[..1]].concat());
+    // Its conversation, which the other space may hold now, is not read either.
+    let alone = |next: usize| {
+        pg.load_memory_graph_payloads(Some(&scope), &moved[..1], &schemas, true, &turns[..next])
+    };
+    let (rows, without) = statements_of(alone(0)).await;
+    assert!(rows?.is_empty());
+    let (rows, with) = statements_of(alone(1)).await;
+    assert!(rows?.is_empty());
+    assert_eq!(with, without, "nothing is read around a turn that has left");
     env.shutdown().await;
     Ok(())
 }

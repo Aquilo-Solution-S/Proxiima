@@ -346,6 +346,7 @@ fn note_payload(title: &str) -> crate::MemoryGraphPayloadRow {
         turn: None,
         next_turn: None,
         person_reply: None,
+        replies_to: None,
         citation: None,
     }
 }
@@ -2427,6 +2428,7 @@ mod other_stores {
             turn: None,
             next_turn: None,
             person_reply: None,
+            replies_to: None,
             why: None,
             series: uuid::Uuid::nil(),
             is_current: true,

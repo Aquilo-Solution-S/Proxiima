@@ -31,11 +31,11 @@ use proxiima_storage_pg::verbs::query::{
     ancestor_hop_sql_for_tests, conversation_listing_sql_for_tests, descendant_hop_sql_for_tests,
     explain_owned_head_handle_for_tests, goal_visible_memories_sql_for_tests,
     inbound_pin_sql_for_tests, live_heads_count_sql_for_tests, memory_page_sql_for_tests,
-    next_turns_sql_for_tests, observed_listing_sql_for_tests, ranked_candidate_sql_for_tests,
+    observed_listing_sql_for_tests, ranked_candidate_sql_for_tests,
     ranked_projection_sql_for_tests, search_admit_sql_for_tests, search_owners_sql_for_tests,
     semantic_candidate_admission_sql_for_tests, set_hnsw_search_sql_for_tests,
     staged_candidate_sql_for_tests, staged_probe_sql_for_tests, substring_candidate_sql_for_tests,
-    substring_sql_for_tests,
+    substring_sql_for_tests, turns_around_sql_for_tests,
 };
 use proxiima_storage_pg::verbs::{
     fresh_backlog_estimate_sql_for_tests, noted_sentences_sql_for_tests,
@@ -3024,11 +3024,12 @@ async fn a_conversation_page_reads_the_conversation_index() {
             plan.contains("utterance_v1_conversation_idx"),
             "the conversation index drives the page: {plan}"
         );
-        let next: serde_json::Value = sqlx::query_scalar(explain_json(next_turns_sql_for_tests()))
-            .bind(vec![Uuid::nil()])
-            .bind("core/utterance-v1")
-            .fetch_one(&mut *tx)
-            .await?;
+        let next: serde_json::Value =
+            sqlx::query_scalar(explain_json(turns_around_sql_for_tests()))
+                .bind(vec![Uuid::nil()])
+                .bind("core/utterance-v1")
+                .fetch_one(&mut *tx)
+                .await?;
         let next = next.to_string();
         assert!(
             next.contains("utterance_v1_conversation_idx"),
@@ -3043,16 +3044,16 @@ async fn a_conversation_page_reads_the_conversation_index() {
         .fetch_all(&mut *tx)
         .await?;
         let mut explain = SqlText::new("EXPLAIN (ANALYZE, FORMAT JSON, COSTS OFF, TIMING OFF) ");
-        explain.push_text(&next_turns_sql_for_tests());
+        explain.push_text(&turns_around_sql_for_tests());
         let run: serde_json::Value = sqlx::query_scalar(explain)
             .bind(hits.clone())
             .bind("core/utterance-v1")
             .fetch_one(&mut *tx)
             .await?;
-        // The conversation once, and by key each hit, the turn after it and
-        // the person's next one.
+        // The conversation once, and by key each hit, the turn after it, the
+        // person's next one and the one it replies to.
         let turns = turns_read(&run[0]["Plan"]);
-        let by_key = 3.0 * f64::from(u32::try_from(hits.len())?);
+        let by_key = 4.0 * f64::from(u32::try_from(hits.len())?);
         assert!(
             turns <= f64::from(LONG_TALK_TURNS) + by_key,
             "no node reads turns outside the conversation ({turns} rows): {run}"

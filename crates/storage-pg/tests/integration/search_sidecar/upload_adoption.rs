@@ -152,6 +152,7 @@ async fn uploads_written_before_the_sidecar_are_adopted_by_its_migration() {
             .into_iter()
             .map(|id| MemoryGraphIdentity {
                 memory_id: MemoryId::new(id),
+                owner,
                 kind: EntityKind::Fact,
                 schema_id: UploadV1::schema_id(),
             })

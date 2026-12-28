@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use proxiima_core::read_models::{MemorySchemaSpec, MemorySnapshot};
 use proxiima_core::storage_ports::{
     MemoryAuthoringPort, MemoryInspectPort, MemoryReadPort, OwnerWritePermit,
@@ -210,14 +212,22 @@ impl MemoryReadPort for PgStorage {
             include_body,
         )
         .await?;
-        if !next_of.is_empty() {
-            // In the payloads' snapshot: a turn and its next are judged
-            // together.
-            let mut next = verbs::query::load_next_turns_on_connection(&mut read, next_of).await?;
+        // In the payloads' snapshot, and only of the turns that have a row: a turn
+        // handed to another owner since would lead the read into that one's talk.
+        let held: HashSet<MemoryId> = rows.iter().map(|row| row.memory_id).collect();
+        let turns: Vec<MemoryId> = next_of
+            .iter()
+            .copied()
+            .filter(|turn| held.contains(turn))
+            .collect();
+        if !turns.is_empty() {
+            let mut around =
+                verbs::query::load_turns_around_on_connection(&mut read, &turns).await?;
             for row in &mut rows {
-                if let Some(after) = next.remove(&row.memory_id) {
-                    row.next_turn = Some(after.next);
-                    row.person_reply = after.person_reply;
+                if let Some(said) = around.remove(&row.memory_id) {
+                    row.next_turn = said.next;
+                    row.person_reply = said.person_reply;
+                    row.replies_to = said.replies_to;
                 }
             }
         }

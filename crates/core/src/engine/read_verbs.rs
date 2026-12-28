@@ -50,7 +50,8 @@ pub struct SearchReadResponse {
     pub purge_epochs: Vec<(OwnerId, u64)>,
     pub payloads: Vec<MemoryGraphPayloadRow>,
     pub neighbor_edges: Vec<Edge>,
-    /// The citation of each returned Fact that cites an object.
+    /// The citation of each returned Fact that cites an object, where the caller
+    /// reads its space by a role: none of a Fact that only a Goal shows.
     pub citations: FactCitations,
 }
 
@@ -220,7 +221,7 @@ impl Engine {
             &self.storage.read_verb,
             self.registry.search_projections(),
             &self.memory_schema_specs(),
-            authz.owner_scope(),
+            authz,
             &owners,
             req,
         )
@@ -322,7 +323,7 @@ impl Engine {
             &self.storage.read_verb,
             self.registry.search_projections(),
             &self.memory_schema_specs(),
-            authz.owner_scope(),
+            authz,
             &owners,
             req,
         )
@@ -800,10 +801,11 @@ pub(in crate::engine) async fn search_authorized(
     ports: &ReadVerbStoragePorts,
     search_projections: &[MemorySearchProjection],
     schemas: &[MemorySchemaSpec],
-    owner_scope: Option<&crate::OwnerScope>,
+    authz: &AuthzContext,
     read_owners: &[OwnerId],
     req: &SearchReadRequest,
 ) -> Result<SearchReadResponse, SearchReadError> {
+    let owner_scope = authz.owner_scope();
     let mut effective = req.search.clone();
     effective.read_owners = read_owners.to_vec();
     let page = crate::stage_timing::timed(
@@ -825,18 +827,26 @@ pub(in crate::engine) async fn search_authorized(
         .iter()
         .map(|row| MemoryGraphIdentity {
             memory_id: row.memory_id,
+            owner: row.owner_id,
             kind: row.kind,
             schema_id: row.schema_id.clone(),
         })
         .collect::<Vec<_>>();
-    // A found turn carries the line after it, read only where the caller
+    // `read_owners` can name an Owner of which a Goal shows rows and the caller
+    // reads no space. Asked once: a role that ends meanwhile holds for the whole
+    // answer or for none of it.
+    let spaces = read_owners
+        .iter()
+        .filter(|owner| authz.may_read(owner, crate::MemoryKind::Fact))
+        .collect::<std::collections::HashSet<_>>();
+    // A found turn carries the lines around it, read only where the caller
     // reads the turn's space (`Proxiima.Search.showsNextTurn`).
     let ranked = req.search.query.is_some();
     let next_of = memories
         .iter()
         .filter(|row| {
             row.schema_id.as_str() == UtteranceV1::SCHEMA_ID
-                && shows_next_turn(ranked, read_owners.contains(&row.owner_id))
+                && shows_next_turn(ranked, spaces.contains(&row.owner_id))
         })
         .map(|row| row.memory_id)
         .collect::<Vec<_>>();
@@ -856,8 +866,8 @@ pub(in crate::engine) async fn search_authorized(
         .await
         .map_err(|err| storage_error("load_memory_graph_payloads", &err))?
     };
-    // A memory forgotten since the search has no payload row, and leaves the
-    // page as it would have left the search.
+    // A memory forgotten or handed to another space since the search has no
+    // payload row, and leaves the page as it would have left the search.
     let stored = payloads
         .iter()
         .map(|payload| payload.memory_id)
@@ -867,7 +877,7 @@ pub(in crate::engine) async fn search_authorized(
     // citation: every row gives its own up, and the response keeps the others.
     let citing = memories
         .iter()
-        .filter(|row| read_owners.contains(&row.owner_id))
+        .filter(|row| spaces.contains(&row.owner_id))
         .map(|row| row.memory_id)
         .collect::<std::collections::HashSet<_>>();
     let citations = payloads
