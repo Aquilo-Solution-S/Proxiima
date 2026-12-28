@@ -92,9 +92,9 @@ impl Tool for InterpretTool {
     const OPEN_WORLD: bool = true;
     const NAME: &'static str = protocol_tool::CORE_INTERPRET;
     const TITLE: &'static str = "Interpret memories";
-    const DESCRIPTION: &'static str = "Author a Perspective that interprets memories of any \
-         layer: a claim with a confidence that points at its subjects rather than being made from \
-         them. For a stance made from Abstractions, use core_derive kind=Perspective.";
+    const DESCRIPTION: &'static str = "Store an assessment: a claim about memories of any \
+         layer with your confidence in it. This Perspective points at its subjects, it is not made \
+         from them. For a stance from Abstractions, use core_derive kind=Perspective.";
     const EFFECT: Option<ToolEffect> = Some(ToolEffect::Additive(Replay::Idempotent));
     type Args = InterpretArgs;
     type Output = InterpretOutput;

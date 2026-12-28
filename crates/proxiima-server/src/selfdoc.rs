@@ -222,7 +222,7 @@ pub fn build_instructions(
     advertised_resources: &BTreeSet<&str>,
 ) -> String {
     let s = Surface::from_advertised(advertised_tools, advertised_resources);
-    if !s.remember && !s.derive && !s.search && !s.recall && !s.think {
+    if !s.remember && !s.derive && !s.interpret && !s.search && !s.recall && !s.think {
         return String::new();
     }
 
@@ -231,18 +231,12 @@ pub fn build_instructions(
     out.push_str(
         "Proxiima is the user's memory, shared by all their agents. Use it without being asked:",
     );
-    let recall = if s.recall {
-        Some("`core_recall`")
-    } else if s.search {
-        Some("`core_search_memories`")
-    } else {
-        None
-    };
-    if let Some(tool) = recall {
-        let _ = write!(
-            out,
-            " before you start a task, recall what it holds about the task ({tool});"
+    if s.recall {
+        out.push_str(
+            " before you start a task, recall what it holds about the task (`core_recall`);",
         );
+    } else if s.search {
+        out.push_str(" before you start a task, search it for the task (`core_search_memories`);");
     }
     if s.decide {
         let _ = write!(
@@ -277,7 +271,7 @@ pub fn build_instructions(
     }
     out.push_str(
         " when a memory shaped your answer, say so in one line; for words from another \
-         tool, name the tool and day if known; re-save a memory only if asked. ",
+         tool, name tool and day if known; re-save a memory only if asked. ",
     );
     if s.decide {
         out.push_str(
@@ -291,8 +285,8 @@ pub fn build_instructions(
         let _ = write!(out, "Read a memory whole at {read}. ");
     }
     out.push_str(
-        "Memory has three layers: Facts (observations), Abstractions (conclusions over Facts or \
-         Abstractions) and Perspectives (stances). ",
+        "Memory has three layers: Facts (observations), Abstractions (conclusions) and \
+         Perspectives (stances). ",
     );
     if s.remember {
         out.push_str(
@@ -300,9 +294,10 @@ pub fn build_instructions(
         );
     }
     if s.derive {
-        out.push_str(
-            "Store a conclusion with `core_derive` and its `source_handles`, never as a Fact. ",
-        );
+        out.push_str("Store a conclusion with `core_derive`, never as a Fact. ");
+    }
+    if s.interpret {
+        out.push_str("Store an assessment and its confidence with `core_interpret`. ");
     }
     if (s.remember || s.derive) && s.memory_spaces {
         out.push_str(
@@ -314,7 +309,7 @@ pub fn build_instructions(
         out.push_str("Pass `idempotency_key` on a write you might replay. ");
     }
     if s.how_to {
-        out.push_str("For everything else, read `proxiima://how-to`.");
+        out.push_str("For the rest, read `proxiima://how-to`.");
     }
     let trimmed = out.trim_end().len();
     out.truncate(trimmed);
@@ -1990,13 +1985,30 @@ mod tests {
     /// cuts the usage loop or the host's text.
     #[test]
     fn the_whole_text_fits_what_clients_show() {
-        let generated = build_instructions(&whole_surface(), &full_resource_set());
         let shown: usize = proxiima_core::ledger!(Proxiima.ToolSurface.clientInstructionsChars);
-        assert!(
-            generated.chars().count() + 2 + MAX_HOST_INSTRUCTIONS_CHARS <= shown,
-            "{} generated characters leave too little room",
-            generated.chars().count()
-        );
+        let whole = whole_surface();
+        let less_one = whole.iter().map(|left_out| {
+            let mut tools = whole.clone();
+            tools.remove(left_out);
+            tools
+        });
+        // A sentence can name another tool where the first one is not served.
+        for tools in std::iter::once(whole.clone()).chain(less_one) {
+            let generated = build_instructions(&tools, &full_resource_set());
+            assert!(
+                generated.chars().count() + 2 + MAX_HOST_INSTRUCTIONS_CHARS <= shown,
+                "{} generated characters leave too little room without {:?}",
+                generated.chars().count(),
+                whole.difference(&tools).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    /// A caller served no other write still reads which tool takes an assessment.
+    #[test]
+    fn a_lone_assessment_tool_is_named() {
+        let tools = [InterpretTool::NAME].into_iter().collect();
+        assert!(build_instructions(&tools, &BTreeSet::new()).contains("`core_interpret`"));
     }
 
     /// The text opens with when to use memory, before anything about its structure.
