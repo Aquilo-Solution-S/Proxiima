@@ -13,8 +13,8 @@ use crate::verbs::goal_write::{
 };
 use crate::verbs::schema::PayloadKind;
 use crate::{
-    GoalHandle, GoalNote, GoalPrerequisites, MAX_GOAL_NOTE_CHARS, MAX_GOAL_PAUSE_REASON_CHARS,
-    PauseReason, PendingWork, SchemaId, SchemaVersion,
+    GoalNote, GoalPrerequisites, MAX_GOAL_NOTE_CHARS, MAX_GOAL_PAUSE_REASON_CHARS, PauseReason,
+    PendingWork, SchemaId, SchemaVersion,
 };
 use crate::{Tool, ToolCtx, ToolError};
 use schemars::JsonSchema;
@@ -44,8 +44,9 @@ const EVIDENCE_DOC: &str =
 const MOTIVATED_BY_DOC: &str =
     "Perspective version UUIDs; modify: omit keeps the links, `[]` removes them.";
 const SPACE_DOC: &str = "Space key; omit for the default.";
-const PREREQUISITES_DOC: &str = "Series UUIDs (`goal_handle`) to be Achieved before `start`. Modify keeps them if omitted and `[]` clears them.";
-const FOLLOWS_DOC: &str = "Achieved series UUID (`goal_handle`) to follow up. Every version keeps it. It starts, grants or reopens nothing.";
+const PREREQUISITES_DOC: &str =
+    "Goal UUIDs to be Achieved before `start`. Modify keeps them if omitted and `[]` clears them.";
+const FOLLOWS_DOC: &str = "Achieved Goal UUID to follow up. Every version keeps it. It starts, grants or reopens nothing.";
 const NOTE_DOC: &str = "Why, stored trimmed with this change. Not evidence.";
 
 fn idempotency_key_doc() -> String {
@@ -151,7 +152,7 @@ pub const CORE_GOAL_ACTIONS: &[CoreActionMeta] = &[
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct GoalAccessArgs {
-    /// Goal series UUID.
+    /// Goal UUID: series or any version.
     pub goal_handle: String,
     /// Person or group UUID.
     pub subject: String,
@@ -170,14 +171,14 @@ pub struct GoalAccessArgs {
 }
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct GoalSubjectArgs {
-    /// Goal series UUID.
+    /// Goal UUID: series or any version.
     pub goal_handle: String,
     /// Person or group UUID.
     pub subject: String,
 }
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct GoalPublicationArgs {
-    /// Goal series UUID.
+    /// Goal UUID: series or any version.
     pub goal_handle: String,
     /// Memory version UUID.
     pub memory_id: String,
@@ -186,7 +187,7 @@ pub struct GoalPublicationArgs {
 }
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct GoalWorkArgs {
-    /// Goal series UUID.
+    /// Goal UUID: series or any version.
     pub goal_handle: String,
     /// Working series UUID.
     pub series: String,
@@ -605,12 +606,11 @@ async fn goal_set(ctx: ToolCtx, args: GoalSetArgs) -> Result<GoalWriteOutput, To
     let payload = encode_goal_payload(&ctx, args.payload)?;
     let (named, names_another_store) = local_evidence(&ctx, &args.evidence)?;
     let motivated_by = resolve_goal_motivations(&ctx, &args.motivated_by)?;
-    let prerequisites = goal_prerequisites(&args.prerequisites)?;
-    let follows = args
-        .follows
-        .as_deref()
-        .map(collaboration_goal)
-        .transpose()?;
+    let prerequisites = goal_prerequisites(&ctx, &args.prerequisites).await?;
+    let follows = match args.follows.as_deref() {
+        Some(goal) => Some(ctx.resolve_goal_series(goal).await?),
+        None => None,
+    };
     let topology = |evidence| {
         GoalTopologyWrite::new(motivated_by.clone(), Vec::new(), evidence)
             .map(|topology| {
@@ -651,18 +651,10 @@ async fn goal_set(ctx: ToolCtx, args: GoalSetArgs) -> Result<GoalWriteOutput, To
     Ok(format_goal_write_output(space.owner, &outcome))
 }
 
-fn collaboration_goal(raw: &str) -> Result<GoalHandle, ToolError> {
-    Ok(GoalHandle::new(crate::catalog::ids::parse_wire_uuid(raw)?))
-}
-
-/// The Goal series a write names as prerequisites, by handle; storage admits
-/// each against the Goal's own owner (`Proxiima.Goals.prerequisiteDeclarable`).
-fn goal_prerequisites(raw: &[String]) -> Result<GoalPrerequisites, ToolError> {
-    let handles = raw
-        .iter()
-        .map(|handle| collaboration_goal(handle))
-        .collect::<Result<Vec<_>, _>>()?;
-    GoalPrerequisites::new(handles).map_err(ToolError::from)
+/// The Goal series a write names as prerequisites; storage admits each
+/// against the Goal's own owner (`Proxiima.Goals.prerequisiteDeclarable`).
+async fn goal_prerequisites(ctx: &ToolCtx, raw: &[String]) -> Result<GoalPrerequisites, ToolError> {
+    GoalPrerequisites::new(ctx.resolve_each_goal_series(raw).await?).map_err(ToolError::from)
 }
 
 fn collaboration_subject(raw: &str) -> Result<crate::OwnerId, ToolError> {
@@ -687,11 +679,12 @@ async fn goal_grant_access(
     a: GoalAccessArgs,
 ) -> Result<GoalCollaborationOutput, ToolError> {
     let role = collaboration_role(&a)?;
+    let goal = ctx.resolve_goal_series(&a.goal_handle).await?;
     ctx.engine()
         .grant_goal_access(
             ctx.authz(),
             &crate::GoalAudienceGrantInput {
-                goal: collaboration_goal(&a.goal_handle)?,
+                goal,
                 subject: collaboration_subject(&a.subject)?,
                 role,
                 expires_at: a.expires_at,
@@ -700,7 +693,7 @@ async fn goal_grant_access(
         .await
         .map(|()| GoalCollaborationOutput {
             action: "grant_access".into(),
-            goal_handle: a.goal_handle,
+            goal_handle: goal.into_inner().to_string(),
             subject: Some(a.subject),
             memory_id: None,
             series: None,
@@ -712,16 +705,13 @@ async fn goal_revoke_access(
     ctx: ToolCtx,
     a: GoalSubjectArgs,
 ) -> Result<GoalCollaborationOutput, ToolError> {
+    let goal = ctx.resolve_goal_series(&a.goal_handle).await?;
     ctx.engine()
-        .revoke_goal_access(
-            ctx.authz(),
-            collaboration_goal(&a.goal_handle)?,
-            collaboration_subject(&a.subject)?,
-        )
+        .revoke_goal_access(ctx.authz(), goal, collaboration_subject(&a.subject)?)
         .await
         .map(|()| GoalCollaborationOutput {
             action: "revoke_access".into(),
-            goal_handle: a.goal_handle,
+            goal_handle: goal.into_inner().to_string(),
             subject: Some(a.subject),
             memory_id: None,
             series: None,
@@ -734,11 +724,12 @@ async fn goal_publish(
     a: GoalPublicationArgs,
 ) -> Result<GoalCollaborationOutput, ToolError> {
     let memory = ctx.resolve_memory(&a.memory_id)?;
+    let goal = ctx.resolve_goal_series(&a.goal_handle).await?;
     ctx.engine()
         .publish_to_goal(
             ctx.authz(),
             &crate::GoalPublicationInput {
-                goal: collaboration_goal(&a.goal_handle)?,
+                goal,
                 memory,
                 permitted_use: a.permitted_use,
             },
@@ -746,7 +737,7 @@ async fn goal_publish(
         .await
         .map(|()| GoalCollaborationOutput {
             action: "publish".into(),
-            goal_handle: a.goal_handle,
+            goal_handle: goal.into_inner().to_string(),
             subject: None,
             memory_id: Some(a.memory_id),
             series: None,
@@ -756,7 +747,7 @@ async fn goal_publish(
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct GoalUnpublishArgs {
-    /// Goal series UUID.
+    /// Goal UUID: series or any version.
     pub goal_handle: String,
     /// Memory version UUID.
     pub memory_id: String,
@@ -767,12 +758,13 @@ async fn goal_unpublish(
     a: GoalUnpublishArgs,
 ) -> Result<GoalCollaborationOutput, ToolError> {
     let memory = ctx.resolve_memory(&a.memory_id)?;
+    let goal = ctx.resolve_goal_series(&a.goal_handle).await?;
     ctx.engine()
-        .unpublish_from_goal(ctx.authz(), collaboration_goal(&a.goal_handle)?, memory)
+        .unpublish_from_goal(ctx.authz(), goal, memory)
         .await
         .map(|()| GoalCollaborationOutput {
             action: "unpublish".into(),
-            goal_handle: a.goal_handle,
+            goal_handle: goal.into_inner().to_string(),
             subject: None,
             memory_id: Some(a.memory_id),
             series: None,
@@ -785,18 +777,13 @@ async fn goal_bind_work(
     a: GoalWorkArgs,
 ) -> Result<GoalCollaborationOutput, ToolError> {
     let series = crate::engine::SeriesHandle::new(crate::catalog::ids::parse_wire_uuid(&a.series)?);
+    let goal = ctx.resolve_goal_series(&a.goal_handle).await?;
     ctx.engine()
-        .bind_goal_work(
-            ctx.authz(),
-            &crate::GoalWorkBindingInput {
-                goal: collaboration_goal(&a.goal_handle)?,
-                series,
-            },
-        )
+        .bind_goal_work(ctx.authz(), &crate::GoalWorkBindingInput { goal, series })
         .await
         .map(|()| GoalCollaborationOutput {
             action: "bind_work".into(),
-            goal_handle: a.goal_handle,
+            goal_handle: goal.into_inner().to_string(),
             subject: None,
             memory_id: None,
             series: Some(a.series),
@@ -809,18 +796,13 @@ async fn goal_unbind_work(
     a: GoalWorkArgs,
 ) -> Result<GoalCollaborationOutput, ToolError> {
     let series = crate::engine::SeriesHandle::new(crate::catalog::ids::parse_wire_uuid(&a.series)?);
+    let goal = ctx.resolve_goal_series(&a.goal_handle).await?;
     ctx.engine()
-        .unbind_goal_work(
-            ctx.authz(),
-            &crate::GoalWorkBindingInput {
-                goal: collaboration_goal(&a.goal_handle)?,
-                series,
-            },
-        )
+        .unbind_goal_work(ctx.authz(), &crate::GoalWorkBindingInput { goal, series })
         .await
         .map(|()| GoalCollaborationOutput {
             action: "unbind_work".into(),
-            goal_handle: a.goal_handle,
+            goal_handle: goal.into_inner().to_string(),
             subject: None,
             memory_id: None,
             series: Some(a.series),
@@ -1044,11 +1026,10 @@ async fn goal_modify(ctx: ToolCtx, args: GoalModifyArgs) -> Result<GoalWriteOutp
         Some(handles) => Some(resolve_goal_motivations(&ctx, handles)?),
         None => None,
     };
-    let prerequisites = args
-        .prerequisites
-        .as_deref()
-        .map(goal_prerequisites)
-        .transpose()?;
+    let prerequisites = match args.prerequisites.as_deref() {
+        Some(goals) => Some(goal_prerequisites(&ctx, goals).await?),
+        None => None,
+    };
     let request_id = IdempotencyKey::optional_or_generated("goal_modify", args.idempotency_key)
         .map_err(ToolError::InvalidInput)?;
     let mut request = GoalModifyRequest {
@@ -1120,7 +1101,7 @@ pub struct ChildGoalInput {
     pub evidence: Vec<String>,
     #[serde(default)]
     #[schemars(
-        description = "Existing series UUIDs to be Achieved first. Exclude children in this request."
+        description = "Existing Goal UUIDs to be Achieved first. Exclude children in this request."
     )]
     pub prerequisites: Vec<String>,
 }
@@ -1152,6 +1133,9 @@ async fn goal_decompose(
     let motivated_by = resolve_goal_motivations(&ctx, &args.motivated_by)?;
     let topology =
         GoalTopologyWrite::new(motivated_by, Vec::new(), Vec::new()).map_err(ToolError::from)?;
+    // The children often wait on the same Goals: one read names them all.
+    let waited_on = args.children.iter().flat_map(|child| &child.prerequisites);
+    let mut waited_on = ctx.resolve_each_goal_series(waited_on).await?.into_iter();
     let mut children = Vec::with_capacity(args.children.len());
     let mut names_another_store = false;
     for (index, child) in args.children.iter().enumerate() {
@@ -1160,7 +1144,10 @@ async fn goal_decompose(
         children.push(ChildGoalDraft {
             payload: encode_goal_payload(&ctx, child.payload.clone())?,
             evidence,
-            prerequisites: goal_prerequisites(&child.prerequisites)?,
+            prerequisites: GoalPrerequisites::new(
+                waited_on.by_ref().take(child.prerequisites.len()).collect(),
+            )
+            .map_err(ToolError::from)?,
             // Cannot fail: the root bound leaves room for every child key.
             request_id: root_key
                 .child(DECOMPOSE_CHILD_PREFIX, index)

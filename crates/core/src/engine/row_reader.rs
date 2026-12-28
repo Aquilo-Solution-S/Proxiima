@@ -14,7 +14,8 @@ use crate::verbs::query::{
     GoalLink, GoalLinks, MemoryLineageNode, MemoryLineageRequest, MemoryLineageResponse,
     QueryRequest, QueryResponse, UnreadTargets,
 };
-use crate::{MemoryId, MemoryKind, OwnerId};
+use crate::{GoalHandle, GoalId, MemoryId, MemoryKind, OwnerId};
+use std::collections::HashMap;
 
 /// The rows one context reads, for the length of one call.
 ///
@@ -47,7 +48,48 @@ impl Engine {
     }
 }
 
+/// The Goal series `named` names, given the series of the versions the caller
+/// reads ([`RowReader::goal_series`]). A caller may hold a Goal's own UUID or
+/// that of any version: a version names its series, and anything else is taken
+/// as a series, for the read or command that uses it to admit. Version ids and
+/// series handles are distinct UUIDs, so no version selects another Goal.
+pub(crate) fn series_named(read: &HashMap<GoalId, GoalHandle>, named: GoalId) -> GoalHandle {
+    read.get(&named)
+        .copied()
+        .unwrap_or_else(|| GoalHandle::new(named.into_inner()))
+}
+
 impl RowReader<'_> {
+    /// The series of each of `versions` this reader reads.
+    ///
+    /// # Errors
+    /// Returns authorization or storage failures.
+    pub(crate) async fn goal_series(
+        &self,
+        versions: &[GoalId],
+    ) -> Result<HashMap<GoalId, GoalHandle>, ProtocolError> {
+        let mut req = QueryRequest::readable();
+        req.entity_kind = Some(crate::EntityKind::Goal);
+        req.limit = u32::try_from(versions.len()).unwrap_or(u32::MAX);
+        req.goal_ids = versions.to_vec();
+        req.include_payloads = false;
+        // Not `Self::query`: whether the caller may close the Goal is no part
+        // of its name.
+        let rows = query_authorized(
+            &self.engine.storage.query,
+            self.authz.owner_scope(),
+            &self.engine.memory_schema_specs(),
+            &self.owners,
+            &req,
+        )
+        .await?;
+        Ok(rows
+            .goals
+            .into_iter()
+            .map(|row| (row.id, GoalHandle::new(row.handle)))
+            .collect())
+    }
+
     /// Read declared pins both ways around one star under the ordinary
     /// row-read authority. Targets remain unadmitted internal selectors.
     ///

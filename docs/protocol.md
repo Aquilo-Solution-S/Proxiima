@@ -181,8 +181,10 @@ row, `t` identifies one version and `handle` its series. A read of
 Goal read (`proxiima://goals`, `proxiima://goal/{id}`, its versions) names the
 version `goal` and the series `handle`. A `core_recall` sketch of a Goal and a
 Goal write name the version `handle`; the write names the series `goal_handle`.
-To change or split a Goal, `core_goal` takes its latest version; its fields
-`goal_handle`, `prerequisites` and `follows` take the series. Head queries and exact-version reads are
+To change or split a Goal, `core_goal` takes its latest version. Every other
+field that names a Goal by its series (`goal_handle`, `prerequisites`,
+`follows`, `working_goal`) and `proxiima://goal/{id}` take the series or any
+version the caller reads; `core_goal` answers with the series. Head queries and exact-version reads are
 different operations. A Goal handle read returns its current head; explicit
 version selectors can retrieve historical rows. An explicit `space` on a
 `proxiima://memory/{id}` read must be readable, including when the memory comes from
@@ -548,8 +550,8 @@ a current Goal grant that works the Goal
 reason and no count. It grants nothing: `mark_achieved` checks again where it
 commits.
 
-A Goal's `prerequisites` name other Goal series of its space, by series
-handle, that must be Achieved before it can `start`. `set`, each decompose
+A Goal's `prerequisites` name other Goals of its space, each by its series or
+any version the caller reads, that must be Achieved before it can `start`. `set`, each decompose
 child and `modify` declare them; a `modify` that omits the field keeps the
 list, `[]` clears it, and every lifecycle action carries it. A declaration
 names only an open or Achieved series other than the Goal's own
@@ -566,8 +568,8 @@ prerequisites are not achieved: `; a Goal audience's `start` reads the
 prerequisites as its reads do, so one it cannot read keeps it `Blocked`. An Abandoned prerequisite stays until a
 `modify` removes it. `mark_achieved` does not wait on prerequisites.
 
-A `set` may name in `follows` the series handle of an Achieved Goal of its
-space that the new Goal follows up
+A `set` may name in `follows` an Achieved Goal of its space that the new Goal
+follows up
 ([`Proxiima.Goals.followDeclarable`](ledger.md#goals)); anything else is
 refused with the message `follows must name an Achieved goal of this space`,
 which does not say whether such a series exists. Every later version keeps it

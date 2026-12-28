@@ -319,11 +319,9 @@ fn named_sources(
 }
 
 async fn derive_call(ctx: ToolCtx, args: DeriveArgs) -> Result<DeriveOutput, ToolError> {
-    let destination = super::util::resolve_destination(
-        &ctx,
-        args.space.as_deref(),
-        args.working_goal.as_deref(),
-    )?;
+    let destination =
+        super::util::resolve_destination(&ctx, args.space.as_deref(), args.working_goal.as_deref())
+            .await?;
     let supersedes = parse_revised_version(args.supersedes.as_deref(), args.if_head)?;
     let authored = authored_derivation(
         &ctx,

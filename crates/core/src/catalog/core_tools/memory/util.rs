@@ -15,7 +15,7 @@ pub(super) fn parse_conversation_id(raw: &str) -> Result<&str, ToolError> {
 }
 
 /// Parse the authoring destination once for source resolution and admission.
-pub(super) fn resolve_destination(
+pub(super) async fn resolve_destination(
     ctx: &ToolCtx,
     space: Option<&str>,
     working_goal: Option<&str>,
@@ -26,7 +26,7 @@ pub(super) fn resolve_destination(
             "space and working_goal are mutually exclusive".into(),
         )),
         (None, Some(goal)) => Ok(crate::MemoryDestination::WorkingGoal(
-            crate::GoalHandle::new(crate::catalog::ids::parse_wire_uuid(goal)?),
+            ctx.resolve_goal_series(goal).await?,
         )),
         (space, None) => Ok(crate::MemoryDestination::Owner(
             super::super::memory_spaces::resolve_space_owner(
@@ -231,10 +231,10 @@ mod tests {
         )
     }
 
-    #[test]
-    fn authoring_destination_refuses_both_space_and_working_goal() {
+    #[tokio::test]
+    async fn authoring_destination_refuses_both_space_and_working_goal() {
         assert!(matches!(
-            super::resolve_destination(&test_ctx(), Some("personal"), Some("goal")),
+            super::resolve_destination(&test_ctx(), Some("personal"), Some("goal")).await,
             Err(ToolError::InvalidInput(_))
         ));
     }

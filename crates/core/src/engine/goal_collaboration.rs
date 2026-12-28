@@ -109,7 +109,7 @@ impl Engine {
             .await
             .map_err(super::goal_write::map_goal_storage_error)?;
         let Some(controller) = controller else {
-            return Err(self.goal_not_found(scope, goal, change).await?);
+            return Err(ProtocolError::not_found("Goal not found"));
         };
         let shown = authz.shown();
         let input = AuthzInput {
@@ -165,31 +165,6 @@ impl Engine {
                     operation,
                 })
                 .is_ok()
-        })
-    }
-
-    /// The refusal for a handle that names no Goal head: when it is a Goal
-    /// revision the caller can read, the answer names the field that carries
-    /// the Goal's own handle.
-    async fn goal_not_found(
-        &self,
-        scope: &crate::OwnerScope,
-        goal: GoalHandle,
-        change: GoalCollaborationChange,
-    ) -> Result<ProtocolError, ProtocolError> {
-        let revision = self
-            .storage()
-            .goal_command
-            .goal_collaboration
-            .goal_handle_for_version(scope, crate::GoalId::new(goal.into_inner()))
-            .await
-            .map_err(super::goal_write::map_goal_storage_error)?;
-        Ok(match revision {
-            Some(_) => ProtocolError::invalid_argument(
-                change.goal_field(),
-                "this is a Goal revision's handle (`handle`); pass the Goal's own `goal_handle`",
-            ),
-            None => ProtocolError::not_found("Goal not found"),
         })
     }
 

@@ -918,8 +918,8 @@ fn push_goals(out: &mut String, s: Surface, advertised: &BTreeSet<&str>) {
         push_actions(out, advertised, &lifecycle);
         if any(&collaboration) {
             out.push_str(
-                "\nSharing, publishing and binding name a Goal by its stable series UUID, \
-                 `goal_handle`, and return it:\n\n",
+                "\nSharing, publishing and binding take the series or any version of a Goal as \
+                 `goal_handle`, and return the series:\n\n",
             );
             push_actions(out, advertised, &collaboration);
         }

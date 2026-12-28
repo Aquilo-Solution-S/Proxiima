@@ -35,7 +35,7 @@ use uuid::Uuid;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-const NOT_DECLARABLE: &str = "a goal prerequisite must name an open or achieved goal series";
+const NOT_DECLARABLE: &str = "a goal prerequisite must name an open or achieved goal";
 const OWN_SERIES: &str = "a goal cannot be its own prerequisite";
 const CYCLE: &str = "goal prerequisites would close a cycle";
 const DESCENDANT: &str = "a goal cannot wait on its own descendant";

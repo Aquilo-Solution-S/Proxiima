@@ -206,10 +206,7 @@ pub enum PrerequisiteRefusal {
     OwnSeries,
     /// A declared series is Abandoned, gone or unreadable
     /// (`Proxiima.Goals.prerequisiteDeclarable`).
-    #[error(
-        "a goal prerequisite must name an open or achieved goal series of the same space \
-         by its series handle"
-    )]
+    #[error("a goal prerequisite must name an open or achieved goal of the same space")]
     NotDeclarable,
     #[error("a goal cannot wait on its own descendant")]
     Descendant,

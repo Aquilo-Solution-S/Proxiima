@@ -51,9 +51,9 @@ impl Tool for ForkTool {
                 (Some(owner), None) => MemoryDestination::Owner(crate::OwnerId::new(
                     crate::catalog::ids::parse_wire_uuid(&owner)?,
                 )),
-                (None, Some(goal)) => MemoryDestination::WorkingGoal(crate::GoalHandle::new(
-                    crate::catalog::ids::parse_wire_uuid(&goal)?,
-                )),
+                (None, Some(goal)) => {
+                    MemoryDestination::WorkingGoal(ctx.resolve_goal_series(&goal).await?)
+                }
                 (None, None) | (Some(_), Some(_)) => {
                     return Err(ToolError::InvalidInput(
                         "provide exactly one of owner or working_goal".into(),

@@ -10,6 +10,8 @@ use std::sync::Mutex;
 /// Owners the hook vetoes every `Read` on. Each test uses fresh owners, so
 /// the shared statics never mix two tests' decisions.
 static VETOED: Mutex<Vec<OwnerId>> = Mutex::new(Vec::new());
+/// Owners the hook vetoes a `Read` on when the named tool makes it.
+static VETOED_TO_TOOL: Mutex<Vec<(OwnerId, &'static str)>> = Mutex::new(Vec::new());
 /// Every `Read` decision the observers saw: `(resolved owner, outcome)`.
 static READ_EVENTS: Mutex<Vec<(OwnerId, AuthzOutcome)>> = Mutex::new(Vec::new());
 
@@ -18,7 +20,12 @@ struct ReadVetoHook;
 
 impl AuthorizationHook for ReadVetoHook {
     fn veto(&self, input: &AuthzInput<'_>) -> Result<(), AuthzVeto> {
-        let vetoed = VETOED.lock().expect("veto set").contains(input.resolved);
+        let tool = input.authz.invoking_tool().map(|tool| tool.name);
+        let vetoed = VETOED.lock().expect("veto set").contains(input.resolved)
+            || tool.is_some_and(|tool| {
+                let to_tool = VETOED_TO_TOOL.lock().expect("tool veto set");
+                to_tool.contains(&(*input.resolved, tool))
+            });
         if vetoed && matches!(input.operation, AuthzOperation::Read { .. }) {
             return Err(AuthzVeto("host veto on this owner".into()));
         }
@@ -633,4 +640,88 @@ async fn a_host_read_veto_hides_a_spaces_goals_alone() {
     }
     .await;
     result.expect("goal veto test failed");
+}
+
+/// A Goal version of a vetoed space is no other name of its Goal: a write that
+/// takes a Goal's series answers it as an absent id.
+#[tokio::test]
+async fn a_host_read_veto_keeps_a_goal_version_from_naming_its_goal() {
+    let split_db = clone_split_core_db("proxiima_core_goal_version_veto")
+        .await
+        .expect("PG required for tests");
+    let (runtime_url, platform_url) = (
+        split_db.runtime_url().to_owned(),
+        split_db.platform_url().to_owned(),
+    );
+
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let personal = OwnerId::from(UserId::new(Uuid::now_v7()));
+        let group = OwnerId::from(GroupId::new(Uuid::now_v7()));
+        let built = Proxiima::<ReadVetoApp>::app()
+            .configure(|b| {
+                b.database_url(runtime_url.clone())
+                    .store_number(0)
+                    .platform_database_url(platform_url.clone())
+                    .owner(personal)
+                    .served_surface(proxiima_core::ServedSurface::All)
+            })
+            .build()
+            .await?;
+        let tools = built.host().core_mcp_tools();
+        let authz = super::stored(
+            split_db.name(),
+            space_authz(personal, vec![personal, group], Role::admin()),
+        )
+        .await?;
+        let shared = server_issued_group_space_selector(&tools, authz.clone(), personal).await;
+        let call = |args| call_test_model_tool(&tools, authz.clone(), personal, "core_goal", args);
+        let waiting_on = |goal: &str| {
+            call(
+                serde_json::json!({"action": "set", "schema_id": "core/simple-text-v1",
+                "space": shared, "title": "waits", "text": "waits", "prerequisites": [goal]}),
+            )
+        };
+        let share = |goal: &str| {
+            call(
+                serde_json::json!({"action": "grant_access", "goal_handle": goal,
+                "subject": Uuid::now_v7(), "read_ceiling": "None", "write_ceiling": "None"}),
+            )
+        };
+        let goal = call(
+            serde_json::json!({"action": "set", "schema_id": "core/simple-text-v1",
+            "space": shared, "title": "first", "text": "first"}),
+        )
+        .await?;
+        let (version, series) = (
+            goal["handle"].as_str().ok_or("handle")?,
+            goal["goal_handle"].as_str().ok_or("goal_handle")?,
+        );
+        waiting_on(version).await?;
+        share(version).await?;
+
+        // Closed to the calling tool alone: the lookup asks as that tool.
+        VETOED_TO_TOOL
+            .lock()
+            .expect("tool veto set")
+            .push((group, "core_goal"));
+        // The series still names the Goal, so only the lookup is closed.
+        waiting_on(series).await?;
+        share(series).await?;
+        let absent = absent_local_id(version)?;
+        for (vetoed, missing) in [
+            (waiting_on(version).await, waiting_on(&absent).await),
+            (share(version).await, share(&absent).await),
+        ] {
+            assert_eq!(
+                observed(&vetoed.expect_err("a vetoed version"), version),
+                observed(&missing.expect_err("an absent version"), &absent)
+            );
+        }
+
+        built.shutdown().await;
+        Ok(())
+    }
+    .await;
+
+    result.expect("goal version veto test failed");
 }

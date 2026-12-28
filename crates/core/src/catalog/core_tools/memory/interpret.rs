@@ -182,7 +182,8 @@ async fn prepare_interpretation(
     let guided_by = resolve_guided_goals(ctx, &args.guided_by)?;
     let supersedes = super::util::parse_revised_version(args.supersedes.as_deref(), args.if_head)?;
     let destination =
-        super::util::resolve_destination(ctx, args.space.as_deref(), args.working_goal.as_deref())?;
+        super::util::resolve_destination(ctx, args.space.as_deref(), args.working_goal.as_deref())
+            .await?;
     let retained = match supersedes {
         Some(revised) => ctx
             .engine()

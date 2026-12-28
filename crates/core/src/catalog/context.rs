@@ -1,4 +1,5 @@
-use crate::{GoalId, MemoryId, MemoryKind, ToolCtx, ToolError};
+use crate::engine::row_reader::series_named;
+use crate::{GoalHandle, GoalId, MemoryId, MemoryKind, ToolCtx, ToolError};
 
 #[allow(clippy::unused_self)]
 impl ToolCtx {
@@ -18,6 +19,40 @@ impl ToolCtx {
     /// Returns invalid input for any other spelling.
     pub fn resolve_goal(&self, raw: &str) -> Result<GoalId, ToolError> {
         super::ids::parse_wire_uuid(raw).map(GoalId::new)
+    }
+
+    /// The Goal series `raw` names, by its own UUID or by that of any version
+    /// this call reads. A UUID that is no such version stays the series it is
+    /// taken for, unchecked: the read or command that uses it admits it.
+    ///
+    /// # Errors
+    ///
+    /// Returns invalid input for anything but a bare UUID, or an engine read
+    /// failure.
+    pub(crate) async fn resolve_goal_series(&self, raw: &str) -> Result<GoalHandle, ToolError> {
+        let named = self.resolve_goal(raw)?;
+        let reader = self.engine().row_reader(self.authz()).await?;
+        Ok(series_named(&reader.goal_series(&[named]).await?, named))
+    }
+
+    /// [`Self::resolve_goal_series`] of each of `raw`, in the same order.
+    pub(crate) async fn resolve_each_goal_series(
+        &self,
+        raw: impl IntoIterator<Item = &String>,
+    ) -> Result<Vec<GoalHandle>, ToolError> {
+        let named = raw
+            .into_iter()
+            .map(|goal| self.resolve_goal(goal))
+            .collect::<Result<Vec<_>, _>>()?;
+        if named.is_empty() {
+            return Ok(Vec::new());
+        }
+        let reader = self.engine().row_reader(self.authz()).await?;
+        let read = reader.goal_series(&named).await?;
+        Ok(named
+            .iter()
+            .map(|goal| series_named(&read, *goal))
+            .collect())
     }
 
     /// Resolve the layer of a readable stored memory, without trusting the caller.

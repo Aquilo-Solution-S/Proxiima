@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::GoalId;
 use crate::OwnerId;
 use crate::catalog::cursor as wire_cursor;
-use crate::engine::row_reader::RowReader;
+use crate::engine::row_reader::{RowReader, series_named};
 use crate::verbs::goal_write::{GoalState, GoalStateParseError};
 use crate::verbs::query::{EntityKind, QueryCursor, QueryPage, QueryRequest, SupersessionStatus};
 use crate::{ToolCtx, ToolError};
@@ -351,7 +351,7 @@ pub(super) async fn read_goal(
     named: GoalId,
 ) -> Result<GoalRead, ToolError> {
     let id = named.into_inner();
-    let handle = series_handle(reader, id).await?;
+    let handle = series_named(&reader.goal_series(&[named]).await?, named).into_inner();
     let mut req = QueryRequest::readable();
     req.entity_kind = Some(EntityKind::Goal);
     req.goal_handles = vec![handle];
@@ -383,10 +383,10 @@ pub async fn goal_versions(
     ctx: ToolCtx,
     args: GoalVersionsArgs,
 ) -> Result<GoalVersionsOutput, ToolError> {
-    let id = ctx.resolve_goal(&args.goal)?.into_inner();
+    let named = ctx.resolve_goal(&args.goal)?;
     let limit = super::resolve_page_limit(args.limit)?;
     let reader = ctx.engine().row_reader(ctx.authz()).await?;
-    let handle = series_handle(&reader, id).await?;
+    let handle = series_named(&reader.goal_series(&[named]).await?, named).into_inner();
     let after = args
         .cursor
         .as_deref()
@@ -455,19 +455,6 @@ fn decode_versions_cursor(raw: &str, handle: uuid::Uuid) -> Result<QueryCursor, 
         handle,
         goal_id: GoalId::new(pos.goal_id),
     })
-}
-
-/// The series a `<uuid>` names. A readable version resolves to its series;
-/// anything else is taken as a series handle. Version ids and handles are
-/// distinct UUIDs, so the version lookup cannot select another series.
-async fn series_handle(reader: &RowReader<'_>, id: uuid::Uuid) -> Result<uuid::Uuid, ToolError> {
-    let mut req = QueryRequest::readable();
-    req.entity_kind = Some(EntityKind::Goal);
-    req.goal_ids = vec![GoalId::new(id)];
-    req.limit = 1;
-    req.include_payloads = false;
-    let response = reader.query(&req).await?;
-    Ok(response.goals.first().map_or(id, |version| version.handle))
 }
 
 fn project_goals(ctx: &ToolCtx, rows: Vec<crate::verbs::query::GoalRow>) -> Vec<GoalItem> {
