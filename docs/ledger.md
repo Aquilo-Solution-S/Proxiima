@@ -12304,7 +12304,7 @@ a search takes, never what it answers.
 
 **conversation hits max** = 8: The most conversation turns a search answers apart from the memories.
 
-**recall conversations max** = 3: The most conversation turns a recall answers apart from its sketches.
+**recall conversations max** = 8: The most conversation turns a recall answers apart from its sketches.
 
 **copies read per hit** = 4: Turns read for each one shown, so that copies are merged before the list is cut.
 

@@ -136,7 +136,7 @@ async fn stored_turns_move_no_memory_of_a_search() -> TestResult {
         )
         .await?;
     assert_eq!(apart(&wide, "memory").len(), 8);
-    assert_eq!(apart(&recalled, "handle").len(), 3);
+    assert_eq!(apart(&recalled, "handle").len(), 8);
     assert_eq!(recalled["conversations"]["has_more"], true);
 
     // Requests whose own filters admit no turn answer none anywhere.
@@ -403,6 +403,51 @@ async fn a_recall_shows_the_later_decision_first() -> TestResult {
     );
     assert_eq!(turns[2]["turn"]["said_at"], Value::Null);
     assert_eq!(recalled["conversations"]["has_more"], false);
+    env.shutdown().await;
+    Ok(())
+}
+
+/// The word that holds now often says less of the question than the talk it
+/// replaces: a recall answers it beside the turns that match better, first.
+#[tokio::test]
+async fn a_recall_shows_a_later_decision_that_matches_less() -> TestResult {
+    let env = Env::new("proxiima_turns_later_less").await?;
+    let mut newest_first = Vec::new();
+    for (turn, text) in [
+        "which day is best for the harbour market stall",
+        "the harbour market stall day could be friday",
+        "friday is the day for the harbour market stall",
+        "the harbour market stall has its day then",
+        "print the harbour market stall day on the sign",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let said = say(&env, "codex/first", text, Some(i64::try_from(turn)?)).await?;
+        newest_first.insert(0, said);
+    }
+    let later = say(
+        &env,
+        "claude-code/later",
+        "make the stall saturday after all",
+        Some(20),
+    )
+    .await?;
+
+    // Control: the later decision is not among the three best matches.
+    let question = "harbour market stall day";
+    let best = env
+        .call(RECALL, json!({"question": question, "limit": 3}))
+        .await?;
+    let shown = apart(&best, "handle");
+    assert_eq!(shown.len(), 3, "{best}");
+    assert!(!shown.contains(&later), "{best}");
+    assert_eq!(best["conversations"]["has_more"], true, "{best}");
+
+    let recalled = env.call(RECALL, json!({"question": question})).await?;
+    newest_first.insert(0, later);
+    assert_eq!(apart(&recalled, "handle"), newest_first, "{recalled}");
+    assert_eq!(recalled["conversations"]["has_more"], false, "{recalled}");
     env.shutdown().await;
     Ok(())
 }

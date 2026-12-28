@@ -46,7 +46,7 @@ def listingPageSizeMax : Nat := 1000
 def conversationHitsMax : Nat := 8
 
 /-- The most conversation turns a recall answers apart from its sketches. -/
-def recallConversationsMax : Nat := 3
+def recallConversationsMax : Nat := 8
 
 /-- Turns read for each one shown, so that copies are merged before the list is cut. -/
 def copiesReadPerHit : Nat := 4

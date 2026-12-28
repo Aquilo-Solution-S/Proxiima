@@ -342,9 +342,11 @@ hits in the shape of `memories`, in the request's `order`, and `has_more` says
 that more turns matched than are shown.
 
 `core_recall` with a `question`, and with `kind` omitted or `Fact`, answers
-`conversations` too: the best three matches as sketches with `handle`, `space`,
-`sketch` and `turn`, newest first, those without a known time last. A sketch is
-cut short, so search before relying on one.
+`conversations` too: the best matches as sketches with `handle`, `space`,
+`sketch` and `turn`, newest first, those without a known time last. It shows at
+most `limit` of them, and never more than
+[`Proxiima.Search.recallConversationsMax`](ledger.md#search). A sketch is cut
+short, so search before relying on one.
 
 With a `query`, a turn's `since`, `until` and recency are the time it was
 said, whatever `time_basis` the request sends for its other memories

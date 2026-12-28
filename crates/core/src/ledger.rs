@@ -1171,7 +1171,7 @@ macro_rules! ledger {
     };
     // The most conversation turns a recall answers apart from its sketches.
     (Proxiima.Search.recallConversationsMax) => {
-        3
+        8
     };
     // Turns read for each one shown, so that copies are merged before the list is cut.
     (Proxiima.Search.copiesReadPerHit) => {

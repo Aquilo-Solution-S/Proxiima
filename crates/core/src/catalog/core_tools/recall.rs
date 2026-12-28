@@ -98,8 +98,8 @@ pub struct RecallConversations {
     /// `Proxiima.Search.recallConversationsMax`, newest first; turns without a
     /// known time stand last (`Proxiima.Query.standsBefore`).
     pub turns: Vec<RecallTurn>,
-    /// Whether more turns matched than are shown; `core_search_memories`
-    /// answers more of them.
+    /// Whether more turns matched than are shown: `core_search_memories` with
+    /// `schema_id: "core/utterance-v1"` pages through all of them.
     pub has_more: bool,
 }
 
