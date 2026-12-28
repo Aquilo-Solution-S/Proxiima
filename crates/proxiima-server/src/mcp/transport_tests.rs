@@ -2583,6 +2583,7 @@ async fn instructions_follow_what_behaviors_show() {
     let host = stub_host_behaving(Hiding {
         hidden: &[
             "core_remember",
+            "core_decide",
             "core_derive",
             "core_interpret",
             "core_search_memories",

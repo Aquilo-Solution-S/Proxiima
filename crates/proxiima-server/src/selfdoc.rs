@@ -222,7 +222,7 @@ pub fn build_instructions(
     advertised_resources: &BTreeSet<&str>,
 ) -> String {
     let s = Surface::from_advertised(advertised_tools, advertised_resources);
-    if !s.remember && !s.derive && !s.interpret && !s.search && !s.recall && !s.think {
+    if !(s.remember || s.decide || s.derive || s.interpret || s.search || s.recall || s.think) {
         return String::new();
     }
 
@@ -232,11 +232,9 @@ pub fn build_instructions(
         "Proxiima is the user's memory, shared by all their agents. Use it without being asked:",
     );
     if s.recall {
-        out.push_str(
-            " before you start a task, recall what it holds about the task (`core_recall`);",
-        );
+        out.push_str(" before you start a task, recall what it holds about it (`core_recall`);");
     } else if s.search {
-        out.push_str(" before you start a task, search it for the task (`core_search_memories`);");
+        out.push_str(" before you start a task, search it for that (`core_search_memories`);");
     }
     if s.decide {
         let _ = write!(
@@ -273,8 +271,16 @@ pub fn build_instructions(
         out.push_str(
             "Quote a decision's choice and its reason, also from an earlier message. An idea, a \
              wish, an open question, a supposition, a one-time exception, a task or somebody \
-             else's decision is none. Replace a decision the user takes back. ",
+             else's decision is none. ",
         );
+    }
+    if let Some(what) = match (s.remember, s.decide) {
+        (true, true) => Some("note or decision"),
+        (true, false) => Some("note"),
+        (false, true) => Some("decision"),
+        (false, false) => None,
+    } {
+        let _ = write!(out, "Supersede a {what} that no longer holds. ");
     }
 
     if let Some(read) = hydrate_read(s) {
@@ -2091,10 +2097,6 @@ mod tests {
             with.contains("its reason, also from an earlier message"),
             "{with}"
         );
-        assert!(
-            with.contains("Replace a decision the user takes back."),
-            "{with}"
-        );
         let mut tools = whole_surface();
         tools.remove(DecideTool::NAME);
         let without = build_instructions(&tools, &resources);
@@ -2102,7 +2104,29 @@ mod tests {
             without.contains("a preference, a decision, who does what or another lasting fact"),
             "{without}"
         );
-        assert!(!without.contains("takes back"), "{without}");
+    }
+
+    /// The text asks to supersede what the caller's tools write, and nothing else.
+    #[test]
+    fn instructions_supersede_what_the_tools_write() {
+        let asks = |tools: &[&'static str]| {
+            let tools = tools.iter().copied().collect();
+            let text = build_instructions(&tools, &BTreeSet::new());
+            let start = text.find("Supersede ")?;
+            text[start..].split_inclusive('.').next().map(str::to_owned)
+        };
+        let (note, decision) = (RememberTool::NAME, DecideTool::NAME);
+        for (tools, sentence) in [
+            (
+                vec![note, decision],
+                "Supersede a note or decision that no longer holds.",
+            ),
+            (vec![note], "Supersede a note that no longer holds."),
+            (vec![decision], "Supersede a decision that no longer holds."),
+        ] {
+            assert_eq!(asks(&tools).as_deref(), Some(sentence), "{tools:?}");
+        }
+        assert_eq!(asks(&[RecallTool::NAME]), None);
     }
 
     #[test]
