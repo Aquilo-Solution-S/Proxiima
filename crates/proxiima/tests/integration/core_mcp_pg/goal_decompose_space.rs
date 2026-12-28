@@ -87,19 +87,29 @@ async fn a_decomposition_without_space_stays_in_the_parents_space() {
                 owner.into_inner().to_string(),
                 "{title}: {decomposed}"
             );
-            let refusal = call_test_model_tool(
-                &tools,
-                outsider_authz.clone(),
-                outsider,
-                "core_goal",
-                decompose(&parent["handle"], &format!("outsider-{title}")),
-            )
-            .await
-            .expect_err("a Goal outside the caller's reach cannot be decomposed");
-            assert!(
-                refusal.to_string().contains("Goal not found"),
-                "{title}: {refusal}"
-            );
+            // One refusal for a series, which a Goal read calls `handle`, for
+            // no Goal at all and for one outside the caller's reach.
+            let absent = serde_json::json!(uuid::Uuid::now_v7());
+            for (case, caller, authz, named) in [
+                ("series", member, &authz, &parent["goal_handle"]),
+                ("absent", member, &authz, &absent),
+                ("outsider", outsider, &outsider_authz, &parent["handle"]),
+            ] {
+                let refusal = call_test_model_tool(
+                    &tools,
+                    authz.clone(),
+                    caller,
+                    "core_goal",
+                    decompose(named, &format!("{case}-{title}")),
+                )
+                .await
+                .expect_err("no Goal version the caller may edit");
+                assert_eq!(
+                    refusal.to_string(),
+                    "tool error (NotFound): Goal not found; a Goal read names it `goal`, not `handle`",
+                    "{title}, {case}"
+                );
+            }
         }
 
         built.shutdown().await;

@@ -46,8 +46,8 @@ fields, and the handles they take. This skill only puts them in order.
    server refuses a stale one. Granting, publishing and binding return the
    stable `goal_handle`, which does not change. `decompose` leaves the parent's
    head as it is and returns one head per child. Take the handle from the last
-   reply or from a fresh read (`proxiima://goal/{id}`), never from earlier in
-   the conversation. Use `start` to claim an Active goal as InProgress and
+   reply that changed the goal or from a fresh read (`proxiima://goal/{id}`,
+   where it is `goal`), never from earlier in the conversation. Use `start` to claim an Active goal as InProgress and
    `release` to return it to Active if work stops before finishing. Pause
    (`pending=keep` unless the queued work no longer makes sense, with a clear
    `reason` explaining why) when the goal is blocked, and `abandon` one that no

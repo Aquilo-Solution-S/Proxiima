@@ -38,7 +38,7 @@ const _: () = {
 // One description per field every action shares, so the rendered schema
 // carries one line per field instead of one per action; the per-action
 // teaching is in `proxiima://how-to`.
-const GOAL_HANDLE_DOC: &str = "Latest head handle.";
+const GOAL_HANDLE_DOC: &str = "Latest: `goal` of a Goal read, else `handle`.";
 const EVIDENCE_DOC: &str =
     "Fact or Abstraction UUIDs; modify: omit keeps the links, `[]` removes them.";
 const MOTIVATED_BY_DOC: &str =
@@ -313,7 +313,7 @@ impl Tool for CoreGoalTool {
     const OPEN_WORLD: bool = true;
     const NAME: &'static str = protocol_tool::CORE_GOAL;
     const TITLE: &'static str = "Goals";
-    const DESCRIPTION: &'static str = "Write Goals: create, decompose, start, release, pause, resume, abandon, edit, achieve, share, publish, or bind work (latest head handle; pause needs pending=keep|discard and reason). Read via proxiima://goals or proxiima://goal/{id}.";
+    const DESCRIPTION: &'static str = "Write Goals: create, decompose, start, release, pause, resume, abandon, edit, achieve, share, publish, or bind work (pause needs pending and reason). Read via proxiima://goals or proxiima://goal/{id}.";
     const PRODUCES_SCHEMA_IDS: &'static [&'static str] = CORE_GOAL_PRODUCES_SCHEMA_IDS;
     // A Goal command's effect: `Proxiima.Goals.commandEffect`.
     const ACTION_ARG_SPECS: &'static [ActionArgSpec] = &[
@@ -906,10 +906,10 @@ async fn existing_goal(
         .goals
         .into_iter()
         .next()
-        .ok_or_else(|| ToolError::NotFound("Goal not found".into()))?;
+        .ok_or_else(|| ToolError::NotFound(crate::engine::GOAL_NOT_FOUND.into()))?;
     // `Proxiima.Goals.editSpaceMatches`.
     if selected.is_some_and(|space| space.owner != row.owner) {
-        return Err(ToolError::NotFound("Goal not found".into()));
+        return Err(ToolError::NotFound(crate::engine::GOAL_NOT_FOUND.into()));
     }
     Ok(row)
 }
@@ -1094,7 +1094,7 @@ async fn goal_modify(ctx: ToolCtx, args: GoalModifyArgs) -> Result<GoalWriteOutp
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct GoalDecomposeArgs {
-    #[schemars(description = "Parent's head handle.")]
+    #[schemars(description = "The parent's latest version.")]
     pub parent_goal: String,
     #[schemars(
         length(min = 1, max = MAX_CHILD_GOALS),

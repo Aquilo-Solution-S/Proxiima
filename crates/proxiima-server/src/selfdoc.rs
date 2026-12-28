@@ -840,12 +840,12 @@ fn goal_lifecycle_guide(s: Surface) -> Vec<(&'static str, String)> {
         (
             a::CORE_GOAL_DECOMPOSE,
             "- **decompose** creates Active child Goals under `parent_goal`, which must be an \
-             Active or InProgress goal named by its latest head handle. A child carries payload \
-             fields (`schema_id`, `schema_version`, `title`, `text`, `body`) and `evidence`; \
+             Active or InProgress goal named by its latest version (`goal` in a Goal read). A child \
+             carries payload fields (`schema_id`, `schema_version`, `title`, `text`, `body`) and `evidence`; \
              `motivated_by`, `space` and the required `idempotency_key` belong to the call, and \
              each child's key derives from that key. The parent keeps its head; the reply holds \
              one head per child. A parent closes only after its children close. An omitted \
-             `space` is the session default."
+             `space` is the parent's owner."
                 .to_owned(),
         ),
     ]
@@ -905,9 +905,9 @@ fn push_goals(out: &mut String, s: Surface, advertised: &BTreeSet<&str>) {
         out.push_str(
             "`core_goal` writes a Goal and its lifecycle. Each `action` takes only the fields the \
              schema lists for it, and every field's bounds are in the schema. A lifecycle action \
-             names the Goal by its latest head handle (`goal`) and returns the Goal's new head \
-             handle; a stale handle is refused. `idempotency_key` is optional unless the schema \
-             requires it for the action; see Idempotency.\n\n",
+             names the Goal by its latest version. A version's UUID is `goal` in a Goal read and \
+             `handle` in a recall and in the answer of a write, whose `goal_handle` is the series; \
+             a version that is not the latest is refused. `idempotency_key` is optional unless the schema requires it for the action; see Idempotency.\n\n",
         );
         push_actions(out, advertised, &lifecycle);
         if any(&collaboration) {

@@ -140,7 +140,7 @@ pub(super) async fn active_head_series(
         Ok(series)
     } else {
         Err(StorageError::Conflict(
-            "parent_goal is not current head".into(),
+            "parent_goal is not the latest version of its Goal; read the Goal for it".into(),
         ))
     }
 }

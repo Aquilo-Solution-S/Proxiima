@@ -22,6 +22,10 @@ use crate::verbs::goal_write::{
 use crate::verbs::schema::PayloadKind;
 use crate::{EntityKind, FactPayload, GoalChangeV1, GoalPayload, MemoryId, SchemaVersion};
 
+/// An edit names a Goal by a version. In a Goal read `handle` is the series,
+/// and no version has its UUID; a recall's and a write's `handle` is a version.
+pub(crate) const GOAL_NOT_FOUND: &str = "Goal not found; a Goal read names it `goal`, not `handle`";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GoalCreatePayloadWriteRequest {
     pub owner: crate::OwnerId,
@@ -144,7 +148,7 @@ impl Engine {
             .goal_handle_for_version(scope, prior)
             .await
             .map_err(map_goal_storage_error)?
-            .ok_or_else(|| ProtocolError::not_found("Goal not found"))?;
+            .ok_or_else(|| ProtocolError::not_found(GOAL_NOT_FOUND))?;
         self.goal_command_permit(
             authz,
             goal,

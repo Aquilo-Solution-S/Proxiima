@@ -98,7 +98,7 @@ struct GoalIsNotASearchKind;
 
 impl std::fmt::Display for GoalIsNotASearchKind {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("Goal is not a search kind")
+        formatter.write_str("Goal is not a search kind; find Goals with core_recall kind=Goal")
     }
 }
 

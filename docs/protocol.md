@@ -93,9 +93,9 @@ A refusal answers
 host decides share and give in its authorization hook
 (`AuthzOperation::DecisionShare`).
 
-Goal creation and decomposition use the optional `space` selector, defaulting
-to the session owner. Existing Goal edits resolve the named Goal's owner when
-`space` is omitted; an explicit space narrows that selection.
+Goal creation uses the optional `space` selector, defaulting to the session
+owner. A decomposition and the edits of an existing Goal resolve the named Goal's
+owner when `space` is omitted; an explicit space narrows that selection.
 Evidence and the caller's self-Perspective may belong to other spaces the
 writer can read; reading the goal grants no access to those memories.
 Motivation is explicit: `motivated_by` names exact Perspective versions;
@@ -175,8 +175,14 @@ on `proxiima://graph` to track the asynchronous backlog.
 
 ## Reads and consistency
 
-Reads return committed rows admitted by owner or Goal authority. A `t` identifies one version;
-`handle` identifies its series. Head queries and exact-version reads are
+Reads return committed rows admitted by owner or Goal authority. In a stored
+row, `t` identifies one version and `handle` its series. A read of
+`proxiima://memory/{id}` names the version `handle` and the series `series`. A
+Goal read (`proxiima://goals`, `proxiima://goal/{id}`, its versions) names the
+version `goal` and the series `handle`. A `core_recall` sketch of a Goal and a
+Goal write name the version `handle`; the write names the series `goal_handle`.
+To change or split a Goal, `core_goal` takes its latest version; its fields
+`goal_handle`, `prerequisites` and `follows` take the series. Head queries and exact-version reads are
 different operations. A Goal handle read returns its current head; explicit
 version selectors can retrieve historical rows. An explicit `space` on a
 `proxiima://memory/{id}` read must be readable, including when the memory comes from
