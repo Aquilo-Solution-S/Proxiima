@@ -814,10 +814,10 @@ async fn chunks_read(connection: &mut sqlx::PgConnection) -> Result<i64, sqlx::E
     .await
 }
 
-/// An owner past the scan budget has few memories of a kind, a window or a tag:
-/// the call reads their chunks, not the graph's or the owner's. A window or a
-/// tag that holds most of them narrows nothing: the call walks the graph, and a
-/// search for the tag still answers with none but them.
+/// An owner past the scan budget has few memories of a kind, a schema, a window
+/// or a tag: the call reads their chunks, not the graph's or the owner's. A
+/// schema, a window or a tag that holds most of them narrows nothing: the call
+/// walks the graph, and a search for the tag still answers with none but them.
 #[tokio::test]
 async fn a_filter_that_leaves_few_memories_reads_their_chunks_alone() -> TestResult {
     let (pg, _guard) = fresh_pg("vector_filter_reads").await;
@@ -829,6 +829,8 @@ async fn a_filter_that_leaves_few_memories_reads_their_chunks_alone() -> TestRes
     let many = seed_fan(&pg, owner, note, 3_000, (1.0, 0.01), 8).await?;
     seed_fan(&pg, owner, note, 40, (0.1, 0.01), 8).await?;
     let few = seed_fan(&pg, owner, note, 20, (50.0, 0.5), 8).await?;
+    let turn = "core/utterance-v1";
+    let turns = seed_fan(&pg, owner, turn, 20, (70.0, 0.5), 8).await?;
     sqlx::query(
         "UPDATE proxiima_core.projection
             SET tag = CASE WHEN memory_id = ANY($1) THEN '{few}'
@@ -842,10 +844,13 @@ async fn a_filter_that_leaves_few_memories_reads_their_chunks_alone() -> TestRes
         .execute(pool)
         .await?;
     let runtime = pg.clone_pool_for_backend();
-    for (label, from, tag, walks) in [
-        ("few stored since", few.iter().min(), None, false),
-        ("many stored since", many.iter().min(), None, true),
-        ("few tagged", None, Some("few"), false),
+    // What the call finds where it does not walk.
+    for (label, schema, from, tag, exact) in [
+        ("few stored since", None, few.iter().min(), None, Some(&few)),
+        ("many stored since", None, many.iter().min(), None, None),
+        ("few tagged", None, None, Some("few"), Some(&few)),
+        ("few of a schema", Some(turn), None, None, Some(&turns)),
+        ("many of a schema", Some(note), None, None, None),
     ] {
         let mut tx = begin_owner_transaction(&runtime, &owner_scope_for_tests(&[owner])).await?;
         sqlx::raw_sql(set_hnsw_search_sql_for_tests(&PgTuning::default()))
@@ -854,12 +859,13 @@ async fn a_filter_that_leaves_few_memories_reads_their_chunks_alone() -> TestRes
         let before = chunks_read(tx.as_mut()).await?;
         let got: Vec<Uuid> = sqlx::query_scalar(
             "SELECT memory_id FROM proxiima_core.vector_candidates_d384(
-                 $1, 'test-embed', $2, 10, true, NULL, NULL, $3, NULL, NULL, NULL, $4, false)",
+                 $1, 'test-embed', $2, 10, true, $5, NULL, $3, NULL, NULL, NULL, $4, false)",
         )
         .bind(vec![owner.into_inner()])
         .bind(pgvector::Vector::from(fan_query().values().to_vec()))
         .bind(from)
         .bind(tag.map(|tag| vec![tag]))
+        .bind(schema.map(|schema| vec![schema]))
         .fetch_all(tx.as_mut())
         .await?;
         let read = chunks_read(tx.as_mut()).await? - before;
@@ -873,11 +879,11 @@ async fn a_filter_that_leaves_few_memories_reads_their_chunks_alone() -> TestRes
         );
         // Counting them up to the budget may read 1,818 of them, by how much
         // the last vacuum could mark.
-        assert!(read < 2_000, "{label} read {read} chunks of 3,060");
+        assert!(read < 2_000, "{label} read {read} chunks of 3,080");
         assert_eq!(got.len(), 10, "{label}");
         // More are left than the budget of ten holds, and a walk is approximate.
-        if !walks {
-            assert_eq!(got, &few[..10], "{label}");
+        if let Some(exact) = exact {
+            assert_eq!(got, &exact[..10], "{label}");
         }
     }
     let page = pg

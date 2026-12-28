@@ -92,7 +92,7 @@ BEGIN
         END IF;
     END IF;
     walks := owned > exact_budget;
-    gathers_first := tagged IS NOT NULL OR num_nonnulls($7, $8, $9, $10, $11) > 0;
+    gathers_first := tagged IS NOT NULL OR num_nonnulls($6, $7, $8, $9, $10, $11) > 0;
     LOOP
         IF walks AND NOT gathers_first THEN
         LOOP
@@ -173,14 +173,15 @@ BEGIN
                 candidate_ids := ARRAY(
                     SELECT unnest(candidate_ids)
                      UNION
-                    SELECT m.t FROM proxiima_core.goal_visible_memory_heads() v
+                    (SELECT m.t FROM proxiima_core.goal_visible_memory_heads() v
                       JOIN proxiima_core.live_memory m ON m.t = v.memory_t
                      WHERE true
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
            AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
            AND ($8::uuid IS NULL OR m.t >= $8)
-           AND ($9::uuid IS NULL OR m.t < $9));
+           AND ($9::uuid IS NULL OR m.t < $9)
+                 LIMIT CASE WHEN walks THEN exact_budget + 1 END));
             END IF;
         ELSE
             candidate_ids := ARRAY(
@@ -420,7 +421,7 @@ BEGIN
         END IF;
     END IF;
     walks := owned > exact_budget;
-    gathers_first := tagged IS NOT NULL OR num_nonnulls($7, $8, $9, $10, $11) > 0;
+    gathers_first := tagged IS NOT NULL OR num_nonnulls($6, $7, $8, $9, $10, $11) > 0;
     LOOP
         IF walks AND NOT gathers_first THEN
         LOOP
@@ -501,14 +502,15 @@ BEGIN
                 candidate_ids := ARRAY(
                     SELECT unnest(candidate_ids)
                      UNION
-                    SELECT m.t FROM proxiima_core.goal_visible_memory_heads() v
+                    (SELECT m.t FROM proxiima_core.goal_visible_memory_heads() v
                       JOIN proxiima_core.live_memory m ON m.t = v.memory_t
                      WHERE true
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
            AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
            AND ($8::uuid IS NULL OR m.t >= $8)
-           AND ($9::uuid IS NULL OR m.t < $9));
+           AND ($9::uuid IS NULL OR m.t < $9)
+                 LIMIT CASE WHEN walks THEN exact_budget + 1 END));
             END IF;
         ELSE
             candidate_ids := ARRAY(
@@ -748,7 +750,7 @@ BEGIN
         END IF;
     END IF;
     walks := owned > exact_budget;
-    gathers_first := tagged IS NOT NULL OR num_nonnulls($7, $8, $9, $10, $11) > 0;
+    gathers_first := tagged IS NOT NULL OR num_nonnulls($6, $7, $8, $9, $10, $11) > 0;
     LOOP
         IF walks AND NOT gathers_first THEN
         LOOP
@@ -829,14 +831,15 @@ BEGIN
                 candidate_ids := ARRAY(
                     SELECT unnest(candidate_ids)
                      UNION
-                    SELECT m.t FROM proxiima_core.goal_visible_memory_heads() v
+                    (SELECT m.t FROM proxiima_core.goal_visible_memory_heads() v
                       JOIN proxiima_core.live_memory m ON m.t = v.memory_t
                      WHERE true
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
            AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
            AND ($8::uuid IS NULL OR m.t >= $8)
-           AND ($9::uuid IS NULL OR m.t < $9));
+           AND ($9::uuid IS NULL OR m.t < $9)
+                 LIMIT CASE WHEN walks THEN exact_budget + 1 END));
             END IF;
         ELSE
             candidate_ids := ARRAY(
@@ -1076,7 +1079,7 @@ BEGIN
         END IF;
     END IF;
     walks := owned > exact_budget;
-    gathers_first := tagged IS NOT NULL OR num_nonnulls($7, $8, $9, $10, $11) > 0;
+    gathers_first := tagged IS NOT NULL OR num_nonnulls($6, $7, $8, $9, $10, $11) > 0;
     LOOP
         IF walks AND NOT gathers_first THEN
         LOOP
@@ -1157,14 +1160,15 @@ BEGIN
                 candidate_ids := ARRAY(
                     SELECT unnest(candidate_ids)
                      UNION
-                    SELECT m.t FROM proxiima_core.goal_visible_memory_heads() v
+                    (SELECT m.t FROM proxiima_core.goal_visible_memory_heads() v
                       JOIN proxiima_core.live_memory m ON m.t = v.memory_t
                      WHERE true
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
            AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
            AND ($8::uuid IS NULL OR m.t >= $8)
-           AND ($9::uuid IS NULL OR m.t < $9));
+           AND ($9::uuid IS NULL OR m.t < $9)
+                 LIMIT CASE WHEN walks THEN exact_budget + 1 END));
             END IF;
         ELSE
             candidate_ids := ARRAY(
@@ -1404,7 +1408,7 @@ BEGIN
         END IF;
     END IF;
     walks := owned > exact_budget;
-    gathers_first := tagged IS NOT NULL OR num_nonnulls($7, $8, $9, $10, $11) > 0;
+    gathers_first := tagged IS NOT NULL OR num_nonnulls($6, $7, $8, $9, $10, $11) > 0;
     LOOP
         IF walks AND NOT gathers_first THEN
         LOOP
@@ -1485,14 +1489,15 @@ BEGIN
                 candidate_ids := ARRAY(
                     SELECT unnest(candidate_ids)
                      UNION
-                    SELECT m.t FROM proxiima_core.goal_visible_memory_heads() v
+                    (SELECT m.t FROM proxiima_core.goal_visible_memory_heads() v
                       JOIN proxiima_core.live_memory m ON m.t = v.memory_t
                      WHERE true
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
            AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
            AND ($8::uuid IS NULL OR m.t >= $8)
-           AND ($9::uuid IS NULL OR m.t < $9));
+           AND ($9::uuid IS NULL OR m.t < $9)
+                 LIMIT CASE WHEN walks THEN exact_budget + 1 END));
             END IF;
         ELSE
             candidate_ids := ARRAY(
@@ -1732,7 +1737,7 @@ BEGIN
         END IF;
     END IF;
     walks := owned > exact_budget;
-    gathers_first := tagged IS NOT NULL OR num_nonnulls($7, $8, $9, $10, $11) > 0;
+    gathers_first := tagged IS NOT NULL OR num_nonnulls($6, $7, $8, $9, $10, $11) > 0;
     LOOP
         IF walks AND NOT gathers_first THEN
         LOOP
@@ -1813,14 +1818,15 @@ BEGIN
                 candidate_ids := ARRAY(
                     SELECT unnest(candidate_ids)
                      UNION
-                    SELECT m.t FROM proxiima_core.goal_visible_memory_heads() v
+                    (SELECT m.t FROM proxiima_core.goal_visible_memory_heads() v
                       JOIN proxiima_core.live_memory m ON m.t = v.memory_t
                      WHERE true
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
            AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
            AND ($8::uuid IS NULL OR m.t >= $8)
-           AND ($9::uuid IS NULL OR m.t < $9));
+           AND ($9::uuid IS NULL OR m.t < $9)
+                 LIMIT CASE WHEN walks THEN exact_budget + 1 END));
             END IF;
         ELSE
             candidate_ids := ARRAY(

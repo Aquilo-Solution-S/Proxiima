@@ -1595,9 +1595,10 @@ async fn eligible_vector_candidates(
     .await
 }
 
-/// Both HNSW and the exact scan must find the eligible memory behind 150 closer
-/// memories of another schema and one of another kind. The five-argument control
-/// still returns the nearest memory overall
+/// The eligible memory is found behind 150 closer memories of another schema and
+/// one of another kind, and the walk of the graph passes over a nearer memory of
+/// a schema that is not asked for. The five-argument control still returns the
+/// nearest memory overall
 /// (`Proxiima.Search.vectorSchemaEligible`).
 #[tokio::test]
 async fn local_vector_candidates_read_only_the_admitted_schemas_and_kind() -> TestResult {
@@ -1609,7 +1610,7 @@ async fn local_vector_candidates_read_only_the_admitted_schemas_and_kind() -> Te
     let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
     // More notes than the exact budget of a one-memory target, so a call for
     // them walks the index; a target of three is scored exactly, and so is a
-    // kind that leaves few memories.
+    // schema or a kind that leaves few memories.
     let mut notes = Vec::new();
     for step in 0..150_u16 {
         let t = seed_note(&pg, owner, &format!("Note {step}"), "Near the query").await?;
@@ -1641,14 +1642,19 @@ async fn local_vector_candidates_read_only_the_admitted_schemas_and_kind() -> Te
         let mut tx = begin_owner_transaction(&runtime, &scope).await?;
         walk_small_tables(tx.as_mut()).await?;
         let before: i64 = sqlx::query_scalar(walked).fetch_one(tx.as_mut()).await?;
-        for (kind, walks) in [(Some("fact"), false), (None, walks)] {
+        let nearest = &notes[..usize::try_from(target)?];
+        for (schema, kind, expected, walks) in [
+            (UPLOAD, Some("fact"), &[upload][..], false),
+            (UPLOAD, None, &[upload], false),
+            (NOTE, None, nearest, walks),
+        ] {
             assert_eq!(
-                eligible_vector_candidates(tx.as_mut(), owner, target, &[UPLOAD], kind).await?,
-                vec![upload],
-                "target {target}, kind {kind:?}: only the upload schema is read"
+                eligible_vector_candidates(tx.as_mut(), owner, target, &[schema], kind).await?,
+                expected,
+                "target {target}, kind {kind:?}: only {schema} is read"
             );
             let after: i64 = sqlx::query_scalar(walked).fetch_one(tx.as_mut()).await?;
-            assert_eq!(after > before, walks, "target {target}, kind {kind:?}");
+            assert_eq!(after > before, walks, "target {target}, {schema}, {kind:?}");
         }
         let facts = eligible_vector_candidates(
             tx.as_mut(),
@@ -1659,8 +1665,7 @@ async fn local_vector_candidates_read_only_the_admitted_schemas_and_kind() -> Te
         )
         .await?;
         assert_eq!(
-            facts,
-            notes[..usize::try_from(target)?].to_vec(),
+            facts, nearest,
             "target {target}: the nearer Abstraction is not a Fact"
         );
         assert_eq!(

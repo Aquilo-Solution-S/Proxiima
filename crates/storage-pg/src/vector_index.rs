@@ -276,11 +276,16 @@ fn exact_budget_sql(lane: Lane, width: &SqlText) -> SqlText {
 /// index, so another width's rows do not count; and when the walk's chunk
 /// window cannot fill `target` memories.
 ///
-/// A kind, a time window or tags can leave a large owner few memories, and the
-/// walk then visits most of the graph to find them. So a call that names one
-/// gathers first, up to one memory past the budget, and walks only when more
-/// are left. It counts memories, not their chunks, because the memories
-/// are what it needs next.
+/// A schema list, a kind, a time window or tags can leave a large owner few
+/// memories, and the walk then visits most of the graph to find them, or ends
+/// before it found the nearest. So a call that names one gathers first, up to one
+/// memory past the budget ([`gather_sql`]), and walks only when more are left. It
+/// counts memories, not their chunks, because the memories are what it needs next.
+///
+/// Every search names a schema list. Where more memories match than the budget
+/// holds, their gathering is thrown away: it took 4 to 8 ms on a laptop. Where
+/// fewer do, the answer is a scan's: of the nearest 200 of 30,000 memories among
+/// 500,000 chunks the walk found 78 %, the scan all.
 ///
 /// A scan gathers the memories the call asks for ([`gather_sql`]). As many as
 /// `EXACT_WINDOWS` signature windows hold are all scored, like the memories a
@@ -362,7 +367,7 @@ BEGIN
         .push(
             "
     walks := owned > exact_budget;
-    gathers_first := tagged IS NOT NULL OR num_nonnulls($7, $8, $9, $10, $11) > 0;
+    gathers_first := tagged IS NOT NULL OR num_nonnulls($6, $7, $8, $9, $10, $11) > 0;
     LOOP
         IF walks AND NOT gathers_first THEN
 ",
@@ -581,7 +586,8 @@ fn readable_sql(lane: Lane, scores: &SqlText, target: &'static str) -> SqlText {
 
 /// Gather the memories the call asks for into `candidate_ids`, an array because
 /// the planner knows its length: all of them, or one past `exact_budget` while a
-/// walk is still the other choice. Heads narrow what is ranked, so a schema or
+/// walk is still the other choice, and as many again of those that a Goal shows
+/// the caller. Heads narrow what is ranked, so a schema or
 /// kind the call leaves out never fills a window; a time of observing is on the
 /// versions alone, and tags have gathered theirs, which the rest narrows. They only narrow it: what is
 /// answered meets every check in [`readable_sql`]. Each branch is its own
@@ -614,13 +620,14 @@ fn gather_sql() -> SqlText {
                 candidate_ids := ARRAY(
                     SELECT unnest(candidate_ids)
                      UNION
-                    SELECT m.t FROM proxiima_core.goal_visible_memory_heads() v
+                    (SELECT m.t FROM proxiima_core.goal_visible_memory_heads() v
                       JOIN proxiima_core.live_memory m ON m.t = v.memory_t
                      WHERE true",
         )
         .push(MEMORY_SCOPE)
+        .push(LIMIT)
         .push(
-            ");
+            "));
             END IF;
         ELSE
             candidate_ids := ARRAY(

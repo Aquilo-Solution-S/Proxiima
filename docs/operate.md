@@ -548,30 +548,32 @@ after `VACUUM ANALYZE`, with 200,000 embeddings and 50 queries per cell:
 | 178,000 | 400 | off | 0.904 | 15.6 | 19.2 |
 
 The first, second and fourth rows are the default tuning. The vectors are
-synthetic (16 cluster centers plus seeded noise, 384 wide), not text
-embeddings, and this is one run: the table shows how the filtered index scan
-behaves on that geometry and says nothing about retrieval quality on real text.
-Every build draws its HNSW graph at random: over 20 builds on such corpora the
-178,000-row owner's recall at the default tuning lay between 0.83 and 0.90.
-The candidate function scans the owner's memories when their chunks fit its scan
-budget (expected for the 2,000- and 20,000-row owners here) and walks the HNSW
-index past that budget, falling back to the scan when the walk returns fewer
-memories than the search asked for (here 200). A search that names a kind, a
-time or tags gathers the memories they leave, up to the budget, before it
-chooses: it walks only when more are left. Tags that leave more narrow nothing
-in the function: the search drops what lacks them and asks for more. A scan
-first gathers the memories the search asks for by schema, kind, time and tag. Up
-to four signature windows of them (here 3,200) are scored exactly outright. More
-are ranked by signature, one bit per vector component against the query rounded
-to eight levels, and scored exactly in that order, in windows that double until
-few of the answer lie in the far half. A scan that ranks is approximate, like
-the walk: it can miss a near memory whose signature is far. A search that pages
-asks for more as it goes on; a memory only the wider request finds, nearer than
-the last one shown, appears on no page. With iterative scan off, an HNSW scan at
-`ef_search` 100 returns at most 100 rows and is therefore expected to fall back
-to the scan; at `ef_search` 400 it can still underfill after owner filtering,
-though here the walk is expected to fill the window. The harness records recall
-and latency only and does not record which path ran.
+synthetic (16 cluster centers plus seeded noise, 384 wide), not text embeddings,
+and this is one run: the table shows how the filtered index scan behaves on that
+geometry and says nothing about retrieval quality on real text. Every build
+draws its HNSW graph at random: over 20 builds on such corpora the 178,000-row
+owner's recall at the default tuning lay between 0.83 and 0.90. The candidate
+function scans the owner's memories when their chunks fit its scan budget
+(expected for the 2,000- and 20,000-row owners here) and walks the HNSW index
+past that budget, falling back to the scan when the walk returns fewer memories
+than the search asked for (here 200). Past the budget it first gathers the
+memories that the search's schemas, kind, time and tags leave, up to the budget,
+and walks only when more are left. Every search names schemas, so what decides
+is how many memories match, whether or not they have a vector yet. Tags that
+leave more narrow nothing in the function: the search drops what lacks them and
+asks for more. A scan first gathers the memories the search asks for by schema,
+kind, time and tag. Up to four signature windows of them (here 3,200) are scored
+exactly outright. More are ranked by signature, one bit per vector component
+against the query rounded to eight levels, and scored exactly in that order, in
+windows that double until few of the answer lie in the far half. A scan that
+ranks is approximate, like the walk: it can miss a near memory whose signature
+is far. A search that pages asks for more as it goes on; a memory only the wider
+request finds, nearer than the last one shown, appears on no page. With
+iterative scan off, an HNSW scan at `ef_search` 100 returns at most 100 rows and
+is therefore expected to fall back to the scan; at `ef_search` 400 it can still
+underfill after owner filtering, though here the walk is expected to fill the
+window. The harness records recall and latency only and does not record which
+path ran.
 
 A cosine similarity below zero is reported as a score of 0, and candidates that
 tie on their score are ordered by descending id. When the retrieved candidates
