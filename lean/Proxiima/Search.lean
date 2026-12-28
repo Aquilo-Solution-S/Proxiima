@@ -51,13 +51,16 @@ def recallTurnsMax : Nat := 12
 /-- The most turns a recall adds to those that were said later on the matter of the best one it found. A talk that changes a matter is often near the talk that opened it, not near the question. -/
 def laterTurnsMax : Nat := 2
 
-/-- The most places of a recall's sketches that go to memories newer than the best one and near to it: the last ones, and never more than half. A note that changes a matter is often near the note it changes, not near the question. -/
+/-- The most places of a recall's sketches that go to memories newer than one of the first matches and near to it: the last ones, and never more than half. A note that changes a matter is often near the note it changes, not near the question. -/
 def laterMemoriesMax : Nat := 2
 
-/-- The most places of a recall's sketches that go to memories holding a name that the best one holds and the question does not, the rarer the name the more it counts: the last ones, and with those for newer memories never more than half. A name is a word with a capital letter or a digit from 0 to 9, `or` aside; one with a sign inside, as `atlas-42`, is found by a part of it too, and a piece of a longer word is none. What the best one names, another memory often says more about. -/
+/-- How many of the first matches of a recall it looks for newer memories of, of those that keep their place: the best match is not always the note on the matter. The ones nearest to the question and their match, read as one text, take the places. -/
+def laterMemoriesOf : Nat := 2
+
+/-- The most places of a recall's sketches that go to memories holding a name that the best one holds and the question does not, the rarer the name the more it counts, the first `rescueWordsMax` of them: the last ones, and with those for newer memories never more than half. A name is a word with a capital letter or a digit from 0 to 9, `or` aside; one with a sign inside, as `atlas-42`, is found by a part of it too, and a piece of a longer word is none. What the best one names, another memory often says more about. -/
 def sameNamesMax : Nat := 2
 
-/-- What a recall reads for the memories that belong to the best one it found, for the newer ones and for those with its names each, best first: what keeps its place is passed over, and so is what must be newer and is not. -/
+/-- What a recall reads for the memories that belong to its first matches: for the newer ones of each of the first `laterMemoriesOf`, and for those with the best one's names, best first. What keeps its place is passed over, and so is what must be newer and is not. -/
 def relatedRead : Nat := 10
 
 /-- Turns read for the later ones a recall shows, nearest first. More than for memories, since a talk continued in another place leaves copies of its turns: they are merged, and each takes a place of the read. -/

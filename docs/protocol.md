@@ -274,10 +274,11 @@ A `core_recall` sketch also carries a search hit's `created_at` and, on a Fact,
 its `occurred_at`; a Goal's `created_at` is what Goal reads call `changed_at`.
 
 A note that changed a matter is often near the note it changes and not near the
-question. So a recall asks once more with the words of the best memory it found,
-in that memory's space, and gives at most
+question. So a recall asks once more with the words of each of the first
+[`Proxiima.Search.laterMemoriesOf`](ledger.md#search) memories it found that keep
+their place, in that memory's space, and gives at most
 [`Proxiima.Search.laterMemoriesMax`](ledger.md#search) of its places, the last
-ones and never more than half, to memories newer than that one and near to it.
+ones and never more than half, to memories newer than one of them and near to it.
 They stand after the matches, the nearest first, and are `question` sketches too;
 one that matched the question as well stands only here. A Fact's time is when it
 was observed. A recall with `limit` 1 has no place for them and one with `kind`

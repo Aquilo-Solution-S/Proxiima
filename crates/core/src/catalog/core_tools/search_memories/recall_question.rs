@@ -26,7 +26,7 @@ pub(in super::super) struct RecallQuestion<'a> {
 }
 
 pub(in super::super) struct RecallAnswer {
-    /// Best first, then those that belong to the best one, each with the owner it
+    /// Best first, then those that belong to the first ones, each with the owner it
     /// was found with.
     pub(in super::super) memories: Vec<(MemoryId, crate::OwnerId)>,
     /// `None` where `kind` asks for no Facts.
@@ -147,7 +147,7 @@ impl RecallQuestion<'_> {
         })
     }
 
-    /// The places for memories that belong to the best match.
+    /// The places for memories that belong to the first matches.
     fn related_places(&self) -> RelatedPlaces {
         if self.shows_memories {
             RelatedPlaces::of(self.limit)

@@ -208,9 +208,10 @@ pub struct RecallSketch {
 }
 
 /// Why a sketch is in the packet, in packet order. `question` stands on the
-/// matches and on what belongs to the best of them: memories newer than it and
-/// near to it (`Proxiima.Search.laterMemoriesMax`), and memories that share a
-/// name with it, or a part of one (`Proxiima.Search.sameNamesMax`).
+/// matches and on what belongs to the first of them: memories newer than the best
+/// or the second match and near to it (`Proxiima.Search.laterMemoriesOf`), and
+/// memories that share a name with the best, or a part of one
+/// (`Proxiima.Search.sameNamesMax`).
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
 )]

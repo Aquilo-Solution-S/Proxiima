@@ -1,13 +1,13 @@
 //! What was said or noted later on the matter a recall found.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use proxiima_core::OwnerId;
 use proxiima_core::embedding::{BoundEmbeddingClient, EmbeddingClient, LlmError};
 use proxiima_core::test_fixtures::TestEmbeddingRouter;
 use serde_json::{Value, json};
-use tokio::sync::oneshot;
+use tokio::sync::{Barrier, oneshot};
 
 use super::super::turns_by_day::statements_of;
 use super::{TwoOwnerFixture, call_test_model_tool, clone_split_core_db};
@@ -19,11 +19,13 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 struct SharedWords {
     model: &'static str,
     texts: Mutex<Vec<String>>,
-    /// Whether it refuses a text of several lines, as a talk's words are.
-    refuses_talks: AtomicBool,
+    /// Refuses a text of several lines, as a talk's words are, that holds this.
+    refuses: Mutex<Option<&'static str>>,
     hands_over: Mutex<Option<HandOver>>,
     /// Told of the next text of several lines, which waits for the answer.
     halts: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+    /// Where texts of several lines wait for each other.
+    meets: Mutex<Option<Arc<Barrier>>>,
 }
 
 /// The route of `owner` goes on to `next` once a text was embedded.
@@ -41,9 +43,10 @@ impl SharedWords {
         Arc::new(Self {
             model,
             texts: Mutex::default(),
-            refuses_talks: AtomicBool::new(false),
+            refuses: Mutex::default(),
             hands_over: Mutex::default(),
             halts: Mutex::default(),
+            meets: Mutex::default(),
         })
     }
 
@@ -56,12 +59,18 @@ impl SharedWords {
 impl EmbeddingClient for SharedWords {
     async fn embed(&self, text: &str) -> Result<Vec<f32>, LlmError> {
         self.texts.lock().expect("texts").push(text.to_owned());
-        if self.refuses_talks.load(Ordering::SeqCst) && text.contains('\n') {
+        let refused = *self.refuses.lock().expect("refuses");
+        if text.contains('\n') && refused.is_some_and(|words| text.contains(words)) {
             return Err(LlmError::Retryable {
                 status: None,
                 retry_after: None,
                 message: "refused".into(),
             });
+        }
+        let meets = self.meets.lock().expect("meets").clone();
+        if let Some(meets) = meets.filter(|_| text.contains('\n')) {
+            let both = tokio::time::timeout(Duration::from_secs(20), meets.wait()).await;
+            both.expect("the other text is asked before this one is answered");
         }
         let halt = text
             .contains('\n')
@@ -266,7 +275,7 @@ async fn later_turns_leave_the_rest_of_the_answer_true() -> TestResult {
     assert_eq!(answer["conversations"]["has_more"], true, "{answer}");
     assert_eq!(answer["degraded_to_lexical"], false, "{answer}");
 
-    home.own.refuses_talks.store(true, Ordering::SeqCst);
+    *home.own.refuses.lock().expect("refuses") = Some("");
     let (texts, answer) = home.recall_own().await?;
     assert_eq!(texts, [minds], "{answer}");
     assert_eq!(answer["degraded_to_lexical"], true, "{answer}");
@@ -317,7 +326,7 @@ async fn a_recall_shows_what_was_noted_later_on_the_matter_it_found() -> TestRes
         (5, best),
         (4, "Detlef has a good key"),
         (2, "our hut in the snow"),
-        (1, "our hut is cold in winter"),
+        (9, "our hut is cold in winter"),
         (3, "in winter we ski"),
     ];
     home.note("current", &own).await?;
@@ -335,7 +344,11 @@ async fn a_recall_shows_what_was_noted_later_on_the_matter_it_found() -> TestRes
     let (moved, ill) = ("Detlef moved away", "Detlef is ill, Edda has a key");
     assert_eq!(shown, [best, cold, moved, ill]);
     assert_eq!(answer["degraded_to_lexical"], false, "{answer}");
-    assert_eq!(asked(), [QUESTION, &format!("{QUESTION}\nnote {best}")]);
+    let words = |note: &str| format!("{QUESTION}\nnote {note}");
+    // The two follow-up questions are asked at once, in any order.
+    let mut now = asked();
+    now[1..].sort();
+    assert_eq!(now, [QUESTION, &words(best), &words(cold)]);
 
     // One place is the best note's: nothing newer is asked for.
     let (shown, _) = home.recall_notes(mine(1)).await?;
@@ -359,8 +372,9 @@ async fn a_recall_shows_what_was_noted_later_on_the_matter_it_found() -> TestRes
     let words = format!("{QUESTION}\nnote {}", theirs[0].1);
     assert_eq!(next.texts(), [words]);
 
-    // Where the note's words cannot be asked, the matches keep every place.
-    home.own.refuses_talks.store(true, Ordering::SeqCst);
+    // Where one of the two notes' words cannot be asked, the matches keep every
+    // place, though the best one's would find two.
+    *home.own.refuses.lock().expect("refuses") = Some(cold);
     let (shown, answer) = home.recall_notes(mine(4)).await?;
     assert_eq!(
         shown,
@@ -468,7 +482,13 @@ async fn a_recall_shows_what_shares_a_name_with_the_best_note() -> TestResult {
     assert_eq!((shown.len(), &shown[0]), (8, &minds), "{answer}");
     assert_eq!(names(&shown), [minds.clone(), alone.clone()], "{answer}");
     let later = format!("{QUESTION}\nnote {best}");
-    assert_eq!(home.own.texts()[before..], [QUESTION, &later]);
+    let asked = home.own.texts().split_off(before);
+    assert_eq!(
+        (asked.len(), &*asked[0]),
+        (3, QUESTION),
+        "none for the name"
+    );
+    assert!(asked[1..].contains(&later), "{asked:?}");
 
     // A piece of a longer word is no name.
     let (shown, answer) = home.recall_notes(json!({"limit": 8})).await?;
@@ -520,12 +540,13 @@ async fn a_note_superseded_during_a_recall_stands_once() -> TestResult {
         let second = json!({"space": "current", "title": "note",
             "body": "Detlef minds the hut key", "observed_at": "2026-03-07T09:00:00Z",
             "supersedes": first["handle"], "idempotency_key": "second"});
-        home.call("core_remember", second).await?;
-        let drained = engine.drain_embedding_jobs(20).await?;
+        let second = home.call("core_remember", second).await?;
+        engine.drain_embedding_jobs(20).await?;
+        let near = json!({"query": "Detlef minds the hut key", "mode": "semantic", "limit": 1});
+        let near = home.call("core_search_memories", near).await?;
         assert_eq!(
-            (drained.processed, drained.failed),
-            (1, 0),
-            "it has a vector"
+            near["memories"][0]["memory"], second["handle"],
+            "by its vector"
         );
         go.send(()).map_err(|()| "the recall is gone")?;
         TestResult::Ok(())
@@ -547,6 +568,36 @@ async fn a_note_superseded_during_a_recall_stands_once() -> TestResult {
         ["Detlef has our hut key"],
         "{answer}"
     );
+    home.fixture.shutdown().await;
+    Ok(())
+}
+
+/// The best match need not be the note on the matter. What is newer than the
+/// second one alone, and near to it, takes a place too: the nearest of both stand
+/// in one order. The two are asked for at once.
+#[tokio::test]
+async fn a_recall_looks_for_newer_notes_of_the_first_two_matches() -> TestResult {
+    let split_db = clone_split_core_db("proxiima_later_of_two").await?;
+    let home = Home::boot(split_db.name()).await?;
+    let stove = "our hut in winter: who minds the stove";
+    let edda = "our hut in winter: Edda feeds Bello and Rex";
+    let no_more = "Edda feeds Bello and Rex no more";
+    let smoke = "the stove smokes: who minds the smoke";
+    let own = [
+        (6, stove),
+        (4, edda),
+        (5, no_more),
+        (7, smoke),
+        // The next of the best one's, and the next of the second one's.
+        (8, "a stove is sold"),
+        (9, "Bello and Rex sleep"),
+    ];
+    home.note("current", &own).await?;
+    *home.own.meets.lock().expect("meets") = Some(Arc::new(Barrier::new(2)));
+    let args = json!({"limit": 4, "space": "current"});
+    let (shown, answer) = home.recall_notes(args).await?;
+    assert_eq!(shown, [stove, edda, smoke, no_more], "{answer}");
+    assert_eq!(answer["degraded_to_lexical"], false, "{answer}");
     home.fixture.shutdown().await;
     Ok(())
 }

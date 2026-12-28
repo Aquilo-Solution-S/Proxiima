@@ -23,6 +23,9 @@ use super::{
 const LATER_TURNS: usize = crate::ledger!(Proxiima.Search.laterTurnsMax);
 /// The most memories it gives a place in a recall.
 const LATER_MEMORIES: u32 = crate::ledger!(Proxiima.Search.laterMemoriesMax);
+/// How many of the first matches a recall looks for newer memories of, of those
+/// that keep their place.
+const LATER_OF: usize = crate::ledger!(Proxiima.Search.laterMemoriesOf);
 /// The most memories that get a place for a name they share with the best one.
 const SAME_NAMES: u32 = crate::ledger!(Proxiima.Search.sameNamesMax);
 /// What is read for each of the two, best first, whenever it was noted.
@@ -70,7 +73,7 @@ impl<'a> FirstRead<'a> {
 /// last ones, and never more than half.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct RelatedPlaces {
-    /// For memories newer than the best one and near to it.
+    /// For memories newer than one of the first matches and near to it.
     later: u32,
     /// For memories that share a name with the best one.
     same_names: u32,
@@ -81,6 +84,10 @@ impl RelatedPlaces {
         let later = LATER_MEMORIES.min(limit / 2);
         let same_names = SAME_NAMES.min(limit / 2 - later);
         Self { later, same_names }
+    }
+
+    fn count(self) -> usize {
+        (self.later + self.same_names) as usize
     }
 }
 
@@ -103,7 +110,7 @@ pub(super) async fn with_related(
 }
 
 /// The memories a recall shows, the last `places` of them given to those that
-/// belong to the best one. Without the newer ones where they cannot be had, and
+/// belong to the first of them. Without the newer ones where they cannot be had, and
 /// says so (the second value).
 async fn cut_with_related(
     asked: Asked<'_>,
@@ -122,10 +129,14 @@ async fn cut_with_related(
         if asked.degraded || places.later == 0 {
             return (Vec::new(), asked.degraded);
         }
-        let words = format!("{}\n{}", asked.query, best.snippet);
-        match near_to(best, words, RELATED_READ, &shared, asked.spaces).await {
-            Ok(mut near) => {
-                near.retain(|hit| noted_at(hit.shown()) > noted_at(best));
+        let standing = shown as usize - places.count();
+        let first = page.hits.iter().take(LATER_OF.min(standing));
+        let newer = first.map(|found| newer_than(found.shown(), asked, &shared));
+        match futures::future::try_join_all(newer).await {
+            Ok(near) => {
+                let mut near: Vec<_> = near.into_iter().flatten().collect();
+                let similarity = |hit: &Hit| hit.shown().similarity_score;
+                near.sort_by(|a, b| similarity(b).total_cmp(&similarity(a)));
                 (near, false)
             }
             Err(err) => {
@@ -158,6 +169,19 @@ async fn cut_with_related(
     // By series: a memory superseded between two reads would stand twice.
     page.hits = give_last_places(page.hits, shown as usize, others, |hit| hit.shown().series);
     Ok((page, degraded))
+}
+
+/// The memories newer than `found` and near to it and the question, the nearest
+/// first.
+async fn newer_than(
+    found: &SearchMemoryOutput,
+    asked: Asked<'_>,
+    shared: &StatementShared<'_>,
+) -> Result<Vec<Hit>, ToolError> {
+    let words = format!("{}\n{}", asked.query, found.snippet);
+    let mut near = near_to(found, words, RELATED_READ, shared, asked.spaces).await?;
+    near.retain(|hit| noted_at(hit.shown()) > noted_at(found));
+    Ok(near)
 }
 
 /// The names in `text` that `query` does not hold, for a search by words: words

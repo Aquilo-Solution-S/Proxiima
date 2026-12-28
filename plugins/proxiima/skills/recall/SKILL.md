@@ -20,8 +20,8 @@ order.
 2. **Choose the read by what you hold.**
    - A question or a situation, and no handle yet: `core_recall`. It returns
      what the situation is about, each memory by a short sketch and the start
-     of its text, with up to two newer ones near the best and two that share
-     a name with it, the Perspectives about it, the Goals that
+     of its text, with up to two newer ones near the best two and two that
+     share a name with the best, the Perspectives about it, the Goals that
      hold its words, in any state, and other Active or InProgress ones. It is
      how your own stance comes back. What was said in a conversation stands apart in
      `conversations`: the best matching turns, and up to two said later that
