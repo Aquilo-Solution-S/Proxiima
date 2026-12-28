@@ -47,6 +47,16 @@ impl crate::MemoryReadPort for ReadOnlyFake {
         Ok(Vec::new())
     }
 
+    async fn goals_by_words(
+        &self,
+        _owner_scope: Option<&crate::OwnerScope>,
+        _read_owners: &[crate::OwnerId],
+        _words: &str,
+        _limit: u32,
+    ) -> Result<Vec<crate::verbs::query::SeriesHead>, StorageError> {
+        Ok(Vec::new())
+    }
+
     async fn goal_link_rows(
         &self,
         _scope: Option<&crate::OwnerScope>,

@@ -50,6 +50,7 @@ async fn a_goal_names_the_space_it_lives_in() {
         let group_key = server_issued_group_space_selector(&tools, authz.clone(), member).await;
 
         let mut sets = Vec::new();
+        let mut heads = Vec::new();
         for (title, space, owner) in [
             ("own goal", "current", member),
             ("group goal", group_key.as_str(), group),
@@ -88,6 +89,7 @@ async fn a_goal_names_the_space_it_lives_in() {
                 owner.into_inner().to_string(),
                 "{title} paused: {paused}"
             );
+            heads.push(paused["handle"].as_str().ok_or("head")?.to_owned());
             sets.push((
                 title,
                 space,
@@ -426,7 +428,7 @@ async fn a_goal_names_the_space_it_lives_in() {
 
         let guest_group = read_test_model_resource(
             &tools,
-            fact_only_authz,
+            fact_only_authz.clone(),
             fact_only_member,
             &format!("proxiima://goals?space={group_key}"),
         )
@@ -440,6 +442,41 @@ async fn a_goal_names_the_space_it_lives_in() {
             guest_group["goals"][0], *guest_unfiltered_row,
             "filtering by space must preserve the row's visible fields identically"
         );
+
+        // A recall finds by their words the Goals the listing of that space
+        // shows the same caller, and no other.
+        let active = group_active["handle"].as_str().ok_or("active head")?;
+        let (own, paused) = (heads[0].as_str(), heads[1].as_str());
+        let strangers = stranger_goal["handle"].as_str().ok_or("stranger head")?;
+        let of_group = Some(group_key.as_str());
+        for (reader, reader_authz, space, wanted) in [
+            (member, &authz, Some("current"), vec![own]),
+            (member, &authz, of_group, vec![active, paused]),
+            (member, &authz, None, vec![strangers, active, paused, own]),
+            (fact_only_member, &fact_only_authz, of_group, vec![active]),
+            (
+                fact_only_member,
+                &fact_only_authz,
+                None,
+                vec![strangers, active],
+            ),
+        ] {
+            let recalled = call_test_model_tool(
+                &tools,
+                reader_authz.clone(),
+                reader,
+                "core_recall",
+                serde_json::json!({"query": "goal", "kind": "Goal", "space": space}),
+            )
+            .await?;
+            let shown: Vec<&str> = recalled["sketches"]
+                .as_array()
+                .ok_or("sketches")?
+                .iter()
+                .filter_map(|sketch| sketch["handle"].as_str())
+                .collect();
+            assert_eq!(shown, wanted, "{space:?}: {recalled}");
+        }
 
         built.shutdown().await;
         Ok(())

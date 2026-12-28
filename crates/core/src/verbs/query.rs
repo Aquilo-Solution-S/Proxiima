@@ -1262,6 +1262,25 @@ pub struct GoalLink {
     pub head: uuid::Uuid,
 }
 
+/// One Goal series' current version and its state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SeriesHead {
+    pub handle: uuid::Uuid,
+    pub head: uuid::Uuid,
+    pub state: GoalState,
+}
+
+impl SeriesHead {
+    #[must_use]
+    pub const fn of(goal: &GoalRow) -> Self {
+        Self {
+            handle: goal.handle,
+            head: goal.id.into_inner(),
+            state: goal.state,
+        }
+    }
+}
+
 /// What storage holds for [`GoalLinks`], before the ordinary read admits it:
 /// the child series and the bound series, by handle. A series handle does not
 /// change when a version is written, so the engine's reads of them cannot

@@ -582,6 +582,18 @@ impl proxiima::MemoryReadPort for ForwardingMemoryReads {
             .await
     }
 
+    async fn goals_by_words(
+        &self,
+        owner_scope: Option<&proxiima::OwnerScope>,
+        read_owners: &[proxiima::OwnerId],
+        words: &str,
+        limit: u32,
+    ) -> Result<Vec<proxiima::SeriesHead>, proxiima::StorageError> {
+        self.0
+            .goals_by_words(owner_scope, read_owners, words, limit)
+            .await
+    }
+
     async fn goal_link_rows(
         &self,
         owner_scope: Option<&proxiima::OwnerScope>,

@@ -7157,6 +7157,66 @@ async fn recall_routes_the_resolved_owner_at_its_route_revision() {
     result.expect("recall route revision test failed");
 }
 
+/// A question about a space the host resolves to another finds that one's
+/// Goals, as it finds its memories.
+#[tokio::test]
+async fn a_recall_finds_the_goals_of_the_resolved_owner() {
+    let split_db = clone_split_core_db("proxiima_core_recall_alias_goals")
+        .await
+        .expect("PG required for tests");
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let owner = company_owner(Uuid::now_v7());
+        let alias = OwnerId::from(GroupId::new(Uuid::now_v7()));
+        let other = OwnerId::from(GroupId::new(Uuid::now_v7()));
+        RECALL_ALIASES.lock().expect("aliases").insert(alias, owner);
+        let built = Proxiima::<(AgentMemoryApp, RecallAliasApp)>::app()
+            .configure(|b| {
+                b.database_url(split_db.runtime_url().to_owned())
+                    .store_number(0)
+                    .platform_database_url(split_db.platform_url().to_owned())
+                    .owner(owner)
+                    .served_surface(proxiima_core::ServedSurface::All)
+            })
+            .build()
+            .await?;
+        let tools = built.host().core_mcp_tools();
+        let authz = verified(
+            AuthzContext::for_subject_with_role(
+                owner.as_user(),
+                [(alias, Role::admin()), (other, Role::admin())],
+                AuthPath::HostBearer,
+            )
+            .with_tool_scope(ToolScope::All),
+        );
+        let authz = super::stored(split_db.name(), authz).await?;
+        let call = |tool: &'static str, args: serde_json::Value| {
+            call_test_model_tool(&tools, authz.clone(), owner, tool, args)
+        };
+        let note = serde_json::json!({ "title": "gate", "body": "the gate squeaks" });
+        let note = call("core_remember", note).await?;
+        let set = |space: String| {
+            serde_json::json!({ "action": "set", "schema_id": "core/simple-text-v1",
+                "title": "mend the gate", "text": "before winter", "space": space })
+        };
+        let goal = call("core_goal", set("current".into())).await?;
+        call("core_goal", set(other.into_inner().to_string())).await?;
+        let asked = serde_json::json!({ "query": "gate", "space": alias.into_inner().to_string() });
+        let recalled = call("core_recall", asked).await?;
+        let shown: Vec<_> = recalled["sketches"]
+            .as_array()
+            .ok_or("sketches")?
+            .iter()
+            .map(|sketch| &sketch["handle"])
+            .collect();
+        assert_eq!(shown, [&note["handle"], &goal["handle"]], "{recalled}");
+        RECALL_ALIASES.lock().expect("aliases").remove(&alias);
+        built.shutdown().await;
+        Ok(())
+    }
+    .await;
+    result.expect("recall of an alias's goals failed");
+}
+
 impl Replicas {
     /// One `semantic` page of replica A's search for "route floor", one hit
     /// per page.

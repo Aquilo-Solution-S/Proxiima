@@ -558,3 +558,79 @@ async fn a_host_read_veto_closes_a_spaces_conversations() {
 
     result.expect("conversation veto test failed");
 }
+
+/// A recall of Goals finds none of a withheld space. A withheld current space
+/// refuses a recall of Goals alone, which asks it for its Perspectives; a
+/// recall of everything still finds the other spaces' Goals.
+#[tokio::test]
+async fn a_host_read_veto_hides_a_spaces_goals_alone() {
+    let split_db = clone_split_core_db("proxiima_core_goal_veto")
+        .await
+        .expect("PG required for tests");
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let personal = OwnerId::from(UserId::new(Uuid::now_v7()));
+        let group = OwnerId::from(GroupId::new(Uuid::now_v7()));
+        let built = Proxiima::<ReadVetoApp>::app()
+            .configure(|b| {
+                b.database_url(split_db.runtime_url().to_owned())
+                    .store_number(0)
+                    .platform_database_url(split_db.platform_url().to_owned())
+                    .owner(personal)
+                    .served_surface(proxiima_core::ServedSurface::All)
+            })
+            .build()
+            .await?;
+        let tools = built.host().core_mcp_tools();
+        let authz = super::stored(
+            split_db.name(),
+            space_authz(personal, vec![personal, group], Role::admin()),
+        )
+        .await?;
+        let shared = server_issued_group_space_selector(&tools, authz.clone(), personal).await;
+        let call = |name: &'static str, args: serde_json::Value| {
+            call_test_model_tool(&tools, authz.clone(), personal, name, args)
+        };
+        let mut goals = Vec::new();
+        for space in ["current", shared.as_str()] {
+            let set = call(
+                "core_goal",
+                serde_json::json!({"action": "set", "schema_id": "core/simple-text-v1",
+                    "title": "mend the gate", "text": "before winter", "space": space}),
+            )
+            .await?;
+            goals.push(set["handle"].as_str().ok_or("handle")?.to_owned());
+        }
+        let asked = serde_json::json!({"query": "gate", "kind": "Goal"});
+        let recalled = async || -> Result<Vec<String>, CoreMcpError> {
+            let answer = call("core_recall", asked.clone()).await?;
+            Ok(handles(&answer, "sketches", "handle"))
+        };
+        assert_eq!(recalled().await?, [goals[1].clone(), goals[0].clone()]);
+
+        VETOED.lock().expect("veto set").push(group);
+        assert_eq!(recalled().await?, [goals[0].clone()]);
+
+        {
+            let mut vetoed = VETOED.lock().expect("veto set");
+            vetoed.retain(|owner| *owner != group);
+            vetoed.push(personal);
+        }
+        let refused = recalled().await.expect_err("the current space is withheld");
+        assert_eq!(
+            refused.kind(),
+            CoreMcpErrorKind::InvalidRequest,
+            "{refused:?}"
+        );
+        let everything = serde_json::json!({"query": "gate"});
+        let everything = call("core_recall", everything).await?;
+        assert_eq!(
+            handles(&everything, "sketches", "handle"),
+            [goals[1].clone()]
+        );
+
+        built.shutdown().await;
+        Ok(())
+    }
+    .await;
+    result.expect("goal veto test failed");
+}

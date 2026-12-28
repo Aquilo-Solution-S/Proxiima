@@ -6994,6 +6994,13 @@ stateDiagram-v2
 - withinBound
 - oversized
 
+**Goal cue**: What brings a Goal that is no subject of its own into a recall.
+
+- question: It holds a word of the question.
+- unassigned: It has no motivation.
+- assigned: A recalled Perspective head motivates it.
+- none: Another Perspective motivates it.
+
 **Head cause**: Why a Goal series' current head moved, as the host's goal-head port receives it: an ordinary write names its event; an import, a schema evolution and an erasure are told apart from every write.
 
 - write
@@ -7424,14 +7431,18 @@ stateDiagram-v2
 
 - state filter: Goal queries select every state when the filter is omitted, otherwise the union of the supplied labels.
 
-| has motivation | perspective matches | recall active goal |
+| goal cue | live | recall goal |
 | --- | --- | --- |
-| yes | yes | yes |
-| yes | no | no |
-| no | yes | yes |
-| no | no | yes |
+| question | yes | yes |
+| question | no | yes |
+| unassigned | yes | yes |
+| unassigned | no | no |
+| assigned | yes | yes |
+| assigned | no | no |
+| none | yes | no |
+| none | no | no |
 
-- recall active goal: Recall includes unmotivated Active or InProgress Goals and Active or InProgress Goals motivated by a recalled Perspective head.
+- recall goal: Besides its subjects, a recall includes a Goal the question names in any state, and the others only while they are Active or InProgress.
 
 | head cause | prior | current | head move shape |
 | --- | --- | --- | --- |
@@ -11040,7 +11051,7 @@ stateDiagram-v2
 - blank
 - tooLong
 
-**Recall goal slot**: Which Perspective heads of the selected space can supply an assigned Goal for the remaining recall space.
+**Recall goal slot**: Which Perspective heads of the selected space can supply an assigned Goal for the remaining recall space; a Goal that is itself the last question match occupies it.
 
 - available
 - question
@@ -11599,7 +11610,7 @@ stateDiagram-v2
 
 `∀ (namesMemories namesGoals : Bool), (namesMemories || namesGoals) = true → Proxiima.Query.idReadAnswers namesMemories namesGoals Proxiima.Query.IdStream.memory = namesMemories ∧ Proxiima.Query.idReadAnswers namesMemories namesGoals Proxiima.Query.IdStream.goal = namesGoals`
 
-✓ **question yields only to subject**: A question match yields exactly to work motivated by a supplied Perspective.
+✓ **question yields only to subject**: A question match that is no Goal yields exactly to work motivated by a supplied Perspective.
 
 `∀ (explicitSubject : Bool), Proxiima.Query.recallGoalSource Proxiima.Query.RecallGoalSlot.question explicitSubject = true ↔ explicitSubject = true`
 

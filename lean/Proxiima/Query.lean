@@ -472,7 +472,7 @@ def recallHasCue : (hasQuestion : Bool) → (hasSubjects : Bool) → Bool
   | true, true | true, false | false, true => true
   | false, false => false
 
-/-- Which Perspective heads of the selected space can supply an assigned Goal for the remaining recall space. -/
+/-- Which Perspective heads of the selected space can supply an assigned Goal for the remaining recall space; a Goal that is itself the last question match occupies it. -/
 inductive RecallGoalSlot where
   | available
   | question
@@ -484,7 +484,7 @@ def recallGoalSource : RecallGoalSlot → (explicitSubject : Bool) → Bool
   | .available, true | .available, false | .question, true => true
   | .question, false | .occupied, true | .occupied, false => false
 
-/-- A question match yields exactly to work motivated by a supplied Perspective. -/
+/-- A question match that is no Goal yields exactly to work motivated by a supplied Perspective. -/
 theorem question_yields_only_to_subject (explicitSubject : Bool) :
     recallGoalSource .question explicitSubject = true ↔ explicitSubject = true := by
   cases explicitSubject <;> decide

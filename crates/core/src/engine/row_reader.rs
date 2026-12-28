@@ -22,7 +22,7 @@ use crate::{MemoryId, MemoryKind, OwnerId};
 /// narrow each scan: every read runs under the context's own scope, which the
 /// database holds against each row, so a Goal grant that ended since shows
 /// nothing.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct RowReader<'a> {
     engine: &'a Engine,
     authz: &'a AuthzContext,
@@ -344,6 +344,24 @@ impl RowReader<'_> {
             .await
             .map_err(|err| storage_error("load_memories_by_ids", &err))?;
         Ok(GetMemoriesReadResponse { memories })
+    }
+
+    /// The Goals whose words `words` names, best match first.
+    pub(crate) async fn goals_by_words(
+        &self,
+        words: &str,
+        limit: u32,
+    ) -> Result<Vec<crate::verbs::query::SeriesHead>, ProtocolError> {
+        if self.owners.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.engine
+            .storage
+            .read_verb
+            .memory_read
+            .goals_by_words(self.authz.owner_scope(), &self.owners, words, limit)
+            .await
+            .map_err(|err| storage_error("goals_by_words", &err))
     }
 
     /// [`Engine::load_sketches`].

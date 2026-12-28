@@ -147,6 +147,17 @@ pub trait MemoryReadPort: Send + Sync {
         goal: uuid::Uuid,
     ) -> Result<crate::verbs::query::GoalLinkRows, StorageError>;
 
+    /// The Goals of `read_owners` whose current title or text holds a word of
+    /// `words`: those that hold most of the words first, then most of them in
+    /// the title, then those that can still take a version, then the newer.
+    async fn goals_by_words(
+        &self,
+        owner_scope: Option<&OwnerScope>,
+        read_owners: &[OwnerId],
+        words: &str,
+        limit: u32,
+    ) -> Result<Vec<crate::verbs::query::SeriesHead>, StorageError>;
+
     async fn load_fact_text(
         &self,
         owner_scope: Option<&OwnerScope>,

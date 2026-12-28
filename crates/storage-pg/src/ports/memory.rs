@@ -268,6 +268,17 @@ impl MemoryReadPort for PgStorage {
             .await
     }
 
+    async fn goals_by_words(
+        &self,
+        owner_scope: Option<&proxiima_core::OwnerScope>,
+        read_owners: &[OwnerId],
+        words: &str,
+        limit: u32,
+    ) -> Result<Vec<proxiima_core::verbs::query::SeriesHead>, StorageError> {
+        let mut read = crate::owner_scope::begin_owner_read(&self.pool, owner_scope).await?;
+        verbs::query::goals_by_words_on_connection(&mut read, read_owners, words, limit).await
+    }
+
     async fn goal_link_rows(
         &self,
         owner_scope: Option<&proxiima_core::OwnerScope>,

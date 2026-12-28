@@ -522,10 +522,22 @@ def stateFilter : (filterOmitted : Bool) → (inCanonicalSet : Bool) → Bool
   | true, false | true, true | false, true => true
   | false, false => false
 
-/-- Recall includes unmotivated Active or InProgress Goals and Active or InProgress Goals motivated by a recalled Perspective head. -/
-def recallActiveGoal : (hasMotivation : Bool) → (perspectiveMatches : Bool) → Bool
-  | false, true | false, false | true, true => true
-  | true, false => false
+/-- What brings a Goal that is no subject of its own into a recall. -/
+inductive GoalCue where
+  /-- It holds a word of the question. -/
+  | question
+  /-- It has no motivation. -/
+  | unassigned
+  /-- A recalled Perspective head motivates it. -/
+  | assigned
+  /-- Another Perspective motivates it. -/
+  | none
+  deriving DecidableEq
+
+/-- Besides its subjects, a recall includes a Goal the question names in any state, and the others only while they are Active or InProgress. -/
+def recallGoal : GoalCue → (live : Bool) → Bool
+  | .question, true | .question, false | .unassigned, true | .assigned, true => true
+  | .unassigned, false | .assigned, false | .none, true | .none, false => false
 
 /-- Why a Goal series' current head moved, as the host's goal-head port receives it: an ordinary write names its event; an import, a schema evolution and an erasure are told apart from every write. -/
 inductive HeadCause where
