@@ -156,8 +156,8 @@ reassigning restored objects. Candidate functions have no public execution
 grant; the runtime grant phase grants execution on their catalog signatures
 after migrations. Deployments that manage grants themselves must grant
 `EXECUTE` on the `proxiima_search`-owned functions in each composed
-schema and on the `proxiima_goal_reader`-owned functions in the core schema
-to their runtime role, again after each migrate step, since a release can add one.
+schema and on the `SECURITY DEFINER` functions `proxiima_goal_reader` owns in
+the core schema to their runtime role, again after each migrate step, since a release can add one.
 Boot does not check these grants: a read whose function is not granted fails.
 Candidate functions use indexes; ordinary memory RLS gates every returned id
 and score. Goal visibility functions resolve exact publications and bound

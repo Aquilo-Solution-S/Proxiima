@@ -1514,6 +1514,8 @@ const GOAL_FREE_EMBEDDED: usize = 20;
 const GOAL_SOURCES: usize = 20;
 const GOAL_SOURCE_NOTES: i32 = 20;
 const GOAL_GROUPS: usize = 5;
+/// How many Goals are shared with one person.
+const GOALS_SHARED: usize = 40;
 
 /// Seed the reader's notes and the Goal routes of the owners beside it.
 async fn seed_goal_routes(pg: &PgStorage, reader: Uuid) -> Result<(), Box<dyn std::error::Error>> {
@@ -1885,6 +1887,88 @@ async fn an_owner_search_without_a_goal_subject_calls_no_goal_helper() {
     .await;
     let _ = drop_db(&db_name).await;
     result.expect("goal-free search failed");
+}
+
+/// The row policies ask for each Goal whether the person reads it, so the
+/// answer reads the grants of that Goal and not all that the person holds: a
+/// list of the shared Goals would cost the square of them. Without a subject
+/// or outside the owner scope no grant is read.
+#[tokio::test]
+async fn whether_a_person_reads_a_goal_is_read_from_its_own_grants() {
+    let db_name = format!("proxiima_test_{}", Uuid::now_v7().simple());
+    if let Err(e) = create_core_db(&db_name).await {
+        panic!("PG required for tests but admin connect failed: {e}");
+    }
+    let url = db_url(&db_name);
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let pg = PgStorage::connect_for_tests(url.clone()).await?;
+        let pool = pg.pool_for_tests();
+        let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
+        let person = UserId::new(Uuid::now_v7());
+        create_user(pool, person).await?;
+        add_member(pool, GroupId::new(Uuid::now_v7()), person, Relation::Viewer).await?;
+        let role =
+            Role::new(AccessCeiling::Fact, AccessCeiling::None)?.with_goals(GoalAccess::Reads);
+        let person = person.into_inner();
+        let mut goals = Vec::new();
+        for shared in 0..=GOALS_SHARED {
+            let goal = TestGoal::new(&Uuid::now_v7().to_string())
+                .create(&pg, owner)
+                .await?
+                .handle;
+            if shared < GOALS_SHARED {
+                insert_goal_grant(pool, goal, person, owner.into_inner(), role).await?;
+            }
+            goals.push(goal);
+        }
+        let (shared, private) = (goals[0], goals[GOALS_SHARED]);
+        sqlx::raw_sql("ANALYZE").execute(pool).await?;
+
+        let subject = person.to_string();
+        let admitted = "SELECT proxiima_core.goal_read_admitted(t)
+                          FROM proxiima_core.goal_head WHERE handle = $1";
+        let held = "SELECT EXISTS (SELECT 1 FROM proxiima_core.goal_grants_held()
+                                    WHERE goal_handle = $1)";
+        for (scope, subject, asked, goal, expected) in [
+            ("owner", subject.as_str(), admitted, shared, true),
+            ("owner", &subject, admitted, private, false),
+            ("owner", "", admitted, shared, false),
+            ("owner", "", held, shared, false),
+            ("platform", &subject, admitted, shared, false),
+        ] {
+            let mut tx = pool.begin().await?;
+            bind_reader_scope(&mut tx, person, Some(subject)).await?;
+            // The tables here are small enough to be read whole.
+            sqlx::query(
+                "SELECT set_config('app.proxiima_scope', $1, true),
+                        set_config('enable_seqscan', 'off', true)",
+            )
+            .bind(scope)
+            .execute(&mut *tx)
+            .await?;
+            let grants_read = "SELECT (seq_tup_read + idx_tup_fetch)::bigint
+                                 FROM pg_stat_xact_user_tables
+                                WHERE relid = 'proxiima_core.goal_access_grant'::regclass";
+            let before: i64 = sqlx::query_scalar(grants_read).fetch_one(&mut *tx).await?;
+            let answer: bool = sqlx::query_scalar(asked)
+                .bind(goal)
+                .fetch_one(&mut *tx)
+                .await?;
+            let after: i64 = sqlx::query_scalar(grants_read).fetch_one(&mut *tx).await?;
+            let read = after - before;
+            assert_eq!(answer, expected, "{scope} {subject:?}: {asked}");
+            // Planning looks at a few rows at the ends of an index.
+            assert!(
+                read < 10,
+                "{scope} {subject:?}: {read} grants read by {asked}"
+            );
+            tx.rollback().await?;
+        }
+        Ok(())
+    }
+    .await;
+    let _ = drop_db(&db_name).await;
+    result.expect("one Goal's grants failed");
 }
 
 /// The table's primary-key columns in index order, read the way the export
