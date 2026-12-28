@@ -463,24 +463,25 @@ async fn the_next_turns_cost_one_statement() -> TestResult {
             json!({"query": query, "mode": "lexical", "schema_id": TURNS}),
         )
     };
-    // sqlx asks for a type once on each connection, and counts that too: let
-    // every connection of the pool meet every statement before counting.
-    for _ in 0..5 {
-        search("solitary").await?;
-        search("common").await?;
-    }
-    let (one, of_one) = statements_of(search("solitary")).await;
-    let (eight, of_eight) = statements_of(search("common")).await;
-    for (answer, hits) in [(one?, 1), (eight?, 8)] {
-        let found = answer["memories"].as_array().ok_or("memories")?;
-        assert_eq!(found.len(), hits, "{answer}");
-        assert!(
-            found
-                .iter()
-                .all(|hit| hit["next_turn"]["line"] == "yes" && hit["person_reply"] == "good"),
-            "{answer}"
-        );
-    }
+    // Other statements can fall among a read's: sqlx asks for a type once on
+    // each connection the pool opens, and the host's workers run on this thread
+    // too. The fewest of five reads leaves them out.
+    let fewest = async |query: &str, hits: usize| -> TestResult<usize> {
+        let mut fewest = usize::MAX;
+        for _ in 0..5 {
+            let (answer, sent) = statements_of(search(query)).await;
+            let answer = answer?;
+            let found = answer["memories"].as_array().ok_or("memories")?;
+            assert_eq!(found.len(), hits, "{answer}");
+            let shown =
+                |hit: &Value| hit["next_turn"]["line"] == "yes" && hit["person_reply"] == "good";
+            assert!(found.iter().all(shown), "{answer}");
+            fewest = fewest.min(sent);
+        }
+        Ok(fewest)
+    };
+    let of_one = fewest("solitary", 1).await?;
+    let of_eight = fewest("common", 8).await?;
     assert!(of_one > 0, "the statements are counted");
     assert_eq!(of_eight, of_one, "no statement per hit");
 
