@@ -1845,7 +1845,7 @@ SEARCHED = r"""
   "degraded_to_lexical": false,
   "ranking": "score",
   "memories": [
-    {"memory_id": "01a2a9f0-1b3c-8d21-a7e4-0000c4f1a2b3", "memory": "01a2a9f0-1b3c-8d21-a7e4-0000c4f1a2b3",
+    {"memory": "01a2a9f0-1b3c-8d21-a7e4-0000c4f1a2b3",
      "series": "01a2a9f0-1b3c-8d20-b1c2-00007e8f9a0b", "is_current": true, "space": "current",
      "owner": "01a21000-0000-7000-8000-00000000a001", "by": "01a21000-0000-7000-8000-00000000b001", "via": null,
      "kind": "Fact", "schema_id": "core/agent-note-v1",
@@ -1856,7 +1856,7 @@ SEARCHED = r"""
   ],
   "conversations": {
     "turns": [
-      {"memory_id": "01a2aa10-4e5f-8a31-b2c3-0000a1b2c3d4", "memory": "01a2aa10-4e5f-8a31-b2c3-0000a1b2c3d4",
+      {"memory": "01a2aa10-4e5f-8a31-b2c3-0000a1b2c3d4",
        "series": "01a2aa10-4e5f-8a30-9d8e-00001f2e3d4c", "is_current": true, "space": "current",
        "owner": "01a21000-0000-7000-8000-00000000a001", "by": "01a21000-0000-7000-8000-00000000b002", "via": null,
        "kind": "Fact", "schema_id": "core/utterance-v1",
@@ -1923,12 +1923,11 @@ CONVERSATION = r"""
 }
 """
 BY_HANDLE = r"""
-{"handle": "01a2aa10-4e5f-8a31-b2c3-0000a1b2c3d4", "memory": "01a2aa10-4e5f-8a31-b2c3-0000a1b2c3d4",
+{"memory": "01a2aa10-4e5f-8a31-b2c3-0000a1b2c3d4",
  "series": "01a2aa10-4e5f-8a30-9d8e-00001f2e3d4c", "space": "current",
  "owner": "01a21000-0000-7000-8000-00000000a001", "by": "01a21000-0000-7000-8000-00000000b002", "via": null,
  "kind": "Fact", "schema_id": "core/utterance-v1", "schema_version": 1,
  "created_at": "2026-12-16T18:02:11.412Z", "occurred_at": "2026-12-16T09:04:00Z",
- "text": "[user] conversation:codex/0198c2f4-6d1e-7a3b-9c55-2f4e8a1b7d90\nBook the 7:40 ferry for Saturday, not the 9:15.",
  "payload": {"speaker": "user", "conversation_id": "codex/0198c2f4-6d1e-7a3b-9c55-2f4e8a1b7d90",
              "text": "Book the 7:40 ferry for Saturday, not the 9:15."},
  "title": "Book the 7:40 ferry for Saturday, not the 9:15.",

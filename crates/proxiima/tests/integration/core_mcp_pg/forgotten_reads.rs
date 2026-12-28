@@ -141,11 +141,7 @@ impl proxiima::host::OtherStores for ForwardTo {
                 .into_iter()
                 .flatten()
                 .filter_map(|hit| {
-                    let handle = hit["memory"]
-                        .as_str()
-                        .or_else(|| hit["memory_id"].as_str())?
-                        .parse()
-                        .ok()?;
+                    let handle = hit["memory"].as_str()?.parse().ok()?;
                     Some(proxiima::host::RemoteHit {
                         owner: self.owner,
                         snippet: hit.to_string(),
@@ -186,7 +182,7 @@ impl proxiima::host::OtherStores for ForwardTo {
             Ok(match read {
                 Ok(memory) => {
                     proxiima::host::RemoteRead::Found(Box::new(proxiima::host::RemoteMemory {
-                        handle: memory["handle"]
+                        handle: memory["memory"]
                             .as_str()
                             .and_then(|h| h.parse().ok())
                             .unwrap_or(id),

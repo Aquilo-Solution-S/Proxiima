@@ -940,7 +940,7 @@ async fn assert_remote_and_batch_reads(
         &format!("proxiima://memory/{}", remote_id(2, "c1")),
     )
     .await?;
-    assert_eq!(remote["handle"], remote_id(2, "c1").to_string());
+    assert_eq!(remote["memory"], remote_id(2, "c1").to_string());
     assert_eq!(remote["owner"], serde_json::json!(expected.owner));
     assert_eq!(remote["space"], expected.owner.to_string());
     assert_eq!(remote["payload"], expected.payload);
@@ -2639,11 +2639,11 @@ async fn goal_evidence_in_another_store_resolves_to_its_series_head() {
         );
         let memory = |query: &str| format!("proxiima://memory/{v1}{query}");
         let exact = read_test_model_resource(&tools, authz.clone(), owner, &memory("")).await?;
-        assert_eq!(exact["handle"], v1.to_string());
+        assert_eq!(exact["memory"], v1.to_string());
         assert_eq!(exact["body"], "basis as written");
         let head = read_test_model_resource(&tools, authz.clone(), owner, &memory("?version=head"))
             .await?;
-        assert_eq!(head["handle"], v2.to_string(), "{head}");
+        assert_eq!(head["memory"], v2.to_string(), "{head}");
         assert_eq!(head["body"], "basis revised");
         assert_eq!(head["series"], exact["series"], "one series, two versions");
         assert_eq!(local_rows_named(&platform_url, v2).await, 0);

@@ -1395,7 +1395,7 @@ async fn a_resolved_owner_is_routed_searched_and_attributed() {
     let [hit] = page.memories.as_slice() else {
         panic!("one hit: {page:?}")
     };
-    assert_eq!(hit.memory_id, memory_id.into_inner());
+    assert_eq!(hit.memory, memory_id.into_inner());
     assert_eq!(hit.owner, resolved.into_inner());
     assert_eq!(hit.space, "current");
 }
@@ -1634,7 +1634,6 @@ fn ranked_row(owner: u128, id: u128, score: f32) -> super::RankedMemoryOutput {
     let space = lane(owner, None).space;
     let memory_id = uuid::Uuid::from_u128(id);
     super::RankedMemoryOutput {
-        memory_id,
         recency_at: time::OffsetDateTime::UNIX_EPOCH,
         output: super::search_memory_output(
             &space,
@@ -1676,7 +1675,7 @@ fn a_ranked_cursor_resumes_each_statement_from_its_own_list() {
         lane(3, Some("b")),
     ]);
     let ids = |page: &[super::SearchMemoryOutput]| -> Vec<u128> {
-        page.iter().map(|hit| hit.memory_id.as_u128()).collect()
+        page.iter().map(|hit| hit.memory.as_u128()).collect()
     };
     let list = |statement: &super::Statement, position, rows| super::RankedList {
         owner: statement.first_owner(),
@@ -2424,8 +2423,7 @@ mod other_stores {
             next_turn: None,
             series: uuid::Uuid::nil(),
             is_current: true,
-            memory_id,
-            memory: memory_id.to_string(),
+            memory: memory_id,
             space: "current".into(),
             owner: uuid::Uuid::from_u128(4),
             by: uuid::Uuid::from_u128(10),
@@ -2446,6 +2444,24 @@ mod other_stores {
             citation: None,
             copies: Vec::new(),
         }
+    }
+
+    /// The three scores, long and tiny ones too, read back near the ones held.
+    #[test]
+    fn a_hit_writes_its_scores_in_five_digits() {
+        let hit = SearchMemoryOutput {
+            score: 0.75 / 21.0,
+            lexical_score: 0.000_012_345_67,
+            similarity_score: 0.876_543_2,
+            ..local_hit()
+        };
+        let wire = serde_json::to_value(hit).unwrap();
+        assert_eq!(wire["score"].to_string(), "0.035714");
+        assert_eq!(wire["lexical_score"].as_f64(), Some(0.000_012_346));
+        assert_eq!(wire["similarity_score"].to_string(), "0.87654");
+        let whole = serde_json::to_value(local_hit()).unwrap();
+        assert_eq!(whole["score"], 1.0);
+        assert_eq!(whole.get("title"), None, "a hit without a title");
     }
 
     fn remote_hit(store: u16) -> RemoteHit {
@@ -2510,10 +2526,10 @@ mod other_stores {
         let wiki: Vec<_> = (0..3).map(|_| remote_hit(1)).collect();
         let crm: Vec<_> = (0..3).map(|_| remote_hit(2)).collect();
         let expected = [
-            local[0].memory.clone(),
-            wiki[0].handle.to_string(),
-            crm[0].handle.to_string(),
-            local[1].memory.clone(),
+            local[0].memory,
+            wiki[0].handle,
+            crm[0].handle,
+            local[1].memory,
         ];
         let mut page = page_of(SearchMemoriesOutput {
             mode: Some(SearchMode::Lexical),
@@ -2552,11 +2568,7 @@ mod other_stores {
             0,
         );
         let output = page.finish();
-        let order: Vec<&str> = output
-            .memories
-            .iter()
-            .map(|hit| hit.memory.as_str())
-            .collect();
+        let order: Vec<_> = output.memories.iter().map(|hit| hit.memory).collect();
         // Rank 0 of every list, then rank 1 of the first: RRF, cut at 4.
         assert_eq!(order, expected);
         assert!(output.memories.iter().all(|hit| hit.store.is_some()));
@@ -2573,12 +2585,7 @@ mod other_stores {
         wiki[1].created_at += time::Duration::seconds(100);
         let mut crm = remote_hit(2);
         crm.created_at += time::Duration::seconds(200);
-        let expected = [
-            wiki[0].handle.to_string(),
-            crm.handle.to_string(),
-            local[0].memory.clone(),
-            wiki[1].handle.to_string(),
-        ];
+        let expected = [wiki[0].handle, crm.handle, local[0].memory, wiki[1].handle];
         let mut page = page_of(SearchMemoriesOutput {
             mode: Some(SearchMode::Hybrid),
             degraded_to_lexical: true,
@@ -2620,7 +2627,7 @@ mod other_stores {
             output
                 .memories
                 .iter()
-                .map(|hit| hit.memory.as_str())
+                .map(|hit| hit.memory)
                 .collect::<Vec<_>>(),
             expected
         );
@@ -2643,7 +2650,7 @@ mod other_stores {
             ranking: SearchRanking::Score,
             conversations: None,
             neighbor_edges: vec![super::super::NeighborEdge {
-                source: local.memory.clone(),
+                source: local.memory.to_string(),
                 target: crate::new_memory_uuid(0).to_string(),
                 kind: crate::EdgeKind::Reference,
             }],
@@ -2668,7 +2675,7 @@ mod other_stores {
             0,
         );
         let output = page.finish();
-        assert_eq!(output.memories[0].memory_id, remote_id);
+        assert_eq!(output.memories[0].memory, remote_id);
         assert!(output.neighbor_edges.is_empty());
         assert_eq!(output.next_cursor.as_deref(), Some("local-cursor"));
         assert!(output.has_more);
@@ -2685,8 +2692,8 @@ mod other_stores {
             let source = local_hit();
             let target = local_hit();
             let edge = || super::super::NeighborEdge {
-                source: source.memory.clone(),
-                target: target.memory.clone(),
+                source: source.memory.to_string(),
+                target: target.memory.to_string(),
                 kind: crate::EdgeKind::Reference,
             };
             let mut edges = if row["in"][2].as_bool().unwrap() {
@@ -2702,7 +2709,7 @@ mod other_stores {
                 page.push(target);
             }
             let prior_present = row["in"][2].as_bool().unwrap() && !page.is_empty();
-            let page = page.into_iter().map(|hit| hit.memory).collect();
+            let page = page.into_iter().map(|hit| hit.memory.to_string()).collect();
             super::super::retain_surviving_neighbor_edges(&page, &mut edges);
             let expected = usize::from(prior_present) + usize::from(row["out"].as_bool().unwrap());
             assert_eq!(edges.len(), expected, "{row}");
@@ -3204,7 +3211,7 @@ mod other_stores {
                 assert!(output.memories.is_empty());
                 let turns = output.conversations.expect("the turns stand apart").turns;
                 assert_eq!(turns.len(), 1);
-                assert_eq!(turns[0].memory_id, turn.handle);
+                assert_eq!(turns[0].memory, turn.handle);
             }
         }
     }
@@ -3248,7 +3255,7 @@ mod other_stores {
     fn a_stores_edges_follow_its_own_surviving_hits() {
         for neighbor_edges in [crate::NeighborEdges::Structural, crate::NeighborEdges::None] {
             let local = local_hit();
-            let local_id = local.memory_id;
+            let local_id = local.memory;
             let (first, second) = (remote_hit(1), remote_hit(1));
             let (first_id, second_id) = (first.handle, second.handle);
             let edge = |source, target| RemoteEdge {
@@ -3292,7 +3299,7 @@ mod other_stores {
                 0,
             );
             let output = page.finish();
-            let mut kept: Vec<_> = output.memories.iter().map(|hit| hit.memory_id).collect();
+            let mut kept: Vec<_> = output.memories.iter().map(|hit| hit.memory).collect();
             let mut expected_kept = vec![local_id, first_id];
             kept.sort_unstable();
             expected_kept.sort_unstable();
@@ -3365,8 +3372,7 @@ mod other_stores {
                 .unwrap();
             assert_eq!(result.memories.len(), expected);
             if let Some(hit) = result.memories.first() {
-                assert_eq!(hit.memory, first_id.to_string());
-                assert_eq!(hit.memory_id, first_id);
+                assert_eq!(hit.memory, first_id);
             }
             assert!(result.degraded_to_lexical);
             assert_eq!(result.unanswered, Some(Vec::new()));
@@ -4085,7 +4091,7 @@ fn mixed_recency_full_page_uses_last_emitted_row_instead_of_older_resume_frontie
         || None,
     );
     assert_eq!(page1.len(), 1);
-    assert_eq!(page1[0].shown().memory_id.as_u128(), 100);
+    assert_eq!(page1[0].shown().memory.as_u128(), 100);
     assert!(has_more1);
     assert_eq!(
         recency_cursor(cursor1.clone()),
@@ -4110,7 +4116,7 @@ fn mixed_recency_full_page_uses_last_emitted_row_instead_of_older_resume_frontie
         || None,
     );
     assert_eq!(page2.len(), 1);
-    assert_eq!(page2[0].shown().memory_id.as_u128(), 90);
+    assert_eq!(page2[0].shown().memory.as_u128(), 90);
     assert!(
         has_more2,
         "older degraded statement still has unscanned rows"
@@ -4157,7 +4163,7 @@ fn mixed_recency_full_page_uses_last_emitted_row_instead_of_older_resume_frontie
         || None,
     );
     assert_eq!(page4.len(), 1);
-    assert_eq!(page4[0].shown().memory_id.as_u128(), 70);
+    assert_eq!(page4[0].shown().memory.as_u128(), 70);
     assert!(!has_more4);
     assert!(cursor4.is_none());
 }
@@ -4735,6 +4741,6 @@ async fn a_memory_forgotten_before_its_payload_is_read_leaves_the_page() {
     let page = <super::SearchMemoriesTool as Tool>::call(ctx, args(SearchMemoriesMode::Lexical))
         .await
         .expect("a forgotten hit is no error");
-    let read: Vec<uuid::Uuid> = page.memories.iter().map(|hit| hit.memory_id).collect();
+    let read: Vec<uuid::Uuid> = page.memories.iter().map(|hit| hit.memory).collect();
     assert_eq!(read, [uuid::Uuid::from_u128(2)]);
 }

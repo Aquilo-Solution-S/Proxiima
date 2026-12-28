@@ -393,7 +393,7 @@ async fn assert_reads_as(
             );
         }
         for (kind, t) in ids {
-            let found = hits.iter().any(|hit| hit["memory_id"] == t.to_string());
+            let found = hits.iter().any(|hit| hit["memory"] == t.to_string());
             assert_eq!(found, readable(kind), "{name} {mode} finds the {kind:?}");
         }
         let edges = serde_json::to_string(&out["neighbor_edges"])?;
@@ -415,7 +415,7 @@ async fn assert_reads_as(
             .as_array()
             .ok_or("memories")?
             .iter()
-            .map(|hit| hit["memory_id"].clone())
+            .map(|hit| hit["memory"].clone())
             .collect())
     };
     let whole = call(
@@ -1189,7 +1189,7 @@ async fn a_forwarded_read_ceiling_reads_exactly_up_to_its_limit() -> TestResult 
         json!({"limit": 1, "order": "recency", "neighbor_edges": "structural"}),
     )
     .await?;
-    assert_eq!(newest["memories"][0]["memory_id"], json!(fact.to_string()));
+    assert_eq!(newest["memories"][0]["memory"], json!(fact.to_string()));
     assert!(!names_hidden(&newest.to_string()), "{newest}");
 
     // One edge per page from the Fact: no page and no cursor names another memory.

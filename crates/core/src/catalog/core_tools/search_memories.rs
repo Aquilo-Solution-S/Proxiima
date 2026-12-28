@@ -278,11 +278,23 @@ pub enum SearchRanking {
     Rank,
 }
 
+/// A score with five significant digits. An `f32` turned into a JSON number
+/// spells the nearest `f64`: 17 digits that a reader pays for and cannot use.
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde hands a field to its serializer by reference"
+)]
+fn five_digits<S: serde::Serializer>(score: &f32, serializer: S) -> Result<S::Ok, S::Error> {
+    let short: f64 = format!("{score:.4e}")
+        .parse()
+        .map_err(serde::ser::Error::custom)?;
+    serializer.serialize_f64(short)
+}
+
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct SearchMemoryOutput {
-    /// The UUID of this memory admission, also carried by `memory`.
-    pub memory_id: uuid::Uuid,
-    pub memory: String,
+    /// The UUID of this version.
+    pub memory: uuid::Uuid,
     /// The series every version of this memory shares.
     pub series: uuid::Uuid,
     /// Whether this version is the head of its series as the caller sees it.
@@ -315,6 +327,7 @@ pub struct SearchMemoryOutput {
     pub snippet: String,
     /// The memory's display title. The snippet stays the matched text.
     /// Absent when the payload has no title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     /// Who said a conversation turn, where, with which tool and when. Absent
     /// when the memory is no turn.
@@ -328,10 +341,13 @@ pub struct SearchMemoryOutput {
     /// Mode score. Local lexical and semantic searches retain their raw scores;
     /// hybrid and federated relevance searches use reciprocal ranks
     /// (`Proxiima.Search.rankOffset`, k=20), comparable within this result list.
+    #[serde(serialize_with = "five_digits")]
     pub score: f32,
     /// Raw lexical score before hybrid rank fusion.
+    #[serde(serialize_with = "five_digits")]
     pub lexical_score: f32,
     /// Raw best-chunk cosine in `0..=1` before hybrid rank fusion.
+    #[serde(serialize_with = "five_digits")]
     pub similarity_score: f32,
     pub tags: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -342,7 +358,7 @@ pub struct SearchMemoryOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub body_truncated: Option<bool>,
     /// Present when other stores were searched: the issuing store's number.
-    /// Both `memory_id` and `memory` retain the hit's original UUID.
+    /// `memory` retains the hit's original UUID.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub store: Option<u16>,
     /// The object this Fact cites, as `core_fact` `citation_of_fact` reads
@@ -618,7 +634,7 @@ impl Page {
 /// store that answered it.
 fn hit_memories(hit: &Hit) -> impl Iterator<Item = uuid::Uuid> + '_ {
     let joined_there = hit.shown().copies.iter().map(|copy| copy.memory);
-    std::iter::once(hit.shown().memory_id)
+    std::iter::once(hit.shown().memory)
         .chain(hit.copied_memories())
         .chain(joined_there)
 }
@@ -886,8 +902,7 @@ fn remote_hit_output(
         None => (None, None),
     };
     SearchMemoryOutput {
-        memory_id: hit.handle,
-        memory: hit.handle.to_string(),
+        memory: hit.handle,
         series: hit.series,
         is_current: hit.is_current,
         // As a read of another store's memory reports it: the owner's UUID.
@@ -2193,7 +2208,6 @@ struct RankedList {
 /// Merge across spaces and mint the cursor using the same clock and UUID
 /// storage ranked by. Keep both timestamps intact in the wire output.
 struct RankedMemoryOutput {
-    memory_id: uuid::Uuid,
     recency_at: time::OffsetDateTime,
     output: SearchMemoryOutput,
     /// The turn's whole text, where the search lists each message once.
@@ -2205,7 +2219,7 @@ impl RankedMemoryOutput {
         match (&self.output.turn, self.turn_text) {
             (Some(turn), Some(text)) => {
                 let stored = StoredTurn {
-                    memory: self.memory_id,
+                    memory: self.output.memory,
                     owner: crate::OwnerId::new(self.output.owner),
                     turn: turn.clone(),
                     text,
@@ -2628,8 +2642,9 @@ fn paginate_merged_outputs_with_plan(
     let recency_resume_before = if let Some(resume) = recency_resume_before
         && matches!(order, SearchOrder::Recency)
     {
-        all_memories
-            .retain(|item| (item.recency_at, item.memory_id) >= (resume.0, resume.1.into_inner()));
+        all_memories.retain(|item| {
+            (item.recency_at, item.output.memory) >= (resume.0, resume.1.into_inner())
+        });
         // When a full page already exists at or newer than `resume`, the last
         // emitted row is >= `resume` and must be the cursor so hits between the
         // last emitted row and `resume` from other statements are never skipped.
@@ -2670,13 +2685,13 @@ fn paginate_merged_outputs_with_plan(
             SearchOrder::Relevance => SearchCursor::Relevance {
                 time_basis,
                 score_bits: last.output.score.to_bits(),
-                memory_id: MemoryId::new(last.memory_id),
+                memory_id: MemoryId::new(last.output.memory),
                 seen,
             },
             SearchOrder::Recency => SearchCursor::Recency {
                 time_basis,
                 recency_at: last.recency_at,
-                memory_id: MemoryId::new(last.memory_id),
+                memory_id: MemoryId::new(last.output.memory),
                 seen,
             },
         };
@@ -2702,7 +2717,7 @@ fn paginate_merged_outputs_with_plan(
 ///
 /// Every memory sits in exactly one Owner's list, so its fused score
 /// `1 / (k + rank)` orders exactly as its rank does, for any `k`: fusion is
-/// interleaving the lists by rank, ties to the higher `memory_id`.
+/// interleaving the lists by rank, ties to the higher UUID.
 ///
 /// A row's rank is its list's `consumed` plus its place in this fetch, so
 /// the merged order is `(rank asc, memory_id desc)` across all pages. Each
@@ -2747,7 +2762,7 @@ fn paginate_rank_fused_with_plan(
     ranked.sort_by(|(a_rank, _, a), (b_rank, _, b)| {
         a_rank
             .cmp(b_rank)
-            .then_with(|| b.memory_id.cmp(&a.memory_id))
+            .then_with(|| b.output.memory.cmp(&a.output.memory))
     });
     let has_more = any_space_has_more || ranked.len() > page_len;
     ranked.truncate(page_len);
@@ -2758,7 +2773,7 @@ fn paginate_rank_fused_with_plan(
             position.after = Some(SearchCursor::Relevance {
                 time_basis,
                 score_bits: row.output.score.to_bits(),
-                memory_id: MemoryId::new(row.memory_id),
+                memory_id: MemoryId::new(row.output.memory),
                 seen: position.consumed,
             });
         }
@@ -2797,13 +2812,13 @@ fn sort_ranked_outputs(memories: &mut [RankedMemoryOutput], order: SearchOrder) 
             b.output
                 .score
                 .total_cmp(&a.output.score)
-                .then_with(|| b.memory_id.cmp(&a.memory_id))
+                .then_with(|| b.output.memory.cmp(&a.output.memory))
         }),
         // `Proxiima.Query.searchRecencyKeys` and `Proxiima.Query.search_recency_breaks_ties`.
         SearchOrder::Recency => memories.sort_by(|a, b| {
             b.recency_at
                 .cmp(&a.recency_at)
-                .then_with(|| b.memory_id.cmp(&a.memory_id))
+                .then_with(|| b.output.memory.cmp(&a.output.memory))
         }),
     }
 }
@@ -3300,7 +3315,6 @@ fn ranked_hit(
     body_max_chars: usize,
     citation: Option<&crate::verbs::query::FactCitationReadback>,
 ) -> RankedMemoryOutput {
-    let memory_id = row.memory_id.into_inner();
     let tags = payload
         .and_then(|payload| payload.tags.clone())
         .unwrap_or_default();
@@ -3321,7 +3335,6 @@ fn ranked_hit(
         None => (None, None),
     };
     RankedMemoryOutput {
-        memory_id,
         recency_at,
         output: SearchMemoryOutput {
             turn,
@@ -3342,8 +3355,7 @@ fn search_memory_output(
     citation: Option<&crate::verbs::query::FactCitationReadback>,
 ) -> SearchMemoryOutput {
     SearchMemoryOutput {
-        memory_id: row.memory_id.into_inner(),
-        memory: row.memory_id.into_inner().to_string(),
+        memory: row.memory_id.into_inner(),
         series: row.series,
         is_current: row.is_current,
         space: space.key.clone(),

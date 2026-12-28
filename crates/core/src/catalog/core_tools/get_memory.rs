@@ -49,7 +49,7 @@ pub struct GetMemoryArgs {
     pub space: Option<String>,
     /// `exact` (default) reads the named version; `head` reads the newest
     /// readable version of its series, in this store or the one that issued
-    /// the UUID. The output's `handle` names the version returned.
+    /// the UUID. The output's `memory` names the version returned.
     #[serde(default)]
     pub version: VersionSelector,
 }
@@ -57,7 +57,6 @@ pub struct GetMemoryArgs {
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct GetMemoryOutput {
     /// The version this read returned.
-    pub handle: String,
     pub memory: String,
     /// The series every version of this memory shares.
     pub series: String,
@@ -86,7 +85,6 @@ pub struct GetMemoryOutput {
     )]
     #[schemars(with = "Option<String>")]
     pub occurred_at: Option<time::OffsetDateTime>,
-    pub text: Option<String>,
     pub payload: serde_json::Value,
     pub title: Option<String>,
     pub body: Option<String>,
@@ -210,11 +208,9 @@ pub(super) async fn remote_memory_output(
 pub(super) fn project_remote_memory(
     memory: crate::storage_ports::other_stores::RemoteMemory,
 ) -> GetMemoryOutput {
-    let handle = memory.handle.to_string();
     let turn = Turn::of_remote(&memory);
     GetMemoryOutput {
-        handle: handle.clone(),
-        memory: handle,
+        memory: memory.handle.to_string(),
         series: memory.series.to_string(),
         // `Proxiima.Query.spaceLabel`.
         space: memory.owner.to_string(),
@@ -226,7 +222,6 @@ pub(super) fn project_remote_memory(
         schema_version: memory.schema_version.into_inner(),
         created_at: memory.created_at,
         occurred_at: memory.occurred_at,
-        text: Some(memory.body.clone()),
         payload: memory.payload,
         title: memory.title,
         body: Some(memory.body),
@@ -252,7 +247,6 @@ pub(super) fn project_memory_snapshot(
     retracted_grounds: Option<RetractedGroundsCounts>,
 ) -> Result<GetMemoryOutput, ToolError> {
     let space = super::memory_spaces::space_key_for_owner(ctx, snapshot.owner);
-    let handle = snapshot.memory_id.into_inner().to_string();
     let payload = snapshot_payload_value(snapshot.payload.as_ref())?;
     let display = snapshot
         .payload
@@ -263,13 +257,8 @@ pub(super) fn project_memory_snapshot(
     let turn = display
         .turn
         .map(|words| Turn::of(&words, snapshot.occurred_at, snapshot.created_at));
-    // Storage derived both through the schema's display rule, the one a
-    // search hit reports through.
-    let body = snapshot.text.clone();
-    let tags = snapshot.tags;
     Ok(GetMemoryOutput {
-        handle: handle.clone(),
-        memory: handle,
+        memory: snapshot.memory_id.into_inner().to_string(),
         series: snapshot.series.into_inner().to_string(),
         space,
         owner: snapshot.owner.into_inner(),
@@ -280,11 +269,12 @@ pub(super) fn project_memory_snapshot(
         schema_version: snapshot.schema_version.into_inner(),
         created_at: snapshot.created_at,
         occurred_at: snapshot.occurred_at,
-        text: snapshot.text,
         payload,
         title,
-        body,
-        tags,
+        // Storage derived both through the schema's display rule, the one a
+        // search hit reports through.
+        body: snapshot.text,
+        tags: snapshot.tags,
         turn,
         guided_by: snapshot
             .guided_by
