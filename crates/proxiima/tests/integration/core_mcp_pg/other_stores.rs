@@ -1227,8 +1227,8 @@ async fn another_stores_turns_stand_apart_and_carry_their_turn() {
             .ok_or("the far turn")?;
         assert_eq!(far["turn"], by_handle["turn"], "{far}");
         assert_eq!(far["turn"]["tool"], "codex", "{far}");
-        assert_eq!(far["occurred_at"], by_handle["occurred_at"], "{far}");
-        assert_eq!(far["title"], by_handle["title"], "{far}");
+        assert_eq!(far["turn"]["said_at"], by_handle["occurred_at"], "{far}");
+        assert_eq!(far.get("title"), None, "a turn begins with it: {far}");
         assert_eq!(far["copies"], serde_json::json!(copies), "{far}");
         // Two questions to the store: the memories without the turns, then
         // the turns alone.

@@ -255,7 +255,7 @@ restart the preview if the graph changes while paging. On the last page,
 `depth_limited` tells you whether a readable link lies beyond that depth.
 To continue deeper, start at a memory on the final level.
 
-Search hits and single and batch memory reads report the stored `owner` UUID
+Single and batch memory reads report the stored `owner` UUID
 independently of the writer. Local `space` labels that home owner: `current` for the session's
 owner, otherwise its UUID. A Goal-authorized read can report an owner outside
 `core_memory_spaces`; the label grants no owner role or write authority. Goal
@@ -278,6 +278,26 @@ of that memory alone: a `next_turn` or `person_reply` beside it can be somebody
 else's where two people wrote one conversation. A Goal names in `by` who last
 changed it, not whose words it holds, so it has no `written_by`, and a
 `core_think` visit has none either: read the memory.
+
+A search hit says each thing once. What another field of it says is absent, and so
+is a field with nothing to say:
+
+| Field | Present where |
+|---|---|
+| `uri` | the caller may read memories |
+| `by` | the writer is not the owner of `space` |
+| `via` | the memory was written through a session that has an ID |
+| `series`, `is_current` | the search asked for older versions too (`supersession: all`) |
+| `occurred_at` | a Fact happened at another time than `created_at` and `turn.said_at` |
+| `title` | the memory has one, and is no turn: a turn begins with it |
+| `snippet` | `title`, `body` and `tags` do not say it already; it is the start of the text, without the `title` |
+| `body_truncated` | `body` is cut; then it is `true` |
+| `tags` | the memory has one |
+
+The owner is `space`: a UUID, or `current` for the owner of the session. A read
+of `proxiima://memory/{id}` says `owner`, `by`, `via`, `series`, `created_at`,
+the `occurred_at` of a Fact and the whole text. Two times are the same here
+within one millisecond.
 
 A lineage node, a `core_think` visit and a `core_recall` sketch carry the same
 `space` label, always present, and every memory answer type parses back from
@@ -305,7 +325,7 @@ for `cue_touch` and the other Goals). Its question leg leaves out the memories o
 declare them out of recall, among them raw conversation turns, which it answers
 [apart](#conversation-turns-stand-apart).
 A `core_recall` sketch also carries a search hit's `created_at` and, on a Fact,
-its `occurred_at`; a Goal's `created_at` is what Goal reads call `changed_at`.
+always its `occurred_at`; a Goal's `created_at` is what Goal reads call `changed_at`.
 
 A note that changed a matter is often near the note it changes and not near the
 question. So a recall asks once more with the words of each of the first
@@ -595,8 +615,8 @@ which has none, the time its version was stored
 ([`Proxiima.Query.clockTime`](ledger.md#query)). An observation made on Tuesday
 and imported on Thursday belongs to Tuesday, and so does what was concluded on
 Tuesday. With `time_basis: "created"` everything goes by the time it was
-stored, so a reader can take up what was stored since it last read. Both
-timestamps remain in the hit. Head selection and relevance scoring keep their
+stored, so a reader can take up what was stored since it last read. A hit
+says both where they differ. Head selection and relevance scoring keep their
 existing meanings.
 
 Bounds accept up to nine fractional digits. A window

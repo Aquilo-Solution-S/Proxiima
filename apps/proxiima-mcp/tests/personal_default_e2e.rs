@@ -586,7 +586,6 @@ async fn conversations_plugin_stores_and_reads_turn_in_personal_space_on_plain_p
     let session = open_default_session(&client, &server.mcp_url, &bearer).await?;
     let hits = search_turns(&client, &server.mcp_url, &bearer, &session, "sweet peas").await?;
     assert_eq!(hits.len(), 1, "expected Alice's stored turn: {hits:?}");
-    assert_eq!(hits[0]["owner"], alice_owner.to_string());
     assert_eq!(hits[0]["space"], "current");
     assert!(
         hits[0]["body"]
@@ -786,7 +785,7 @@ async fn two_people_signing_in_land_in_isolated_personal_spaces() -> TestResult 
     )
     .await?;
     assert_eq!(alice_own.len(), 1);
-    assert_eq!(alice_own[0]["owner"], alice_owner.to_string());
+    assert_eq!(alice_own[0]["space"], "current");
 
     let alice_sees_bob = search_turns(
         &client,
@@ -810,7 +809,7 @@ async fn two_people_signing_in_land_in_isolated_personal_spaces() -> TestResult 
     )
     .await?;
     assert_eq!(bob_own.len(), 1);
-    assert_eq!(bob_own[0]["owner"], bob_owner.to_string());
+    assert_eq!(bob_own[0]["space"], "current");
 
     let bob_sees_alice = search_turns(
         &client,

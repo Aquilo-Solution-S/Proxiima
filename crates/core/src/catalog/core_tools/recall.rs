@@ -32,7 +32,7 @@ use super::memory_spaces::ResolvedMemorySpace;
 use super::memory_why::why_uri;
 use super::other_stores::{SearchStores, only_here, recall_remotes, route_search};
 use super::search_memories::recall_question::{NamedGoals, RecallQuestion};
-use super::search_memories::{SearchConversations, UnansweredStore};
+use super::search_memories::{FoundTurns, UnansweredStore};
 use super::turn::{SaidBy, Turn, newest_first};
 use super::written_by::{Asker, WrittenBy};
 
@@ -919,7 +919,7 @@ async fn collect_cue_touch(
 /// What the question found beside the sketches.
 #[derive(Default)]
 struct AskedQuestion {
-    turns: Option<SearchConversations>,
+    turns: Option<FoundTurns>,
     said_later: HashMap<Uuid, SaidLater>,
     /// Whether a read ran lexical-only.
     degraded_to_lexical: bool,
@@ -1002,7 +1002,7 @@ type Passages = HashMap<Uuid, NearestPassage>;
 /// The turns a search stands apart, as sketches, newest first.
 fn recalled_turns(
     ctx: &ToolCtx,
-    found: SearchConversations,
+    found: FoundTurns,
     passages: &Passages,
     mut said_later: HashMap<Uuid, SaidLater>,
 ) -> Result<RecallConversations, ToolError> {

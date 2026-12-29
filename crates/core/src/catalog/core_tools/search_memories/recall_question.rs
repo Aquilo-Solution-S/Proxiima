@@ -8,11 +8,11 @@ use super::conversations::{RECALL_TURNS, TurnSearch, only_page};
 use super::related::{Asked, FirstRead, RecalledTurns, RelatedPlaces, with_related};
 use super::second_ranking::{self, rank_again};
 use super::{
-    Hit, LaneArm, OnlyPage, OwnerLane, OwnerRoutePlan, PreparedSearch, RouteRevisions,
-    SearchConversations, SearchMemoriesArgs, SearchMemoriesMode, SearchMemoriesSupersession,
-    SpaceSearchResult, Statement, StatementFailure, StatementShared, ToolCtx, ToolError,
-    embed_owner_routes, per_space, resolve_owner_routes, resolve_search_spaces, route_revisions,
-    search_statement, shown_hits, statements,
+    FoundTurns, Hit, LaneArm, OnlyPage, OwnerLane, OwnerRoutePlan, PreparedSearch, RouteRevisions,
+    SearchMemoriesArgs, SearchMemoriesMode, SearchMemoriesSupersession, SpaceSearchResult,
+    Statement, StatementFailure, StatementShared, ToolCtx, ToolError, embed_owner_routes,
+    per_space, resolve_owner_routes, resolve_search_spaces, route_revisions, search_statement,
+    statements, with_copies,
 };
 use crate::embedding::AskedVector;
 use crate::engine::AuthorizedSearchOwner;
@@ -55,7 +55,7 @@ pub(in super::super) struct RecallAnswer {
     /// was found with.
     pub(in super::super) memories: Vec<(MemoryId, crate::OwnerId)>,
     /// `None` where `kind` asks for no Facts.
-    pub(in super::super) turns: Option<SearchConversations>,
+    pub(in super::super) turns: Option<FoundTurns>,
     /// What was said later on the matter of a turn in `turns`, by the turn's id.
     pub(in super::super) said_later: HashMap<uuid::Uuid, SaidLater>,
     pub(in super::super) degraded_to_lexical: bool,
@@ -83,9 +83,9 @@ impl RecallAnswer {
                 .map(Hit::shown)
                 .map(|hit| (MemoryId::new(hit.memory), OwnerId::new(hit.owner)))
                 .collect(),
-            turns: turns.map(|turns| SearchConversations {
+            turns: turns.map(|turns| FoundTurns {
                 has_more: turns.has_more,
-                turns: shown_hits(turns.hits),
+                turns: with_copies(turns.hits).collect(),
             }),
             degraded_to_lexical: degraded,
             goals: goals

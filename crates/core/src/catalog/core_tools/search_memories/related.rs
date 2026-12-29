@@ -19,8 +19,8 @@ use crate::verbs::query::SearchMode;
 
 use super::conversations::{every_row, only_page};
 use super::{
-    Hit, OnlyPage, PreparedSearch, ResolvedMemorySpace, SearchMemoriesArgs, SearchMemoriesMode,
-    SearchMemoryOutput, SpaceSearchResult, Statement, StatementFailure, StatementShared, ToolError,
+    FoundMemory, Hit, OnlyPage, PreparedSearch, ResolvedMemorySpace, SearchMemoriesArgs,
+    SearchMemoriesMode, SpaceSearchResult, Statement, StatementFailure, StatementShared, ToolError,
     embed_owner_routes, per_space, resolve_owner_routes, route_revisions, search_statement,
     statements, truncate_body,
 };
@@ -197,7 +197,7 @@ async fn cut_with_related(
 /// The memories newer than `found` and near to it and the question, the nearest
 /// first.
 async fn newer_than(
-    found: &SearchMemoryOutput,
+    found: &FoundMemory,
     asked: Asked<'_>,
     shared: &StatementShared<'_>,
 ) -> Result<Vec<Hit>, ToolError> {
@@ -253,7 +253,7 @@ fn give_last_places<T, const N: usize>(
 }
 
 /// When a memory was observed, or was written where nobody observed it.
-fn noted_at(memory: &SearchMemoryOutput) -> time::OffsetDateTime {
+fn noted_at(memory: &FoundMemory) -> time::OffsetDateTime {
     memory.occurred_at.unwrap_or(memory.created_at)
 }
 
@@ -320,7 +320,7 @@ fn add_later(
 /// Only the space the memory was read in is asked, so its words reach no other
 /// space's provider.
 async fn near_to(
-    best: &SearchMemoryOutput,
+    best: &FoundMemory,
     words: String,
     limit: u32,
     shared: &StatementShared<'_>,
@@ -397,7 +397,7 @@ async fn read_for(
 }
 
 fn whole_turns(turns: Vec<Hit>) -> Result<Vec<Hit>, ToolError> {
-    let whole = |hit: &SearchMemoryOutput| hit.turn.is_some() && hit.body.is_some();
+    let whole = |hit: &FoundMemory| hit.turn.is_some() && hit.body.is_some();
     if turns.iter().all(|hit| whole(hit.shown())) {
         Ok(turns)
     } else {
@@ -405,13 +405,13 @@ fn whole_turns(turns: Vec<Hit>) -> Result<Vec<Hit>, ToolError> {
     }
 }
 
-fn said_at(turn: &SearchMemoryOutput) -> Option<time::OffsetDateTime> {
+fn said_at(turn: &FoundMemory) -> Option<time::OffsetDateTime> {
     turn.turn.as_ref()?.said_at
 }
 
 /// The question, and the start of the found turn with the lines a recall shows
 /// around it, in the order said. The start is as long as a question may be.
-fn words_of_talk(query: &str, best: &SearchMemoryOutput) -> String {
+fn words_of_talk(query: &str, best: &FoundMemory) -> String {
     let said = best
         .body
         .as_deref()

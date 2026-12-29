@@ -99,10 +99,8 @@ async fn observation_time_search() -> Result<(), Box<dyn std::error::Error>> {
         .clone();
     let now = search(json!({"time_basis":"observed","order":"recency","limit":1})).await?;
     assert_eq!(ids(&now), [untimed]);
-    assert_eq!(
-        now["memories"][0]["occurred_at"],
-        now["memories"][0]["created_at"]
-    );
+    assert!(now["memories"][0]["created_at"].is_string(), "{now}");
+    assert_eq!(now["memories"][0].get("occurred_at"), None, "the same time");
     let mut tied = vec![imported.clone()];
     for title in ["East", "West", "North", "South"] {
         tied.push(call("core_remember", note(title, EARLY)).await?["handle"].clone());

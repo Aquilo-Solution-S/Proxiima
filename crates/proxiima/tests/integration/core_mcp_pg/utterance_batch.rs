@@ -95,7 +95,7 @@ async fn historical_search_keeps_the_first_observation_across_retries() -> TestR
     let hits = observed["memories"].as_array().ok_or("missing memories")?;
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0]["memory"], handle);
-    assert_eq!(hits[0]["occurred_at"], EARLY);
+    assert_eq!(hits[0]["turn"]["said_at"], EARLY);
     assert_eq!(hits[0]["turn"]["speaker"], "user");
     assert_eq!(hits[0]["turn"]["conversation_id"], "bridge");
     env.shutdown().await;

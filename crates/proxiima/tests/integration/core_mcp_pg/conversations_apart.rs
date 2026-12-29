@@ -121,7 +121,8 @@ async fn stored_turns_move_no_memory_of_a_search() -> TestResult {
     let hit = &turns["turns"][0];
     assert_eq!(hit["schema_id"], TURNS);
     assert_eq!(hit["turn"]["tool"], "codex", "{hit}");
-    assert_eq!(hit["turn"]["said_at"], hit["occurred_at"], "{hit}");
+    assert!(hit["turn"]["said_at"].is_string(), "{hit}");
+    assert_eq!(hit.get("occurred_at"), None, "said once: {hit}");
     assert_eq!(hit.get("copies"), None, "{hit}");
     assert!(hit["body"].is_string(), "{hit}");
     assert_eq!(

@@ -173,6 +173,14 @@ impl<T> Listed<T> {
         }
     }
 
+    /// The same turns, shown another way.
+    pub(super) fn map<U>(self, show: impl FnOnce(T) -> U) -> Listed<U> {
+        Listed {
+            shown: show(self.shown),
+            turns: self.turns,
+        }
+    }
+
     pub(super) const fn shown(&self) -> &T {
         &self.shown
     }

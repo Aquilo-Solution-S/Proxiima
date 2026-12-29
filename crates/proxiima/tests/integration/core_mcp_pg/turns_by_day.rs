@@ -241,7 +241,7 @@ async fn a_found_turn_carries_the_line_after_it() -> TestResult {
         )
         .await?;
     let mut copy = turn("codex/fork", "user", "Which adapter for the kettle?", None);
-    copy["observed_at"] = first["conversations"]["turns"][0]["occurred_at"].clone();
+    copy["observed_at"] = first["conversations"]["turns"][0]["turn"]["said_at"].clone();
     env.call(SAY, copy).await?;
     say(&env, "codex/fork", "agent", "The green one.", Some(-6)).await?;
 

@@ -163,10 +163,12 @@ async fn a_memory_reads_the_same_from_search_and_by_id() {
             (&interpretation_hit, &interpretation_read),
         ] {
             assert_eq!(hit["body"], read["body"], "body parity: {hit} vs {read}");
-            assert_eq!(hit["tags"], read["tags"], "tag parity: {hit} vs {read}");
+            let tags = hit.get("tags").cloned().unwrap_or(serde_json::json!([]));
+            assert_eq!(tags, read["tags"], "tag parity: {hit} vs {read}");
         }
 
-        // A recorded utterance carries its question as its title.
+        // A recorded utterance carries its question as its title: a hit whose
+        // text begins with it does not repeat it.
         let question = "alikequestion what is the plan?";
         let m_u = handle(
             call(
@@ -178,7 +180,9 @@ async fn a_memory_reads_the_same_from_search_and_by_id() {
         )?;
         let asked = facts_for("alikequestion").await?;
         let utterance_hit = find(&asked["conversations"], "turns", &m_u).clone();
-        assert_eq!(utterance_hit["title"], question, "{utterance_hit}");
+        let text = utterance_hit["body"].as_str().unwrap_or_default();
+        assert!(text.starts_with(question), "{utterance_hit}");
+        assert_eq!(utterance_hit.get("title"), None, "{utterance_hit}");
         // A turn's hit shows who spoke and in which conversation in `turn`
         // alone; neither schema offers `fields`.
         assert_eq!(utterance_hit["turn"]["speaker"], "user", "{utterance_hit}");

@@ -2,8 +2,8 @@
 
 use super::pagination::DepthLimit;
 use super::{
-    Hit, Page, SearchMemoriesArgs, SearchMemoriesOutput, SearchMemoryOutput, Statement, ToolCtx,
-    ToolError, freeze_plan, merge_copies, pagination,
+    Listed, Named, Page, SaidPage, SearchMemoriesArgs, SearchMemoriesOutput, SearchMemoryOutput,
+    Statement, ToolCtx, ToolError, freeze_plan, merge_copies, pagination,
 };
 use crate::MemoryId;
 use crate::catalog::core_tools::get_memories::{MAX_BATCH_GET_MEMORIES, memories_uri};
@@ -89,12 +89,20 @@ impl RemoteOmissions {
         }
     }
 
-    pub(super) fn dropped(&mut self, hit: &SearchMemoryOutput, local: u16) {
-        if let Some(store) = hit.store.filter(|store| *store != local) {
+    pub(super) fn dropped(&mut self, hit: &impl Named, local: u16) {
+        if let Some(store) = hit.store().filter(|store| *store != local) {
             self.record(
                 store,
-                std::iter::once(hit.memory).chain(hit.copies.iter().map(|copy| copy.memory)),
+                std::iter::once(hit.memory()).chain(hit.copies().iter().map(|copy| copy.memory)),
             );
+        }
+    }
+
+    /// Keeps the first `keep` of `hits`.
+    pub(super) fn cut<T: Named>(&mut self, hits: &mut Vec<Listed<T>>, keep: usize, local: u16) {
+        let keep = keep.min(hits.len());
+        for hit in hits.drain(keep..) {
+            self.dropped(hit.shown(), local);
         }
     }
 
@@ -248,7 +256,7 @@ impl JsonSize {
 
     /// Bytes inside the envelope's empty memories array, including commas.
     /// Each merged copy costs less than its original row.
-    fn prefix(&mut self, hits: &[Hit]) -> Result<Vec<usize>, ToolError> {
+    fn prefix(&mut self, hits: &[Listed<SearchMemoryOutput>]) -> Result<Vec<usize>, ToolError> {
         let mut bytes = vec![0];
         let mut used = 0;
         for hit in hits {
@@ -267,18 +275,27 @@ impl JsonSize {
 
 impl Page {
     pub(super) async fn answer(
+        self,
+        ctx: &ToolCtx,
+        args: &SearchMemoriesArgs,
+    ) -> Result<SearchMemoriesOutput, ToolError> {
+        self.said_once(args.supersession).answer(ctx, args).await
+    }
+}
+
+impl SaidPage {
+    async fn answer(
         mut self,
         ctx: &ToolCtx,
         args: &SearchMemoriesArgs,
     ) -> Result<SearchMemoriesOutput, ToolError> {
         let mut size = JsonSize(vec![0; ANSWER_BYTES]);
-        self.project_turns();
         let turns = self
             .output
             .conversations
             .iter_mut()
             .flat_map(|list| &mut list.turns);
-        for hit in self.memories.iter_mut().map(Hit::shown_mut).chain(turns) {
+        for hit in self.memories.iter_mut().map(Listed::shown_mut).chain(turns) {
             hit.uri = full_text_uri(ctx, hit.memory);
         }
         let store = ctx.engine().store_number();
@@ -293,7 +310,8 @@ impl Page {
             Some(DepthLimit(0))
         );
         if !final_only {
-            self.cut_memories(prefix.len() - 1, store);
+            self.omitted_remote
+                .cut(&mut self.memories, prefix.len() - 1, store);
         }
         loop {
             let (token, exhausted) = match self.continuation(store) {
@@ -302,7 +320,7 @@ impl Page {
                 Err(DepthLimit(keep)) => {
                     // Only local rows remain on a continuation. Stop at
                     // the last admissible raw key before measuring again.
-                    self.cut_memories(keep, store);
+                    self.omitted_remote.cut(&mut self.memories, keep, store);
                     continue;
                 }
             };
@@ -326,7 +344,7 @@ impl Page {
             if self.memories.len() > 1 {
                 let keep = (self.memories.len() - 1).min(prefix.len() - 1);
                 if !final_only || !self.shorten_bodies(&mut cuts) {
-                    self.cut_memories(keep, store);
+                    self.omitted_remote.cut(&mut self.memories, keep, store);
                 }
                 if final_only {
                     prefix = size.prefix(&self.memories)?;
@@ -379,7 +397,7 @@ impl Page {
     }
 
     fn shorten_bodies(&mut self, cuts: &mut Cuts) -> bool {
-        let mut hits: Vec<_> = self.memories.iter_mut().map(Hit::shown_mut).collect();
+        let mut hits: Vec<_> = self.memories.iter_mut().map(Listed::shown_mut).collect();
         cuts.try_body_prefixes(&mut hits)
     }
 
@@ -399,7 +417,7 @@ impl Page {
         let hit = self
             .memories
             .first()
-            .map(Hit::shown)
+            .map(Listed::shown)
             .or_else(|| self.output.conversations.as_ref()?.turns.first())
             .ok_or_else(|| too_wide(None))?;
         let edges = std::mem::take(&mut self.output.neighbor_edges);
@@ -456,7 +474,7 @@ impl Page {
         let hit = self
             .memories
             .first_mut()
-            .map(Hit::shown_mut)
+            .map(Listed::shown_mut)
             .or_else(|| self.output.conversations.as_mut()?.turns.first_mut())
             .ok_or_else(|| too_wide(None))?;
         // Remeasure after shortening display text. A citation or turn
@@ -489,7 +507,9 @@ impl Page {
         } else if size.measure(&hit.citation)? > 2048 {
             hit.citation = None;
             cuts.citation = Some(citation_advice(ctx, hit));
-        } else if hit.turn.take().is_some() {
+        } else if let Some(turn) = hit.turn.take() {
+            // The turn spoke for the time it was said, too.
+            hit.occurred_at = hit.occurred_at.or(turn.said_at);
             // An abbreviated ID names a different conversation.
             // The adjacent lines are already bounded independently.
             cuts.omit_version_field(hit, "turn (including conversation_id)");
@@ -511,7 +531,7 @@ impl Page {
             .conversations
             .iter()
             .flat_map(|list| &list.turns);
-        let mut hits = self.memories.iter().map(Hit::shown).chain(turns);
+        let mut hits = self.memories.iter().map(Listed::shown).chain(turns);
         let readable = hits.clone().any(|hit| hit.uri.is_some());
         let omitted = &mut self.output.omitted;
         omitted.clear();
@@ -615,7 +635,7 @@ impl SearchMemoryOutput {
         };
         // A snippet is a search projection. An exact read carries the
         // stored fields and full text, without that generated excerpt.
-        if shorten(&mut self.snippet) {
+        if self.snippet.as_mut().is_some_and(shorten) {
             cuts.fields.push("snippet");
         }
         if self.title.as_mut().is_some_and(shorten) {

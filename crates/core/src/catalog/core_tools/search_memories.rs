@@ -297,19 +297,22 @@ pub enum SearchRanking {
     Rank,
 }
 
-/// A score with five significant digits. An `f32` turned into a JSON number
+/// A score with three significant digits: it says how near two hits are, not which
+/// stands first. An `f32` turned into a JSON number
 /// spells the nearest `f64`: 17 digits that a reader pays for and cannot use.
 #[expect(
     clippy::trivially_copy_pass_by_ref,
     reason = "serde hands a field to its serializer by reference"
 )]
-fn five_digits<S: serde::Serializer>(score: &f32, serializer: S) -> Result<S::Ok, S::Error> {
-    let short: f64 = format!("{score:.4e}")
+fn three_digits<S: serde::Serializer>(score: &f32, serializer: S) -> Result<S::Ok, S::Error> {
+    let short: f64 = format!("{score:.2e}")
         .parse()
         .map_err(serde::ser::Error::custom)?;
     serializer.serialize_f64(short)
 }
 
+/// One hit of a search. It says each thing once: a field another one speaks for is
+/// absent, and so is one that has nothing to say.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct SearchMemoryOutput {
     /// The UUID of this version.
@@ -317,31 +320,36 @@ pub struct SearchMemoryOutput {
     /// Authorized exact-version read, using a one-item batch when necessary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uri: Option<String>,
-    /// The series every version of this memory shares.
-    pub series: uuid::Uuid,
+    /// The series every version of this memory shares. Present where the search
+    /// asked for older versions too (`supersession: all`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub series: Option<uuid::Uuid>,
     /// Whether this version is the head of its series as the caller sees it.
-    /// A search with `supersession: all` answers older versions of a series
-    /// beside it, with `false`; a heads-only search answers `true` on every
-    /// hit. A version a Goal publishes to the caller is its head for that
-    /// caller, though the owner reads a newer one.
-    pub is_current: bool,
+    /// A version a Goal publishes to the caller is its head for that caller,
+    /// though the owner reads a newer one. Present where `series` is; a search
+    /// for the newest versions answers heads only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_current: Option<bool>,
+    /// The space it is in, which is its owner: `current` is the session's own,
+    /// and the key of another one is the owner's UUID.
     pub space: String,
-    /// The authoritative owner UUID, independent of the selected space key
-    /// and the principal that wrote this memory.
-    pub owner: uuid::Uuid,
     /// Present where somebody else wrote it, so that its "I" and "my" are not
     /// the caller's. Absent on the caller's own words and in their own space.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub written_by: Option<WrittenBy>,
-    pub by: uuid::Uuid,
+    /// Who wrote it, where that is not the owner of its space.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<uuid::Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub via: Option<uuid::Uuid>,
     pub kind: crate::EntityKind,
     pub schema_id: String,
     #[serde(with = "time::serde::rfc3339")]
     #[schemars(with = "String")]
     pub created_at: time::OffsetDateTime,
-    /// When the observation occurred (a backdated import's `observed_at`,
-    /// else the write time). Present on every Fact of this store.
+    /// When the observation occurred (a backdated import's `observed_at`).
+    /// Absent where that is when it was stored, `created_at`, or when the turn
+    /// was said, `turn.said_at`, and on a memory without such a time.
     /// Used for recency unless `time_basis=created`.
     #[serde(
         default,
@@ -350,9 +358,11 @@ pub struct SearchMemoryOutput {
     )]
     #[schemars(with = "Option<String>")]
     pub occurred_at: Option<time::OffsetDateTime>,
-    pub snippet: String,
-    /// The memory's display title. The snippet stays the matched text.
-    /// Absent when the payload has no title.
+    /// The start of its text, without the `title`. Absent where `body` says it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snippet: Option<String>,
+    /// The memory's display title. Absent when the payload has none, and on a
+    /// turn, which begins with it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     /// Who said a conversation turn, where, with which tool and when. If the
@@ -381,20 +391,21 @@ pub struct SearchMemoryOutput {
     /// Mode score. Local lexical and semantic searches retain their raw scores;
     /// hybrid and federated relevance searches use reciprocal ranks
     /// (`Proxiima.Search.rankOffset`, k=20), comparable within this result list.
-    #[serde(serialize_with = "five_digits")]
+    #[serde(serialize_with = "three_digits")]
     pub score: f32,
     /// Raw lexical score before hybrid rank fusion.
-    #[serde(serialize_with = "five_digits")]
+    #[serde(serialize_with = "three_digits")]
     pub lexical_score: f32,
     /// Raw best-chunk cosine in `0..=1` before hybrid rank fusion.
-    #[serde(serialize_with = "five_digits")]
+    #[serde(serialize_with = "three_digits")]
     pub similarity_score: f32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
-    /// True when the character or answer byte limit shortened this body.
-    /// Present only when a body was hydrated (`include_body=true`).
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// `true` when the character or answer byte limit shortened this body. Absent
+    /// when `body` is whole, or was not asked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_truncated: Option<bool>,
     /// Present when other stores were searched: the issuing store's number.
     /// `memory` retains the hit's original UUID.
@@ -410,6 +421,125 @@ pub struct SearchMemoryOutput {
     /// when there are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub copies: Vec<TurnCopy>,
+}
+
+/// A memory a search found, whole. Its fields are explained on
+/// [`SearchMemoryOutput`], the answer that says each thing of it once.
+#[derive(Debug)]
+pub(super) struct FoundMemory {
+    pub(super) memory: uuid::Uuid,
+    pub(super) series: uuid::Uuid,
+    pub(super) is_current: bool,
+    pub(super) space: String,
+    pub(super) owner: uuid::Uuid,
+    pub(super) written_by: Option<WrittenBy>,
+    pub(super) by: uuid::Uuid,
+    pub(super) via: Option<uuid::Uuid>,
+    pub(super) kind: crate::EntityKind,
+    pub(super) schema_id: String,
+    pub(super) created_at: time::OffsetDateTime,
+    pub(super) occurred_at: Option<time::OffsetDateTime>,
+    pub(super) snippet: String,
+    pub(super) title: Option<String>,
+    pub(super) turn: Option<Turn>,
+    pub(super) next_turn: Option<NextTurn>,
+    pub(super) person_reply: Option<String>,
+    pub(super) replies_to: Option<String>,
+    pub(super) why: Option<String>,
+    pub(super) score: f32,
+    pub(super) lexical_score: f32,
+    pub(super) similarity_score: f32,
+    pub(super) tags: Vec<String>,
+    pub(super) body: Option<String>,
+    pub(super) body_truncated: bool,
+    pub(super) store: Option<u16>,
+    pub(super) citation: Option<FactCitationOutput>,
+    pub(super) copies: Vec<TurnCopy>,
+}
+
+/// The conversation turns a question found, whole.
+#[derive(Debug)]
+pub(super) struct FoundTurns {
+    pub(super) turns: Vec<FoundMemory>,
+    pub(super) has_more: bool,
+}
+
+impl FoundMemory {
+    /// What a search answers of it: each thing once. The versions of a series
+    /// are told apart where the search asked for all of them.
+    fn said_once(self, asked: SearchMemoriesSupersession) -> SearchMemoryOutput {
+        let versions = matches!(asked, SearchMemoriesSupersession::All);
+        let millisecond =
+            |at: time::OffsetDateTime| at.unix_timestamp_nanos().div_euclid(1_000_000);
+        let told = self.turn.as_ref().and_then(|turn| turn.said_at);
+        let told = [Some(self.created_at), told].map(|at| at.map(millisecond));
+        let title = self.title.filter(|_| self.turn.is_none());
+        // A snippet is cut from the searched text: the body, in some schemas
+        // with the title before it and the tags after its last word.
+        let whole = self.body.is_some() && !self.body_truncated;
+        let tags = if whole { &self.tags[..] } else { &[] };
+        let say_it = |title: Option<&str>| {
+            let texts = title.into_iter().chain(self.body.as_deref());
+            let texts = texts.chain(tags.iter().map(String::as_str));
+            begin_with(texts.flat_map(str::split_whitespace), &self.snippet)
+        };
+        let snippet = (!say_it(title.as_deref()) && !say_it(None))
+            .then(|| after_title(&self.snippet, title.as_deref()).to_owned());
+        SearchMemoryOutput {
+            memory: self.memory,
+            uri: None,
+            series: versions.then_some(self.series),
+            is_current: versions.then_some(self.is_current),
+            space: self.space,
+            written_by: self.written_by,
+            by: (self.by != self.owner).then_some(self.by),
+            via: self.via,
+            kind: self.kind,
+            schema_id: self.schema_id,
+            created_at: self.created_at,
+            occurred_at: self
+                .occurred_at
+                .filter(|at| !told.contains(&Some(millisecond(*at)))),
+            snippet,
+            title,
+            turn: self.turn,
+            next_turn: self.next_turn,
+            person_reply: self.person_reply,
+            replies_to: self.replies_to,
+            why: self.why,
+            score: self.score,
+            lexical_score: self.lexical_score,
+            similarity_score: self.similarity_score,
+            tags: self.tags,
+            body: self.body,
+            body_truncated: self.body_truncated.then_some(true),
+            store: self.store,
+            citation: self.citation,
+            copies: self.copies,
+        }
+    }
+}
+
+/// The text of a `snippet` that begins with the `title`, as a whole word.
+fn after_title<'a>(snippet: &'a str, title: Option<&str>) -> &'a str {
+    let rest = title.and_then(|title| snippet.strip_prefix(title));
+    match rest.map(|rest| (rest, rest.trim_start())) {
+        Some((rest, text)) if rest.is_empty() || text.len() < rest.len() => text,
+        _ => snippet,
+    }
+}
+
+/// Whether the words `said` begin with those of `start`, the last of which may be cut.
+fn begin_with<'a>(mut said: impl Iterator<Item = &'a str>, start: &str) -> bool {
+    let mut words = start.split_whitespace().peekable();
+    while let Some(word) = words.next() {
+        let last = words.peek().is_none();
+        let same = |said: &str| said == word || (last && said.starts_with(word));
+        if !said.next().is_some_and(same) {
+            return false;
+        }
+    }
+    true
 }
 
 impl Tool for SearchMemoriesTool {
@@ -575,7 +705,7 @@ fn remote_search(
 }
 
 /// One entry of a search's answer.
-type Hit = Listed<SearchMemoryOutput>;
+type Hit = Listed<FoundMemory>;
 
 /// Hits with no page after them, as the turns that stand apart are.
 #[derive(Default)]
@@ -691,22 +821,41 @@ impl Page {
         }
     }
 
-    fn cut_memories(&mut self, keep: usize, local: u16) {
-        let keep = keep.min(self.memories.len());
-        for row in self.memories.drain(keep..) {
-            self.omitted_remote.dropped(row.shown(), local);
+    /// The page a search that `asked` for these versions answers.
+    fn said_once(self, asked: SearchMemoriesSupersession) -> SaidPage {
+        let said = |hits: Vec<Hit>| -> Vec<Listed<SearchMemoryOutput>> {
+            hits.into_iter()
+                .map(|hit| hit.map(|found| found.said_once(asked)))
+                .collect()
+        };
+        let conversations = self.turns.map(|turns| SearchConversations {
+            turns: with_copies(said(turns.hits)).collect(),
+            has_more: turns.has_more,
+        });
+        SaidPage {
+            local: self.local,
+            omitted_remote: self.omitted_remote,
+            edges: self.edges,
+            memories: said(self.memories),
+            output: SearchMemoriesOutput {
+                conversations,
+                ..self.output
+            },
         }
     }
+}
 
-    fn project_turns(&mut self) {
-        if let Some(turns) = self.turns.take() {
-            self.output.conversations = Some(SearchConversations {
-                turns: shown_hits(turns.hits),
-                has_more: turns.has_more,
-            });
-        }
-    }
+/// A [`Page`] as its caller reads it, each hit said once, while it is cut to the size
+/// of an answer.
+struct SaidPage {
+    local: Option<answer::LocalPage>,
+    omitted_remote: answer::RemoteOmissions,
+    edges: StoreEdges,
+    memories: Vec<Listed<SearchMemoryOutput>>,
+    output: SearchMemoriesOutput,
+}
 
+impl SaidPage {
     fn project_edges(&mut self, ctx: &ToolCtx) {
         if self.edges.local.is_empty() && self.edges.remote.is_empty() {
             return;
@@ -731,29 +880,57 @@ impl Page {
     }
 
     fn finish(mut self) -> SearchMemoriesOutput {
-        self.output.memories = shown_hits(self.memories);
+        self.output.memories = with_copies(self.memories).collect();
         self.output
     }
 }
 
 /// The memory a hit shows and the copies it names, joined here or by the
 /// store that answered it.
-fn hit_memories(hit: &Hit) -> impl Iterator<Item = uuid::Uuid> + '_ {
-    let joined_there = hit.shown().copies.iter().map(|copy| copy.memory);
-    std::iter::once(hit.shown().memory)
+fn hit_memories<T: Named>(hit: &Listed<T>) -> impl Iterator<Item = uuid::Uuid> + '_ {
+    let joined_there = hit.shown().copies().iter().map(|copy| copy.memory);
+    std::iter::once(hit.shown().memory())
         .chain(hit.copied_memories())
         .chain(joined_there)
 }
 
-fn shown_hits(hits: Vec<Hit>) -> Vec<SearchMemoryOutput> {
-    hits.into_iter()
-        .map(|hit| {
-            let (mut shown, copies) = hit.into_parts();
-            shown.copies.extend(copies);
-            shown
-        })
-        .collect()
+/// Each hit with the copies of it that were joined here.
+fn with_copies<T: Named>(hits: Vec<Listed<T>>) -> impl Iterator<Item = T> {
+    hits.into_iter().map(|hit| {
+        let (mut shown, copies) = hit.into_parts();
+        shown.copies_mut().extend(copies);
+        shown
+    })
 }
+
+/// What names a hit, as it was found and as it is answered.
+trait Named {
+    fn memory(&self) -> uuid::Uuid;
+    fn store(&self) -> Option<u16>;
+    fn copies(&self) -> &[TurnCopy];
+    fn copies_mut(&mut self) -> &mut Vec<TurnCopy>;
+}
+
+macro_rules! named {
+    ($hit:ty) => {
+        impl Named for $hit {
+            fn memory(&self) -> uuid::Uuid {
+                self.memory
+            }
+            fn store(&self) -> Option<u16> {
+                self.store
+            }
+            fn copies(&self) -> &[TurnCopy] {
+                &self.copies
+            }
+            fn copies_mut(&mut self) -> &mut Vec<TurnCopy> {
+                &mut self.copies
+            }
+        }
+    };
+}
+named!(FoundMemory);
+named!(SearchMemoryOutput);
 
 async fn search_stores(
     ctx: &ToolCtx,
@@ -855,7 +1032,8 @@ fn merge_store_hits(
         (local, Vec::new())
     };
     page.memories = fuse_store_hits(page, local, answered, request, local_number);
-    page.cut_memories(
+    page.omitted_remote.cut(
+        &mut page.memories,
         usize::try_from(request.limit).unwrap_or(usize::MAX),
         local_number,
     );
@@ -970,17 +1148,16 @@ fn remote_hit_output(
     hit: crate::storage_ports::other_stores::RemoteHit,
     include_body: bool,
     body_max_chars: usize,
-) -> SearchMemoryOutput {
+) -> FoundMemory {
     let (body, body_truncated) = match hit.body.filter(|_| include_body) {
         Some(body) => {
             let (text, cut_here) = truncate_body(&body.text, body_max_chars);
-            (Some(text), Some(body.truncated || cut_here))
+            (Some(text), body.truncated || cut_here)
         }
-        None => (None, None),
+        None => (None, false),
     };
-    SearchMemoryOutput {
+    FoundMemory {
         memory: hit.handle,
-        uri: None,
         series: hit.series,
         is_current: hit.is_current,
         // As a read of another store's memory reports it: the owner's UUID.
@@ -2259,7 +2436,7 @@ struct RankedList {
 /// storage ranked by. Keep both timestamps intact in the wire output.
 struct RankedMemoryOutput {
     recency_at: time::OffsetDateTime,
-    output: SearchMemoryOutput,
+    output: FoundMemory,
     /// The turn's whole text, where the search lists each message once.
     turn_text: Option<String>,
     /// See [`crate::MemoryGraphPayloadRow::turns_around`].
@@ -3151,7 +3328,7 @@ fn ranked_hit(
         .map(|(body, max_chars)| truncate_body(body, max_chars));
     RankedMemoryOutput {
         recency_at,
-        output: SearchMemoryOutput {
+        output: FoundMemory {
             turn,
             next_turn,
             person_reply,
@@ -3173,11 +3350,10 @@ fn search_memory_output(
     title: Option<String>,
     body: Option<(String, bool)>,
     citation: Option<&crate::verbs::query::FactCitationReadback>,
-) -> SearchMemoryOutput {
-    let (body, body_truncated) = body.unzip();
-    SearchMemoryOutput {
+) -> FoundMemory {
+    let (body, body_truncated) = body.map_or((None, false), |(text, cut)| (Some(text), cut));
+    FoundMemory {
         memory: row.memory_id.into_inner(),
-        uri: None,
         series: row.series,
         is_current: row.is_current,
         space: space.key.clone(),

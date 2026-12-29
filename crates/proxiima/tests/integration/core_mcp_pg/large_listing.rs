@@ -384,7 +384,8 @@ async fn an_unrepresentable_conversation_id_is_read_in_full_by_its_version()
         .call(
             "core_record_utterance",
             json!({
-                "conversation_id": conversation, "speaker": "user", "text": body
+                "conversation_id": conversation, "speaker": "user", "text": body,
+                "observed_at": "2026-03-04T09:30:00Z"
             }),
         )
         .await?;
@@ -399,6 +400,7 @@ async fn an_unrepresentable_conversation_id_is_read_in_full_by_its_version()
     assert_page(&page);
     let hit = &page["memories"][0];
     assert_eq!(hit["memory"], turn["handle"]);
+    assert_eq!(hit["occurred_at"], "2026-03-04T09:30:00Z");
     assert_eq!(hit["schema_id"], "core/utterance-v1");
     assert!(hit.get("turn").is_none());
     assert!(page["omitted"].to_string().contains("conversation_id"));
@@ -426,7 +428,7 @@ async fn an_unrepresentable_conversation_id_is_read_in_full_by_its_version()
     assert_eq!(text.len(), body.len());
     assert!(text.ends_with(tail));
     assert_eq!(text, body);
-    assert_eq!(hit["body_truncated"], false);
+    assert!(hit.get("body_truncated").is_none(), "the body is whole");
     let omissions = page["omitted"].to_string();
     assert!(omissions.contains("conversation_id") && !omissions.contains("body_truncated"));
     assert_turn_recovery(&page);

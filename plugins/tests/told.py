@@ -1332,7 +1332,7 @@ def hits(value, among: str = "") -> list[Hit]:
     def first(of: dict, *keys: str) -> str:
         return next((of[k] for k in keys if isinstance(of.get(k), str)), "")
 
-    name, text = first(value, "memory", "memory_id", "handle"), first(value, "body", "text", "snippet", "sketch")
+    name, text = first(value, "memory", "memory_id", "handle"), first(value, "body", "text", "snippet", "sketch", "title")
     if not (name and text) and among not in LISTS:
         return [hit for key, entry in value.items() for hit in hits(entry, key)]
     said = value.get("turn")
@@ -1989,6 +1989,8 @@ def check_shapes() -> None:
     unknown = by_turn("a", tool=None, said_at=None)
     assert hits({"sketches": [], "conversations": apart(unknown)}) == [dataclasses.replace(turn, tool="", said_at="")]
     assert hits({"memories": [note]}) == [Hit("memories", "n1", "The stamp drawer. Stamps lie in the second drawer.", False)]
+    only_a_title = {field: note[field] for field in ("memory", "schema_id", "title")}
+    assert hits({"memories": [only_a_title]}) == [Hit("memories", "n1", "The stamp drawer", False)]
     for tool, among in (("core_search_memories", "memories"), ("core_recall", "sketches")):
         for made, within in ((by_turn, "turns"), (by_turn, among), (by_schema, among)):
             for changed, twice in (({}, True), ({"said_at": later}, False), ({"speaker": "agent"}, False), ({"conversation_id": "claude-code/a"}, False),

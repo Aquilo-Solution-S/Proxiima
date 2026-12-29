@@ -970,11 +970,8 @@ async fn remember_and_read_writer(
         "{found}"
     );
     assert_eq!(found["memories"][0]["by"], json!(writer.by), "{found}");
-    assert_eq!(
-        found["memories"][0].get("via"),
-        Some(&json!(writer.via)),
-        "{found}"
-    );
+    let via = writer.via.map(|via| json!(via));
+    assert_eq!(found["memories"][0].get("via"), via.as_ref(), "{found}");
     Ok(memory)
 }
 

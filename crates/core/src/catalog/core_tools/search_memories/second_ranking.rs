@@ -10,7 +10,7 @@ use crate::storage::{MemoryGraphIdentity, MemoryGraphPayloadRow};
 use crate::storage_ports::other_stores::STORE_RRF_K;
 use crate::{EmbeddableEntityRef, GoalId, MemoryId, MemoryKind, OwnerId, SchemaId};
 
-use super::{Hit, OnlyPage, SearchMemoryOutput, ToolCtx, ToolError, truncate_body};
+use super::{FoundMemory, Hit, OnlyPage, ToolCtx, ToolError, truncate_body};
 
 /// What a wording of a question reads of each list, at least, for a second
 /// ranking to choose from.
@@ -90,7 +90,7 @@ struct ReadAgain {
 impl ReadAgain {
     async fn of(
         reader: &RowReader<'_>,
-        found: impl Iterator<Item = &SearchMemoryOutput>,
+        found: impl Iterator<Item = &FoundMemory>,
     ) -> Result<Self, ToolError> {
         let (mut memories, mut goals) = (Vec::new(), Vec::new());
         for hit in found {
@@ -162,7 +162,7 @@ fn by_both_orders<T>(found: Vec<T>, scores: Vec<f64>) -> Vec<T> {
 }
 
 /// The version a hit shows, as it is embedded.
-fn version(hit: &SearchMemoryOutput) -> (OwnerId, EmbeddableEntityRef) {
+fn version(hit: &FoundMemory) -> (OwnerId, EmbeddableEntityRef) {
     let entity = match MemoryKind::of(hit.kind) {
         Some(kind) => EmbeddableEntityRef::Memory {
             kind,
@@ -176,7 +176,7 @@ fn version(hit: &SearchMemoryOutput) -> (OwnerId, EmbeddableEntityRef) {
 /// What the second ranking reads of a hit: its title, the passage nearest to the
 /// question or the start where none is known, and of a turn also the lines a
 /// recall shows around it, in the order said.
-fn text_of(hit: &SearchMemoryOutput, passage: Option<&NearestPassage>) -> String {
+fn text_of(hit: &FoundMemory, passage: Option<&NearestPassage>) -> String {
     let words = match passage {
         Some(passage) => passage.words().to_owned(),
         None => truncate_body(hit.body.as_deref().unwrap_or(&hit.snippet), PASSAGE_CHARS).0,
