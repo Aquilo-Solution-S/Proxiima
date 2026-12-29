@@ -2766,6 +2766,39 @@ mod relevance_depth {
     }
 
     #[tokio::test]
+    async fn a_depth_stop_keeps_the_requested_bodies_after_a_row_is_cut() {
+        let ctx = scoped_ctx(false);
+        let mut request = args(SearchMemoriesMode::Lexical);
+        request.include_body = true;
+        request.limit = 3;
+        request.schema_id = Some("core/utterance-v1".into());
+        let text = |id| format!("{} tail {id}", "海".repeat(1000));
+        for merge in [MergeKind::Keyset, MergeKind::Rank] {
+            // Three conversation IDs cannot fit together. Two fit even
+            // with both full bodies, after the last row is removed.
+            let rows = [3, 2, 1].map(|id| {
+                let mut row = local_turn(id, "needle");
+                row.output.turn.as_mut().unwrap().conversation_id = "x".repeat(11_000);
+                row.output.body = Some(text(id));
+                row.output.body_truncated = Some(false);
+                row
+            });
+            let page = from_depth(merge, MAX, rows.into(), 3, false);
+            let answer = page.answer(&ctx, &request).await.unwrap();
+            assert!(replay(&ctx, &answer, merge).await.is_empty());
+            assert_eq!(answer.memories.len(), 2);
+            for (hit, id) in answer.memories.iter().zip([3, 2]) {
+                assert_eq!(hit.memory.as_u128(), id);
+                assert_eq!(hit.body.as_ref(), Some(&text(id)));
+                assert_eq!(hit.body_truncated, Some(false));
+                assert!(hit.uri.is_none());
+            }
+            let advice = answer.omitted.join(" ");
+            assert!(advice.contains("depth") && !advice.contains("body_truncated"));
+        }
+    }
+
+    #[tokio::test]
     async fn the_depth_bound_is_inclusive_and_applies_only_to_relevance() {
         let ctx = scoped_ctx(true);
         admit(&ctx, position(MAX)).await.unwrap();
@@ -3514,6 +3547,56 @@ mod other_stores {
                 )),
             }),
             ..remote_hit(1)
+        }
+    }
+
+    #[tokio::test]
+    async fn omitted_metadata_keeps_the_requested_body_and_its_original_truncation() {
+        let mut display = remote_hit(1);
+        display.title = Some("海".repeat(12_000));
+        let mut tool = remote_turn(1, 0);
+        tool.turn.as_mut().unwrap().tool = Some("x".repeat(33_000));
+        let text = format!("{} distinct tail", "🍏\u{1}\"".repeat(700));
+        for (mut hit, omission, truncated) in [
+            (display, "title", false),
+            (tool, "turn.tool", true),
+            (citing_fact(33_000), "citation", false),
+            (remote_message_with_copies(2), "counting copies", false),
+        ] {
+            let preview = hit.turn.is_some();
+            let mut args = remote_args(SearchMemoriesMode::Lexical);
+            args.include_body = true;
+            args.schema_id = (!preview).then(|| hit.schema_id.clone());
+            hit.body = Some(RemoteBody {
+                text: text.clone(),
+                truncated,
+            });
+            let port = Arc::new(CapturingStore::new(Ok(RemoteSearchResult {
+                hits: vec![hit],
+                degraded_to_lexical: false,
+                neighbor_edges: Vec::new(),
+            })));
+            let mut ctx = scoped_ctx(false);
+            ctx.try_insert_service(OtherStoresService::new(port))
+                .unwrap();
+            let answer = SearchMemoriesTool::call(ctx, args).await.unwrap();
+            assert_bounded(&answer);
+            let shown = if preview {
+                &answer.conversations.as_ref().unwrap().turns[0]
+            } else {
+                &answer.memories[0]
+            };
+            assert_eq!(shown.body.as_ref().unwrap().len(), text.len(), "{omission}");
+            assert_eq!(shown.body.as_ref(), Some(&text));
+            assert_eq!(shown.body_truncated, Some(truncated));
+            assert!(
+                !serde_json::to_string(&answer)
+                    .unwrap()
+                    .contains("proxiima://")
+            );
+            let advice = answer.omitted.join(" ");
+            assert!(advice.contains(omission), "{advice}");
+            assert_eq!(advice.contains("body_truncated"), truncated);
         }
     }
 

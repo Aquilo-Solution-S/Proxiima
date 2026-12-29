@@ -29,6 +29,32 @@ struct Cuts {
     remote_ids: Option<usize>,
     citation: Option<String>,
     fields: Vec<&'static str>,
+    bodies: Vec<(Option<String>, Option<bool>)>,
+}
+
+impl Cuts {
+    /// Try prefixes on a fixed set of hits. If even the shortest prefixes
+    /// cannot fit, restore the requested text before removing a field or
+    /// row. The original flag includes character limits and upstream cuts.
+    fn try_body_prefixes(&mut self, hits: &mut [&mut SearchMemoryOutput]) -> bool {
+        if self.bodies.is_empty() {
+            self.bodies.extend(
+                hits.iter()
+                    .map(|hit| (hit.body.clone(), hit.body_truncated)),
+            );
+        }
+        let mut shortened = false;
+        for hit in hits.iter_mut() {
+            shortened |= hit.shorten_body();
+        }
+        if !shortened {
+            for (hit, (text, truncated)) in hits.iter_mut().zip(self.bodies.drain(..)) {
+                hit.body = text;
+                hit.body_truncated = truncated;
+            }
+        }
+        shortened
+    }
 }
 
 /// Only local matches have a cursor. Save addresses before cutting a
@@ -287,12 +313,13 @@ impl Page {
             // Keep at least one match. A conversation preview has its own
             // search, so it never blocks progress through matching memories.
             if self.memories.len() > 1 {
-                if final_only && self.shorten_bodies() {
-                    prefix = size.prefix(&self.memories)?;
-                    continue;
-                }
                 let keep = (self.memories.len() - 1).min(prefix.len() - 1);
-                self.cut_memories(keep, store);
+                if !final_only || !self.shorten_bodies(&mut cuts) {
+                    self.cut_memories(keep, store);
+                }
+                if final_only {
+                    prefix = size.prefix(&self.memories)?;
+                }
             } else if let Some(turns) = self.output.conversations.as_mut()
                 && turns.turns.len() > usize::from(self.memories.is_empty())
             {
@@ -340,12 +367,9 @@ impl Page {
         local.token(emitted)
     }
 
-    fn shorten_bodies(&mut self) -> bool {
-        let mut shortened = false;
-        for row in &mut self.memories {
-            shortened |= row.shown_mut().shorten_body();
-        }
-        shortened
+    fn shorten_bodies(&mut self, cuts: &mut Cuts) -> bool {
+        let mut hits: Vec<_> = self.memories.iter_mut().map(Hit::shown_mut).collect();
+        cuts.try_body_prefixes(&mut hits)
     }
 
     /// Try the longest prefix of the admitted sample in its original
@@ -426,7 +450,7 @@ impl Page {
             .ok_or_else(|| too_wide(None))?;
         // Remeasure after shortening display text. A citation or turn
         // too large beside the original snippet may now fit intact.
-        if hit.shorten(size, &mut cuts.fields)? {
+        if cuts.try_body_prefixes(&mut [hit]) || hit.shorten_display(size, &mut cuts.fields)? {
             return Ok(());
         }
         let store = ctx.engine().store_number();
@@ -550,16 +574,13 @@ impl SearchMemoryOutput {
         false
     }
 
-    /// Prefer a body prefix over dropping any metadata. A display field
-    /// supplied by a schema or another store can itself exceed a whole page.
-    fn shorten(
+    /// A display field supplied by a schema or another store can itself
+    /// exceed a whole page.
+    fn shorten_display(
         &mut self,
         size: &mut JsonSize,
         changed: &mut Vec<&'static str>,
     ) -> Result<bool, ToolError> {
-        if self.shorten_body() {
-            return Ok(true);
-        }
         if !changed.is_empty() {
             return Ok(false);
         }

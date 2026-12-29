@@ -324,11 +324,13 @@ async fn an_unrepresentable_conversation_id_is_read_in_full_by_its_version()
 -> Result<(), Box<dyn std::error::Error>> {
     let env = Env::new("proxiima_search_long_turn").await?;
     let conversation = format!("codex/{}", "🍏".repeat(10000));
+    let tail = "needle at the end";
+    let body = format!("{}{tail}", "x".repeat(4096 - tail.len()));
     let turn = env
         .call(
             "core_record_utterance",
             json!({
-                "conversation_id": conversation, "speaker": "user", "text": "needle"
+                "conversation_id": conversation, "speaker": "user", "text": body
             }),
         )
         .await?;
@@ -348,6 +350,31 @@ async fn an_unrepresentable_conversation_id_is_read_in_full_by_its_version()
     assert!(page["omitted"].to_string().contains("conversation_id"));
     let full = env.read(hit["uri"].as_str().unwrap()).await?;
     assert_eq!(full["turn"]["conversation_id"], conversation);
+    // With no resource reads and no next page, this hit is the only
+    // chance to return the requested text once the turn is omitted.
+    let limited = super::host_authz(&env.owner, super::palette_of(&["core_search_memories"]));
+    let page = env
+        .call_as_member(
+            env.owner,
+            &limited,
+            "core_search_memories",
+            json!({"schema_id":"core/utterance-v1", "limit":1, "include_body":true}),
+        )
+        .await?;
+    assert!(serde_json::to_vec(&page)?.len() <= 32 * 1024);
+    assert_eq!(page["has_more"], false);
+    assert!(page["next_cursor"].is_null());
+    let hit = &page["memories"][0];
+    assert_eq!(hit["memory"], turn["handle"]);
+    assert!(hit.get("turn").is_none());
+    assert!(hit.get("uri").is_none() && !page.to_string().contains("proxiima://"));
+    let text = hit["body"].as_str().ok_or("missing requested body")?;
+    assert_eq!(text.len(), body.len());
+    assert!(text.ends_with(tail));
+    assert_eq!(text, body);
+    assert_eq!(hit["body_truncated"], false);
+    let omissions = page["omitted"].to_string();
+    assert!(omissions.contains("conversation_id") && !omissions.contains("body_truncated"));
     let target = handle_of(&turn)?;
     let source = env.interpret("Keep the reply", &target).await?;
     for scopes in [
