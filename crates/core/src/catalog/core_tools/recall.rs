@@ -123,7 +123,8 @@ pub struct RecallOutput {
     ///
     /// Also `true` where only a second question failed, the one for the turns
     /// said later (`Proxiima.Search.laterTurnsMax`) or for the newer memories
-    /// (`Proxiima.Search.laterMemoriesMax`): then those are missing. Those that
+    /// (`Proxiima.Search.laterMemoriesMax`): then those are missing. So is
+    /// `said_later_near_this` where no question was asked by vectors. Those that
     /// share a name with the best match need no vectors. It says so of another
     /// store's answer too.
     pub degraded_to_lexical: bool,
@@ -157,8 +158,10 @@ pub struct RecallConversations {
     /// The best matches, at most `limit` and never more than
     /// `Proxiima.Search.recallTurnsMax`, and beside them at most
     /// `Proxiima.Search.laterTurnsMax` turns said later on the matter of the
-    /// best one, newest first; turns without a known time stand last
-    /// (`Proxiima.Query.standsBefore`).
+    /// best one and `Proxiima.Search.namedTurnsMax` that a shown one names in
+    /// `said_later_near_this`, newest first; turns without a known time stand last
+    /// (`Proxiima.Query.standsBefore`). Those of another store come on
+    /// top and are counted there.
     pub turns: Vec<RecallTurn>,
     /// Whether more turns matched the question than are shown, or may have:
     /// what was left unread can also be copies of the shown ones.
@@ -209,10 +212,27 @@ pub struct RecallTurn {
     /// nothing before it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replies_to: Option<String>,
+    /// The turn that was said later in another conversation and lies nearest to this
+    /// one, so that it may have changed what this one says. Absent where none is near
+    /// (`Proxiima.Search.saidLaterPercent`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub said_later_near_this: Option<SaidLater>,
     /// The handles of the other turns that store this message, as a forked
     /// conversation leaves them, by admission. Absent when there are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub copies: Vec<String>,
+}
+
+/// A later turn, by its time and its first line. Its handle is there where this recall
+/// does not show it.
+#[derive(Debug, Serialize, Deserialize, JsonSchema, Clone, PartialEq, Eq)]
+pub struct SaidLater {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
+    #[serde(with = "time::serde::rfc3339")]
+    #[schemars(with = "String")]
+    pub said_at: time::OffsetDateTime,
+    pub line: String,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema, Clone)]
@@ -564,7 +584,7 @@ async fn recall_here(
         futures::future::try_join(read_shown(ctx, &reader, &shown), passages).await?;
     let conversations = asked
         .turns
-        .map(|found| recalled_turns(ctx, found, &passages))
+        .map(|found| recalled_turns(ctx, found, &passages, asked.said_later))
         .transpose()?;
     let shown = told(ctx, shown, read, &passages);
     Ok(RecallOutput {
@@ -822,6 +842,7 @@ async fn collect_cue_touch(
 #[derive(Default)]
 struct AskedQuestion {
     turns: Option<SearchConversations>,
+    said_later: HashMap<Uuid, SaidLater>,
     /// Whether a read ran lexical-only.
     degraded_to_lexical: bool,
     /// The question as it was asked by meaning.
@@ -856,6 +877,7 @@ async fn collect_question(
     // Declared, not logged: the caller cannot see a log line.
     Ok(AskedQuestion {
         turns: answer.turns,
+        said_later: answer.said_later,
         degraded_to_lexical: answer.degraded_to_lexical,
         vectors: answer.asked,
     })
@@ -904,6 +926,7 @@ fn recalled_turns(
     ctx: &ToolCtx,
     found: SearchConversations,
     passages: &Passages,
+    mut said_later: HashMap<Uuid, SaidLater>,
 ) -> Result<RecallConversations, ToolError> {
     let mut turns = found
         .turns
@@ -931,6 +954,7 @@ fn recalled_turns(
                 next_turn: hit.next_turn,
                 person_reply: hit.person_reply,
                 replies_to: hit.replies_to,
+                said_later_near_this: said_later.remove(&hit.memory),
                 copies: hit
                     .copies
                     .iter()

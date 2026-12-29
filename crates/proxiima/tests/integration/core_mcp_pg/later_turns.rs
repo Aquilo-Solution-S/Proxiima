@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Barrier, oneshot};
 
 use super::super::turns_by_day::statements_of;
-use super::{TwoOwnerFixture, call_test_model_tool, clone_split_core_db};
+use super::{TwoOwnerFixture, call_test_model_tool, clone_split_core_db, read_test_model_resource};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -288,6 +288,127 @@ async fn later_turns_leave_the_rest_of_the_answer_true() -> TestResult {
     let (texts, answer) = home.recall_own().await?;
     assert_eq!(texts, [minds], "{answer}");
     assert_eq!(answer["degraded_to_lexical"], true, "{answer}");
+    home.fixture.shutdown().await;
+    Ok(())
+}
+
+/// An older turn names the nearest later one of another conversation. A turn means
+/// what the lines around it mean too, and turns of two models are not compared.
+#[tokio::test]
+async fn an_older_turn_of_a_recall_names_the_later_one_near_to_it() -> TestResult {
+    let split_db = clone_split_core_db("proxiima_said_later").await?;
+    let home = Home::boot(split_db.name()).await?;
+    let (minds, no_more) = (
+        "Detlef minds our hut in winter",
+        "Detlef minds our hut no more",
+    );
+    let own = [
+        (2, "codex/hut", "user", minds),
+        (3, "codex/boat", "user", "a boat needs paint"),
+        (4, "codex/train", "user", "trains run late again"),
+        (5, "codex/changed", "agent", no_more),
+        (6, "codex/cake", "user", "Edda bakes"),
+        (6, "codex/cake", "agent", "bread every Sunday, with seeds"),
+        (7, "codex/oven", "user", "bread every Sunday, with nuts"),
+    ];
+    home.say("current", &own).await?;
+    let theirs = "Detlef minds our hut in winter now";
+    let group = [(8, "codex/group", "user", theirs)];
+    home.say(&home.fixture.shared_space, &group).await?;
+
+    let links = async || -> TestResult<(usize, Vec<[String; 3]>)> {
+        let question = json!({"query": QUESTION, "limit": 12});
+        let (shown, answer) = home.recall(question).await?;
+        let turns = answer["conversations"]["turns"].as_array().ok_or("turns")?;
+        let link = |turn: &Value| {
+            let later = turn.get("said_later_near_this")?;
+            let said = [&turn["sketch"], &later["line"], &later["said_at"]];
+            Some(said.map(|text| text.as_str().expect("a text").to_owned()))
+        };
+        let mut links: Vec<_> = turns.iter().filter_map(link).collect();
+        links.sort();
+        Ok((shown.len(), links))
+    };
+    let named = |mut links: Vec<[&str; 3]>| {
+        links.sort_unstable();
+        let owned = |link: [&str; 3]| link.map(str::to_owned);
+        links.into_iter().map(owned).collect::<Vec<_>>()
+    };
+    // "Edda bakes" has no word of the later turn, but the answer to it has.
+    let ([bakes, seeds, nuts], sunday) = ([4, 5, 6].map(|n| own[n].3), "2026-03-07T09:00:00Z");
+    let bread = [[bakes, nuts, sunday], [seeds, nuts, sunday]];
+    let changed = [minds, no_more, "2026-03-05T09:00:00Z"];
+    assert_eq!(
+        links().await?,
+        (8, named([&bread[..], &[changed]].concat()))
+    );
+
+    // A turn of another space is named too, where both are of one model.
+    let provider = BoundEmbeddingClient::bind(home.own.clone())?;
+    let router = &home.fixture.router;
+    router.set_owner(home.fixture.shared, Some(provider));
+    let again = "Detlef minds our hut in winter again";
+    let group = [(9, "codex/changed", "user", again)];
+    home.say(&home.fixture.shared_space, &group).await?;
+    let changed = [minds, no_more].map(|turn| [turn, again, "2026-03-09T09:00:00Z"]);
+    assert_eq!(links().await?, (9, named([bread, changed].concat())));
+
+    // A turn that waits for its vector names none, whatever is said around it.
+    let answer = "Detlef minds our hut";
+    let own = [(1, "codex/asked", "agent", answer)];
+    home.say("current", &own).await?;
+    let asked = json!({"space": "current", "conversation_id": "codex/asked",
+        "speaker": "user", "text": "and in winter", "observed_at": "2026-03-01T08:00:00Z"});
+    home.call("core_record_utterance", asked).await?;
+    let answered = [answer, minds, "2026-03-02T09:00:00Z"];
+    let all = [&bread[..], &changed, &[answered]].concat();
+    assert_eq!(links().await?, (11, named(all)));
+    home.fixture.shutdown().await;
+    Ok(())
+}
+
+/// The recall shows the two nearest of the later turns that its own turns name, though
+/// they share no word with the question. Another one is named by the handle that reads it.
+#[tokio::test]
+async fn a_recall_shows_the_nearest_later_turns_its_turns_name() -> TestResult {
+    let split_db = clone_split_core_db("proxiima_named_turns").await?;
+    let home = Home::boot(split_db.name()).await?;
+    let boat = "who paints a boat in winter";
+    let [bread, skis, paints] = [
+        "Edda bakes bread alone",
+        "Falk skis here",
+        "Rita paints a boat",
+    ];
+    let own = [
+        (2, "codex/hut", "user", "Detlef minds our hut in winter"),
+        (3, "codex/bread", "user", "Edda bakes bread in winter"),
+        (4, "codex/boat", "user", boat),
+        (4, "codex/skis", "user", "in winter Falk skis here"),
+        (5, "codex/cold", "user", "our hut in winter"),
+        (6, "codex/who", "user", "who minds our hut"),
+        // Near to the best match, they take the places for such turns.
+        (7, "codex/fire", "user", "a hut burned"),
+        (8, "codex/old", "user", "old hut"),
+        (9, "codex/alone", "user", bread),
+        (9, "codex/here", "user", skis),
+        (9, "codex/paints", "user", paints),
+    ];
+    home.say("current", &own).await?;
+
+    let question = json!({"query": QUESTION, "limit": 6, "space": "current"});
+    let (shown, answer) = home.recall(question).await?;
+    assert_eq!(shown.len(), 6 + 2 + 2, "{answer}");
+    let held = [bread, skis, paints].map(|text| shown.iter().any(|turn| turn == text));
+    assert_eq!(held, [true, true, false], "{answer}");
+    let turns = answer["conversations"]["turns"].as_array().ok_or("turns")?;
+    let boat = turns.iter().find(|turn| turn["sketch"] == boat);
+    let later = &boat.ok_or("the boat")?["said_later_near_this"];
+    assert_eq!(later["line"], paints, "{answer}");
+    let of = &home.fixture;
+    let handle = later["handle"].as_str().ok_or("a handle")?;
+    let uri = format!("proxiima://memories?ids={handle}");
+    let read = read_test_model_resource(&of.tools, of.authz.clone(), of.personal, &uri).await?;
+    assert_eq!(read["memories"][0]["payload"]["text"], paints, "{read}");
     home.fixture.shutdown().await;
     Ok(())
 }

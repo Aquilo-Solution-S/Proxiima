@@ -24,8 +24,9 @@ order.
      share a name with the best, the Perspectives about it, the Goals
      nearest to it, in any state, and other Active or InProgress ones. It is
      how your own stance comes back. What was said in a conversation stands apart in
-     `conversations`: the best matching turns, and up to two said later that
-     are near to the talk of the best one, newest first, each cut short.
+     `conversations`: the best matching turns, up to two said later that are
+     near to the talk of the best one, and up to two that a shown turn names
+     in `said_later_near_this`, newest first, each cut short.
    - What your user is working on, should do next, has open, paused or
      finished: the list `proxiima://goals?state=…` with the states asked for.
      Such a question names no Goal, so a recall shows a few by chance.

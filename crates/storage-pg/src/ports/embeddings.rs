@@ -1,7 +1,7 @@
 use proxiima_core::embedding::{AskedVector, NearestPassage};
 use proxiima_core::storage_ports::{
     EmbeddingJobPort, EmbeddingJobStatusCounts, EmbeddingMaintenancePort, EmbeddingTextPort,
-    EmbeddingWritePort, OperatorMaintenanceProof, OwnerWritePermit,
+    EmbeddingWritePort, OperatorMaintenanceProof, OwnerWritePermit, TurnAmongLines, TurnsApart,
 };
 use proxiima_core::{
     EmbeddableEntityRef, EmbeddingAnnObservability, EmbeddingJobClaim, EmbeddingOrphanSweepOutcome,
@@ -79,6 +79,19 @@ impl EmbeddingTextPort for PgStorage {
             &self.embed_units,
         )
         .await
+    }
+
+    async fn turns_apart(
+        &self,
+        owner_scope: Option<&proxiima_core::OwnerScope>,
+        turns: &[TurnAmongLines],
+        asked: &[AskedVector],
+    ) -> Result<Vec<Vec<TurnsApart>>, StorageError> {
+        if !matches!(self.vectors, crate::vector_index::StoreVectors::Local) {
+            return Ok(Vec::new());
+        }
+        let mut read = crate::owner_scope::begin_owner_read(&self.pool, owner_scope).await?;
+        verbs::query::turns_apart_on_connection(&mut read, turns, asked).await
     }
 
     async fn list_missing_embeddings(

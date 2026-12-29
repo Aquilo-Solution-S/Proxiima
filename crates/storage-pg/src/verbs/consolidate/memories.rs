@@ -308,6 +308,7 @@ pub(crate) async fn load_memory_graph_payloads_on_connection(
                 next_turn: None,
                 person_reply: None,
                 replies_to: None,
+                turns_around: Vec::new(),
                 citation: stored.citation(),
             })
         })

@@ -469,6 +469,8 @@ pub struct MemoryGraphPayloadRow {
     /// On an agent's turn, the first line of the person's last turn before it,
     /// when the read asked for the next one.
     pub replies_to: Option<String>,
+    /// The turns whose lines the three fields above hold.
+    pub turns_around: Vec<MemoryId>,
     /// The object a Fact cites.
     pub citation: Option<crate::verbs::query::FactCitationReadback>,
 }

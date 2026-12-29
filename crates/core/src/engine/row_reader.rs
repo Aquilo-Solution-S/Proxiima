@@ -13,6 +13,7 @@ use crate::embedding::{AskedVector, NearestPassage};
 use crate::error::ProtocolError;
 use crate::read_models::{MemorySketch, RetractedGroundsSummary};
 use crate::storage::{MemoryGraphIdentity, MemoryGraphPayloadRow};
+use crate::storage_ports::{TurnAmongLines, TurnsApart};
 use crate::verbs::query::{
     EarlierGoalWords, FactCitations, GoalLink, GoalLinks, MemoryLineageNode, MemoryLineageRequest,
     MemoryLineageResponse, MemorySearchRequest, MemorySearchScope, QueryRequest, QueryResponse,
@@ -168,6 +169,25 @@ impl RowReader<'_> {
             .map_err(|error| storage_error("nearest_passages", &error))?;
         let passages = passages.into_iter();
         Ok(passages.map(|one| (one.entity_id, one)).collect())
+    }
+
+    /// How far apart every two of `turns` are in meaning
+    /// ([`EmbeddingTextPort::turns_apart`](crate::storage_ports::EmbeddingTextPort::turns_apart)).
+    ///
+    /// # Errors
+    /// Returns storage failures.
+    pub(crate) async fn turns_apart(
+        &self,
+        turns: &[TurnAmongLines],
+        asked: &[AskedVector],
+    ) -> Result<Vec<Vec<TurnsApart>>, ProtocolError> {
+        if turns.len() < 2 || asked.is_empty() {
+            return Ok(Vec::new());
+        }
+        let port = &self.engine.storage.ingest.embedding_text;
+        port.turns_apart(self.authz.owner_scope(), turns, asked)
+            .await
+            .map_err(|error| storage_error("turns_apart", &error))
     }
 
     /// What a query found, read again without the bodies: each memory of `found` that

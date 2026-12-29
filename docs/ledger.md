@@ -12485,6 +12485,10 @@ a search takes, never what it answers.
 
 **later turns read** = 24: Turns read for the later ones a recall shows, nearest first. More than for memories, since a talk continued in another place leaves copies of its turns: they are merged, and each takes a place of the read.
 
+**named turns max** = 2: The most turns a recall adds because a turn it shows names them in `said_later_near_this`, nearest first and one of each talk it does not show. It has read them behind those it shows.
+
+**said later percent** = 75: How near a later turn must be for a turn of a recall to name it in `said_later_near_this`: closer than this many percent of the median distance of the turns shown, taken over the pairs of one embedding model and of two conversations that were said at two known times. A share of the recall's own distances and no distance: how far apart texts lie differs from model to model.
+
 **reranked read** = 48: What a wording of a recall's question reads of its turns, its memories and its Goals, at least, where the host serves a second ranking: a model that reads the question and a text together, and so ranks them better than the search, which reads each apart. It ranks what both wordings found by the query, one list at a time: the first `recallWordings` times this many of each, the rest stays behind them, so that a request has a bound.
 
 **rerank weight** = 3: How many times the second ranking counts against the order of the search, where both are fused by reciprocal ranks (`rankOffset`). The search still counts: alone, the second ranking loses a few texts the search had among its first.
