@@ -2076,7 +2076,7 @@ async fn write_limits_reach_clients_in_argument_descriptions() {
     };
     let trimmed = |field: &serde_json::Value| {
         let max = field["maxLength"].as_u64().unwrap();
-        describes(field, format!("1 to {max} characters after trimming"));
+        describes(field, format!("1-{max} trimmed chars"));
     };
     let interpret = fields(tool::CORE_INTERPRET);
     let episode = fields(tool::CORE_EPISODE_COMMIT);
@@ -2097,10 +2097,7 @@ async fn write_limits_reach_clients_in_argument_descriptions() {
     }
     for args in [interpret, fields(tool::CORE_DERIVE)] {
         let model = &args["model_id"];
-        describes(
-            model,
-            format!("up to {} characters after trimming", model["maxLength"]),
-        );
+        describes(model, format!("up to {} trimmed chars", model["maxLength"]));
     }
     for item in ["remember", "stance", "goal", "bind"] {
         describes(&episode[item], format!("to {} ", episode[item]["maxItems"]));
@@ -2112,10 +2109,7 @@ async fn write_limits_reach_clients_in_argument_descriptions() {
         trimmed(&args["idempotency_key"]);
         let tags = &args["tags"];
         describes(tags, format!("{} distinct", tags["maxItems"]));
-        describes(
-            tags,
-            format!("1 to {} characters", tags["items"]["maxLength"]),
-        );
+        describes(tags, format!("1-{} chars", tags["items"]["maxLength"]));
     }
     let sources = proxiima_core::ledger!(Proxiima.Edges.maxDeriveSources);
     describes(
@@ -2125,7 +2119,7 @@ async fn write_limits_reach_clients_in_argument_descriptions() {
     let key_max = proxiima_core::IdempotencyKey::MAX_CHARS;
     describes(
         &fields(tool::CORE_FORK)["idempotency_key"],
-        format!("1 to {key_max} characters after trimming"),
+        format!("1-{key_max} trimmed chars"),
     );
     let decide = fields(tool::CORE_DECIDE);
     let sentences = &decide["rests_on"];

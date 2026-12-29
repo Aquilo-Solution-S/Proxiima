@@ -20,13 +20,14 @@ const INTERPRET_NAMESPACE: uuid::Uuid = uuid::Uuid::from_bytes([
 ]);
 
 pub(in crate::catalog::core_tools) fn claim_doc() -> String {
-    format!("What the subjects mean and why, 1 to {MAX_CLAIM_CHARS} characters after trimming.")
+    format!(
+        "What the subjects mean and why. {}",
+        super::trimmed_doc(MAX_CLAIM_CHARS)
+    )
 }
 
 pub(in crate::catalog::core_tools) fn confidence_doc() -> String {
-    format!(
-        "Confidence as a whole number from 0 to {CONFIDENCE_MAX}. Defaults to {CONFIDENCE_DEFAULT}."
-    )
+    format!("A whole number from 0 to {CONFIDENCE_MAX}. Defaults to {CONFIDENCE_DEFAULT}.")
 }
 
 pub(crate) fn default_confidence() -> u8 {
@@ -56,12 +57,12 @@ pub struct InterpretArgs {
     pub model_id: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "Memory space key from core_memory_spaces. The interpretation is authored in this space; subjects may live in other readable spaces."
+        description = "Write space from core_memory_spaces. Subjects may be in other readable spaces."
     )]
     pub space: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "Working Goal handle for scoped collaboration. Mutually exclusive with space."
+        description = super::WORKING_GOAL_DOC
     )]
     pub working_goal: Option<String>,
     #[serde(default)]

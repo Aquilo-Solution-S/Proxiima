@@ -39,7 +39,7 @@ const SOURCE_ID: &str = "core/decide";
 pub struct DecideArgs {
     #[schemars(
         length(min = 1, max = STATEMENT_MAX),
-        description = format!("What holds from now on in one sentence, 1 to {STATEMENT_MAX} characters after trimming. Add no scope, condition or reason its sentences lack.")
+        description = format!("What holds from now on in one sentence. {} Add no scope, condition or reason its sentences lack.", super::trimmed_doc(STATEMENT_MAX))
     )]
     pub statement: String,
     #[serde(default)]

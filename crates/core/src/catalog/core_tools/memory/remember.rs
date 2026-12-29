@@ -29,7 +29,7 @@ pub struct RememberArgs {
     pub title: String,
     #[schemars(
         length(min = 1, max = AUTHORING_BODY_MAX),
-        description = super::body_doc()
+        description = super::trimmed_doc(AUTHORING_BODY_MAX)
     )]
     pub body: String,
     #[serde(default)]

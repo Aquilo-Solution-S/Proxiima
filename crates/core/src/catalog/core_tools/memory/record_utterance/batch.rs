@@ -68,7 +68,7 @@ struct BatchTurn {
     /// Stable conversation ID, trimmed.
     #[schemars(length(min = 1))]
     conversation_id: String,
-    #[schemars(length(min = 1, max = AUTHORING_BODY_MAX), description = super::turn_text_doc())]
+    #[schemars(length(min = 1, max = AUTHORING_BODY_MAX), description = super::super::trimmed_doc(AUTHORING_BODY_MAX))]
     text: String,
     #[schemars(
         length(min = 1, max = crate::IdempotencyKey::MAX_CHARS),

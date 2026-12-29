@@ -21,27 +21,24 @@ pub use restore::RestoreTool;
 pub(super) const AUTHORING_TITLE_MAX: usize = crate::ledger!(Proxiima.Memory.titleMax);
 pub(super) const AUTHORING_BODY_MAX: usize = crate::ledger!(Proxiima.Memory.bodyMax);
 
-pub(super) fn title_doc() -> String {
-    format!("Short title, 1 to {AUTHORING_TITLE_MAX} characters after trimming.")
+pub(super) fn trimmed_doc(max: usize) -> String {
+    format!("1-{max} trimmed chars.")
 }
 
-pub(super) fn body_doc() -> String {
-    format!("Body text, 1 to {AUTHORING_BODY_MAX} characters after trimming.")
+pub(super) fn title_doc() -> String {
+    format!("Short title. {}", trimmed_doc(AUTHORING_TITLE_MAX))
 }
 
 pub(super) fn tags_doc() -> String {
     format!(
-        "Up to {} distinct search tags after trimming and lowercasing ASCII, 1 to {} characters each.",
+        "Up to {} distinct search tags after trimming and ASCII lowercasing, 1-{} chars each.",
         util::MAX_TAGS,
         util::MAX_TAG_CHARS
     )
 }
 
 pub(super) fn key_length_doc() -> String {
-    format!(
-        "1 to {} characters after trimming.",
-        crate::IdempotencyKey::MAX_CHARS
-    )
+    trimmed_doc(crate::IdempotencyKey::MAX_CHARS)
 }
 
 fn replay_key_doc() -> String {
@@ -53,15 +50,16 @@ fn replay_key_doc() -> String {
 
 pub(super) fn model_id_doc() -> String {
     format!(
-        "Author label, up to {} characters after trimming. Omit or leave blank for the host's model ID.",
+        "Author label, up to {} trimmed chars. Omit or leave blank for host model ID.",
         crate::catalog::MAX_OPERATOR_LABEL_CHARS
     )
 }
 
 pub(super) const IF_HEAD_DOC: &str =
     "With `supersedes`: fails with `head_moved` unless it names the head.";
-const LANGUAGE_DOC: &str = "For lexical search, use a PostgreSQL config, ISO or BCP-47 code or `auto`. Omission or uncertain detection uses the database default.";
+const LANGUAGE_DOC: &str = "Lexical search (PostgreSQL config, ISO, BCP-47 or `auto`). DB default if omitted or uncertain.";
 const OBSERVED_AT_DOC: &str =
     "When it happened, if earlier (yesterday, on Tuesday, 3 November): RFC3339. Defaults to now.";
 const SAID_AT_DOC: &str = "When it was said, also if just now: RFC3339. Omit if unknown.";
+const WORKING_GOAL_DOC: &str = "Goal handle for collaboration. Excludes `space`.";
 const SPACE_DOC: &str = "Space key from core_memory_spaces. Defaults to current.";

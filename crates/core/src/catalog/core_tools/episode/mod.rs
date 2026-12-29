@@ -49,7 +49,7 @@ pub struct EpisodeCommitTool;
 pub struct EpisodeRememberItem {
     #[schemars(length(max = AUTHORING_TITLE_MAX), description = memory::title_doc())]
     pub title: String,
-    #[schemars(length(max = AUTHORING_BODY_MAX), description = memory::body_doc())]
+    #[schemars(length(max = AUTHORING_BODY_MAX), description = memory::trimmed_doc(AUTHORING_BODY_MAX))]
     pub body: String,
     #[serde(default)]
     #[schemars(description = memory::tags_doc())]
@@ -81,7 +81,7 @@ pub struct EpisodeDeriveItem {
     pub title: String,
     #[schemars(
         length(max = AUTHORING_BODY_MAX),
-        description = memory::body_doc()
+        description = memory::trimmed_doc(AUTHORING_BODY_MAX)
     )]
     pub body: String,
     #[serde(default)]
@@ -145,16 +145,16 @@ pub struct EpisodeGoalItem {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct EpisodeCommitArgs {
     #[serde(default)]
-    #[schemars(length(max = MAX_REMEMBER), description = format!("Up to {MAX_REMEMBER} Facts to write."))]
+    #[schemars(length(max = MAX_REMEMBER), description = format!("Up to {MAX_REMEMBER} Facts."))]
     pub remember: Vec<EpisodeRememberItem>,
     #[serde(default)]
     #[schemars(description = "Abstraction to derive.")]
     pub derive: Option<EpisodeDeriveItem>,
     #[serde(default)]
-    #[schemars(length(max = MAX_STANCE), description = format!("Up to {MAX_STANCE} Perspectives to write."))]
+    #[schemars(length(max = MAX_STANCE), description = format!("Up to {MAX_STANCE} Perspectives."))]
     pub stance: Vec<EpisodeStanceItem>,
     #[serde(default)]
-    #[schemars(length(max = MAX_GOAL), description = format!("Up to {MAX_GOAL} active Goals to set."))]
+    #[schemars(length(max = MAX_GOAL), description = format!("Up to {MAX_GOAL} active Goals."))]
     pub goal: Vec<EpisodeGoalItem>,
     #[serde(default)]
     #[schemars(

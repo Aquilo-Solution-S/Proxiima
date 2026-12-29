@@ -86,7 +86,7 @@ fn check_sources_admitted(
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct DeriveArgs {
-    #[schemars(description = "Derived memory kind to author: Abstraction or Perspective.")]
+    #[schemars(description = "Abstraction or Perspective.")]
     pub kind: DerivedKind,
     #[schemars(
         length(min = 1, max = AUTHORING_TITLE_MAX),
@@ -95,7 +95,7 @@ pub struct DeriveArgs {
     pub title: String,
     #[schemars(
         length(min = 1, max = AUTHORING_BODY_MAX),
-        description = super::body_doc()
+        description = super::trimmed_doc(AUTHORING_BODY_MAX)
     )]
     pub body: String,
     #[serde(default)]
@@ -122,7 +122,7 @@ pub struct DeriveArgs {
     pub idempotency_key: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "Optional memory handle of a live Abstraction or Perspective of the same kind to revise. Requires a new `idempotency_key`."
+        description = "Live handle of the same kind to revise. Needs a new `idempotency_key`."
     )]
     pub supersedes: Option<String>,
     #[serde(default)]
@@ -130,12 +130,12 @@ pub struct DeriveArgs {
     pub if_head: bool,
     #[serde(default)]
     #[schemars(
-        description = "Memory space key from core_memory_spaces. The new memory is authored in this space; source handles may be in other readable spaces."
+        description = "Write space from core_memory_spaces. Sources may be in other readable spaces."
     )]
     pub space: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "Working Goal handle for scoped collaboration. Mutually exclusive with space."
+        description = super::WORKING_GOAL_DOC
     )]
     pub working_goal: Option<String>,
     #[serde(default)]
