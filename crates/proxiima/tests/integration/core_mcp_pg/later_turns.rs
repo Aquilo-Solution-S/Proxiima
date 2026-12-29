@@ -409,29 +409,24 @@ async fn a_recall_of_goals_asks_once() -> TestResult {
     let engine = home.fixture.built.host().engine();
     engine.drain_embedding_jobs(20).await?;
 
-    // The fewest of five, as other statements can fall among a recall's.
     let statements = async |question: &str| -> TestResult<usize> {
-        let mut fewest = usize::MAX;
-        for _ in 0..5 {
-            let [own, group] = [&home.own, &home.group].map(|provider| provider.texts().len());
-            let recall = home.call("core_recall", json!({"query": question, "kind": "Goal"}));
-            let (answer, sent) = statements_of(recall).await;
-            let answer = answer?;
-            let goals = answer["sketches"].as_array().ok_or("sketches")?;
-            assert!(goals.iter().all(|goal| goal["kind"] == "Goal"), "{answer}");
-            let mut titles: Vec<_> = goals
-                .iter()
-                .filter_map(|goal| goal["sketch"].as_str())
-                .collect();
-            titles.sort_unstable();
-            assert_eq!(titles, ["Buy a brush", "Buy a lock"], "{answer}");
-            assert_eq!(answer["degraded_to_lexical"], false, "{answer}");
-            // The group's own provider is asked for the Goals of its space.
-            assert_eq!(home.own.texts()[own..], [question]);
-            assert_eq!(home.group.texts()[group..], [question]);
-            fewest = fewest.min(sent);
-        }
-        Ok(fewest)
+        let [own, group] = [&home.own, &home.group].map(|provider| provider.texts().len());
+        let recall = home.call("core_recall", json!({"query": question, "kind": "Goal"}));
+        let (answer, sent) = statements_of(recall).await;
+        let answer = answer?;
+        let goals = answer["sketches"].as_array().ok_or("sketches")?;
+        assert!(goals.iter().all(|goal| goal["kind"] == "Goal"), "{answer}");
+        let mut titles: Vec<_> = goals
+            .iter()
+            .filter_map(|goal| goal["sketch"].as_str())
+            .collect();
+        titles.sort_unstable();
+        assert_eq!(titles, ["Buy a brush", "Buy a lock"], "{answer}");
+        assert_eq!(answer["degraded_to_lexical"], false, "{answer}");
+        // The group's own provider is asked for the Goals of its space.
+        assert_eq!(home.own.texts()[own..], [question]);
+        assert_eq!(home.group.texts()[group..], [question]);
+        Ok(sent)
     };
     let best_names_somebody = statements(QUESTION).await?;
     let best_names_nobody = statements("what does our boat need").await?;

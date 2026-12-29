@@ -490,28 +490,57 @@ async fn another_owners_turn_is_no_next_turn() -> TestResult {
 }
 
 thread_local! {
-    /// The statements sqlx sent from this thread.
+    /// The statements the counted reads of this thread sent.
     static STATEMENTS: Cell<usize> = const { Cell::new(0) };
 }
+
+/// The span of a counted read. The host's workers run on the same thread, outside
+/// it.
+const COUNTED: &str = "counted read";
 
 /// Counts them on the thread that sends them. It is the process's subscriber:
 /// one of a thread alone misses a callsite another test's thread met first.
 struct Statements;
 
-impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Statements {
+impl<S> tracing_subscriber::Layer<S> for Statements
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+{
     fn on_event(
         &self,
         event: &tracing::Event<'_>,
-        _context: tracing_subscriber::layer::Context<'_, S>,
+        context: tracing_subscriber::layer::Context<'_, S>,
     ) {
-        if event.metadata().target() == "sqlx::query" {
-            STATEMENTS.set(STATEMENTS.get() + 1);
+        let counted = context
+            .event_scope(event)
+            .is_some_and(|mut spans| spans.any(|span| span.name() == COUNTED));
+        if !counted || event.metadata().target() != "sqlx::query" {
+            return;
+        }
+        let mut statement = Statement::default();
+        event.record(&mut statement);
+        STATEMENTS.set(STATEMENTS.get() + usize::from(!statement.asks_for_a_type));
+    }
+}
+
+/// sqlx asks for a type once on each connection the pool opens, so how often a
+/// read does depends on the connections it meets.
+#[derive(Default)]
+struct Statement {
+    asks_for_a_type: bool,
+}
+
+impl tracing::field::Visit for Statement {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "summary" {
+            self.asks_for_a_type = format!("{value:?}").contains("SELECT pg_type.oid");
         }
     }
 }
 
 /// `read`'s answer and the statements it sent, on a runtime of one thread.
 pub(super) async fn statements_of<T>(read: impl Future<Output = T>) -> (T, usize) {
+    use tracing::Instrument as _;
     use tracing_subscriber::layer::SubscriberExt as _;
     static COUNTING: std::sync::Once = std::sync::Once::new();
     COUNTING.call_once(|| {
@@ -519,7 +548,7 @@ pub(super) async fn statements_of<T>(read: impl Future<Output = T>) -> (T, usize
             .expect("no other test of this binary sets one");
     });
     let before = STATEMENTS.get();
-    let answer = read.await;
+    let answer = read.instrument(tracing::info_span!(COUNTED)).await;
     (answer, STATEMENTS.get() - before)
 }
 
@@ -558,31 +587,19 @@ async fn the_next_turns_cost_one_statement() -> TestResult {
         say(&env, &conversation, "user", "good", Some(-5)).await?;
     }
 
-    let search = |query: &str| {
-        env.call(
-            SEARCH,
-            json!({"query": query, "mode": "lexical", "schema_id": TURNS}),
-        )
+    let statements = async |query: &str, hits: usize| -> TestResult<usize> {
+        let search = json!({"query": query, "mode": "lexical", "schema_id": TURNS});
+        let (answer, sent) = statements_of(env.call(SEARCH, search)).await;
+        let answer = answer?;
+        let found = answer["memories"].as_array().ok_or("memories")?;
+        assert_eq!(found.len(), hits, "{answer}");
+        let shown =
+            |hit: &Value| hit["next_turn"]["line"] == "yes" && hit["person_reply"] == "good";
+        assert!(found.iter().all(shown), "{answer}");
+        Ok(sent)
     };
-    // Other statements can fall among a read's: sqlx asks for a type once on
-    // each connection the pool opens, and the host's workers run on this thread
-    // too. The fewest of five reads leaves them out.
-    let fewest = async |query: &str, hits: usize| -> TestResult<usize> {
-        let mut fewest = usize::MAX;
-        for _ in 0..5 {
-            let (answer, sent) = statements_of(search(query)).await;
-            let answer = answer?;
-            let found = answer["memories"].as_array().ok_or("memories")?;
-            assert_eq!(found.len(), hits, "{answer}");
-            let shown =
-                |hit: &Value| hit["next_turn"]["line"] == "yes" && hit["person_reply"] == "good";
-            assert!(found.iter().all(shown), "{answer}");
-            fewest = fewest.min(sent);
-        }
-        Ok(fewest)
-    };
-    let of_one = fewest("solitary", 1).await?;
-    let of_eight = fewest("common", 8).await?;
+    let of_one = statements("solitary", 1).await?;
+    let of_eight = statements("common", 8).await?;
     assert!(of_one > 0, "the statements are counted");
     assert_eq!(of_eight, of_one, "no statement per hit");
 
@@ -611,7 +628,6 @@ async fn the_next_turns_cost_one_statement() -> TestResult {
     let read = |next: usize| {
         pg.load_memory_graph_payloads(Some(&scope), &identities, &schemas, true, &turns[..next])
     };
-    read(8).await?;
     let (rows, none) = statements_of(read(0)).await;
     assert!(
         rows?
