@@ -232,6 +232,61 @@ fn shown(recalled: &RecallOutput) -> Vec<(Option<u16>, &str)> {
     shown.collect()
 }
 
+fn assert_two_home_items(
+    both: &RecallOutput,
+    ours: &str,
+    theirs: &str,
+    local_goal_series: &str,
+    remote_goal_series: &str,
+    remote_turn: &str,
+) -> TestResult {
+    let found = shown(both);
+    assert_eq!(found[0], (None, "the boathouse roof leaks"));
+    assert_eq!(found[1], (Some(1), "Orrin repairs the roof"));
+    assert_eq!(found[2], (None, "Water the plants"));
+    assert_eq!(found[3], (Some(1), "Repair the boathouse roof"));
+    assert_eq!(found.len(), 4, "{found:?}");
+    assert_eq!(both.sketches[0].kind, proxiima_core::EntityKind::Fact);
+    assert_eq!(
+        both.sketches[0].uri.as_deref(),
+        Some(format!("proxiima://memory/{ours}").as_str())
+    );
+    assert_eq!(both.sketches[0].read_at_store, None);
+    assert_eq!(both.sketches[1].handle, theirs);
+    assert_eq!(both.sketches[1].kind, proxiima_core::EntityKind::Fact);
+    assert_eq!(
+        both.sketches[1].uri.as_deref(),
+        Some(format!("proxiima://memory/{theirs}").as_str())
+    );
+    assert_eq!(both.sketches[1].read_at_store, None);
+    assert_eq!(both.sketches[2].kind, proxiima_core::EntityKind::Goal);
+    assert_eq!(
+        both.sketches[2].uri.as_deref(),
+        Some(format!("proxiima://goal/{local_goal_series}").as_str())
+    );
+    assert_eq!(both.sketches[2].read_at_store, None);
+    assert_eq!(both.sketches[3].kind, proxiima_core::EntityKind::Goal);
+    assert_eq!(both.sketches[3].uri, None, "remote Goals have no local URI");
+    assert_eq!(
+        both.sketches[3].read_at_store.as_deref(),
+        Some(format!("Read at store 1: proxiima://goal/{remote_goal_series}").as_str())
+    );
+    assert!(both.sketches[3].state.is_some(), "{:?}", both.sketches[3]);
+    assert_eq!(both.unanswered, Some(Vec::new()));
+    let turns = &both.conversations.as_ref().ok_or("conversations")?.turns;
+    let said: Vec<_> = turns
+        .iter()
+        .map(|turn| (turn.store, turn.sketch.as_str()))
+        .collect();
+    assert_eq!(said, [(Some(1), "The boathouse roof can wait until May")]);
+    assert_eq!(turns[0].kind, proxiima_core::EntityKind::Fact);
+    assert_eq!(
+        turns[0].uri.as_deref(),
+        Some(format!("proxiima://memory/{remote_turn}").as_str())
+    );
+    Ok(())
+}
+
 /// The question goes to both homes at once, and each embeds it with its own
 /// model. What the other one finds stands among the matches here by rank and says
 /// where it is: memories, Goals with their state, and turns. Nobody asks in a
@@ -280,48 +335,14 @@ async fn a_recall_asks_every_home_by_its_own_recall() -> TestResult {
     let other_words = "who mends the leak";
     let both = here.recall(json!({"query": question, "other_words": other_words}));
     let both = tokio::time::timeout(Duration::from_secs(20), both).await??;
-    let found = shown(&both);
-    assert_eq!(found[0], (None, "the boathouse roof leaks"));
-    assert_eq!(found[1], (Some(1), "Orrin repairs the roof"));
-    assert_eq!(found[2], (None, "Water the plants"));
-    assert_eq!(found[3], (Some(1), "Repair the boathouse roof"));
-    assert_eq!(found.len(), 4, "{found:?}");
-    assert_eq!(both.sketches[0].kind, proxiima_core::EntityKind::Fact);
-    assert_eq!(
-        both.sketches[0].uri.as_deref(),
-        Some(format!("proxiima://memory/{ours}").as_str())
-    );
-    assert_eq!(both.sketches[0].read_at_store, None);
-    assert_eq!(both.sketches[1].handle, theirs);
-    assert_eq!(both.sketches[1].kind, proxiima_core::EntityKind::Fact);
-    assert_eq!(
-        both.sketches[1].uri.as_deref(),
-        Some(format!("proxiima://memory/{theirs}").as_str())
-    );
-    assert_eq!(both.sketches[1].read_at_store, None);
-    assert_eq!(both.sketches[2].kind, proxiima_core::EntityKind::Goal);
-    assert_eq!(
-        both.sketches[2].uri.as_deref(),
-        Some(format!("proxiima://goal/{local_goal_series}").as_str())
-    );
-    assert_eq!(both.sketches[2].read_at_store, None);
-    assert_eq!(both.sketches[3].kind, proxiima_core::EntityKind::Goal);
-    assert_eq!(both.sketches[3].uri, None, "remote Goals have no local URI");
-    assert_eq!(
-        both.sketches[3].read_at_store.as_deref(),
-        Some(format!("Read at store 1: proxiima://goal/{remote_goal_series}").as_str())
-    );
-    assert!(both.sketches[3].state.is_some(), "{:?}", both.sketches[3]);
-    assert_eq!(both.unanswered, Some(Vec::new()));
-    let turns = both.conversations.ok_or("conversations")?.turns;
-    let said = turns.iter().map(|turn| (turn.store, turn.sketch.as_str()));
-    let said: Vec<_> = said.collect();
-    assert_eq!(said, [(Some(1), "The boathouse roof can wait until May")]);
-    assert_eq!(turns[0].kind, proxiima_core::EntityKind::Fact);
-    assert_eq!(
-        turns[0].uri.as_deref(),
-        Some(format!("proxiima://memory/{remote_turn}").as_str())
-    );
+    assert_two_home_items(
+        &both,
+        &ours,
+        &theirs,
+        &local_goal_series,
+        &remote_goal_series,
+        &remote_turn,
+    )?;
     for home in &homes {
         let texts = home.texts();
         for words in [question, other_words] {

@@ -407,6 +407,52 @@ async fn recall_question_leaves_out_turns_that_a_schema_search_finds() {
     result.expect("recall leaves out turns a schema search finds");
 }
 
+async fn assert_scoped_recall_uris(
+    env: &Env,
+    asked: &serde_json::Value,
+    fact: &str,
+    goal_version: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // Resource-scope restrictions suppress disallowed URIs without dropping kinds.
+    for (palette, expect_mem, expect_goal) in [
+        (&["core_recall", "resource:memory"][..], true, false),
+        (&["core_recall", "resource:goal"][..], false, true),
+        (&["core_recall"][..], false, false),
+    ] {
+        let limited = super::host_authz(&env.owner, super::palette_of(palette));
+        let scoped = env
+            .call_as_member(env.owner, &limited, "core_recall", asked.clone())
+            .await?;
+        let scoped_sketches = scoped["sketches"].as_array().ok_or("sketches")?;
+        let scoped_fact = scoped_sketches
+            .iter()
+            .find(|row| row["handle"] == fact)
+            .ok_or("scoped fact")?;
+        let scoped_goal = scoped_sketches
+            .iter()
+            .find(|row| row["handle"] == goal_version)
+            .ok_or("scoped goal")?;
+        let scoped_turn = &scoped["conversations"]["turns"][0];
+        assert_eq!(scoped_fact.get("uri").is_some(), expect_mem, "{palette:?}");
+        assert_eq!(scoped_goal.get("uri").is_some(), expect_goal, "{palette:?}");
+        assert_eq!(scoped_turn.get("uri").is_some(), expect_mem, "{palette:?}");
+        assert_eq!(scoped_fact["kind"], "Fact");
+        assert_eq!(scoped_goal["kind"], "Goal");
+        assert_eq!(scoped_turn["kind"], "Fact");
+    }
+
+    // Unrelated caller sees nothing (no visibility widening).
+    let stranger = OwnerId::from(UserId::new(Uuid::now_v7()));
+    let hidden = env.call_as(stranger, "core_recall", asked.clone()).await?;
+    assert_eq!(hidden["sketches"], serde_json::json!([]), "{hidden}");
+    assert_eq!(
+        hidden["conversations"]["turns"],
+        serde_json::json!([]),
+        "{hidden}"
+    );
+    Ok(())
+}
+
 /// Every recalled item carries a usable resource URI and explicit Goal vs
 /// memory `kind` under the caller's resource scope, while keeping sketches and
 /// turns short and never widening visibility.
@@ -497,44 +543,7 @@ async fn recall_projects_usable_uris_for_goals_memories_and_turns_within_scope()
         let read_turn = env.read(turn_uri).await?;
         assert_eq!(read_turn["memory"], turn, "{read_turn}");
 
-        // Resource-scope restrictions suppress disallowed URIs without dropping kinds.
-        for (palette, expect_mem, expect_goal) in [
-            (&["core_recall", "resource:memory"][..], true, false),
-            (&["core_recall", "resource:goal"][..], false, true),
-            (&["core_recall"][..], false, false),
-        ] {
-            let limited = super::host_authz(&env.owner, super::palette_of(palette));
-            let scoped = env
-                .call_as_member(env.owner, &limited, "core_recall", asked.clone())
-                .await?;
-            let scoped_sketches = scoped["sketches"].as_array().ok_or("sketches")?;
-            let scoped_fact = scoped_sketches
-                .iter()
-                .find(|row| row["handle"] == fact)
-                .ok_or("scoped fact")?;
-            let scoped_goal = scoped_sketches
-                .iter()
-                .find(|row| row["handle"] == goal_version)
-                .ok_or("scoped goal")?;
-            let scoped_turn = &scoped["conversations"]["turns"][0];
-            assert_eq!(scoped_fact.get("uri").is_some(), expect_mem, "{palette:?}");
-            assert_eq!(scoped_goal.get("uri").is_some(), expect_goal, "{palette:?}");
-            assert_eq!(scoped_turn.get("uri").is_some(), expect_mem, "{palette:?}");
-            assert_eq!(scoped_fact["kind"], "Fact");
-            assert_eq!(scoped_goal["kind"], "Goal");
-            assert_eq!(scoped_turn["kind"], "Fact");
-        }
-
-        // Unrelated caller sees nothing (no visibility widening).
-        let stranger = OwnerId::from(UserId::new(Uuid::now_v7()));
-        let hidden = env.call_as(stranger, "core_recall", asked).await?;
-        assert_eq!(hidden["sketches"], serde_json::json!([]), "{hidden}");
-        assert_eq!(
-            hidden["conversations"]["turns"],
-            serde_json::json!([]),
-            "{hidden}"
-        );
-        Ok(())
+        assert_scoped_recall_uris(&env, &asked, &fact, &goal_version).await
     }
     .await;
     env.shutdown().await;
