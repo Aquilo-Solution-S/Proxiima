@@ -49,7 +49,6 @@ const SPACE_DOC: &str = "Space key; omit for the default.";
 const PREREQUISITES_DOC: &str =
     "Goal UUIDs to be Achieved before `start`. Modify keeps them if omitted and `[]` clears them.";
 const FOLLOWS_DOC: &str = "Achieved Goal UUID to follow up. Every version keeps it. It starts, grants or reopens nothing.";
-const REASON_DOC: &str = "Why, stored trimmed with this change; pause needs one. Not evidence.";
 
 const SCHEMA_ID_DOC: &str = "E.g. `core/simple-text-v1`.";
 const SCHEMA_VERSION_DOC: &str = "Default: the registered one.";
@@ -61,6 +60,13 @@ fn title_doc() -> String {
 
 fn text_doc() -> String {
     format!("1-{MAX_GOAL_TEXT_CHARS} trimmed chars.")
+}
+
+fn reason_doc(max: usize) -> String {
+    format!(
+        "Stored with this change. {} Required for pause. Not evidence.",
+        super::memory::trimmed_doc(max)
+    )
 }
 
 fn idempotency_key_doc() -> String {
@@ -919,7 +925,7 @@ pub struct GoalPauseArgs {
     #[schemars(
         with = "String",
         length(min = 1, max = MAX_GOAL_PAUSE_REASON_CHARS),
-        description = REASON_DOC
+        description = reason_doc(MAX_GOAL_PAUSE_REASON_CHARS)
     )]
     pub reason: PauseReason,
     #[serde(default)]
@@ -937,7 +943,7 @@ pub struct GoalAbandonArgs {
     #[schemars(
         with = "Option<String>",
         length(min = 1, max = MAX_GOAL_NOTE_CHARS),
-        description = REASON_DOC
+        description = reason_doc(MAX_GOAL_NOTE_CHARS)
     )]
     pub reason: Option<GoalNote>,
     #[serde(default)]
@@ -1051,7 +1057,7 @@ pub struct GoalMarkAchievedArgs {
     #[schemars(
         with = "Option<String>",
         length(min = 1, max = MAX_GOAL_NOTE_CHARS),
-        description = REASON_DOC
+        description = reason_doc(MAX_GOAL_NOTE_CHARS)
     )]
     pub reason: Option<GoalNote>,
     #[serde(default)]

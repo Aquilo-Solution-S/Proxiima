@@ -2078,6 +2078,7 @@ async fn write_limits_reach_clients_in_argument_descriptions() {
         let max = field["maxLength"].as_u64().unwrap();
         describes(field, format!("1-{max} trimmed chars"));
     };
+    trimmed(&fields(tool::CORE_GOAL)["reason"]);
     let interpret = fields(tool::CORE_INTERPRET);
     let episode = fields(tool::CORE_EPISODE_COMMIT);
     let stance = &episode["stance"]["items"]["properties"];
@@ -2139,6 +2140,32 @@ async fn write_limits_reach_clients_in_argument_descriptions() {
         batch,
         format!("{} UTF-8 bytes", batch["x-proxiima-max-bytes"]),
     );
+}
+
+#[tokio::test]
+async fn write_limits_describe_goal_reasons_for_each_authorized_action() {
+    use proxiima_core::protocol::action;
+    use proxiima_core::{GoalNote, PauseReason, ScopeKey, ToolScope};
+
+    let service = mcp_service();
+    for (key, max) in [
+        (action::CORE_GOAL_PAUSE, PauseReason::MAX_CHARS),
+        (action::CORE_GOAL_ABANDON, GoalNote::MAX_CHARS),
+        (action::CORE_GOAL_MARK_ACHIEVED, GoalNote::MAX_CHARS),
+    ] {
+        let mut auth = auth_for(personal_owner());
+        auth.authz = auth
+            .authz
+            .with_tool_scope(ToolScope::Palette(vec![ScopeKey::parse(key).unwrap()]));
+        let listed = first_message(service.clone(), authed_rpc("tools/list", auth)).await;
+        let reason = &listed["result"]["tools"][0]["inputSchema"]["properties"]["reason"];
+        assert_eq!(reason["maxLength"], max, "{key}");
+        let description = reason["description"].as_str().unwrap();
+        assert!(
+            description.contains(&format!("1-{max} trimmed chars")),
+            "{key}: {description}"
+        );
+    }
 }
 
 #[tokio::test]
