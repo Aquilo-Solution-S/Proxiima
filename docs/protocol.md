@@ -352,8 +352,10 @@ keep their relevance order. For example, with one such Perspective and a limit o
 and its Goal. A subject or a `cue_touch` Perspective keeps its place.
 
 Pagination uses an opaque cursor bound to the read's filters. Memory recency
-uses `(created_at, t)` by default and `(occurred_at, t)` for observation-time
-search. Goal pages use `(handle, t)`, so changing an Active Goal to Paused
+uses the [selected clock](#search-across-stores) (`observed` by default),
+with `t` breaking ties. For ingestion checkpoints, set `time_basis: "created"`
+so `since` uses `created_at` even for backdated Facts.
+Goal pages use `(handle, t)`, so changing an Active Goal to Paused
 keeps its series on the same side of the page boundary. Concurrent writes
 can change later results.
 Lexical searches and hybrid searches that degrade completely to lexical emit
