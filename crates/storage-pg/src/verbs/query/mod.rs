@@ -3,6 +3,7 @@
 
 mod citations;
 mod counts;
+mod earlier_goal_words;
 mod edges;
 mod embedding_candidates;
 mod goal_link_rows;
@@ -30,6 +31,7 @@ pub(crate) use counts::count_memories_on_connection;
 #[cfg(any(test, feature = "testkit"))]
 #[doc(hidden)]
 pub use counts::live_heads_count_sql_for_tests;
+pub(crate) use earlier_goal_words::earlier_goal_words_on_connection;
 #[cfg(any(test, feature = "testkit"))]
 pub use edges::inbound_pin_sql_for_tests;
 pub(crate) use edges::{

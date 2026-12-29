@@ -1287,6 +1287,16 @@ pub struct GoalLinkRows {
     pub follow_ups: Vec<uuid::Uuid>,
 }
 
+/// What the Goal version `goal` replaced: the title and text of the newest
+/// version before it whose words are other ones. A pause or another change of
+/// state between them says nothing new and is passed over.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EarlierGoalWords {
+    pub goal: GoalId,
+    pub title: String,
+    pub text: Option<String>,
+}
+
 /// What a read of declared pins is around.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PinStar {

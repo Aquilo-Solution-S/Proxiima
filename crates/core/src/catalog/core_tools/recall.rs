@@ -17,12 +17,13 @@ use crate::storage_ports::other_stores::RemoteRecall;
 use crate::verbs::decision::SentenceRow;
 use crate::verbs::goal_write::GoalState;
 use crate::verbs::query::{
-    EntityKind, GoalMotivationFilter, GoalRow, QueryRequest, SupersessionStatus,
+    EarlierGoalWords, EntityKind, GoalMotivationFilter, GoalRow, QueryRequest, SupersessionStatus,
 };
 use crate::{GoalHandle, GoalId, MemoryKind, NextTurn, SentenceSpeaker, Tool, ToolCtx, ToolError};
 use uuid::Uuid;
 
 use super::get_memories::memories_uri;
+use super::get_memory::goal_versions_uri;
 use super::memory_spaces::ResolvedMemorySpace;
 use super::memory_why::why_uri;
 use super::other_stores::{SearchStores, only_here, recall_remotes, route_search};
@@ -252,8 +253,8 @@ pub struct RecallSketch {
     /// day and tool. Absent where the caller may read none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub said: Vec<SaidSentence>,
-    /// On a memory that was revised: what it said before. Absent where nothing
-    /// readable came before.
+    /// On a memory that was revised, and on a Goal whose words were: what it said
+    /// before. Absent where nothing readable came before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub earlier: Option<Earlier>,
     /// The state of a Goal at its current version. Absent on every other
@@ -294,18 +295,36 @@ fn cut_said<'a>(sentences: impl Iterator<Item = (SentenceSpeaker, &'a str)>) -> 
     said
 }
 
-/// What a revised memory said before.
+/// What a revised memory or Goal said before.
 #[derive(Debug, Serialize, Deserialize, JsonSchema, Clone, PartialEq, Eq)]
 pub struct Earlier {
+    /// The title a Goal had before, where that was another one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     /// The start of the text of the version it replaced, `…` where it is cut.
-    pub text: String,
-    /// The resource that reads that version and those before it, newest first.
+    /// Absent where only a Goal's title was changed or one of the texts is not
+    /// known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// The resource that reads that version and those before it, newest first; for
+    /// a Goal, all its versions.
     /// Absent where the caller's token does not offer it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read: Option<String>,
 }
 
 impl Earlier {
+    /// What the Goal `goal` said before its words were changed.
+    pub(super) fn of_goal(ctx: &ToolCtx, goal: &GoalRow, before: &EarlierGoalWords) -> Self {
+        let text = before.text.as_ref().zip(goal.text.as_ref());
+        let text = text.filter(|(before, now)| before != now);
+        Self {
+            title: (before.title != goal.title).then(|| before.title.clone()),
+            text: text.map(|(before, _)| start_of(before)),
+            read: goal_versions_uri(ctx, goal.handle),
+        }
+    }
+
     /// What `replaced` says of itself and of the versions before it, all from
     /// its own read: one forgotten since is not named.
     fn of(ctx: &ToolCtx, replaced: &MemorySnapshot) -> Option<Self> {
@@ -315,7 +334,8 @@ impl Earlier {
             .take(usize::try_from(EARLIER_VERSIONS_MAX).unwrap_or(usize::MAX))
             .collect();
         Some(Self {
-            text: start_of(replaced.text.as_deref()?),
+            title: None,
+            text: Some(start_of(replaced.text.as_deref()?)),
             read: memories_uri(ctx, &versions),
         })
     }
@@ -584,9 +604,15 @@ async fn read_shown(
     let goals = async {
         let versions: Vec<_> = ids(true).map(GoalId::new).collect();
         if versions.is_empty() {
-            return Ok::<_, ToolError>(Vec::new());
+            return Ok::<_, ToolError>(ShownGoals::default());
         }
-        Ok(reader.goals(&goal_versions(versions)).await?.goals)
+        let read = goal_versions(versions.clone());
+        let before = reader.earlier_goal_words(&versions);
+        let (rows, before) = futures::future::try_join(reader.goals(&read), before).await?;
+        Ok(ShownGoals {
+            rows: rows.goals,
+            before,
+        })
     };
     let ((memories, beside), goals) = futures::future::try_join(memories, goals).await?;
     Ok(told(ctx, shown, memories, &beside, goals))
@@ -606,18 +632,28 @@ struct Beside {
     said: HashMap<MemoryId, Vec<SentenceRow>>,
 }
 
+/// The shown Goals, and what those whose words were changed said before.
+#[derive(Default)]
+struct ShownGoals {
+    rows: Vec<GoalRow>,
+    before: HashMap<GoalId, EarlierGoalWords>,
+}
+
 /// `shown` with what `read` and `beside` say of its memories and `goals` of its
 /// Goals: the start of their text, who said a turn and when, a decision's
-/// reasons and what a revised memory said before. A memory that was forgotten or handed to another space since it was
-/// found is left out, and so is a Goal the caller can read no more.
+/// reasons and what a revised one said before. A memory that was forgotten or
+/// handed to another space since it was found is left out, and so is a Goal the
+/// caller can read no more.
 fn told(
     ctx: &ToolCtx,
     mut shown: Vec<Entry>,
     read: Vec<MemorySnapshot>,
     beside: &Beside,
-    goals: Vec<GoalRow>,
+    goals: ShownGoals,
 ) -> Vec<Entry> {
+    let before = goals.before;
     let mut goals: HashMap<Uuid, GoalRow> = goals
+        .rows
         .into_iter()
         .map(|goal| (goal.id.into_inner(), goal))
         .collect();
@@ -630,6 +666,8 @@ fn told(
             let Some(goal) = goals.remove(&entry.handle) else {
                 return false;
             };
+            let words = before.get(&goal.id);
+            entry.earlier = words.map(|words| Earlier::of_goal(ctx, &goal, words));
             entry.text = entry.beside_sketch(goal.text);
             return true;
         }
@@ -1451,7 +1489,7 @@ mod tests {
             packet.finish(None, 4),
             now,
             &Beside::default(),
-            Vec::new(),
+            ShownGoals::default(),
         )
         .into_iter()
         .map(|entry| (entry.sketch, entry.text))

@@ -590,6 +590,14 @@ impl proxiima::MemoryReadPort for ForwardingMemoryReads {
         self.0.goal_link_rows(owner_scope, goal).await
     }
 
+    async fn earlier_goal_words(
+        &self,
+        owner_scope: Option<&proxiima::OwnerScope>,
+        goals: &[proxiima::GoalId],
+    ) -> Result<Vec<proxiima::EarlierGoalWords>, proxiima::StorageError> {
+        self.0.earlier_goal_words(owner_scope, goals).await
+    }
+
     async fn load_fact_text(
         &self,
         owner_scope: Option<&proxiima::OwnerScope>,

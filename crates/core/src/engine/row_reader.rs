@@ -12,7 +12,7 @@ use crate::authz::AuthzContext;
 use crate::error::ProtocolError;
 use crate::read_models::{MemorySketch, RetractedGroundsSummary};
 use crate::verbs::query::{
-    FactCitations, GoalLink, GoalLinks, MemoryLineageNode, MemoryLineageRequest,
+    EarlierGoalWords, FactCitations, GoalLink, GoalLinks, MemoryLineageNode, MemoryLineageRequest,
     MemoryLineageResponse, MemorySearchRequest, MemorySearchScope, QueryRequest, QueryResponse,
     SupersessionStatus, UnreadTargets,
 };
@@ -124,6 +124,26 @@ impl RowReader<'_> {
             req,
         )
         .await
+    }
+
+    /// What each of `goals` said before its words were changed. The caller has
+    /// already read the Goals themselves.
+    ///
+    /// # Errors
+    /// Returns storage failures.
+    pub(crate) async fn earlier_goal_words(
+        &self,
+        goals: &[crate::GoalId],
+    ) -> Result<HashMap<crate::GoalId, EarlierGoalWords>, ProtocolError> {
+        if goals.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let port = &self.engine.storage.query.memory_read;
+        let words = port
+            .earlier_goal_words(self.authz.owner_scope(), goals)
+            .await
+            .map_err(|error| storage_error("earlier_goal_words", &error))?;
+        Ok(words.into_iter().map(|words| (words.goal, words)).collect())
     }
 
     /// Read declared pins both ways around one star under the ordinary

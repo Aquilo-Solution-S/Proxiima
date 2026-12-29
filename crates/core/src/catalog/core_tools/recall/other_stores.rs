@@ -1,8 +1,8 @@
 //! What the recalls of other stores add to one here.
 
 use super::{
-    NAMED_GOALS, RecallConversations, RecallOutput, RecallReason, RecallSketch, RecallTurn,
-    cut_said, newest_first, start_of, truncate_sketch,
+    Earlier, NAMED_GOALS, RecallConversations, RecallOutput, RecallReason, RecallSketch,
+    RecallTurn, cut_said, newest_first, start_of, truncate_sketch,
 };
 use crate::NextTurn;
 use crate::storage_ports::other_stores::{OtherStoresError, RemoteRecall, rrf_merge};
@@ -88,17 +88,30 @@ fn places(limit: u32) -> usize {
     usize::try_from(limit).unwrap_or(usize::MAX)
 }
 
+/// A memory has a text and is read here by its address. A Goal has what was
+/// changed, its title or its text, and is read in the store that holds it.
+fn earlier_of_store(is_goal: bool, there: Earlier) -> Option<Earlier> {
+    let title = there.title.filter(|_| is_goal);
+    let title = title.as_deref().map(truncate_sketch);
+    let text = there.text.as_deref().map(start_of);
+    (title.is_some() || text.is_some()).then_some(Earlier {
+        title,
+        text,
+        read: there.read.filter(|_| !is_goal),
+    })
+}
+
 fn of_store(store: u16, sketch: RecallSketch) -> RecallSketch {
     let said = sketch.said.iter();
+    let is_goal = sketch.kind == EntityKind::Goal;
     RecallSketch {
         store: Some(store),
         sketch: truncate_sketch(&sketch.sketch),
         text: sketch.text.as_deref().map(start_of),
         said: cut_said(said.map(|sentence| (sentence.speaker, sentence.text.as_str()))),
-        earlier: sketch.earlier.map(|earlier| super::Earlier {
-            text: start_of(&earlier.text),
-            ..earlier
-        }),
+        earlier: sketch
+            .earlier
+            .and_then(|earlier| earlier_of_store(is_goal, earlier)),
         // Read in the store that holds the sentences.
         why: None,
         ..sketch
@@ -196,6 +209,34 @@ mod tests {
             sketches,
             ..RecallOutput::empty("current".into())
         }
+    }
+
+    /// A memory is read here by the address the other store gives, a Goal only
+    /// there. What either said before is cut like everything of another store.
+    #[test]
+    fn an_earlier_wording_of_another_store_names_only_what_is_read_here() {
+        let shown = [EntityKind::Fact, EntityKind::Goal].map(|kind| {
+            let mut found = sketch(1, kind, RecallReason::Question, "theirs");
+            found.earlier = Some(Earlier {
+                title: Some("t".repeat(9_000)),
+                text: Some("w".repeat(9_000)),
+                read: Some("its address".into()),
+            });
+            of_store(1, found).earlier.expect("still there")
+        });
+        let (title, text) = ("t".repeat(9_000), "w".repeat(9_000));
+        let text = Some(start_of(&text));
+        let of_memory = Earlier {
+            title: None,
+            text: text.clone(),
+            read: Some("its address".into()),
+        };
+        let of_goal = Earlier {
+            title: Some(truncate_sketch(&title)),
+            text,
+            read: None,
+        };
+        assert_eq!(shown, [of_memory, of_goal]);
     }
 
     const ASKED: RemoteRecall = RemoteRecall {

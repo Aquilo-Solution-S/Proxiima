@@ -198,6 +198,14 @@ impl MemoryReadPort for RejectingStorage {
         0
     }
 
+    async fn earlier_goal_words(
+        &self,
+        _scope: Option<&crate::OwnerScope>,
+        _goals: &[crate::GoalId],
+    ) -> Result<Vec<crate::verbs::query::EarlierGoalWords>, StorageError> {
+        Ok(Vec::new())
+    }
+
     async fn load_fact_text(
         &self,
         _scope: Option<&crate::OwnerScope>,

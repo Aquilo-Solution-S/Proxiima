@@ -9,11 +9,11 @@ use uuid::Uuid;
 use crate::catalog::cursor as wire_cursor;
 use crate::engine::row_reader::RowReader;
 use crate::storage_ports::other_stores::UnavailableReason;
-use crate::verbs::query::{PinStar, QueryRequest, SurroundingPin};
+use crate::verbs::query::{GoalRow, PinStar, QueryRequest, SurroundingPin};
 use crate::{EntityKind, EntityRef, GoalId, ToolCtx, ToolError};
 
 use super::ancestry::{self, Unread};
-use super::goal_reads::GoalStructure;
+use super::goal_reads::{GoalStructure, head_of, project_goal};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -298,9 +298,8 @@ async fn surroundings(
     let limit = super::resolve_page_limit(Some(args.limit))?.min(remote_limit);
     let named = ctx.resolve_goal(&args.goal)?;
     let reader = ctx.engine().row_reader(ctx.authz()).await?;
-    let read = super::goal_reads::read_goal(ctx, &reader, named).await?;
-    let root = ctx.resolve_goal(&read.goal.goal)?;
-    let series = ctx.resolve_goal(&read.goal.handle)?.into_inner();
+    let (head, structure) = head_of(&reader, named).await?;
+    let (root, series) = (head.id, head.handle);
     let root_id = root.into_inner();
     let fingerprint = wire_cursor::fingerprint(&format!("{root_id}:{}", args.depth));
     let skip = args
@@ -318,16 +317,18 @@ async fn surroundings(
     } else {
         None
     };
-    project(ctx, EntityRef::Goal(root), read, page, next_cursor).await
+    project(ctx, head, structure, page, next_cursor).await
 }
 
 async fn project(
     ctx: &ToolCtx,
-    root: EntityRef,
-    read: super::goal_reads::GoalRead,
+    head: GoalRow,
+    structure: GoalStructure,
     mut page: WalkPage,
     next_cursor: Option<String>,
 ) -> Result<GoalSurroundingsOutput, ToolError> {
+    let root = EntityRef::Goal(head.id);
+    let head = project_goal(ctx, head);
     let endpoints: HashSet<_> = page
         .pins
         .iter()
@@ -406,9 +407,9 @@ async fn project(
     unanswered.sort_by_key(|item| item.store);
     Ok(GoalSurroundingsOutput {
         goal: endpoint_id(root),
-        structure: read.structure,
-        prerequisites: read.goal.prerequisites,
-        readiness: read.goal.readiness,
+        structure,
+        prerequisites: head.prerequisites,
+        readiness: head.readiness,
         nodes,
         edges,
         unreadable,

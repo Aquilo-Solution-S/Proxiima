@@ -13,7 +13,9 @@ use crate::OwnerId;
 use crate::catalog::cursor as wire_cursor;
 use crate::engine::row_reader::{RowReader, series_named};
 use crate::verbs::goal_write::{GoalState, GoalStateParseError};
-use crate::verbs::query::{EntityKind, QueryCursor, QueryPage, QueryRequest, SupersessionStatus};
+use crate::verbs::query::{
+    EntityKind, GoalRow, QueryCursor, QueryPage, QueryRequest, SupersessionStatus,
+};
 use crate::{ToolCtx, ToolError};
 
 /// The shared `{v, fp, c}` cursor envelope carries the Goal keyset in `c`.
@@ -183,6 +185,10 @@ impl From<crate::verbs::query::GoalLinks> for GoalStructure {
 pub struct GoalRead {
     #[serde(flatten)]
     pub goal: GoalItem,
+    /// What it asked for before its title or text was changed, and the resource
+    /// that reads all its versions. Absent where its words never changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub earlier: Option<super::recall::Earlier>,
     #[serde(flatten)]
     pub structure: GoalStructure,
 }
@@ -341,15 +347,22 @@ pub async fn list_goals(ctx: ToolCtx, args: ListGoalsArgs) -> Result<ListGoalsOu
 pub async fn get_goal(ctx: ToolCtx, raw: &str) -> Result<GoalRead, ToolError> {
     let named = ctx.resolve_goal(raw)?;
     let reader = ctx.engine().row_reader(ctx.authz()).await?;
-    read_goal(&ctx, &reader, named).await
+    let (row, structure) = head_of(&reader, named).await?;
+    let before = reader.earlier_goal_words(&[row.id]).await?;
+    let before = before.get(&row.id);
+    Ok(GoalRead {
+        earlier: before.map(|words| super::recall::Earlier::of_goal(&ctx, &row, words)),
+        goal: project_goal(&ctx, row),
+        structure,
+    })
 }
 
-/// [`get_goal`] as `reader`.
-pub(super) async fn read_goal(
-    ctx: &ToolCtx,
+/// The current version of the series `named` belongs to, and what it is linked
+/// with.
+pub(super) async fn head_of(
     reader: &RowReader<'_>,
     named: GoalId,
-) -> Result<GoalRead, ToolError> {
+) -> Result<(GoalRow, GoalStructure), ToolError> {
     let id = named.into_inner();
     let handle = series_named(&reader.goal_series(&[named]).await?, named).into_inner();
     let mut req = QueryRequest::readable();
@@ -364,10 +377,7 @@ pub(super) async fn read_goal(
         .next()
         .ok_or_else(|| ToolError::NotFound(format!("goal {id} not found")))?;
     let links = reader.goal_links(row.handle).await?;
-    Ok(GoalRead {
-        goal: project_goal(ctx, row),
-        structure: links.into(),
-    })
+    Ok((row, links.into()))
 }
 
 /// Read a Goal series' versions, newest first, each as at that version.
@@ -457,11 +467,11 @@ fn decode_versions_cursor(raw: &str, handle: uuid::Uuid) -> Result<QueryCursor, 
     })
 }
 
-fn project_goals(ctx: &ToolCtx, rows: Vec<crate::verbs::query::GoalRow>) -> Vec<GoalItem> {
+fn project_goals(ctx: &ToolCtx, rows: Vec<GoalRow>) -> Vec<GoalItem> {
     rows.into_iter().map(|row| project_goal(ctx, row)).collect()
 }
 
-fn project_goal(ctx: &ToolCtx, row: crate::verbs::query::GoalRow) -> GoalItem {
+pub(super) fn project_goal(ctx: &ToolCtx, row: GoalRow) -> GoalItem {
     GoalItem {
         goal: row.id.into_inner().to_string(),
         handle: row.handle.to_string(),
@@ -626,6 +636,7 @@ mod tests {
             head: uuid::Uuid::from_u128(head),
         };
         let read = super::GoalRead {
+            earlier: None,
             goal: super::project_goal(
                 &ctx(),
                 crate::verbs::query::GoalRow {

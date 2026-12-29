@@ -647,8 +647,9 @@ pub use proxiima_core::{InvokingTool, TrustedModelIdError};
 /// What [`MemoryReadPort`]'s pin, Goal-link, sidecar-head and unread-target
 /// reads take and return, with the field types those reach.
 pub use proxiima_core::{
-    PinTargetKind, query::GoalLinkRows, query::PinStar, query::ResolvedSidecarHeads,
-    query::SidecarHead, query::SidecarHeadsPage, query::SurroundingPin, query::UnreadTargets,
+    PinTargetKind, query::EarlierGoalWords, query::GoalLinkRows, query::PinStar,
+    query::ResolvedSidecarHeads, query::SidecarHead, query::SidecarHeadsPage,
+    query::SurroundingPin, query::UnreadTargets,
 };
 /// The publication extension set and plan the Fact write path carries
 /// ([`PublicationExtensions::iter`], [`AuthorizedFactWrite`]'s `publication`):

@@ -197,6 +197,15 @@ pub(super) fn goal_uri(goal: uuid::Uuid) -> String {
     format!("proxiima://goal/{goal}")
 }
 
+/// The resource that reads every version of the Goal series `handle`: `None`
+/// where the caller's token does not offer it.
+pub(super) fn goal_versions_uri(ctx: &ToolCtx, handle: uuid::Uuid) -> Option<String> {
+    const VERSIONS: &crate::spiice::ResourceContract =
+        crate::spiice::spiice0::resource(crate::protocol::resource::GOAL_VERSIONS);
+    ctx.may_read_resource(VERSIONS)
+        .then(|| format!("{}/versions", goal_uri(handle)))
+}
+
 /// Why no memory answers `raw`: a Goal the caller reads is named with the
 /// resource that serves it, and anything else is not found.
 async fn absent_memory(

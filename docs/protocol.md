@@ -473,6 +473,10 @@ that version and those before it, newest first, at most
 versions the caller reads count, and without one `earlier` is absent. `read` is
 absent where the caller's token does not offer that resource.
 
+A Goal carries `earlier` too, here and in `proxiima://goal/{id}`, once its title
+or `text` was changed: in `title` and `text` what of them was another one, and in
+`read` the address of all its versions. A change of its state is none.
+
 A turn's `since`, `until` and recency are the time it was said, unless
 `time_basis` is `created`. One sent without a time was said on no known day: a
 search with a `query` finds it only

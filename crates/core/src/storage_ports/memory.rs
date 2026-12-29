@@ -147,6 +147,14 @@ pub trait MemoryReadPort: Send + Sync {
         goal: uuid::Uuid,
     ) -> Result<crate::verbs::query::GoalLinkRows, StorageError>;
 
+    /// What each of `goals` said before its words were changed, as the session's
+    /// row policy shows it. One whose words never changed is absent.
+    async fn earlier_goal_words(
+        &self,
+        owner_scope: Option<&OwnerScope>,
+        goals: &[crate::GoalId],
+    ) -> Result<Vec<crate::verbs::query::EarlierGoalWords>, StorageError>;
+
     async fn load_fact_text(
         &self,
         owner_scope: Option<&OwnerScope>,
