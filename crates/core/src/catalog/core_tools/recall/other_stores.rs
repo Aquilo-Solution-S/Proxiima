@@ -401,46 +401,76 @@ mod tests {
         };
 
         let canonical = format!("proxiima://memories?ids={s1_a},{s1_b}");
-        for valid in [
-            canonical.clone(),
-            format!("{canonical}&version=exact"),
-            format!("proxiima://memories?version=exact&ids={s1_a},{s1_b}"),
+        let expected_valid = Earlier {
+            title: None,
+            text: Some("before".into()),
+            read: Some(canonical.clone()),
+        };
+        for (case, valid) in [
+            ("canonical exact", canonical.clone()),
+            (
+                "explicit version=exact",
+                format!("{canonical}&version=exact"),
+            ),
+            (
+                "version=exact before ids",
+                format!("proxiima://memories?version=exact&ids={s1_a},{s1_b}"),
+            ),
         ] {
-            assert_eq!(
-                run(&valid),
-                Earlier {
-                    title: None,
-                    text: Some("before".into()),
-                    read: Some(canonical.clone()),
-                },
-                "{valid}"
+            assert!(
+                run(&valid) == expected_valid,
+                "valid exact earlier.read case failed: {case}"
             );
         }
 
-        for invalid in [
-            format!("proxiima://memories?ids={s1_a}&version=head"),
-            format!("proxiima://memories?version=head&ids={s1_a}"),
-            format!("proxiima://memories?ids={s1_a}&version=exact&version=exact"),
-            format!("proxiima://memories?ids={s1_a}&extra=1"),
-            format!("proxiima://goal/{s1_a}"),
-            format!("proxiima://goal/{s1_a}/versions"),
-            format!("proxiima://memory/{s1_a}"),
-            "proxiima://memories/forgotten".into(),
-            "its address".into(),
-            format!("proxiima://memories?ids={s2}"),
-            format!("proxiima://memories?ids={s0}"),
-            format!("proxiima://memories?ids={s1_a},{s2}"),
-            format!("proxiima://memories?ids={over_cap}"),
-            "proxiima://memories?ids=".into(),
+        let expected_withheld = Earlier {
+            title: None,
+            text: Some("before".into()),
+            read: None,
+        };
+        for (case, invalid) in [
+            (
+                "version=head after ids",
+                format!("proxiima://memories?ids={s1_a}&version=head"),
+            ),
+            (
+                "version=head before ids",
+                format!("proxiima://memories?version=head&ids={s1_a}"),
+            ),
+            (
+                "duplicate version=exact",
+                format!("proxiima://memories?ids={s1_a}&version=exact&version=exact"),
+            ),
+            (
+                "unknown query param",
+                format!("proxiima://memories?ids={s1_a}&extra=1"),
+            ),
+            ("goal resource", format!("proxiima://goal/{s1_a}")),
+            (
+                "goal versions resource",
+                format!("proxiima://goal/{s1_a}/versions"),
+            ),
+            (
+                "single memory resource",
+                format!("proxiima://memory/{s1_a}"),
+            ),
+            ("forgotten resource", "proxiima://memories/forgotten".into()),
+            ("non-URI string", "its address".into()),
+            ("wrong store 2", format!("proxiima://memories?ids={s2}")),
+            ("wrong store 0", format!("proxiima://memories?ids={s0}")),
+            (
+                "mixed issuing and foreign store",
+                format!("proxiima://memories?ids={s1_a},{s2}"),
+            ),
+            (
+                "over earlierVersionsMax cap",
+                format!("proxiima://memories?ids={over_cap}"),
+            ),
+            ("empty ids", "proxiima://memories?ids=".into()),
         ] {
-            assert_eq!(
-                run(&invalid),
-                Earlier {
-                    title: None,
-                    text: Some("before".into()),
-                    read: None,
-                },
-                "invalid link must be withheld: {invalid}"
+            assert!(
+                run(&invalid) == expected_withheld,
+                "invalid earlier.read link must be withheld: {case}"
             );
         }
     }
