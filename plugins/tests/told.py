@@ -1308,7 +1308,7 @@ class Hit:
     id: str
     text: str
     turn: bool  # a conversation turn, not a note
-    owner: str = ""
+    owner: str = ""  # or the space, in a recall, which names no owner
     speaker: str = ""
     conversation: str = ""
     tool: str = ""
@@ -1342,9 +1342,9 @@ def hits(value, among: str = "") -> list[Hit]:
     text, title = (" ".join(part.split()) for part in (text, first(value, "title", "sketch")))
     if isinstance(said, dict):
         tool = first(said, "tool")
-        return [Hit(among, name, text, True, first(value, "owner"), first(said, "speaker"), first(said, "conversation_id"),
+        return [Hit(among, name, text, True, first(value, "owner", "space"), first(said, "speaker"), first(said, "conversation_id"),
                     {"codex": CODEX, "claude-code": CLAUDE}.get(tool, tool), first(said, "said_at"))]
-    return [Hit(among, name, f"{title}. {text}" if text and title and not text.startswith(title.rstrip("… ")) else text, False, first(value, "owner"))]
+    return [Hit(among, name, f"{title}. {text}" if text and title and not text.startswith(title.rstrip("… ")) else text, False, first(value, "owner", "space"))]
 
 
 def moved_to(step) -> str | None:
@@ -1407,10 +1407,12 @@ def typed_twice() -> tuple[str, ...]:
 
 def copies(one: Hit, two: Hit) -> bool:
     """Whether two turns are one that was stored twice, as the server decides it: the same words of
-    the same speaker at the same known time, in two conversations of the same known tool."""
+    the same speaker at the same known time, in two conversations of the same known tool. A recall
+    names no conversation, so there two such turns count as copies."""
     def said(hit: Hit) -> tuple[str, ...]:
         return hit.owner, hit.speaker, hit.text, hit.tool, hit.said_at
-    return bool(one.tool and one.said_at) and said(one) == said(two) and one.conversation != two.conversation
+    apart = not one.conversation or one.conversation != two.conversation
+    return bool(one.tool and one.said_at) and said(one) == said(two) and apart
 
 
 def alike(result: str) -> list[tuple[Hit, Hit]]:
@@ -1887,12 +1889,10 @@ RECALLED = r"""
     "turns": [
       {"handle": "01a2aa10-4e5f-8a31-b2c3-0000a1b2c3d4", "space": "current",
        "sketch": "Book the 7:40 ferry for Saturday, not the 9:15.",
-       "turn": {"speaker": "user", "conversation_id": "codex/0198c2f4-6d1e-7a3b-9c55-2f4e8a1b7d90",
-                "tool": "codex", "said_at": "2026-12-16T09:04:00Z"}},
+       "turn": {"speaker": "user", "tool": "codex", "said_at": "2026-12-16T09:04:00Z"}},
       {"handle": "01a2a9c4-0a1b-8c77-8e21-00003b4c5d6e", "space": "current",
        "sketch": "Let's take the 9:15 ferry on Saturday.",
-       "turn": {"speaker": "user", "conversation_id": "claude-code/5e1f0c3a-8b2d-4c6e-9f70-1a2b3c4d5e6f",
-                "tool": "claude-code", "said_at": "2026-12-12T20:31:00Z"}}
+       "turn": {"speaker": "user", "tool": "claude-code", "said_at": "2026-12-12T20:31:00Z"}}
     ],
     "has_more": true
   },
@@ -1975,6 +1975,9 @@ def check_shapes() -> None:
         return {"memory": name, "owner": "o", "schema_id": TURNS, "snippet": words,
                 "turn": {"speaker": "user", "conversation_id": f"claude-code/{name}", "tool": "claude-code", "said_at": said_at, **more}}
 
+    def recalled(name: str, words: str = text, space: str = "current", **more) -> dict:
+        return {"handle": name, "space": space, "sketch": words, "turn": {"speaker": "user", "tool": "claude-code", "said_at": said_at, **more}}
+
     def apart(*turns: dict) -> dict:
         return {"turns": list(turns), "has_more": False}
 
@@ -1993,6 +1996,11 @@ def check_shapes() -> None:
                 two = (made("a"), made("b", **changed))
                 record = graded("stamp", "14 mm.", [step(tool, {among: [note], "conversations": apart(*two)} if within == "turns" else {among: [note, *two]})])
                 assert (record["turns_from"], record["result_shows_twice"], record["unread_results"]) == ([tool], twice, 0), (made, within, changed)
+    for changed, twice in (({}, True), ({"said_at": later}, False), ({"speaker": "agent"}, False), ({"tool": "codex"}, False), ({"words": "Fourteen."}, False),
+                           ({"space": "0198c0de-0000-7000-8000-00000000a001"}, False)):
+        record = graded("stamp", "14 mm.", [step("core_recall", {"sketches": [], "conversations": apart(recalled("a"), recalled("b", **changed))})])
+        assert (record["turns_from"], record["result_shows_twice"], record["unread_results"]) == (["core_recall"], twice, 0), changed
+    for tool, among in (("core_search_memories", "memories"), ("core_recall", "sketches")):
         for lost in ("tool", "said_at"):  # what is not known shows no two turns to be one
             result = {among: [note], "conversations": apart(by_turn("a", **{lost: None}), by_turn("b", **{lost: None}))}
             assert not graded("stamp", "14 mm.", [step(tool, result)])["result_shows_twice"], lost

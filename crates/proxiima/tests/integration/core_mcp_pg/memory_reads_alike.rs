@@ -483,11 +483,6 @@ async fn every_read_of_a_turn_carries_the_same_turn() {
                     &find(&ranked["conversations"], "turns", handle)["turn"],
                 ),
                 ("named", &find(&named, "memories", handle)["turn"]),
-                (
-                    "recalled",
-                    &sketched(&recalled["conversations"]["turns"], handle)["turn"],
-                ),
-                ("subject", &sketched(&recalled["sketches"], handle)["turn"]),
                 ("listed", &find(&listed, "memories", handle)["turn"]),
                 ("by handle", &by_handle["turn"]),
                 ("batch", &find(&batch, "memories", handle)["turn"]),
@@ -495,6 +490,15 @@ async fn every_read_of_a_turn_carries_the_same_turn() {
                 ("from", &find(&from, "turns", handle)["turn"]),
             ] {
                 assert_eq!(turn, expected, "{name} read of {conversation}");
+            }
+            // A recall leaves the conversation out.
+            let mut said_by = expected.clone();
+            said_by
+                .as_object_mut()
+                .and_then(|turn| turn.remove("conversation_id"))
+                .ok_or("a turn names its conversation")?;
+            for list in [&recalled["conversations"]["turns"], &recalled["sketches"]] {
+                assert_eq!(sketched(list, handle)["turn"], said_by, "{conversation}");
             }
         }
         let by_handle = read(format!("proxiima://memory/{note}")).await?;

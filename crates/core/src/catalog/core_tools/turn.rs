@@ -71,6 +71,43 @@ impl Turn {
     }
 }
 
+/// Who said a turn a recall shows, with which tool and when: a [`Turn`]
+/// without its conversation. A conversation's ID is longer than most
+/// sketches, and `proxiima://conversation?from=` reads on from the turn's
+/// handle. Every member is always present; `null` means not known, and a
+/// missing one is refused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SaidBy {
+    pub speaker: Speaker,
+    /// As in [`Turn::tool`].
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(required, schema_with = "nullable_string")]
+    pub tool: Option<String>,
+    /// As in [`Turn::said_at`].
+    #[serde(
+        serialize_with = "time::serde::rfc3339::option::serialize",
+        deserialize_with = "time::serde::rfc3339::option::deserialize"
+    )]
+    #[schemars(required, schema_with = "nullable_date_time")]
+    pub said_at: Option<time::OffsetDateTime>,
+}
+
+impl From<Turn> for SaidBy {
+    fn from(turn: Turn) -> Self {
+        let Turn {
+            speaker,
+            conversation_id: _,
+            tool,
+            said_at,
+        } = turn;
+        Self {
+            speaker,
+            tool,
+            said_at,
+        }
+    }
+}
+
 /// One stored turn with its words: what decides whether two turns are one
 /// message.
 #[derive(Debug, Clone)]
@@ -277,7 +314,10 @@ impl TurnPlace {
 
 /// Newest first, turns without a known time last. Two said at one instant
 /// are equal, so a stable sort keeps them in relevance order.
-pub(super) fn newest_first(one: &Turn, two: &Turn) -> std::cmp::Ordering {
+pub(super) fn newest_first(
+    one: Option<time::OffsetDateTime>,
+    two: Option<time::OffsetDateTime>,
+) -> std::cmp::Ordering {
     match (stands_before(one, two), stands_before(two, one)) {
         (true, false) => std::cmp::Ordering::Less,
         (false, true) => std::cmp::Ordering::Greater,
@@ -288,8 +328,8 @@ pub(super) fn newest_first(one: &Turn, two: &Turn) -> std::cmp::Ordering {
 /// Whether one turn stands before another: the later word first, an unknown
 /// time last (`Proxiima.Query.standsBefore`,
 /// `Proxiima.Query.later_word_stands_first`).
-fn stands_before(one: &Turn, two: &Turn) -> bool {
-    match (one.said_at, two.said_at) {
+fn stands_before(one: Option<time::OffsetDateTime>, two: Option<time::OffsetDateTime>) -> bool {
+    match (one, two) {
         (Some(one), Some(two)) => one >= two,
         (Some(_) | None, None) => true,
         (None, Some(_)) => false,
@@ -500,7 +540,7 @@ mod tests {
                 "bothUnknown" => (None, None),
                 other => panic!("unknown order {other}"),
             };
-            let before = stands_before(&said("codex/a", one), &said("codex/b", two));
+            let before = stands_before(one, two);
             assert_eq!(row["out"], before, "{row}");
         }
     }

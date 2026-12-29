@@ -23,7 +23,7 @@ use uuid::Uuid;
 use super::memory_why::why_uri;
 use super::search_memories::SearchConversations;
 use super::search_memories::recall_question::{NamedGoals, RecallQuestion};
-use super::turn::{Turn, TurnCopy, newest_first};
+use super::turn::{SaidBy, Turn, newest_first};
 use super::written_by::{Asker, WrittenBy};
 
 const DEFAULT_LIMIT: u32 = crate::ledger!(Proxiima.Query.defaultRecallLimit);
@@ -131,7 +131,7 @@ pub struct RecallTurn {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub written_by: Option<WrittenBy>,
     pub sketch: String,
-    pub turn: Turn,
+    pub turn: SaidBy,
     /// The first line of the turn after this one in its conversation. Absent
     /// when no readable turn follows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -146,10 +146,10 @@ pub struct RecallTurn {
     /// nothing before it, and on a hit from another store.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replies_to: Option<String>,
-    /// The other turns that store this message, as a forked conversation
-    /// leaves them, by admission. Absent when there are none.
+    /// The handles of the other turns that store this message, as a forked
+    /// conversation leaves them, by admission. Absent when there are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub copies: Vec<TurnCopy>,
+    pub copies: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema, Clone)]
@@ -193,11 +193,11 @@ pub struct RecallSketch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     pub reason: RecallReason,
-    /// Who said a conversation turn, where, with which tool and when. Absent
-    /// when the memory is no turn. Only a subject can be one: the question's
-    /// turns stand in `conversations`.
+    /// Who said a conversation turn, with which tool and when. Absent when the
+    /// memory is no turn. Only a subject can be one: the question's turns
+    /// stand in `conversations`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub turn: Option<Turn>,
+    pub turn: Option<SaidBy>,
     /// On a decision of this store: the resource that reads the sentences it
     /// rests on and the version it replaced. Absent on every other memory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -427,7 +427,7 @@ fn told(
             .payload
             .as_ref()
             .and_then(|payload| payload.display().turn)
-            .map(|words| Turn::of(&words, memory.occurred_at, memory.created_at));
+            .map(|words| Turn::of(&words, memory.occurred_at, memory.created_at).into());
         entry.text = entry.beside_sketch(memory.text);
         true
     });
@@ -574,15 +574,19 @@ fn recalled_turns(
                 ),
                 written_by: hit.written_by,
                 sketch: truncate_sketch(&text),
-                turn,
+                turn: turn.into(),
                 next_turn: hit.next_turn,
                 person_reply: hit.person_reply,
                 replies_to: hit.replies_to,
-                copies: hit.copies,
+                copies: hit
+                    .copies
+                    .iter()
+                    .map(|copy| copy.memory.to_string())
+                    .collect(),
             })
         })
         .collect::<Result<Vec<_>, ToolError>>()?;
-    turns.sort_by(|one, two| newest_first(&one.turn, &two.turn));
+    turns.sort_by(|one, two| newest_first(one.turn.said_at, two.turn.said_at));
     Ok(RecallConversations {
         turns,
         has_more: found.has_more,
@@ -758,7 +762,7 @@ struct Entry {
     written_by: Option<WrittenBy>,
     is_head: bool,
     text: Option<String>,
-    turn: Option<Turn>,
+    turn: Option<SaidBy>,
     why: Option<String>,
     state: Option<GoalState>,
 }

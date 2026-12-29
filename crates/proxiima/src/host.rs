@@ -57,7 +57,7 @@ pub use proxiima_core::NextTurn;
 /// The owned handle [`BuiltProxiima::system_context_sealer`] and
 /// [`RunningProxiima::system_context_sealer`] return.
 pub use proxiima_core::authz::SystemContextSealer;
-pub use proxiima_core::catalog::core_tools::turn::{Turn, TurnCopy};
+pub use proxiima_core::catalog::core_tools::turn::{SaidBy, Turn, TurnCopy};
 /// The node states a [`RemoteLineageNode`] carries, as a lineage walk reports them.
 pub use proxiima_core::catalog::core_tools::{NodeStatus, UnavailableReason};
 /// The Postgres schemas a frozen registry stores into, sorted. Boot derives

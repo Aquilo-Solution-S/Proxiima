@@ -370,9 +370,8 @@ past it. Either way in needs read access to the space: a turn that a Goal
 publishes to a guest does not open the rest of its conversation. A conversation
 with no readable turn answers an empty `turns`. The read covers this store.
 
-A search hit, a recall sketch, a read by handle, a batch read and this one
-carry the object `turn` where the memory is a conversation turn, also one of
-another store:
+A search hit, a read by handle, a batch read and this one carry the object
+`turn` where the memory is a conversation turn, also one of another store:
 
 ```json
 {"speaker": "user", "conversation_id": "codex/0198c2f4-6d1e-7a3b-9c55-2f4e8a1b7d90",
@@ -384,7 +383,9 @@ before its first `/` ([`Proxiima.Memory`](ledger.md#memory)), and `said_at`
 the time sent with the turn. `null` means not known. In the reads named here a
 memory without `turn` is no turn; others, such as a lineage, show a turn's
 words without it. `created_at` is only when a turn was stored, and
-`occurred_at` of a turn sent without a time shows that same instant.
+`occurred_at` of a turn sent without a time shows that same instant. A recall
+leaves the `conversation_id` out of `turn`: it would be about a fifth of the
+answer, and `?from=<handle>` opens the conversation without it.
 
 ## Conversation turns stand apart
 
@@ -459,8 +460,8 @@ store carries neither of these two.
 
 A tool that forks a conversation copies its turns into the new one. A search
 with a query and a recall show such a message once on each page, by the turn
-stored first of those on it, and name the others in `copies` as
-`{memory, conversation_id}`. Two turns are
+stored first of those on it, and name the others in `copies`, a search as
+`{memory, conversation_id}`, a recall by their handles. Two turns are
 one message only when owner, tool, speaker, text and time said agree, tool and
 time are known, and the conversations differ
 ([`Proxiima.Query.sameMessage`](ledger.md#query)). Two equal remarks in one

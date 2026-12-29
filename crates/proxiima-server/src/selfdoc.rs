@@ -1319,9 +1319,10 @@ fn push_conversations(out: &mut String, s: Surface) {
         out,
         "## What was said in another tool\n\n\
          {reads} the conversation turns that match in `conversations.turns`, apart from the \
-         memories. A turn's `turn` holds its `speaker`, its `conversation_id`, the `tool` it was \
-         said in and the time it was said, `said_at`; `null` means not known. An answer drawn \
-         from a turn names the tool and the day: \"You told Codex on 16 December that …\". Where \
+         memories. A turn's `turn` holds its `speaker`, the `tool` it was said in and the time \
+         it was said, `said_at`, in a search also its `conversation_id`; `null` means not known. \
+         An answer drawn from a turn names the tool and the day: \"You told Codex on 16 December \
+         that …\". Where \
          one of them is not known, say what is known and leave the other out; `created_at` is \
          only when the turn was stored, and so is `occurred_at` where `said_at` is `null`. When \
          turns disagree, the one with the latest `said_at` \

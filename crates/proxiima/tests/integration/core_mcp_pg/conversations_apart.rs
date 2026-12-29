@@ -218,19 +218,37 @@ async fn a_listing_pages_every_turn_of_a_day() -> TestResult {
     Ok(())
 }
 
-/// The turns of an answer as (shown text, its copies), whatever the read.
+/// The turns of a search as (handle, the handles of its copies). It names the
+/// conversation of each copy too.
 fn messages(turns: &Value) -> Vec<(String, Vec<String>)> {
+    handles_of(turns, "memory", |copy| {
+        assert!(copy["conversation_id"].is_string(), "{copy}");
+        &copy["memory"]
+    })
+}
+
+/// The turns of a recall, which gives a copy by its handle alone.
+fn recalled_messages(turns: &Value) -> Vec<(String, Vec<String>)> {
+    handles_of(turns, "handle", |copy| copy)
+}
+
+fn handles_of(
+    turns: &Value,
+    handle: &str,
+    copy: fn(&Value) -> &Value,
+) -> Vec<(String, Vec<String>)> {
+    let text = |value: &Value| value.as_str().expect("a handle").to_owned();
     turns
         .as_array()
         .expect("turns")
         .iter()
         .map(|turn| {
-            let handle = turn.get("handle").unwrap_or(&turn["memory"]);
             let copies = turn.get("copies").map_or_else(Vec::new, |copies| {
                 assert_ne!(copies, &json!([]), "absent when there are none");
-                members(copies, "memory")
+                let copies = copies.as_array().expect("a list").iter();
+                copies.map(copy).map(text).collect()
             });
-            (handle.as_str().expect("a handle").to_owned(), copies)
+            (text(&turn[handle]), copies)
         })
         .collect()
 }
@@ -259,7 +277,7 @@ async fn a_message_stored_more_than_once_is_shown_once() -> TestResult {
         json!([{"memory": fork, "conversation_id": "codex/fork"}])
     );
     let recalled = recall("walnut shelf").await?;
-    assert_eq!(messages(&recalled["conversations"]["turns"]), one);
+    assert_eq!(recalled_messages(&recalled["conversations"]["turns"]), one);
     let named = env
         .call(
             SEARCH,
@@ -361,7 +379,7 @@ async fn a_message_stored_more_than_once_is_shown_once() -> TestResult {
     let recalled = recall("lantern").await?;
     // Newest first.
     assert_eq!(
-        messages(&recalled["conversations"]["turns"]),
+        recalled_messages(&recalled["conversations"]["turns"]),
         [(next, Vec::new()), (first, copies)]
     );
     env.shutdown().await;
@@ -398,8 +416,8 @@ async fn a_recall_shows_the_later_decision_first() -> TestResult {
     assert_eq!(turns[0]["space"], "current");
     assert_eq!(
         turns[0]["turn"],
-        json!({"speaker": "user", "conversation_id": "codex/change", "tool": "codex",
-            "said_at": day(9)})
+        json!({"speaker": "user", "tool": "codex", "said_at": day(9)}),
+        "a recall names no conversation"
     );
     assert_eq!(turns[2]["turn"]["said_at"], Value::Null);
     assert_eq!(recalled["conversations"]["has_more"], false);
@@ -684,10 +702,10 @@ async fn a_turn_that_is_gone_stands_in_no_list_and_no_copies() -> TestResult {
                 .call(SEARCH, json!({"query": word, "mode": "lexical"}))
                 .await?;
             let recalled = env.call(RECALL, json!({"query": word})).await?;
-            for answer in [&found, &recalled] {
-                let shown = messages(&answer["conversations"]["turns"]);
-                assert_eq!(shown, expected, "{word}: {answer}");
-            }
+            let shown = messages(&found["conversations"]["turns"]);
+            assert_eq!(shown, expected, "{word}: {found}");
+            let shown = recalled_messages(&recalled["conversations"]["turns"]);
+            assert_eq!(shown, expected, "{word}: {recalled}");
         }
     }
     env.shutdown().await;
