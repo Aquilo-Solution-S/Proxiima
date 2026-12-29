@@ -594,11 +594,14 @@ impl OnlyPage {
         self
     }
 
-    /// As [`Self::cut`], but words said again leave their place to other ones.
-    fn choose(&mut self, shown: u32) {
+    /// As [`Self::cut`], but words said again leave their place to other ones. Returns
+    /// what it passes over.
+    fn choose(&mut self, shown: u32) -> Vec<Hit> {
         let shown = usize::try_from(shown).unwrap_or(usize::MAX);
         self.has_more |= self.hits.len() > shown;
-        self.hits = choose(std::mem::take(&mut self.hits), shown);
+        let (chosen, passed_over) = choose(std::mem::take(&mut self.hits), shown);
+        self.hits = chosen;
+        passed_over
     }
 }
 
@@ -2188,6 +2191,8 @@ struct RankedMemoryOutput {
     output: SearchMemoryOutput,
     /// The turn's whole text, where the search lists each message once.
     turn_text: Option<String>,
+    /// See [`crate::MemoryGraphPayloadRow::turns_around`].
+    turns_around: Vec<MemoryId>,
 }
 
 impl RankedMemoryOutput {
@@ -2199,6 +2204,7 @@ impl RankedMemoryOutput {
                     owner: crate::OwnerId::new(self.output.owner),
                     turn: turn.clone(),
                     text,
+                    around: self.turns_around,
                 };
                 Listed::turn(self.output, stored)
             }
@@ -3308,6 +3314,9 @@ fn ranked_hit(
             ..search_memory_output(asker, space, row, tags, title, body, citation)
         },
         turn_text: None,
+        turns_around: payload
+            .map(|payload| payload.turns_around.clone())
+            .unwrap_or_default(),
     }
 }
 
@@ -3419,6 +3428,7 @@ mod conversations;
 mod plan;
 pub(super) mod recall_question;
 mod related;
+mod said_later;
 mod second_ranking;
 #[cfg(test)]
 mod tests;

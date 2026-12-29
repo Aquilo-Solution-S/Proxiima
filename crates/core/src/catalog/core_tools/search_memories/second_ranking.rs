@@ -61,8 +61,8 @@ pub(super) async fn rank_again<'a>(
     let mut texts = Vec::new();
     for (first, _) in &mut firsts {
         first.retain_mut(|hit| {
-            let hit = hit.shown_mut();
             let stays = read.brings_up_to_date(hit);
+            let hit = hit.shown();
             texts.extend(stays.then(|| text_of(hit, passages.get(&hit.memory))));
             stays
         });
@@ -123,11 +123,15 @@ impl ReadAgain {
     }
 
     /// Whether `hit` is still there, which then says what was read last.
-    fn brings_up_to_date(&self, hit: &mut SearchMemoryOutput) -> bool {
+    fn brings_up_to_date(&self, found: &mut Hit) -> bool {
+        let hit = found.shown_mut();
         if let Some(row) = self.memories.get(&hit.memory) {
             hit.next_turn.clone_from(&row.next_turn);
             hit.person_reply.clone_from(&row.person_reply);
             hit.replies_to.clone_from(&row.replies_to);
+            if let Some(turn) = found.shown_turn_mut() {
+                turn.around.clone_from(&row.turns_around);
+            }
             true
         } else if let Some(title) = self.goals.get(&hit.memory) {
             hit.title = Some(title.clone());
@@ -212,10 +216,10 @@ mod tests {
                     .collect(),
                 goals: HashMap::new(),
             };
-            let mut hit = ranked_note_hit(&found, "a key").output;
-            hit.replies_to.clone_from(&found.replies_to);
-            read.brings_up_to_date(&mut hit)
-                .then(|| (text_of(&hit, None), hit.replies_to))
+            let mut hit = ranked_note_hit(&found, "a key").into_hit();
+            hit.shown_mut().replies_to.clone_from(&found.replies_to);
+            let stays = read.brings_up_to_date(&mut hit);
+            stays.then(|| (text_of(hit.shown(), None), hit.shown().replies_to.clone()))
         };
         let line = found.replies_to.clone();
         let whole = "behind the stove then\nWinter hut key\na key";

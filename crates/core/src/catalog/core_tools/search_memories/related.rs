@@ -6,8 +6,14 @@
 //! not near the question. And who that one names, another note says more about. So
 //! the found one's own words ask once more.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
+use uuid::Uuid;
+
+use super::super::recall::SaidLater;
+use super::said_later::{Talks, name_later};
+use crate::embedding::AskedVector;
+use crate::engine::row_reader::RowReader;
 use crate::spiice::spiice0::BAND_SUBSTRING;
 use crate::verbs::query::SearchMode;
 
@@ -41,6 +47,9 @@ pub(super) struct Asked<'a> {
     /// Whether a space could not be asked by vectors just now. It is not sent a
     /// memory's words either.
     pub(super) degraded: bool,
+    pub(super) reader: &'a RowReader<'a>,
+    /// The question as it was asked by meaning.
+    pub(super) vectors: &'a [AskedVector],
 }
 
 /// What the question found in one of a recall's two lists, best first, with a row
@@ -76,6 +85,12 @@ impl<'a> FirstRead<'a> {
     }
 }
 
+/// The turns a recall shows, and what was said later on the matter of one, by its id.
+pub(super) struct RecalledTurns {
+    pub(super) page: OnlyPage,
+    pub(super) said_later: HashMap<Uuid, SaidLater>,
+}
+
 /// The places of a recall's memories that others than its matches may take: the
 /// last ones, and never more than half.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -105,7 +120,7 @@ pub(super) async fn with_related(
     memories: FirstRead<'_>,
     places: RelatedPlaces,
     turns: Option<FirstRead<'_>>,
-) -> Result<(OnlyPage, Option<OnlyPage>, bool), ToolError> {
+) -> Result<(OnlyPage, Option<RecalledTurns>, bool), ToolError> {
     let later_turns = async {
         let turns = turns?;
         let page = turns.rows.each_message_once(&turns.shared);
@@ -113,7 +128,7 @@ pub(super) async fn with_related(
     };
     let (memories, turns) =
         futures::future::join(cut_with_related(asked, memories, places), later_turns).await;
-    let ((memories, no_memories), (turns, no_turns)) = (memories?, turns.unzip());
+    let ((memories, no_memories), (turns, no_turns)) = (memories?, turns.transpose()?.unzip());
     Ok((memories, turns, no_memories || no_turns == Some(true)))
 }
 
@@ -250,10 +265,10 @@ async fn choose_with_later(
     asked: Asked<'_>,
     mut page: OnlyPage,
     shown: u32,
-) -> (OnlyPage, bool) {
+) -> Result<(RecalledTurns, bool), ToolError> {
     let (matched, unread) = (page.memories(), page.has_more);
     let mut degraded = asked.degraded;
-    page.choose(shown);
+    let mut passed_over = page.choose(shown);
     let best = page.hits.first().map(Hit::shown);
     if let Some((best, said_at)) = best.and_then(|best| Some((best, said_at(best)?)))
         && !degraded
@@ -261,36 +276,43 @@ async fn choose_with_later(
         let words = words_of_talk(asked.query, best);
         let near = near_to(best, words, LATER_TURNS_READ, turns, asked.spaces).await;
         match near.and_then(whole_turns) {
-            Ok(near) => add_later(&mut page, said_at, near),
+            Ok(near) => add_later(&mut page, &mut passed_over, said_at, near),
             Err(err) => {
                 tracing::warn!(error = %err, "recall without its later turns");
                 degraded = true;
             }
         }
     }
+    let said_later = name_later(&mut page, passed_over, asked).await?;
     page.has_more = unread || !matched.is_subset(&page.memories());
-    (page, degraded)
+    Ok((RecalledTurns { page, said_later }, degraded))
 }
 
 /// Adds the first of `near` that were said after `said_at`: messages that `page`
-/// does not hold, one of each talk it does not show.
-fn add_later(page: &mut OnlyPage, said_at: time::OffsetDateTime, near: Vec<Hit>) {
-    let (held, new): (Vec<_>, Vec<_>) = near
-        .into_iter()
-        .partition(|hit| page.hits.iter().any(|shown| shown.holds(hit)));
-    // A message held can name a copy, and with it a talk, that `page` does not.
-    let shown = page.hits.iter().chain(&held);
-    let mut talks: HashSet<_> = shown.flat_map(Hit::conversations).collect();
-    let mut later = Vec::new();
-    for hit in new {
-        if self::said_at(hit.shown()) > Some(said_at)
-            && hit.conversations().all(|talk| !talks.contains(&talk))
+/// does not hold, one of each talk it does not show. The others go to those
+/// `passed_over`.
+fn add_later(
+    page: &mut OnlyPage,
+    passed_over: &mut Vec<Hit>,
+    said_at: time::OffsetDateTime,
+    near: Vec<Hit>,
+) {
+    // A message passed over, or held, can name a copy, and with it a talk, that
+    // `page` does not.
+    let talks = Talks::of(page.hits.iter().chain(&*passed_over).chain(&near));
+    let mut shown: HashSet<_> = page.hits.iter().map(|hit| talks.talk_of(hit)).collect();
+    let mut places = LATER_TURNS;
+    for hit in near {
+        if places > 0
+            && self::said_at(hit.shown()) > Some(said_at)
+            && shown.insert(talks.talk_of(&hit))
         {
-            talks.extend(hit.conversations());
-            later.push(hit);
+            places -= 1;
+            page.hits.push(hit);
+        } else {
+            passed_over.push(hit);
         }
     }
-    page.hits.extend(later.into_iter().take(LATER_TURNS));
 }
 
 /// What `shared` reads nearest to `words`, words of the memory `best` among them.

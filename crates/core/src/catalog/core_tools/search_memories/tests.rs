@@ -347,6 +347,7 @@ pub(super) fn note_payload(title: &str) -> crate::MemoryGraphPayloadRow {
         next_turn: None,
         person_reply: None,
         replies_to: None,
+        turns_around: Vec::new(),
         citation: None,
     }
 }
@@ -1668,6 +1669,7 @@ fn ranked_row(owner: u128, id: u128, score: f32) -> super::RankedMemoryOutput {
             None,
         ),
         turn_text: None,
+        turns_around: Vec::new(),
     }
 }
 
@@ -2513,6 +2515,7 @@ mod other_stores {
                         owner: crate::OwnerId::new(uuid::Uuid::from_u128(4)),
                         turn,
                         text: "Ana keeps the keys".into(),
+                        around: Vec::new(),
                     },
                 )
             };

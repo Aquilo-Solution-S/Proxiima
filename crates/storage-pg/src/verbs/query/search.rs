@@ -3152,16 +3152,19 @@ pub(crate) struct SaidAround {
     /// The first line of the person's last turn before it, where it is the
     /// agent's.
     pub(crate) replies_to: Option<String>,
+    /// The turns these lines are of.
+    pub(crate) turns: Vec<MemoryId>,
 }
 
-/// The turn, its next one's speaker and text, the person's reply and what the
-/// turn itself replies to.
+/// The turn, its next one's speaker and text, the person's reply, what the turn
+/// itself replies to, and which turns these are.
 type SaidAroundRow = (
     uuid::Uuid,
     Option<String>,
     Option<String>,
     Option<String>,
     Option<String>,
+    Vec<uuid::Uuid>,
 );
 
 /// What was said around each of `turns` in its conversation: the first line of
@@ -3182,7 +3185,7 @@ pub(crate) async fn load_turns_around_on_connection(
         .await
         .map_err(map_err)?;
     rows.into_iter()
-        .map(|(turn, speaker, text, reply, asked)| {
+        .map(|(turn, speaker, text, reply, asked, turns)| {
             let speaker = match speaker.as_deref() {
                 None => None,
                 Some("user") => Some(Speaker::User),
@@ -3200,6 +3203,7 @@ pub(crate) async fn load_turns_around_on_connection(
                     .map(|(speaker, text)| NextTurn::of(speaker, &text)),
                 person_reply: reply.map(first_line),
                 replies_to: asked.map(first_line),
+                turns: turns.into_iter().map(MemoryId::new).collect(),
             };
             Ok((MemoryId::new(turn), around))
         })
@@ -3271,7 +3275,8 @@ fn turns_around_sql() -> SqlText {
                         ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
                     )
          )
-         SELECT around.t, v.speaker, v.text, r.text, b.text
+         SELECT around.t, v.speaker, v.text, r.text, b.text,
+                array_remove(ARRAY[around.after, around.reply, around.asked], NULL)
            FROM around
            LEFT JOIN LATERAL (
                 SELECT speaker, text FROM proxiima_core.utterance_v1

@@ -229,6 +229,7 @@ impl MemoryReadPort for PgStorage {
                     row.next_turn = said.next;
                     row.person_reply = said.person_reply;
                     row.replies_to = said.replies_to;
+                    row.turns_around = said.turns;
                 }
             }
         }

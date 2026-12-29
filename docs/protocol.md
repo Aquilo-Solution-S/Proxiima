@@ -473,6 +473,11 @@ and are near to them, one of each talk it does not show already. They stand
 beside the `limit`, among the others by their time. A best turn whose time is not
 known brings none. If a space of the recall could not be asked by vectors, or the
 second question fails, they are missing and `degraded_to_lexical` is `true`.
+Beside them stand at most
+[`Proxiima.Search.namedTurnsMax`](ledger.md#search) of the turns that a shown one
+names in `said_later_near_this`, nearest first and again one of each talk it does
+not show already. Conversations that share a message, as a fork shares what it
+copied, are one talk. Another store that is asked counts its own turns.
 
 A recall's other `sketches` show a memory by a short `sketch` and by its own
 words in `text`: the start of them,
@@ -514,6 +519,21 @@ found turn of the agent also carries `replies_to`, the first line of what the
 person said last before it: an agent's "done, it is Sundays now" is often what
 matches, and the person's words before it are what was decided. A search shows
 neither of these two on a hit from another store.
+
+A recalled turn also carries `said_later_near_this`: `said_at` and `line`, the
+first line, of the turn that was said later in another conversation and lies
+nearest to it in meaning. Two talks on one matter seldom name each other, and
+the one that changed it often shares no words with the question. So the older one
+says where the newer one stands. It can be any turn the recall read: where the
+recall does not show it, `handle` names it too. Near is measured against the
+recall's own turns: closer than
+[`Proxiima.Search.saidLaterPercent`](ledger.md#search) percent of the median
+distance of those it shows, over the pairs that could name each other. A turn
+stands for the mean of its own vector and those of the lines above. The field is
+absent where no later turn is that near, where the database holds no vectors of
+the turns or the question could not be asked by vectors, and between turns of two
+embedding models or two stores. It says that the later turn may have changed the
+matter, not that it has.
 
 A tool that forks a conversation copies its turns into the new one. A search
 with a query and a recall show such a message once on each page, by the turn

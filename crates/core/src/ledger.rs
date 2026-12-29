@@ -1217,6 +1217,14 @@ macro_rules! ledger {
     (Proxiima.Search.laterTurnsRead) => {
         24
     };
+    // The most turns a recall adds because a turn it shows names them in `said_later_near_this`, nearest first and one of each talk it does not show. It has read them behind those it shows.
+    (Proxiima.Search.namedTurnsMax) => {
+        2
+    };
+    // How near a later turn must be for a turn of a recall to name it in `said_later_near_this`: closer than this many percent of the median distance of the turns shown, taken over the pairs of one embedding model and of two conversations that were said at two known times. A share of the recall's own distances and no distance: how far apart texts lie differs from model to model.
+    (Proxiima.Search.saidLaterPercent) => {
+        75
+    };
     // What a wording of a recall's question reads of its turns, its memories and its Goals, at least, where the host serves a second ranking: a model that reads the question and a text together, and so ranks them better than the search, which reads each apart. It ranks what both wordings found by the query, one list at a time: the first `recallWordings` times this many of each, the rest stays behind them, so that a request has a bound.
     (Proxiima.Search.rerankedRead) => {
         48

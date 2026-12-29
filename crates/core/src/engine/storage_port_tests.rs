@@ -249,6 +249,7 @@ impl crate::MemoryReadPort for ReadOnlyFake {
                 next_turn: None,
                 person_reply: None,
                 replies_to: None,
+                turns_around: Vec::new(),
                 citation: self.cited.clone(),
             })
             .collect())

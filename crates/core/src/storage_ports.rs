@@ -75,7 +75,8 @@ pub use embeddings::{
     EmbeddingWrite, EmbeddingWriteOutcome, EmbeddingWritePort, EmbeddingWriteProof,
     MAX_EMBEDDING_DIAGNOSTIC_UNITS, OpenWrites, OwnerPageUntilOutcome, OwnerReconcileOptions,
     ReconcileBackend, ReconcileBackendProbe, ReconcileCursor, ReconcileStop, ReconcileStopSender,
-    ReconcileUntilOutcome, RouteFloorsUntilOutcome, UnsettledBackends, check_diagnostic_unit_count,
+    ReconcileUntilOutcome, RouteFloorsUntilOutcome, TurnAmongLines, TurnsApart, UnsettledBackends,
+    check_diagnostic_unit_count,
 };
 pub use fact::FactIngestPort;
 pub use goal_heads::{

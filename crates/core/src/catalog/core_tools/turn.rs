@@ -116,6 +116,8 @@ pub(super) struct StoredTurn {
     pub(super) owner: OwnerId,
     pub(super) turn: Turn,
     pub(super) text: String,
+    /// The turns whose lines are shown around it.
+    pub(super) around: Vec<crate::MemoryId>,
 }
 
 impl StoredTurn {
@@ -177,6 +179,15 @@ impl<T> Listed<T> {
 
     pub(super) const fn shown_mut(&mut self) -> &mut T {
         &mut self.shown
+    }
+
+    /// The turn it shows, if it is one.
+    pub(super) fn shown_turn(&self) -> Option<&StoredTurn> {
+        self.turns.first()
+    }
+
+    pub(super) fn shown_turn_mut(&mut self) -> Option<&mut StoredTurn> {
+        self.turns.first_mut()
     }
 
     /// The entry, and the turns it stands for beside its own
@@ -248,11 +259,14 @@ pub(super) fn merge_copies<T>(page: Vec<Listed<T>>) -> Vec<Listed<T>> {
     messages
 }
 
-/// The `places` messages a list shows, in the list's order. One whose owner,
-/// speaker and words an earlier message has is chosen after those that say
-/// something else: a question said again on several days matches as well each
-/// time, and would take the place of the turn that answers it.
-pub(super) fn choose<T>(messages: Vec<Listed<T>>, places: usize) -> Vec<Listed<T>> {
+/// The `places` messages a list shows, in the list's order, and those it passes
+/// over. One whose owner, speaker and words an earlier message has is chosen after
+/// those that say something else: a question said again on several days matches as
+/// well each time, and would take the place of the turn that answers it.
+pub(super) fn choose<T>(
+    messages: Vec<Listed<T>>,
+    places: usize,
+) -> (Vec<Listed<T>>, Vec<Listed<T>>) {
     let mut said = std::collections::HashSet::new();
     let (mut chosen, repeated): (Vec<_>, Vec<_>) =
         messages.into_iter().enumerate().partition(|(_, message)| {
@@ -261,9 +275,10 @@ pub(super) fn choose<T>(messages: Vec<Listed<T>>, places: usize) -> Vec<Listed<T
             })
         });
     chosen.extend(repeated);
-    chosen.truncate(places);
+    let passed_over = chosen.split_off(places.min(chosen.len()));
     chosen.sort_by_key(|(rank, _)| *rank);
-    chosen.into_iter().map(|(_, message)| message).collect()
+    let messages = |ranked: Vec<(usize, _)>| ranked.into_iter().map(|(_, message)| message);
+    (messages(chosen).collect(), messages(passed_over).collect())
 }
 
 /// Where a search or a recall answers the turns it matches
@@ -375,6 +390,7 @@ mod tests {
             owner: OwnerId::new(uuid::Uuid::from_u128(1)),
             turn: said(conversation, Some(at(1))),
             text: text.to_owned(),
+            around: Vec::new(),
         }
     }
 
@@ -414,7 +430,8 @@ mod tests {
                 .iter()
                 .map(|stored| Listed::turn(stored.memory, stored.clone()))
                 .collect();
-            let chosen: Vec<_> = choose(list, places)
+            let (chosen, _) = choose(list, places);
+            let chosen: Vec<_> = chosen
                 .iter()
                 .map(|message| message.shown().as_u128())
                 .collect();

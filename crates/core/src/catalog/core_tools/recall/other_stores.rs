@@ -2,7 +2,7 @@
 
 use super::{
     Earlier, NAMED_GOALS, RecallConversations, RecallOutput, RecallReason, RecallSketch,
-    RecallTurn, cut_said, newest_first, start, start_of, truncate_sketch,
+    RecallTurn, SaidLater, cut_said, newest_first, start, start_of, truncate_sketch,
 };
 use crate::NextTurn;
 use crate::embedding::PASSAGE_CHARS;
@@ -136,6 +136,10 @@ fn turn_of_store(store: u16, turn: RecallTurn) -> RecallTurn {
             .map(|next| NextTurn::of(next.speaker, &next.line)),
         person_reply: turn.person_reply.map(first_line),
         replies_to: turn.replies_to.map(first_line),
+        said_later_near_this: turn.said_later_near_this.map(|later| SaidLater {
+            line: first_line(later.line),
+            ..later
+        }),
         ..turn
     }
 }

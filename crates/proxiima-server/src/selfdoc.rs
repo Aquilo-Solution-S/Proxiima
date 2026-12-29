@@ -1155,7 +1155,7 @@ fn push_reading(out: &mut String, s: Surface) {
              of a long one, the passage that matches, `…` where words are left out. This is how Self is retrieved. When query matches fill the packet, \
              the first eligible Goal motivated by a supplied current Perspective takes the last \
              of their slots, unless a Goal the query found stands there. Conversation \
-             turns stand apart in `conversations`, newest first: the best few and up to two later ones near the best.{search_first}"
+             turns stand apart in `conversations`, newest first: the best few, up to two later ones near the best and two named in `said_later_near_this`.{search_first}"
         );
         n += 1;
     }
@@ -1348,6 +1348,12 @@ fn push_conversations(out: &mut String, s: Surface) {
          turns disagree, the one with the latest `said_at` \
          holds. `copies` names the other turns that store the same message."
     );
+    if s.recall {
+        out.push_str(
+            " In a recall `said_later_near_this` names a later turn that may have changed what \
+             this one says.",
+        );
+    }
     if s.conversation {
         out.push_str(
             " The answer can stand beside the turn that matched: read on from it with \

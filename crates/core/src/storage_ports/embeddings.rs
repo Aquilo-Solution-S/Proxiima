@@ -4,6 +4,20 @@ use crate::storage::{EmbeddingJobClaim, StorageError};
 use crate::storage_ports::{OperatorMaintenanceProof, OwnerWritePermit};
 use crate::{EmbeddableEntityRef, EmbeddingSpace, MemoryId, OwnerId, OwnerScope};
 
+/// A conversation turn and the turns whose lines are shown around it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnAmongLines {
+    pub turn: MemoryId,
+    pub around: Vec<MemoryId>,
+}
+
+/// Two conversation turns and their cosine distance.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TurnsApart {
+    pub turns: [MemoryId; 2],
+    pub distance: f64,
+}
+
 #[async_trait::async_trait]
 pub trait EmbeddingTextPort: Send + Sync {
     /// Host embedding drain, admitted by the engine's sealed maintenance proof.
@@ -58,6 +72,20 @@ pub trait EmbeddingTextPort: Send + Sync {
         _items: &[(OwnerId, EmbeddableEntityRef)],
         _asked: &[crate::embedding::AskedVector],
     ) -> Result<Vec<crate::embedding::NearestPassage>, StorageError> {
+        Ok(Vec::new())
+    }
+
+    /// How far apart every two of `turns` are in meaning: a turn stands for the mean of
+    /// its own vector and those of the lines around it, in the space of `asked` that was
+    /// asked of their owner. A list for each space, since the distances of two models
+    /// do not compare. Absent are a turn `scope` does not read, one without a vector of
+    /// its own, and every turn of a store that keeps no vectors itself.
+    async fn turns_apart(
+        &self,
+        _scope: Option<&OwnerScope>,
+        _turns: &[TurnAmongLines],
+        _asked: &[crate::embedding::AskedVector],
+    ) -> Result<Vec<Vec<TurnsApart>>, StorageError> {
         Ok(Vec::new())
     }
 

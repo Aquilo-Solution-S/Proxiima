@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use futures::future::OptionFuture;
 
 use super::conversations::{RECALL_TURNS, TurnSearch, only_page};
-use super::related::{Asked, FirstRead, RelatedPlaces, with_related};
+use super::related::{Asked, FirstRead, RecalledTurns, RelatedPlaces, with_related};
 use super::second_ranking::{self, rank_again};
 use super::{
     Hit, LaneArm, OnlyPage, OwnerLane, OwnerRoutePlan, PreparedSearch, RouteRevisions,
@@ -21,6 +21,7 @@ use crate::verbs::query::{SearchMode, SearchOrder, SearchTimeBasis, TagMatch};
 use crate::{GoalHandle, GoalId, MemoryId, MemoryKind, NeighborEdges, OwnerId};
 
 use super::super::memory_spaces::{ResolvedMemorySpace, readable_spaces, space_of};
+use super::super::recall::SaidLater;
 use super::super::turn::{TurnPlace, turn_place};
 
 /// A question over one space, or without `space` over every space the caller
@@ -55,6 +56,8 @@ pub(in super::super) struct RecallAnswer {
     pub(in super::super) memories: Vec<(MemoryId, crate::OwnerId)>,
     /// `None` where `kind` asks for no Facts.
     pub(in super::super) turns: Option<SearchConversations>,
+    /// What was said later on the matter of a turn in `turns`, by the turn's id.
+    pub(in super::super) said_later: HashMap<uuid::Uuid, SaidLater>,
     pub(in super::super) degraded_to_lexical: bool,
     /// The Goals that match, best first, each with the version that does.
     pub(in super::super) goals: Vec<(GoalHandle, GoalId)>,
@@ -65,13 +68,15 @@ pub(in super::super) struct RecallAnswer {
 impl RecallAnswer {
     fn of(
         memories: &OnlyPage,
-        turns: Option<OnlyPage>,
+        turns: Option<RecalledTurns>,
         goals: &OnlyPage,
         degraded: bool,
         asked: Vec<AskedVector>,
     ) -> Self {
+        let (turns, said_later) = turns.map(|turns| (turns.page, turns.said_later)).unzip();
         Self {
             asked,
+            said_later: said_later.unwrap_or_default(),
             memories: memories
                 .hits
                 .iter()
@@ -352,6 +357,8 @@ impl RecallQuestion<'_> {
             query,
             spaces: &spaces,
             degraded: found.degraded,
+            reader,
+            vectors: &vectors,
         };
         let (memories, turns, degraded) =
             with_related(asked, found.memories, self.related_places(), found.turns).await?;
