@@ -158,7 +158,7 @@ Each item's `idempotency_key` is unique among items of its kind and follows the 
 6. `proxiima://memory/{id}/lineage` — with `direction=ancestors&depth=1` its `origin` edges name the memories a summary was made from; `direction=descendants` reaches what was made from a memory (add `&edges=all` to include `read` pins).
 7. `proxiima://goals` — list readable goal heads across spaces or in one `space`, optionally filtered by `state`. Add `include_text=true` for full rows.
 8. `proxiima://goal/{id}` — read one Goal's full prompt `text`, `evidence`, `motivated_by`, `dependencies`, `children`, and bound `work` by series `handle` or version UUID.
-9. `proxiima://goal/{id}/surroundings` — paged bidirectional walk of declared Goal and memory links around a Goal (`depth`, `limit`, `cursor`).
+9. `proxiima://goal/{id}/surroundings` — page through declared Goal and memory links in both directions, 1 hop by default (`depth`, `limit`, `cursor`, optional `version=head`).
 10. `proxiima://goal/{id}/versions` — a Goal's versions, newest first, each with the evidence in force at it and the version that put each handle in force (`limit`, `cursor`).
 11. `proxiima://memory/{id}/why` — why a decision was made: the sentences it rests on that you may read, what it replaced and what came of it.
 12. `proxiima://memory/{id}/impact` — Preview which local memories and current Goals rely on this exact version. Follow `next_cursor` for more links. The preview shows the readable head that would remain after forgetting.

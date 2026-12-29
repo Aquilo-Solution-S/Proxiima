@@ -1266,10 +1266,12 @@ fn push_goal_reading(out: &mut String, s: Surface, n: &mut u8) {
         *n += 1;
     }
     if s.goal_surroundings {
+        let depth: u8 = proxiima_core::ledger!(Proxiima.Goals.defaultSurroundingsDepth);
         let _ = writeln!(
             out,
-            "{n}. `proxiima://goal/{{id}}/surroundings` — paged bidirectional walk of declared \
-             Goal and memory links around a Goal (`depth`, `limit`, `cursor`)."
+            "{n}. `proxiima://goal/{{id}}/surroundings` — page through declared Goal and memory \
+             links in both directions, {depth} hop by default (`depth`, `limit`, `cursor`, \
+             optional `version=head`)."
         );
         *n += 1;
     }
