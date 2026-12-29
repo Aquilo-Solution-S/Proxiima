@@ -3334,6 +3334,231 @@ mod other_stores {
         }
     }
 
+    fn local_turn(id: u128, text: &str) -> super::super::RankedMemoryOutput {
+        let mut row = super::ranked_row(1, id, 0.6);
+        let said = time::OffsetDateTime::UNIX_EPOCH - time::Duration::days(1);
+        row.recency_at = said;
+        row.output.occurred_at = Some(said);
+        row.output.schema_id = "core/utterance-v1".into();
+        row.output.turn = Some(Turn {
+            speaker: crate::Speaker::User,
+            conversation_id: format!("codex/{id}"),
+            tool: Some("codex".into()),
+            said_at: Some(said),
+        });
+        row.output.snippet = text.into();
+        row.turn_text = Some(text.into());
+        row
+    }
+
+    async fn federated_turns(
+        rows: Vec<super::super::RankedMemoryOutput>,
+        remote: Vec<RemoteHit>,
+        order: SearchOrder,
+        limit: u32,
+    ) -> SearchMemoriesOutput {
+        let ctx = scoped_ctx(true);
+        let mut args = super::args(SearchMemoriesMode::Lexical);
+        args.order = Some(order);
+        args.limit = limit;
+        args.schema_id = Some("core/utterance-v1".into());
+        args.time_basis = super::super::SearchTimeBasis::Observed;
+        args.include_body = rows.iter().any(|row| row.output.body.is_some());
+        let mut page = page_from(super::super::pagination::keyset(
+            rows,
+            order,
+            args.time_basis,
+            limit as usize,
+            false,
+            None,
+            None,
+        ));
+        page.local.as_mut().unwrap().merges_copies = true;
+        let service =
+            OtherStoresService::new(Arc::new(CapturingStore::new(Ok(RemoteSearchResult {
+                hits: remote,
+                degraded_to_lexical: false,
+                neighbor_edges: Vec::new(),
+            }))));
+        let mut request = remote_request(limit, order);
+        request.schema_id.clone_from(&args.schema_id);
+        request.include_body = args.include_body;
+        page.ask_stores(&ctx, &service, &[1], &request, None).await;
+        let answer = page.answer(&ctx, &args).await.unwrap();
+        assert_bounded(&answer);
+        answer
+    }
+
+    #[tokio::test]
+    async fn federated_forks_show_the_first_admission_at_the_best_message_rank() {
+        let remote = remote_turn(1, 0);
+        let id = remote.handle;
+        let answer = federated_turns(
+            vec![
+                local_turn(3, "needle A"),
+                local_turn(2, "needle B"),
+                local_turn(1, "needle A"),
+            ],
+            vec![remote],
+            SearchOrder::Relevance,
+            4,
+        )
+        .await;
+        let [first, other, second] = answer.memories.as_slice() else {
+            panic!("three distinct messages")
+        };
+        assert_eq!(first.memory.as_u128(), 1);
+        assert_eq!(first.turn.as_ref().unwrap().conversation_id, "codex/1");
+        assert_eq!(first.copies.len(), 1);
+        assert_eq!(first.copies[0].memory.as_u128(), 3);
+        assert_eq!(other.memory, id);
+        assert_eq!(second.memory.as_u128(), 2);
+        assert_eq!(first.score.to_bits(), other.score.to_bits());
+        assert!(first.score > second.score);
+        assert!(!answer.has_more);
+    }
+
+    #[tokio::test]
+    async fn federated_forks_spend_one_place_and_resume_after_the_raw_prefix() {
+        for adjacent in [true, false] {
+            let (middle, last) = if adjacent {
+                // Both copy the first row, but two remarks in codex/3
+                // stay distinct (Causa.one_conversation_never_shares_a_message).
+                let mut repeated = local_turn(2, "needle A");
+                repeated.output.turn.as_mut().unwrap().conversation_id = "codex/3".into();
+                (local_turn(3, "needle A"), repeated)
+            } else {
+                (local_turn(3, "needle B"), local_turn(2, "needle A"))
+            };
+            let remote = [remote_turn(1, 0), remote_turn(1, 0), remote_turn(1, 1)];
+            let [one, two, missed] = remote.each_ref().map(|hit| hit.handle);
+            let copy = remote[2].copies[0].memory;
+            let answer = federated_turns(
+                vec![
+                    local_turn(4, "needle A"),
+                    middle,
+                    last,
+                    local_turn(1, "needle C"),
+                ],
+                remote.into(),
+                SearchOrder::Relevance,
+                4,
+            )
+            .await;
+            let [first, far, second, next] = answer.memories.as_slice() else {
+                panic!("four distinct messages")
+            };
+            assert_eq!(first.memory.as_u128(), if adjacent { 3 } else { 2 });
+            assert_eq!(first.copies[0].memory.as_u128(), 4);
+            assert_eq!(far.memory, one);
+            assert_eq!(second.memory.as_u128(), if adjacent { 2 } else { 3 });
+            assert_eq!(next.memory, two);
+            assert_eq!(first.score.to_bits(), far.score.to_bits());
+            assert_eq!(second.score.to_bits(), next.score.to_bits());
+            let advice = answer.omitted.join(" ");
+            for id in [missed, copy] {
+                assert!(advice.contains(&id.to_string()));
+            }
+            let cursor =
+                super::decode_cursor(answer.next_cursor.as_deref().unwrap(), "binding").unwrap();
+            assert!(
+                matches!(cursor.keyset(), Some(super::SearchCursor::Relevance {memory_id,score_bits,seen:3,..})
+                if memory_id.into_inner().as_u128()==2 && score_bits==0.6_f32.to_bits())
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn federated_forks_after_a_displaced_message_remain_beyond_the_count_cut() {
+        let answer = federated_turns(
+            vec![
+                local_turn(4, "needle A"),
+                local_turn(3, "needle B"),
+                local_turn(2, "needle C"),
+                local_turn(1, "needle A"),
+            ],
+            vec![remote_turn(1, 0), remote_turn(1, 0)],
+            SearchOrder::Relevance,
+            4,
+        )
+        .await;
+        assert_eq!(answer.memories[0].memory.as_u128(), 4);
+        assert!(answer.memories[0].copies.is_empty());
+        assert_eq!(answer.memories[2].memory.as_u128(), 3);
+        let cursor =
+            super::decode_cursor(answer.next_cursor.as_deref().unwrap(), "binding").unwrap();
+        assert!(
+            matches!(cursor.keyset(), Some(super::SearchCursor::Relevance {memory_id,seen:2,..})
+            if memory_id.into_inner().as_u128()==3)
+        );
+    }
+
+    #[tokio::test]
+    async fn federated_forks_do_not_cross_an_intervening_row_at_the_byte_cut() {
+        let mut intervening = local_turn(3, "needle B");
+        intervening.output.body = Some("🧭".repeat(8000));
+        intervening.output.body_truncated = Some(false);
+        let remote = [remote_turn(1, 0), remote_turn(1, 1)];
+        let [kept, missed] = remote.each_ref().map(|hit| hit.handle);
+        let copy = remote[1].copies[0].memory;
+        let answer = federated_turns(
+            vec![
+                local_turn(4, "needle A"),
+                intervening,
+                local_turn(2, "needle A"),
+                local_turn(1, "needle C"),
+            ],
+            remote.into(),
+            SearchOrder::Relevance,
+            4,
+        )
+        .await;
+        let [first, far] = answer.memories.as_slice() else {
+            panic!("only the first two hits fit")
+        };
+        assert_eq!(first.memory.as_u128(), 4);
+        assert!(first.copies.is_empty());
+        assert_eq!(far.memory, kept);
+        let advice = answer.omitted.join(" ");
+        for id in [missed, copy] {
+            assert!(advice.contains(&id.to_string()));
+        }
+        let cursor =
+            super::decode_cursor(answer.next_cursor.as_deref().unwrap(), "binding").unwrap();
+        assert!(
+            matches!(cursor.keyset(), Some(super::SearchCursor::Relevance {memory_id,seen:1,..})
+            if memory_id.into_inner().as_u128()==4)
+        );
+    }
+
+    #[tokio::test]
+    async fn federated_forks_keep_their_best_recency_place_before_the_combined_limit() {
+        let remote = remote_turn(1, 0);
+        let id = remote.handle;
+        let answer = federated_turns(
+            vec![
+                local_turn(4, "needle A"),
+                local_turn(3, "needle B"),
+                local_turn(2, "needle A"),
+                local_turn(1, "needle C"),
+            ],
+            vec![remote],
+            SearchOrder::Recency,
+            4,
+        )
+        .await;
+        let [first, second, third, far] = answer.memories.as_slice() else {
+            panic!("four distinct messages")
+        };
+        assert_eq!(first.memory.as_u128(), 2);
+        assert_eq!(first.copies[0].memory.as_u128(), 4);
+        assert_eq!(second.memory.as_u128(), 3);
+        assert_eq!(third.memory.as_u128(), 1);
+        assert_eq!(far.memory, id);
+        assert_eq!(first.score.to_bits(), far.score.to_bits());
+        assert!(!answer.has_more);
+    }
+
     #[tokio::test]
     async fn a_remote_first_page_displaces_no_local_hit_even_when_it_takes_every_place() {
         let ctx = scoped_ctx(true);

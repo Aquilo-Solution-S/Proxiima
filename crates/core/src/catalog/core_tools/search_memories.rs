@@ -762,6 +762,65 @@ async fn search_stores(
     }
 }
 
+/// A copy occupies a storage position, but no additional place in its
+/// store's ranked list. The message it copies can precede other messages.
+struct LocalCopy {
+    /// Number of distinct local messages up to this row in storage order.
+    after: usize,
+    /// Rank of the message this row copies, starting at zero.
+    message: usize,
+    row: Hit,
+}
+
+impl LocalCopy {
+    /// Rank messages by their first appearance (`Causa.placeTurn`). As in
+    /// `merge_copies`, a row must copy every member of the chosen message.
+    fn separate(rows: Vec<Hit>) -> (Vec<Hit>, Vec<Self>) {
+        let mut messages: Vec<Hit> = Vec::new();
+        let mut copies: Vec<Self> = Vec::new();
+        for row in rows {
+            let rank = messages.iter().enumerate().position(|(rank, first)| {
+                first.holds(&row)
+                    && copies
+                        .iter()
+                        .all(|copy| copy.message != rank || copy.row.holds(&row))
+            });
+            if let Some(message) = rank {
+                copies.push(Self {
+                    after: messages.len(),
+                    message,
+                    row,
+                });
+            } else {
+                messages.push(row);
+            }
+        }
+        (messages, copies)
+    }
+
+    /// Restore the raw local prefix before measuring bytes or issuing a
+    /// cursor. A copy after a displaced message stays on the next page.
+    fn restore(copies: Vec<Self>, hits: &mut Vec<Hit>, local: u16) {
+        if copies.is_empty() {
+            return;
+        }
+        let mut copies = copies.into_iter().peekable();
+        let mut scores = Vec::new();
+        for hit in std::mem::take(hits) {
+            if hit.shown().store == Some(local) {
+                scores.push(hit.shown().score);
+            }
+            hits.push(hit);
+            while let Some(mut copy) = copies.next_if(|copy| copy.after == scores.len()) {
+                // The earliest admission may become the displayed hit.
+                copy.row.shown_mut().store = Some(local);
+                copy.row.shown_mut().score = scores[copy.message];
+                hits.push(copy.row);
+            }
+        }
+    }
+}
+
 /// Other stores answer only on page one. The local cursor is bound after
 /// this merge, so each local hit displaced here still has its place later.
 fn merge_store_hits(
@@ -784,12 +843,18 @@ fn merge_store_hits(
         }
     }
     let local = std::mem::take(&mut page.memories);
+    let (local, copies) = if page.local.as_ref().is_some_and(|local| local.merges_copies) {
+        LocalCopy::separate(local)
+    } else {
+        (local, Vec::new())
+    };
     let (hits, edges) = fuse_store_hits(page, local, answered, request, local_number);
     page.memories = hits;
     page.cut_memories(
         usize::try_from(request.limit).unwrap_or(usize::MAX),
         local_number,
     );
+    LocalCopy::restore(copies, &mut page.memories, local_number);
     keep_touching_edges(&mut page.output, &page.memories, edges);
     page.output.ranking = if page.output.mode.is_none() {
         SearchRanking::Score
