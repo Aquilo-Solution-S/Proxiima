@@ -319,6 +319,29 @@ async fn oversized_bodies_advance_by_exact_version_in_either_order()
     Ok(())
 }
 
+fn assert_turn_recovery(page: &Value) {
+    let advice = page["omitted"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .find(|line| line.contains("conversation_id"))
+        .expect("omitted turn metadata");
+    if page["memories"][0]["uri"].is_string() {
+        assert!(
+            advice.contains("uri") && !advice.contains("access"),
+            "{advice}"
+        );
+    } else {
+        assert!(
+            advice.contains("single-memory") && advice.contains("batch read access"),
+            "{advice}"
+        );
+        assert!(!advice.contains("uri") && !page.to_string().contains("proxiima://"));
+    }
+    assert!(advice.contains("exact version"), "{advice}");
+}
+
 #[tokio::test]
 async fn an_unrepresentable_conversation_id_is_read_in_full_by_its_version()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -375,6 +398,7 @@ async fn an_unrepresentable_conversation_id_is_read_in_full_by_its_version()
     assert_eq!(hit["body_truncated"], false);
     let omissions = page["omitted"].to_string();
     assert!(omissions.contains("conversation_id") && !omissions.contains("body_truncated"));
+    assert_turn_recovery(&page);
     let target = handle_of(&turn)?;
     let source = env.interpret("Keep the reply", &target).await?;
     for scopes in [
@@ -408,6 +432,15 @@ async fn an_unrepresentable_conversation_id_is_read_in_full_by_its_version()
             wire.contains("proxiima://memories?ids="),
             scopes.contains(&"resource:memories")
         );
+        assert_turn_recovery(&answer);
+        if scopes.contains(&"resource:memories") {
+            let uri = answer["memories"][0]["uri"]
+                .as_str()
+                .ok_or("batch address")?;
+            let read = env.read_as_member(env.owner, &authz, uri).await?;
+            assert_eq!(read["memories"][0]["memory"], target);
+            assert_eq!(read["memories"][0]["turn"]["conversation_id"], conversation);
+        }
     }
     env.shutdown().await;
     Ok(())
@@ -648,6 +681,7 @@ async fn oversized_conversation_keeps_both_reply_lines_and_the_following_turn()
     assert!(!restricted.to_string().contains("proxiima://"));
     assert!(serde_json::to_vec(&restricted)?.len() <= 32 * 1024);
     for page in [&answer, &restricted] {
+        assert_turn_recovery(page);
         let hit = &page["memories"][0];
         assert_eq!(hit["replies_to"], before);
         assert_eq!(hit["person_reply"], after);

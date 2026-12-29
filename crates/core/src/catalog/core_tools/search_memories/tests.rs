@@ -3597,6 +3597,10 @@ mod other_stores {
             let advice = answer.omitted.join(" ");
             assert!(advice.contains(omission), "{advice}");
             assert_eq!(advice.contains("body_truncated"), truncated);
+            assert_eq!(
+                advice.contains("batch read access"),
+                omission == "turn.tool"
+            );
         }
     }
 
@@ -4167,6 +4171,14 @@ mod other_stores {
             let advice = answer.omitted.join(" ");
             assert!(advice.contains("snippet") && advice.contains("neighbor edges"));
             assert!(advice.contains("conversation_id"));
+            let recovery = answer
+                .omitted
+                .iter()
+                .find(|line| line.contains("conversation_id"))
+                .unwrap();
+            assert!(recovery.contains("exact version"));
+            assert_eq!(recovery.contains("uri"), resource.is_some());
+            assert_eq!(recovery.contains("batch read access"), resource.is_none());
             assert!(!advice.contains("fewer hits"));
             let wire = serde_json::to_string(&answer).unwrap();
             if resource == Some("resource:memory") {
@@ -4267,6 +4279,9 @@ mod other_stores {
             assert_eq!(hit.next_turn.as_ref(), Some(&expected));
             let advice = answer.omitted.join(" ");
             assert!(advice.contains("conversation_id"));
+            assert!(advice.contains("exact version"));
+            assert_eq!(advice.contains("uri"), read);
+            assert_eq!(advice.contains("batch read access"), !read);
             assert!(!advice.contains("next_turn"));
             assert!(!advice.contains("proxiima://conversation"));
             if !read {

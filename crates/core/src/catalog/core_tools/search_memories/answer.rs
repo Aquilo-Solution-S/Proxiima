@@ -28,11 +28,21 @@ struct Cuts {
     reasons: bool,
     remote_ids: Option<usize>,
     citation: Option<String>,
+    turn_advice: Option<&'static str>,
     fields: Vec<&'static str>,
     bodies: Vec<(Option<String>, Option<bool>)>,
 }
 
 impl Cuts {
+    fn omit_turn_field(&mut self, hit: &SearchMemoryOutput, field: &'static str) {
+        self.fields.push(field);
+        self.turn_advice = Some(if hit.uri.is_some() {
+            "Read this hit's uri for the exact version's full text and turn metadata."
+        } else {
+            "Ask for single-memory or batch read access to see this exact version's turn metadata."
+        });
+    }
+
     /// Try prefixes on a fixed set of hits. If even the shortest prefixes
     /// cannot fit, restore the requested text before removing a field or
     /// row. The original flag includes character limits and upstream cuts.
@@ -450,7 +460,7 @@ impl Page {
             .ok_or_else(|| too_wide(None))?;
         // Remeasure after shortening display text. A citation or turn
         // too large beside the original snippet may now fit intact.
-        if cuts.try_body_prefixes(&mut [hit]) || hit.shorten_display(size, &mut cuts.fields)? {
+        if cuts.try_body_prefixes(&mut [hit]) || hit.shorten_display(size, cuts)? {
             return Ok(());
         }
         let store = ctx.engine().store_number();
@@ -481,7 +491,7 @@ impl Page {
         } else if hit.turn.take().is_some() {
             // An abbreviated ID names a different conversation.
             // The adjacent lines are already bounded independently.
-            cuts.fields.push("turn (including conversation_id)");
+            cuts.omit_turn_field(hit, "turn (including conversation_id)");
         } else {
             return Err(too_wide(hit.uri.as_deref()));
         }
@@ -538,10 +548,15 @@ impl Page {
             );
         }
         if !cuts.fields.is_empty() {
-            omitted.push(format!(
+            let mut note = format!(
                 "Shortened or omitted on the first hit to fit the page: {}.",
                 cuts.fields.join(", ")
-            ));
+            );
+            if let Some(advice) = cuts.turn_advice {
+                note.push(' ');
+                note.push_str(advice);
+            }
+            omitted.push(note);
         }
         let mut text = if !args.include_body && hits.clone().next().is_some() {
             "Bodies omitted. Request include_body=true.".to_owned()
@@ -550,7 +565,7 @@ impl Page {
         } else {
             String::new()
         };
-        if readable && (!text.is_empty() || !cuts.fields.is_empty()) {
+        if readable && cuts.turn_advice.is_none() && (!text.is_empty() || !cuts.fields.is_empty()) {
             if !text.is_empty() {
                 text.push(' ');
             }
@@ -576,12 +591,8 @@ impl SearchMemoryOutput {
 
     /// A display field supplied by a schema or another store can itself
     /// exceed a whole page.
-    fn shorten_display(
-        &mut self,
-        size: &mut JsonSize,
-        changed: &mut Vec<&'static str>,
-    ) -> Result<bool, ToolError> {
-        if !changed.is_empty() {
+    fn shorten_display(&mut self, size: &mut JsonSize, cuts: &mut Cuts) -> Result<bool, ToolError> {
+        if !cuts.fields.is_empty() {
             return Ok(false);
         }
         for (field, text) in [
@@ -592,20 +603,20 @@ impl SearchMemoryOutput {
                 && text.len() > DISPLAY_BYTES
             {
                 text.truncate(text.floor_char_boundary(DISPLAY_BYTES));
-                changed.push(field);
+                cuts.fields.push(field);
             }
         }
         if size.measure(&self.tags)? > 2048 {
             self.tags.clear();
-            changed.push("tags");
+            cuts.fields.push("tags");
         }
         if let Some(turn) = &mut self.turn
             && size.measure(&turn.tool)? > 2048
         {
             turn.tool = None;
-            changed.push("turn.tool");
+            cuts.omit_turn_field(self, "turn.tool");
         }
-        Ok(!changed.is_empty())
+        Ok(!cuts.fields.is_empty())
     }
 }
 
