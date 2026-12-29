@@ -1282,6 +1282,36 @@ fn partial_embedding_config_fails_closed() {
     }
 }
 
+/// The second ranking starts where it is configured, and a part of its settings
+/// stops the boot rather than leave it off unsaid.
+#[test]
+fn a_second_ranking_needs_its_endpoint_and_its_model() {
+    let url = "http://127.0.0.1:1/v1";
+    let build = |base: Option<&str>, model: Option<&str>, key: Option<&str>| {
+        let named = [
+            (PROXIIMA_RERANK_BASE_URL.name(), base),
+            (PROXIIMA_RERANK_MODEL.name(), model),
+            (PROXIIMA_RERANK_API_KEY.name(), key),
+        ];
+        reranker_from_env(&|asked: &str| {
+            let (_, value) = named.iter().find(|(name, _)| *name == asked)?;
+            value.map(str::to_owned)
+        })
+    };
+    assert!(build(None, None, None).expect("none").is_none());
+    for key in [None, Some("secret")] {
+        assert!(build(Some(url), Some("m"), key).expect("both").is_some());
+    }
+    for (base, model, key) in [
+        (Some(url), None, None),
+        (None, Some("m"), None),
+        (None, None, Some("secret")),
+        (Some("http://rerank.example/v1"), Some("m"), None),
+    ] {
+        assert!(build(base, model, key).is_err(), "{base:?} {model:?}");
+    }
+}
+
 /// The default instruction words every search query; `\n` is a newline,
 /// and a template without the placeholder fails boot naming its
 /// variable (#354).

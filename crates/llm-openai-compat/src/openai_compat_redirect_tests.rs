@@ -57,10 +57,10 @@ async fn read_request(stream: &mut TcpStream) -> String {
 
 const PATIENCE: Duration = Duration::from_secs(30);
 
-struct ResponseTask(tokio::task::JoinHandle<()>);
+pub(crate) struct ResponseTask(tokio::task::JoinHandle<()>);
 
 impl ResponseTask {
-    async fn complete(mut self) {
+    pub(crate) async fn complete(mut self) {
         tokio::time::timeout(PATIENCE, &mut self.0)
             .await
             .expect("server completes before deadline")
@@ -200,7 +200,7 @@ fn client_for_hosts(
             .with_plaintext_hosts(hosts.clone()),
     )
     .expect("loopback embedding endpoint");
-    client.client = crate::build_http_client(&client.endpoint, || {
+    client.client = crate::build_http_client(crate::Lane::Embeddings, &client.endpoint, || {
         reqwest::Client::builder()
             .timeout(Duration::from_secs(5))
             .no_proxy()
@@ -417,7 +417,7 @@ async fn successful_http_response_with_overflow_is_retryable() {
         OpenAiCompatConfig::new(format!("http://{addr}/v1"), None),
     )
     .expect("loopback embedding endpoint");
-    client.client = crate::build_http_client(&client.endpoint, || {
+    client.client = crate::build_http_client(crate::Lane::Embeddings, &client.endpoint, || {
         reqwest::Client::builder()
             .timeout(Duration::from_secs(5))
             .no_proxy()
@@ -725,7 +725,7 @@ async fn loopback_redirects_are_refused() {
             OpenAiCompatConfig::new(format!("http://{source_addr}/v1"), None),
         )
         .expect("provider stub endpoint");
-        client.client = crate::build_http_client(&client.endpoint, || {
+        client.client = crate::build_http_client(crate::Lane::Embeddings, &client.endpoint, || {
             reqwest::Client::builder()
                 .timeout(Duration::from_millis(500))
                 .no_proxy()
@@ -759,7 +759,7 @@ async fn redirect_loops_are_refused_without_hops() {
 }
 
 /// Answers one connection per response, in order, and hands each request over.
-async fn spawn_exchanges(
+pub(crate) async fn spawn_exchanges(
     responses: Vec<String>,
 ) -> (
     SocketAddr,
@@ -785,7 +785,7 @@ async fn spawn_exchanges(
     (addr, requests, ResponseTask(task))
 }
 
-fn http(status: u16, headers: &str, body: &str) -> String {
+pub(crate) fn http(status: u16, headers: &str, body: &str) -> String {
     format!(
         "HTTP/1.1 {status} Response\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
@@ -811,7 +811,7 @@ fn probing_client(addr: SocketAddr) -> OpenAiCompatEmbeddingClient {
     .expect("loopback embedding endpoint")
 }
 
-fn sent_body(request: &str) -> serde_json::Value {
+pub(crate) fn sent_body(request: &str) -> serde_json::Value {
     let (_, body) = request.split_once("\r\n\r\n").expect("HTTP request");
     serde_json::from_str(body).expect("JSON request body")
 }

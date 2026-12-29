@@ -361,13 +361,15 @@ pub use proxiima_core::{
     EmbeddingAnnObservability, EmbeddingJobBacklog, EmbeddingOrphanCounts,
     EmbeddingOrphanSweepOutcome, EmbeddingRecallCanary, EmbeddingRuntimePolicy, Engine,
     EngineAuthority, ForwardedReach, ForwarderRole, GoalAccess, GroupId, MemoryId, MemoryKind,
-    OwnerAccessPort, OwnerId, OwnerIdParseError, OwnerRoles, Relation, ResourceKey, Role, SchemaId,
-    ScopeKey, ScopeKeyError, ServedSurface, Setting, SettingKind, SourceId, SpiiceRegistryFrozen,
-    SpiiceServiceError, SpiiceServices, StorageError, StorageRule, ToolName, ToolScope, UserId,
-    provider_safe_tool_name,
+    OwnerAccessPort, OwnerId, OwnerIdParseError, OwnerRoles, Relation, RerankClient, RerankError,
+    RerankScores, ResourceKey, Role, SchemaId, ScopeKey, ScopeKeyError, ServedSurface, Setting,
+    SettingKind, SourceId, SpiiceRegistryFrozen, SpiiceServiceError, SpiiceServices, StorageError,
+    StorageRule, ToolName, ToolScope, UserId, provider_safe_tool_name,
 };
 #[cfg(feature = "openai-compat-embed")]
-pub use proxiima_llm_openai_compat::{OpenAiCompatConfig, OpenAiCompatEmbeddingClient};
+pub use proxiima_llm_openai_compat::{
+    OpenAiCompatConfig, OpenAiCompatEmbeddingClient, RerankHttpClient,
+};
 pub use proxiima_server::selfdoc::{build_instructions, how_to_markdown};
 pub use proxiima_server::{
     AuthContext, AuthorizationServers, HostAllowlist, MAX_REQUEST_BODY_BYTES, McpTransportConfig,

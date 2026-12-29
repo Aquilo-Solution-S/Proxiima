@@ -297,7 +297,7 @@ fn a_citing_hit_names_its_cited_object_and_an_uncited_hit_has_no_citation() {
 
 /// A local hit of an agent note whose search matched `snippet`, ranked
 /// over the payload row its storage loaded.
-fn ranked_note_hit(
+pub(super) fn ranked_note_hit(
     payload: &crate::MemoryGraphPayloadRow,
     snippet: &str,
 ) -> super::RankedMemoryOutput {
@@ -337,7 +337,7 @@ fn ranked_note_hit(
 }
 
 /// The payload row of a loaded agent note: a title and no offered fields.
-fn note_payload(title: &str) -> crate::MemoryGraphPayloadRow {
+pub(super) fn note_payload(title: &str) -> crate::MemoryGraphPayloadRow {
     crate::MemoryGraphPayloadRow {
         memory_id: MemoryId::new(crate::new_memory_uuid(0)),
         tags: Some(Vec::new()),

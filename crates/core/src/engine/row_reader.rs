@@ -5,13 +5,14 @@ use super::errors::internal_storage_error as storage_error;
 use super::query::{query_authorized, walk_memory_lineage_authorized, why_rows_authorized};
 use super::read_verbs::{
     GetMemoriesReadRequest, GetMemoriesReadResponse, GetMemoryReadRequest, GetMemoryReadResponse,
-    SearchReadError, SearchReadResponse, get_memory_authorized, search_page,
-    validate_search_request,
+    SearchReadError, SearchReadResponse, found_payloads, get_memory_authorized, search_page,
+    spaces_read, validate_search_request,
 };
 use crate::authz::AuthzContext;
 use crate::embedding::{AskedVector, NearestPassage};
 use crate::error::ProtocolError;
 use crate::read_models::{MemorySketch, RetractedGroundsSummary};
+use crate::storage::{MemoryGraphIdentity, MemoryGraphPayloadRow};
 use crate::verbs::query::{
     EarlierGoalWords, FactCitations, GoalLink, GoalLinks, MemoryLineageNode, MemoryLineageRequest,
     MemoryLineageResponse, MemorySearchRequest, MemorySearchScope, QueryRequest, QueryResponse,
@@ -167,6 +168,26 @@ impl RowReader<'_> {
             .map_err(|error| storage_error("nearest_passages", &error))?;
         let passages = passages.into_iter();
         Ok(passages.map(|one| (one.entity_id, one)).collect())
+    }
+
+    /// What a query found, read again without the bodies: each memory of `found` that
+    /// the caller still reads, a turn with the lines around it.
+    ///
+    /// # Errors
+    /// Returns storage failures.
+    pub(crate) async fn found_again(
+        &self,
+        found: &[MemoryGraphIdentity],
+    ) -> Result<Vec<MemoryGraphPayloadRow>, ProtocolError> {
+        found_payloads(
+            &self.engine.storage.read_verb,
+            &self.engine.memory_schema_specs(),
+            self.authz.owner_scope(),
+            &spaces_read(self.authz, &self.owners),
+            found,
+            (true, false),
+        )
+        .await
     }
 
     /// Read declared pins both ways around one star under the ordinary

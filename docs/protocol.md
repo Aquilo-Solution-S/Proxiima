@@ -458,6 +458,9 @@ when they said or noted it. Each of the
 [two wordings](ledger.md#search) is asked in every way a `query` is, for
 memories, Goals and turns, and what they find stands in turn: the best match of
 the `query`, the best one of the other words, then the second ones, each once.
+Where the host serves a
+[second ranking](operate.md#second-ranking-of-a-recall), it orders each of these
+lists anew, by how well a text answers the `query` and by its place in this order.
 They share the places one wording has, so the answer grows no longer. The related
 memories and later turns below belong to the first ones of that order. Without a
 `query` the other words are the query.

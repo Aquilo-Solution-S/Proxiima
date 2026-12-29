@@ -39,6 +39,7 @@ pub mod protocol;
 pub mod publication;
 pub mod quiesce;
 pub mod read_models;
+pub mod rerank;
 pub mod retention;
 pub mod scope;
 pub mod spiice;
@@ -124,6 +125,7 @@ pub use publication::{
 };
 pub use quiesce::{FeatureControlError, FeatureStatus, GateWorker, QuiesceGate};
 pub use read_models::*;
+pub use rerank::{RerankClient, RerankError, RerankScores};
 pub use retention::{KeepDays, KeepDaysOutOfRange, Retention};
 pub use scope::{ScopeDecl, ScopeKind, ScopeRef, scope_set};
 pub use spiice::*;

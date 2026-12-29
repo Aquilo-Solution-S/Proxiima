@@ -1529,6 +1529,23 @@ across the page, bounds distinct reads, and renders unread origins as unavailabl
 with a reason. The limits and concurrency contract live in
 [`other_stores` rustdoc](https://github.com/Aquilo-Solution-S/proxiima/blob/main/crates/core/src/storage_ports/other_stores.rs).
 
+## Second ranking
+
+`RuntimeBuilder::reranker` takes a `RerankClient`: it scores the texts a recall
+found by how well each answers the question ([when to run
+one](operate.md#second-ranking-of-a-recall)). Its answer is a `RerankScores`:
+one finite score for each of the texts it was asked about. Why it failed is one
+of the reasons of `RerankError`, which has no room for a text. A recall waits
+`Proxiima.Search.rerankTimeoutMs` for it, so it must not block its thread.
+`RerankHttpClient` asks an HTTP server; the canonical host builds one from
+`PROXIIMA_RERANK_BASE_URL`.
+
+```rust
+let config = OpenAiCompatConfig::new("https://rerank.example.com/v1", Some(token));
+let reranker = RerankHttpClient::new("bge-reranker-v2-m3", config)?;
+let builder = RuntimeBuilder::default().reranker(std::sync::Arc::new(reranker));
+```
+
 ## Embedding router
 
 A host names each Owner's embedding model through an `EmbeddingRouter`

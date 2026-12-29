@@ -6,6 +6,7 @@ use futures::future::OptionFuture;
 
 use super::conversations::{RECALL_TURNS, TurnSearch, only_page};
 use super::related::{Asked, FirstRead, RelatedPlaces, with_related};
+use super::second_ranking::{self, rank_again};
 use super::{
     Hit, LaneArm, OnlyPage, OwnerLane, OwnerRoutePlan, PreparedSearch, RouteRevisions,
     SearchConversations, SearchMemoriesArgs, SearchMemoriesMode, SearchMemoriesSupersession,
@@ -130,6 +131,14 @@ struct Found<'a> {
 }
 
 impl Found<'_> {
+    /// Its three lists.
+    fn lists(&mut self) -> impl Iterator<Item = &mut OnlyPage> {
+        let turns = self.turns.as_mut().map(|turns| &mut turns.rows);
+        [&mut self.memories.rows, &mut self.goals]
+            .into_iter()
+            .chain(turns)
+    }
+
     /// What both wordings found, in turn (`Proxiima.Search.recallWordings`).
     fn in_turn_with(self, other: Self) -> Self {
         Self {
@@ -229,7 +238,7 @@ impl<'a> Reads<'a> {
         let turn_results = results.split_off(statements.len());
         let (goals, goals_degraded) =
             only_page(&goals, goal_statements.clone(), goal_results).await?;
-        let shown = wording.memories.limit;
+        let shown = memories.args.limit;
         let (memories, mut degraded) =
             FirstRead::of(memories, statements.clone(), results, shown).await?;
         let turns = match turns {
@@ -279,7 +288,12 @@ fn answered_vectors<'a>(
 }
 
 impl RecallQuestion<'_> {
-    pub(in super::super) async fn ask(&self, ctx: &ToolCtx) -> Result<RecallAnswer, ToolError> {
+    /// `reader` reads the rows of `ctx`.
+    pub(in super::super) async fn ask(
+        &self,
+        ctx: &ToolCtx,
+        reader: &RowReader<'_>,
+    ) -> Result<RecallAnswer, ToolError> {
         let query = self.query;
         let asked = self.search_args(query);
         let asks_facts = self.kind.is_none_or(|kind| kind == MemoryKind::Fact);
@@ -333,6 +347,7 @@ impl RecallQuestion<'_> {
         if let Some(other) = &other {
             found = found.in_turn_with(reads.found(other, others).await?);
         }
+        rank_again(ctx, reader, query, &vectors, found.lists()).await?;
         let asked = Asked {
             query,
             spaces: &spaces,
@@ -360,7 +375,7 @@ impl RecallQuestion<'_> {
             until: None,
             // Recall cuts what it shows itself, from anywhere in a turn.
             body_max_chars: usize::MAX,
-            limit,
+            limit: second_ranking::read(ctx, limit),
         };
         Ok(Wording {
             routed: self.routed(ctx, words, spaces, goals).await?,

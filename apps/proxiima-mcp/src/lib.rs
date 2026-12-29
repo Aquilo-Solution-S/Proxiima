@@ -35,7 +35,9 @@ use proxiima_core::{
     EnvLookup, ScopeKey, ServedSurface, SpiiceRegistry, SpiiceRegistryError, all_core_actions,
     all_core_resources,
 };
-use proxiima_llm_openai_compat::OpenAiCompatEmbeddingClient;
+use proxiima_llm_openai_compat::{
+    OpenAiCompatConfig, OpenAiCompatEmbeddingClient, RerankHttpClient,
+};
 use proxiima_storage_pg::{
     ColdPurgeRetryOptions, ColdPurgeRetryOutcome, EmbeddingReconcileOptions,
     EmbeddingReconcileScope,
@@ -44,7 +46,8 @@ use proxiima_storage_pg::{
 use settings::{
     PROXIIMA_EMBED_API_KEY, PROXIIMA_EMBED_BASE_URL, PROXIIMA_EMBED_DIM, PROXIIMA_EMBED_MATRYOSHKA,
     PROXIIMA_EMBED_MAX_INPUT_CHARS, PROXIIMA_EMBED_MODEL, PROXIIMA_EMBED_QUERY_INSTRUCTION,
-    PROXIIMA_EMBED_ROUTER_URL, PROXIIMA_TOOL_ALLOW, PROXIIMA_TOOL_DENY, PROXIIMA_TOOL_PROFILE,
+    PROXIIMA_EMBED_ROUTER_URL, PROXIIMA_RERANK_API_KEY, PROXIIMA_RERANK_BASE_URL,
+    PROXIIMA_RERANK_MODEL, PROXIIMA_TOOL_ALLOW, PROXIIMA_TOOL_DENY, PROXIIMA_TOOL_PROFILE,
 };
 
 const DEFAULT_EMBED_MAX_INPUT_CHARS: NonZeroU32 =
@@ -856,6 +859,9 @@ fn build_app<'env>(
     if let Some(router) = embedding_router_from_env(&lookup, embedding_policy)? {
         app = app.configure(|b| b.embedding_router(router));
     }
+    if let Some(reranker) = reranker_from_env(&lookup)? {
+        app = app.configure(|b| b.reranker(Arc::new(reranker)));
+    }
     Ok(app.from_lookup_source(lookup))
 }
 
@@ -912,6 +918,31 @@ fn router_client_from_env(
     .with_timeout(policy.request_timeout())
     .with_plaintext_hosts(plaintext_hosts);
     Ok(proxiima::EmbeddingRouterClient::new(config)?)
+}
+
+/// The second ranking of a recall: none where no `PROXIIMA_RERANK_*` is set.
+fn reranker_from_env(
+    lookup: &(impl EnvLookup + ?Sized),
+) -> Result<Option<RerankHttpClient>, CliError> {
+    let refused = |why: String| CliError::Runtime(ProxiimaError::Config(why));
+    let base_url = PROXIIMA_RERANK_BASE_URL.read_source(lookup);
+    let model = PROXIIMA_RERANK_MODEL.read_source(lookup);
+    let api_key = PROXIIMA_RERANK_API_KEY.read_source(lookup);
+    let (base_url, model) = match (base_url, model) {
+        (None, None) if api_key.is_none() => return Ok(None),
+        (Some(base_url), Some(model)) => (base_url, model),
+        _ => {
+            return Err(refused(format!(
+                "a second ranking needs both {PROXIIMA_RERANK_BASE_URL} and {PROXIIMA_RERANK_MODEL}"
+            )));
+        }
+    };
+    let plaintext_hosts = proxiima_core::PlaintextHosts::from_lookup(lookup)
+        .map_err(|error| refused(error.to_string()))?;
+    let config = OpenAiCompatConfig::new(base_url, api_key).with_plaintext_hosts(plaintext_hosts);
+    let client =
+        RerankHttpClient::new(model, config).map_err(|error| refused(error.to_string()))?;
+    Ok(Some(client))
 }
 
 /// Every Owner embedded through `client`, its search queries worded by the

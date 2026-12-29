@@ -72,6 +72,7 @@ impl Engine {
             delegation_runtime_binding: delegation.clone(),
             storage: EngineStoragePorts::from(storage),
             embedding_router: None,
+            reranker: None,
             import_objects: None,
             embedding_runtime_policy: crate::embedding::EmbeddingRuntimePolicy::default(),
             embedding_control: Arc::new(super::embeddings::EmbeddingControl::default()),

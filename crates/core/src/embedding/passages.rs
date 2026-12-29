@@ -80,6 +80,12 @@ impl NearestPassage {
         })
     }
 
+    /// The passage as it is embedded.
+    #[must_use]
+    pub fn words(&self) -> &str {
+        &self.text[self.at.clone()]
+    }
+
     /// The bytes of `body` this passage is: the embedded text can hold `title`
     /// before it and tags after it. `None` where the passage lies outside of
     /// `body` or is of another text.

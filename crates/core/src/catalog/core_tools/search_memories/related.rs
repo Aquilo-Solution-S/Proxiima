@@ -47,7 +47,7 @@ pub(super) struct Asked<'a> {
 /// for each stored copy of a message.
 pub(super) struct FirstRead<'a> {
     shared: StatementShared<'a>,
-    rows: OnlyPage,
+    pub(super) rows: OnlyPage,
     /// How many of them the recall shows.
     shown: u32,
 }

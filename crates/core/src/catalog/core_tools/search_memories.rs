@@ -3419,5 +3419,6 @@ mod conversations;
 mod plan;
 pub(super) mod recall_question;
 mod related;
+mod second_ranking;
 #[cfg(test)]
 mod tests;

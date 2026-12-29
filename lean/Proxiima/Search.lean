@@ -48,7 +48,7 @@ def conversationHitsMax : Nat := 8
 /-- The most conversation turns matching its question that a recall answers apart from its sketches. Its turns are cut short, so it can show more of them than a search. -/
 def recallTurnsMax : Nat := 12
 
-/-- How many wordings of its question a recall takes: the query, and once the same in other words. People note a thing in the words of that day, and who asks later seldom uses them. Each wording is asked as the query alone would be. What they find stands in turn, the query's best first, each memory once, and shares the places one wording has. -/
+/-- How many wordings of its question a recall takes: the query, and once the same in other words. People note a thing in the words of that day, and who asks later seldom uses them. Each wording is asked as the query alone would be. What they find stands in turn, the query's best first, each memory once, and shares the places one wording has. A second ranking orders it anew where the host serves one (`rerankedRead`). -/
 def recallWordings : Nat := 2
 
 /-- The most turns a recall adds to those that were said later on the matter of the best one it found. A talk that changes a matter is often near the talk that opened it, not near the question. -/
@@ -68,6 +68,15 @@ def relatedRead : Nat := 10
 
 /-- Turns read for the later ones a recall shows, nearest first. More than for memories, since a talk continued in another place leaves copies of its turns: they are merged, and each takes a place of the read. -/
 def laterTurnsRead : Nat := 24
+
+/-- What a wording of a recall's question reads of its turns, its memories and its Goals, at least, where the host serves a second ranking: a model that reads the question and a text together, and so ranks them better than the search, which reads each apart. It ranks what both wordings found by the query, one list at a time: the first `recallWordings` times this many of each, the rest stays behind them, so that a request has a bound. -/
+def rerankedRead : Nat := 48
+
+/-- How many times the second ranking counts against the order of the search, where both are fused by reciprocal ranks (`rankOffset`). The search still counts: alone, the second ranking loses a few texts the search had among its first. -/
+def rerankWeight : Nat := 3
+
+/-- The longest a recall waits for the second ranking, in milliseconds. After it, and where the ranking fails, the order of the search stands. -/
+def rerankTimeoutMs : Nat := 2000
 
 /-- Turns read for each one shown, so that copies are merged before the list is cut. -/
 def copiesReadPerHit : Nat := 4

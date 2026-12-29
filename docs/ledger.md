@@ -11211,7 +11211,7 @@ stateDiagram-v2
 
 **earlier versions max** = 4: The most earlier versions a memory read names beside the version it reads, the newest ones.
 
-**recall named goals max** = 4: The most Goals a recall that also answers memories shows for its question, the best ones as the search of the memories finds and ranks them. Where the limit is full they stand beyond it: the memories nearest to a question fill it however far they are, so a Goal waiting for a free place would never be shown. A recall of Goals alone shows as many as its limit.
+**recall named goals max** = 4: The most Goals a recall that also answers memories shows for its question, the best ones as the search of the memories finds and ranks them, and a second ranking after it where the host serves one (`Proxiima.Search.rerankedRead`). Where the limit is full they stand beyond it: the memories nearest to a question fill it however far they are, so a Goal waiting for a free place would never be shown. A recall of Goals alone shows as many as its limit.
 
 | history | live | visible head | includes version |
 | --- | --- | --- | --- |
@@ -12437,7 +12437,7 @@ a search takes, never what it answers.
 
 **recall turns max** = 12: The most conversation turns matching its question that a recall answers apart from its sketches. Its turns are cut short, so it can show more of them than a search.
 
-**recall wordings** = 2: How many wordings of its question a recall takes: the query, and once the same in other words. People note a thing in the words of that day, and who asks later seldom uses them. Each wording is asked as the query alone would be. What they find stands in turn, the query's best first, each memory once, and shares the places one wording has.
+**recall wordings** = 2: How many wordings of its question a recall takes: the query, and once the same in other words. People note a thing in the words of that day, and who asks later seldom uses them. Each wording is asked as the query alone would be. What they find stands in turn, the query's best first, each memory once, and shares the places one wording has. A second ranking orders it anew where the host serves one (`rerankedRead`).
 
 **later turns max** = 2: The most turns a recall adds to those that were said later on the matter of the best one it found. A talk that changes a matter is often near the talk that opened it, not near the question.
 
@@ -12450,6 +12450,12 @@ a search takes, never what it answers.
 **related read** = 10: What a recall reads for the memories that belong to its first matches: for the newer ones of each of the first `laterMemoriesOf`, and for those with the best one's names, best first. What keeps its place is passed over, and so is what must be newer and is not.
 
 **later turns read** = 24: Turns read for the later ones a recall shows, nearest first. More than for memories, since a talk continued in another place leaves copies of its turns: they are merged, and each takes a place of the read.
+
+**reranked read** = 48: What a wording of a recall's question reads of its turns, its memories and its Goals, at least, where the host serves a second ranking: a model that reads the question and a text together, and so ranks them better than the search, which reads each apart. It ranks what both wordings found by the query, one list at a time: the first `recallWordings` times this many of each, the rest stays behind them, so that a request has a bound.
+
+**rerank weight** = 3: How many times the second ranking counts against the order of the search, where both are fused by reciprocal ranks (`rankOffset`). The search still counts: alone, the second ranking loses a few texts the search had among its first.
+
+**rerank timeout ms** = 2000: The longest a recall waits for the second ranking, in milliseconds. After it, and where the ranking fails, the order of the search stands.
 
 **copies read per hit** = 4: Turns read for each one shown, so that copies are merged before the list is cut.
 

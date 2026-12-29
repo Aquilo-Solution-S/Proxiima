@@ -52,6 +52,18 @@ proxiima::settings! {
             proxiima_core::ledger!(Proxiima.Embeddings.queryNewlineEscape), "` is a newline"),
         when_needed: "instruction-tuned model",
     }
+    PROXIIMA_RERANK_BASE_URL: Url {
+        purpose: "server that ranks what `core_recall` found a second time, at `/rerank`; it is sent the question and a passage of each found text, a message with the lines around it, of every space the caller reads and of Goals shared with them; redirects are refused",
+        when_needed: "a reranking model is served",
+    }
+    PROXIIMA_RERANK_MODEL: Text {
+        purpose: "reranking model",
+        when_needed: "with `PROXIIMA_RERANK_BASE_URL`",
+    }
+    PROXIIMA_RERANK_API_KEY: Secret {
+        purpose: "reranking bearer",
+        when_needed: "hosted reranking endpoint",
+    }
     OTEL_EXPORTER_OTLP_ENDPOINT: Url {
         purpose: "metrics are exported over OTLP to this endpoint; the OpenTelemetry SDK reads it and the other standard `OTEL_EXPORTER_OTLP_*` variables from the process environment",
         when_needed: "export metrics",

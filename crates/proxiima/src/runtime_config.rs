@@ -9,8 +9,8 @@ use proxiima_core::storage_ports::OwnerDropProofHandle;
 use proxiima_core::storage_ports::publication::ConsumerName;
 use proxiima_core::{
     Authenticator, EmbeddingClient, EmbeddingRouter, EmbeddingRuntimePolicy, OwnerAccessPort,
-    OwnerId, RequestHeaders, RevalidationConfig, ServedSurface, Setting, SpiiceServiceError,
-    SpiiceServices, is_loopback_host,
+    OwnerId, RequestHeaders, RerankClient, RevalidationConfig, ServedSurface, Setting,
+    SpiiceServiceError, SpiiceServices, is_loopback_host,
 };
 use proxiima_server::{
     HostResources, HostTools, McpTransportConfig, RequestHeaderAllowlist, ResourceServerMetadata,
@@ -93,6 +93,7 @@ pub struct RuntimeBuilder {
     resource_metadata: Option<ResourceServerMetadata>,
     embed_client: Option<Arc<dyn EmbeddingClient>>,
     embedding_router: Option<Arc<dyn EmbeddingRouter>>,
+    reranker: Option<Arc<dyn RerankClient>>,
     embedding_runtime_policy: Option<EmbeddingRuntimePolicy>,
     publication: Option<PublicationConfig>,
     /// Horizon after which a DELIVERED outbox record is reclaimed. `None`
@@ -160,6 +161,7 @@ impl std::fmt::Debug for RuntimeBuilder {
             resource_metadata,
             embed_client,
             embedding_router,
+            reranker,
             embedding_runtime_policy,
             publication,
             published_retention,
@@ -217,6 +219,7 @@ impl std::fmt::Debug for RuntimeBuilder {
             .field("has_resource_metadata", &resource_metadata.is_some())
             .field("has_embed_client", &embed_client.is_some())
             .field("has_embedding_router", &embedding_router.is_some())
+            .field("has_reranker", &reranker.is_some())
             .field("embedding_runtime_policy", &embedding_runtime_policy)
             .field("publication", &publication)
             .field("published_retention", &published_retention)
@@ -286,6 +289,7 @@ impl RuntimeBuilder {
             resource_metadata: self.resource_metadata.or(base.resource_metadata),
             embed_client: self.embed_client.or(base.embed_client),
             embedding_router: self.embedding_router.or(base.embedding_router),
+            reranker: self.reranker.or(base.reranker),
             embedding_runtime_policy: self
                 .embedding_runtime_policy
                 .or(base.embedding_runtime_policy),
@@ -831,6 +835,14 @@ impl RuntimeBuilder {
         self
     }
 
+    /// A second ranking of what a recall found (`Engine::with_reranker`). Its
+    /// one client reads texts of every Owner.
+    #[must_use]
+    pub fn reranker(mut self, reranker: Arc<dyn RerankClient>) -> Self {
+        self.reranker = Some(reranker);
+        self
+    }
+
     /// Set provider batching, request timeout, worker cadence, durable claim
     /// lifecycle, and optional search concurrency as one validated policy block.
     #[must_use]
@@ -1306,6 +1318,7 @@ impl RuntimeBuilder {
             storage: storage_parts,
             embed_client: self.embed_client,
             embedding_router: self.embedding_router,
+            reranker: self.reranker,
             owner_access: self.owner_access,
             owner_drop_proof: self.owner_drop_proof,
             services,
@@ -1749,6 +1762,7 @@ pub struct RuntimeParts {
     pub storage: StorageParts,
     pub embed_client: Option<Arc<dyn EmbeddingClient>>,
     pub embedding_router: Option<Arc<dyn EmbeddingRouter>>,
+    pub reranker: Option<Arc<dyn RerankClient>>,
     /// The host's owner-access port; `None` uses the runtime-pool resolver.
     pub owner_access: Option<Arc<dyn OwnerAccessPort>>,
     /// The host's personal-owner drop proof ([`RuntimeBuilder::owner_drop_proof`]).
@@ -1782,6 +1796,7 @@ impl std::fmt::Debug for RuntimeParts {
             .field("storage", &self.storage)
             .field("has_embed_client", &self.embed_client.is_some())
             .field("has_embedding_router", &self.embedding_router.is_some())
+            .field("has_reranker", &self.reranker.is_some())
             .field("has_owner_access", &self.owner_access.is_some())
             .field("has_owner_drop_proof", &self.owner_drop_proof.is_some())
             .field("services", &self.services)

@@ -14,7 +14,7 @@ use proxiima_core::models::EmbedCaps;
 use proxiima_core::net::error_causes;
 use serde::{Deserialize, Serialize};
 
-use crate::{build_client, embedding_endpoint};
+use crate::{Lane, build_client, endpoint};
 
 // =====================================================================
 // OpenAI-compatible embedding client — /embeddings
@@ -27,15 +27,16 @@ use crate::{build_client, embedding_endpoint};
 /// [`OpenAiCompatConfig::with_timeout`] for unusually slow local models.
 pub const DEFAULT_EMBED_TIMEOUT: Duration = proxiima_core::embedding::DEFAULT_EMBED_REQUEST_TIMEOUT;
 
-const RESPONSE_ENVELOPE_BYTES: usize = 64 * 1024;
+pub(crate) const RESPONSE_ENVELOPE_BYTES: usize = 64 * 1024;
 const BYTES_PER_FLOAT_HEADROOM: usize = 32;
 const ERROR_BODY_PREFIX_BYTES: usize =
     proxiima_core::ledger!(Proxiima.Embeddings.errorBodyPrefixBytes);
 
 #[derive(Clone)]
 pub struct OpenAiCompatConfig {
-    /// Provider base URL. `/embeddings` is appended to its path; query
-    /// parameters are preserved. Fragments are rejected at construction.
+    /// Provider base URL. `/embeddings`, or `/rerank` for a
+    /// [`crate::RerankHttpClient`], is appended to its path; query parameters are
+    /// preserved. Fragments are rejected at construction.
     pub base_url: String,
     pub timeout: Duration,
     pub bearer_token: Option<String>,
@@ -80,6 +81,26 @@ impl OpenAiCompatConfig {
     pub fn with_plaintext_hosts(mut self, plaintext_hosts: PlaintextHosts) -> Self {
         self.plaintext_hosts = plaintext_hosts;
         self
+    }
+
+    /// The endpoint of `lane` under the base URL, and a client for it.
+    pub(crate) fn connect(&self, lane: Lane) -> Result<(reqwest::Url, reqwest::Client), LlmError> {
+        let endpoint = endpoint(lane, &self.base_url, &self.plaintext_hosts)?;
+        let token = self.bearer_token.as_deref();
+        if token.is_some_and(|token| token.trim().is_empty()) {
+            return Err(LlmError::Internal(format!(
+                "{} bearer token must not be blank; pass None for no token",
+                lane.name()
+            )));
+        }
+        if self.timeout.is_zero() {
+            return Err(LlmError::Internal(format!(
+                "{} request timeout must be greater than zero",
+                lane.name()
+            )));
+        }
+        let client = build_client(lane, &endpoint, self.timeout)?;
+        Ok((endpoint, client))
     }
 
     /// Override the per-request timeout (e.g. bump it for an unusually slow
@@ -144,22 +165,7 @@ impl OpenAiCompatEmbeddingTransport {
     /// `http://` endpoint on an unpermitted host, if `config.timeout` is zero,
     /// or if `config.bearer_token` is blank.
     pub fn new(config: OpenAiCompatConfig) -> Result<Self, LlmError> {
-        let endpoint = embedding_endpoint(&config.base_url, &config.plaintext_hosts)?;
-        if config
-            .bearer_token
-            .as_deref()
-            .is_some_and(|token| token.trim().is_empty())
-        {
-            return Err(LlmError::Internal(
-                "embedding bearer token must not be blank; pass None for no token".into(),
-            ));
-        }
-        if config.timeout.is_zero() {
-            return Err(LlmError::Internal(
-                "embedding request timeout must be greater than zero".into(),
-            ));
-        }
-        let client = build_client(&endpoint, config.timeout)?;
+        let (endpoint, client) = config.connect(Lane::Embeddings)?;
         Ok(Self {
             config,
             client,
@@ -511,7 +517,10 @@ fn response_body_limit(batch_size: usize, dimensions: u32) -> usize {
     )
 }
 
-async fn read_body(response: &mut reqwest::Response, limit: usize) -> Result<Vec<u8>, LlmError> {
+pub(crate) async fn read_body(
+    response: &mut reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, LlmError> {
     let mut body = Vec::new();
     while let Some(chunk) = response
         .chunk()
@@ -762,4 +771,4 @@ mod tests;
 
 #[cfg(test)]
 #[path = "openai_compat_redirect_tests.rs"]
-mod redirect_tests;
+pub(crate) mod redirect_tests;

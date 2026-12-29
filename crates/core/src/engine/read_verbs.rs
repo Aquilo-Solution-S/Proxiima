@@ -902,40 +902,17 @@ pub(in crate::engine) async fn search_authorized(
             schema_id: row.schema_id.clone(),
         })
         .collect::<Vec<_>>();
-    // `read_owners` can name an Owner of which a Goal shows rows and the caller
-    // reads no space. Asked once: a role that ends meanwhile holds for the whole
-    // answer or for none of it.
-    let spaces = read_owners
-        .iter()
-        .filter(|owner| authz.may_read(owner, crate::MemoryKind::Fact))
-        .collect::<std::collections::HashSet<_>>();
-    // A found turn carries the lines around it, read only where the caller
-    // reads the turn's space (`Proxiima.Search.showsNextTurn`).
+    let spaces = spaces_read(authz, read_owners);
     let ranked = req.search.query.is_some();
-    let next_of = memories
-        .iter()
-        .filter(|row| {
-            row.schema_id.as_str() == UtteranceV1::SCHEMA_ID
-                && shows_next_turn(ranked, spaces.contains(&row.owner_id))
-        })
-        .map(|row| row.memory_id)
-        .collect::<Vec<_>>();
-    let mut payloads = if identities.is_empty() {
-        Vec::new()
-    } else {
-        crate::stage_timing::timed(
-            "storage_payloads",
-            ports.memory_read.load_memory_graph_payloads(
-                owner_scope,
-                &identities,
-                schemas,
-                req.include_body,
-                &next_of,
-            ),
-        )
-        .await
-        .map_err(|err| storage_error("load_memory_graph_payloads", &err))?
-    };
+    let mut payloads = found_payloads(
+        ports,
+        schemas,
+        owner_scope,
+        &spaces,
+        &identities,
+        (ranked, req.include_body),
+    )
+    .await?;
     // A memory forgotten or handed to another space since the search has no
     // payload row, and leaves the page as it would have left the search.
     let stored = payloads
@@ -981,6 +958,55 @@ pub(in crate::engine) async fn search_authorized(
         neighbor_edges,
         citations,
     })
+}
+
+/// The spaces `authz` reads among `read_owners`, which can name an Owner of which a
+/// Goal shows rows and the caller reads no space. Asked once for an answer: a role
+/// that ends meanwhile holds for all of it or for none.
+pub(super) fn spaces_read(
+    authz: &AuthzContext,
+    read_owners: &[OwnerId],
+) -> std::collections::HashSet<OwnerId> {
+    let spaces = read_owners.iter().copied();
+    spaces
+        .filter(|owner| authz.may_read(owner, crate::MemoryKind::Fact))
+        .collect()
+}
+
+/// The stored payloads of `found`, in one snapshot. A turn that a query found
+/// carries the lines around it where `spaces` holds its owner
+/// (`Proxiima.Search.showsNextTurn`).
+pub(super) async fn found_payloads(
+    ports: &ReadVerbStoragePorts,
+    schemas: &[MemorySchemaSpec],
+    owner_scope: Option<&crate::OwnerScope>,
+    spaces: &std::collections::HashSet<OwnerId>,
+    found: &[MemoryGraphIdentity],
+    (ranked, include_body): (bool, bool),
+) -> Result<Vec<MemoryGraphPayloadRow>, ProtocolError> {
+    if found.is_empty() {
+        return Ok(Vec::new());
+    }
+    let next_of = found
+        .iter()
+        .filter(|row| {
+            row.schema_id.as_str() == UtteranceV1::SCHEMA_ID
+                && shows_next_turn(ranked, spaces.contains(&row.owner))
+        })
+        .map(|row| row.memory_id)
+        .collect::<Vec<_>>();
+    crate::stage_timing::timed(
+        "storage_payloads",
+        ports.memory_read.load_memory_graph_payloads(
+            owner_scope,
+            found,
+            schemas,
+            include_body,
+            &next_of,
+        ),
+    )
+    .await
+    .map_err(|err| storage_error("load_memory_graph_payloads", &err))
 }
 
 /// A turn a query found shows the next one only to a reader of its space.

@@ -10,7 +10,9 @@ use proxiima_core::authz::SystemAuthority;
 use proxiima_core::embedding::{EmbeddingClient, EmbeddingRouter};
 use proxiima_core::storage_ports::OwnerDropProofHandle;
 use proxiima_core::storage_ports::publication::{OriginScope, PublicationOriginEligibilityPort};
-use proxiima_core::{ColdObjectStore, Engine, SpiiceRegistry, StorageError, composed_schema_names};
+use proxiima_core::{
+    ColdObjectStore, Engine, RerankClient, SpiiceRegistry, StorageError, composed_schema_names,
+};
 use proxiima_storage_pg::{
     PgMigrationStorage, PgPlatformScope, PgSidecarRegistry, PgSidecarRegistryFrozen, PgStorage,
     VectorStorage, register_core_pg_sidecars,
@@ -232,6 +234,7 @@ pub(crate) async fn boot<A: SpiiceBundle>(
         &pg,
         config,
         embedding_router,
+        parts.reranker.clone(),
         parts.owner_drop_proof.clone(),
     )?;
     if let Some(store) = &blobs {
@@ -585,12 +588,13 @@ pub(crate) fn connect_blob_store(
 
 /// Compose the engine over the frozen registry and wired storage, attaching
 /// the deployment tool scope, the publication configuration, the host's
-/// embedding router and the host's personal-owner drop proof.
+/// embedding router, its second ranking and its personal-owner drop proof.
 fn compose_engine(
     registry: proxiima_core::SpiiceRegistryFrozen,
     pg: &PgStorage,
     config: &RuntimeConfig,
     embedding_router: Option<Arc<dyn EmbeddingRouter>>,
+    reranker: Option<Arc<dyn RerankClient>>,
     owner_drop_proof: Option<OwnerDropProofHandle>,
 ) -> Result<
     (
@@ -613,6 +617,9 @@ fn compose_engine(
     let mut engine = engine.with_embedding_runtime_policy(config.storage.embedding_runtime_policy);
     if let Some(router) = embedding_router {
         engine = engine.with_embedding_router(router);
+    }
+    if let Some(reranker) = reranker {
+        engine = engine.with_reranker(reranker);
     }
     Ok((engine, system, delegation))
 }

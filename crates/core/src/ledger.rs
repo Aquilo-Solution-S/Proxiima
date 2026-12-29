@@ -1125,7 +1125,7 @@ macro_rules! ledger {
     (Proxiima.Query.earlierVersionsMax) => {
         4
     };
-    // The most Goals a recall that also answers memories shows for its question, the best ones as the search of the memories finds and ranks them. Where the limit is full they stand beyond it: the memories nearest to a question fill it however far they are, so a Goal waiting for a free place would never be shown. A recall of Goals alone shows as many as its limit.
+    // The most Goals a recall that also answers memories shows for its question, the best ones as the search of the memories finds and ranks them, and a second ranking after it where the host serves one (`Proxiima.Search.rerankedRead`). Where the limit is full they stand beyond it: the memories nearest to a question fill it however far they are, so a Goal waiting for a free place would never be shown. A recall of Goals alone shows as many as its limit.
     (Proxiima.Query.recallNamedGoalsMax) => {
         4
     };
@@ -1189,7 +1189,7 @@ macro_rules! ledger {
     (Proxiima.Search.recallTurnsMax) => {
         12
     };
-    // How many wordings of its question a recall takes: the query, and once the same in other words. People note a thing in the words of that day, and who asks later seldom uses them. Each wording is asked as the query alone would be. What they find stands in turn, the query's best first, each memory once, and shares the places one wording has.
+    // How many wordings of its question a recall takes: the query, and once the same in other words. People note a thing in the words of that day, and who asks later seldom uses them. Each wording is asked as the query alone would be. What they find stands in turn, the query's best first, each memory once, and shares the places one wording has. A second ranking orders it anew where the host serves one (`rerankedRead`).
     (Proxiima.Search.recallWordings) => {
         2
     };
@@ -1216,6 +1216,18 @@ macro_rules! ledger {
     // Turns read for the later ones a recall shows, nearest first. More than for memories, since a talk continued in another place leaves copies of its turns: they are merged, and each takes a place of the read.
     (Proxiima.Search.laterTurnsRead) => {
         24
+    };
+    // What a wording of a recall's question reads of its turns, its memories and its Goals, at least, where the host serves a second ranking: a model that reads the question and a text together, and so ranks them better than the search, which reads each apart. It ranks what both wordings found by the query, one list at a time: the first `recallWordings` times this many of each, the rest stays behind them, so that a request has a bound.
+    (Proxiima.Search.rerankedRead) => {
+        48
+    };
+    // How many times the second ranking counts against the order of the search, where both are fused by reciprocal ranks (`rankOffset`). The search still counts: alone, the second ranking loses a few texts the search had among its first.
+    (Proxiima.Search.rerankWeight) => {
+        3
+    };
+    // The longest a recall waits for the second ranking, in milliseconds. After it, and where the ranking fails, the order of the search stands.
+    (Proxiima.Search.rerankTimeoutMs) => {
+        2000
     };
     // Turns read for each one shown, so that copies are merged before the list is cut.
     (Proxiima.Search.copiesReadPerHit) => {

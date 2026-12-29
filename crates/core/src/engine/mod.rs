@@ -19,6 +19,7 @@ mod pin_read;
 mod pipeline;
 mod query;
 mod read_verbs;
+mod rerank;
 mod retention;
 mod retired_fact;
 pub(crate) mod row_reader;
@@ -79,6 +80,7 @@ pub struct Engine {
     delegation_runtime_binding: crate::authz::DelegationRuntimeBinding,
     storage: EngineStoragePorts,
     embedding_router: Option<Arc<dyn EmbeddingRouter>>,
+    reranker: Option<Arc<dyn crate::rerank::RerankClient>>,
     /// The object store the boot assembled beside this engine, which places
     /// an owner archive's files. Without one, an import takes no file.
     import_objects: Option<Arc<dyn crate::owner_inverse::ImportObjectStore>>,

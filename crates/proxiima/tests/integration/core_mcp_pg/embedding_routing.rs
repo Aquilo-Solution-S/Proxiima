@@ -8,6 +8,8 @@ use super::*;
 mod later_turns;
 #[path = "long_texts.rs"]
 mod long_texts;
+#[path = "second_ranking.rs"]
+mod second_ranking;
 
 const RETRY_RECOVERY_PATIENCE: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -498,6 +500,19 @@ impl TwoOwnerFixture {
         policy: proxiima_core::EmbeddingRuntimePolicy,
         index: Option<Arc<dyn VectorIndex>>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::boot_configured(db_name, policy, |builder| match index {
+            Some(index) => builder.vector_index(index),
+            None => builder,
+        })
+        .await
+    }
+
+    /// `configure` adds what the test's host wires beside its embedding router.
+    async fn boot_configured(
+        db_name: &str,
+        policy: proxiima_core::EmbeddingRuntimePolicy,
+        configure: impl FnOnce(proxiima::RuntimeBuilder) -> proxiima::RuntimeBuilder,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let (runtime_url, platform_url) = split_role_urls(db_name).await?;
         let personal = OwnerId::from(UserId::new(Uuid::now_v7()));
         let shared = OwnerId::from(GroupId::new(Uuid::now_v7()));
@@ -512,10 +527,7 @@ impl TwoOwnerFixture {
                     .embedding_runtime_policy(policy)
                     .served_surface(proxiima_core::ServedSurface::All)
             });
-            match index {
-                Some(index) => app.configure(|b| b.vector_index(index)).build(),
-                None => app.build(),
-            }
+            app.configure(configure).build()
         })
         .await?;
         let tools = built.host().core_mcp_tools();

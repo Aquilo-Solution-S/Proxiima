@@ -515,6 +515,32 @@ semantic leg; lexical search keeps working. Pending debt in `proxiima_core.vecto
 paid on the next drain pass after the index is reachable again, and a
 maintenance pass repairs whatever the index lost.
 
+### Second ranking of a recall
+
+A search compares the question with each stored text by words and by vectors. A
+reranking model reads the question and a text together, which ranks them better
+and costs too much for every stored text. With `PROXIIMA_RERANK_BASE_URL` and
+`PROXIIMA_RERANK_MODEL` set, `core_recall` reads more turns, memories and Goals
+than it shows (`Proxiima.Search.rerankedRead`), has that server score them in one
+request, and shows the best by those scores and the search's own order together.
+Without these settings the order of the search stands. `core_search_memories`
+always keeps its own.
+
+The server answers `POST {base}/rerank` in the form of Jina and Cohere, as vLLM
+and llama.cpp do. A request holds the question and texts of about a thousand
+characters or fewer, of turns, memories and Goals at most twice
+`Proxiima.Search.rerankedRead` each. A turn has the lines around it. They come
+from every space the caller reads and from Goals that are shared with them one
+by one: choose a server that may see all of them, also where each owner has
+their own embedding provider. The texts are read for the request after the
+search: what is gone or no longer the caller's to read by then is not in it.
+Serve the model on a GPU. `BAAI/bge-reranker-v2-m3` reads many languages and is
+small.
+
+Each recall waits for it, at most `Proxiima.Search.rerankTimeoutMs`. Where it is late
+or fails, the recall answers in the order of the search, and the log says
+`recall without its second ranking` with the reason.
+
 ### Qdrant search caps
 
 The [Qdrant index](host-integration.md#vector-index) bounds the work one

@@ -526,7 +526,7 @@ theorem protected_recall_slot (explicitSubject : Bool) :
     recallGoalSource .occupied explicitSubject = false := by
   cases explicitSubject <;> rfl
 
-/-- The most Goals a recall that also answers memories shows for its question, the best ones as the search of the memories finds and ranks them. Where the limit is full they stand beyond it: the memories nearest to a question fill it however far they are, so a Goal waiting for a free place would never be shown. A recall of Goals alone shows as many as its limit. -/
+/-- The most Goals a recall that also answers memories shows for its question, the best ones as the search of the memories finds and ranks them, and a second ranking after it where the host serves one (`Proxiima.Search.rerankedRead`). Where the limit is full they stand beyond it: the memories nearest to a question fill it however far they are, so a Goal waiting for a free place would never be shown. A recall of Goals alone shows as many as its limit. -/
 def recallNamedGoalsMax : Nat := 4
 
 /-- Where a search answers the conversation turns it matches. -/

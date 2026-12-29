@@ -3,9 +3,10 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use proxiima_core::OwnerId;
+use proxiima::RuntimeBuilder;
 use proxiima_core::embedding::{BoundEmbeddingClient, EmbeddingClient, LlmError};
 use proxiima_core::test_fixtures::TestEmbeddingRouter;
+use proxiima_core::{EmbeddingRuntimePolicy, OwnerId};
 use serde_json::{Value, json};
 use tokio::sync::{Barrier, oneshot};
 
@@ -121,7 +122,15 @@ pub(super) struct Home {
 
 impl Home {
     pub(super) async fn boot(db_name: &str) -> TestResult<Self> {
-        let fixture = TwoOwnerFixture::boot(db_name).await?;
+        Self::boot_configured(db_name, |builder| builder).await
+    }
+
+    pub(super) async fn boot_configured(
+        db_name: &str,
+        configure: impl FnOnce(RuntimeBuilder) -> RuntimeBuilder,
+    ) -> TestResult<Self> {
+        let policy = EmbeddingRuntimePolicy::default();
+        let fixture = TwoOwnerFixture::boot_configured(db_name, policy, configure).await?;
         let (own, group) = (SharedWords::new("own"), SharedWords::new("group"));
         for (owner, client) in [(fixture.personal, &own), (fixture.shared, &group)] {
             let client = BoundEmbeddingClient::bind(client.clone())?;
@@ -142,7 +151,7 @@ impl Home {
         )
     }
 
-    async fn say(&self, space: &str, turns: &[Said<'_>]) -> TestResult {
+    pub(super) async fn say(&self, space: &str, turns: &[Said<'_>]) -> TestResult {
         for (day, conversation, speaker, text) in turns {
             let said = json!({"space": space, "conversation_id": conversation,
                 "speaker": speaker, "text": text,

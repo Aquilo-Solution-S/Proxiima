@@ -814,7 +814,7 @@ async fn collect_question(
     named_goals: u32,
     packet: &mut Packet,
 ) -> Result<AskedQuestion, ToolError> {
-    let answer = question.ask(ctx).await?;
+    let answer = question.ask(ctx, reader).await?;
     let found: Vec<Found> = answer
         .memories
         .into_iter()
