@@ -268,6 +268,18 @@ fn assert_page(page: &Value) {
     }
 }
 
+fn assert_search_only_recovery(page: &Value) {
+    let advice = page["omitted"].to_string();
+    assert!(
+        advice.contains("single-memory") && advice.contains("batch read access"),
+        "{advice}"
+    );
+    assert_eq!(advice.matches("batch read access").count(), 1);
+    assert!(advice.contains("memory UUID") && advice.contains("exact version"));
+    assert!(!advice.contains("uri") && !advice.contains("body_max_chars"));
+    assert!(page["memories"][0].get("uri").is_none() && !page.to_string().contains("proxiima://"));
+}
+
 #[tokio::test]
 async fn oversized_bodies_advance_by_exact_version_in_either_order()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -288,6 +300,23 @@ async fn oversized_bodies_advance_by_exact_version_in_either_order()
         )?);
     }
     written.reverse();
+    // This text fits the character limit but exceeds the JSON byte limit.
+    // The cursor advances past this hit, so its tail needs an exact read.
+    assert!(body.chars().count() < 8000 && serde_json::to_vec(&body)?.len() > 32 * 1024);
+    let limited = super::host_authz(&env.owner, super::palette_of(&["core_search_memories"]));
+    let page = env
+        .call_as_member(
+            env.owner,
+            &limited,
+            "core_search_memories",
+            json!({"query":"needle", "mode":"lexical", "limit":1, "include_body":true}),
+        )
+        .await?;
+    assert!(serde_json::to_vec(&page)?.len() <= 32 * 1024);
+    assert!(page["next_cursor"].is_string());
+    assert_eq!(page["memories"][0]["body_truncated"], true);
+    assert!(page["omitted"].to_string().contains("body_truncated"));
+    assert_search_only_recovery(&page);
     for mut args in [
         json!({}),
         json!({"query":"needle"}),
@@ -304,6 +333,7 @@ async fn oversized_bodies_advance_by_exact_version_in_either_order()
             let prefix = hit["body"].as_str().unwrap();
             assert!(!prefix.is_empty() && prefix.len() < body.len() && body.starts_with(prefix));
             assert!(page["omitted"].to_string().contains("uri"));
+            assert!(!page["omitted"].to_string().contains("batch read access"));
             let hydrated = env.read(hit["uri"].as_str().unwrap()).await?;
             assert_eq!(hydrated["memory"], hit["memory"]);
             assert_eq!(hydrated["body"], body);
@@ -338,6 +368,7 @@ fn assert_turn_recovery(page: &Value) {
             "{advice}"
         );
         assert!(!advice.contains("uri") && !page.to_string().contains("proxiima://"));
+        assert_search_only_recovery(page);
     }
     assert!(advice.contains("exact version"), "{advice}");
 }
@@ -631,18 +662,23 @@ async fn a_batch_only_reader_recovers_the_whole_search_body()
         assert_eq!(hit["memory"], id);
         assert_eq!(hit["body"].as_str().unwrap().len(), 8000);
         assert_eq!(hit["body_truncated"], true);
+        assert_eq!(page["has_more"], false);
+        assert!(page["next_cursor"].is_null());
+        assert!(page["omitted"].to_string().contains("body_truncated"));
         let wire = page.to_string();
         assert!(!wire.contains("proxiima://memory/") && !wire.contains("?neighbor_edges="));
         if scopes.contains(&"resource:memories") {
             let uri = hit["uri"].as_str().ok_or("missing batch recovery")?;
             assert_eq!(uri, format!("proxiima://memories?ids={id}"));
             assert!(page["omitted"].to_string().contains("uri"));
+            assert!(!page["omitted"].to_string().contains("batch read access"));
             let full = env.read_as_member(env.owner, &authz, uri).await?;
             assert_eq!(full["memories"][0]["memory"], id);
             assert_eq!(full["memories"][0]["body"], body);
         } else {
             assert!(hit.get("uri").is_none());
             assert!(!wire.contains("proxiima://memories?"));
+            assert_search_only_recovery(&page);
         }
     }
     env.shutdown().await;

@@ -15,6 +15,7 @@ use uuid::Uuid;
 /// Measure JSON itself for multibyte text, escaping and all other fields.
 const ANSWER_BYTES: usize = crate::ledger!(Proxiima.Search.answerBytesMax);
 const DISPLAY_BYTES: usize = 512;
+const REQUEST_EXACT_READ: &str = "Ask for single-memory or batch read access. Use each affected hit's memory UUID to read the exact version.";
 
 /// A one-version batch is also an exact read. Only a single-memory resource
 /// accepts a neighbor selector.
@@ -28,18 +29,18 @@ struct Cuts {
     reasons: bool,
     remote_ids: Option<usize>,
     citation: Option<String>,
-    turn_advice: Option<&'static str>,
+    field_advice: Option<&'static str>,
     fields: Vec<&'static str>,
     bodies: Vec<(Option<String>, Option<bool>)>,
 }
 
 impl Cuts {
-    fn omit_turn_field(&mut self, hit: &SearchMemoryOutput, field: &'static str) {
+    fn omit_version_field(&mut self, hit: &SearchMemoryOutput, field: &'static str) {
         self.fields.push(field);
-        self.turn_advice = Some(if hit.uri.is_some() {
-            "Read this hit's uri for the exact version's full text and turn metadata."
+        self.field_advice = Some(if hit.uri.is_some() {
+            "Read this hit's uri for the exact version's full text and metadata."
         } else {
-            "Ask for single-memory or batch read access to see this exact version's turn metadata."
+            REQUEST_EXACT_READ
         });
     }
 
@@ -491,7 +492,7 @@ impl Page {
         } else if hit.turn.take().is_some() {
             // An abbreviated ID names a different conversation.
             // The adjacent lines are already bounded independently.
-            cuts.omit_turn_field(hit, "turn (including conversation_id)");
+            cuts.omit_version_field(hit, "turn (including conversation_id)");
         } else {
             return Err(too_wide(hit.uri.as_deref()));
         }
@@ -552,24 +553,34 @@ impl Page {
                 "Shortened or omitted on the first hit to fit the page: {}.",
                 cuts.fields.join(", ")
             );
-            if let Some(advice) = cuts.turn_advice {
+            if let Some(advice) = cuts.field_advice {
                 note.push(' ');
                 note.push_str(advice);
             }
             omitted.push(note);
         }
-        let mut text = if !args.include_body && hits.clone().next().is_some() {
+        let truncated =
+            args.include_body && hits.clone().any(|hit| hit.body_truncated == Some(true));
+        let mut text = if !args.include_body && hits.next().is_some() {
             "Bodies omitted. Request include_body=true.".to_owned()
-        } else if hits.any(|hit| hit.body_truncated == Some(true)) {
+        } else if truncated {
             "Bodies marked body_truncated are prefixes.".to_owned()
         } else {
             String::new()
         };
-        if readable && cuts.turn_advice.is_none() && (!text.is_empty() || !cuts.fields.is_empty()) {
+        let recovery = if readable {
+            Some("Read each uri for the full version.")
+        } else {
+            truncated.then_some(REQUEST_EXACT_READ)
+        };
+        if let Some(advice) = recovery
+            && cuts.field_advice.is_none()
+            && (!text.is_empty() || !cuts.fields.is_empty())
+        {
             if !text.is_empty() {
                 text.push(' ');
             }
-            text.push_str("Read each uri for the full version.");
+            text.push_str(advice);
         }
         if !text.is_empty() {
             omitted.push(text);
@@ -595,26 +606,30 @@ impl SearchMemoryOutput {
         if !cuts.fields.is_empty() {
             return Ok(false);
         }
-        for (field, text) in [
-            ("snippet", Some(&mut self.snippet)),
-            ("title", self.title.as_mut()),
-        ] {
-            if let Some(text) = text
-                && text.len() > DISPLAY_BYTES
-            {
-                text.truncate(text.floor_char_boundary(DISPLAY_BYTES));
-                cuts.fields.push(field);
+        let shorten = |text: &mut String| {
+            if text.len() <= DISPLAY_BYTES {
+                return false;
             }
+            text.truncate(text.floor_char_boundary(DISPLAY_BYTES));
+            true
+        };
+        // A snippet is a search projection. An exact read carries the
+        // stored fields and full text, without that generated excerpt.
+        if shorten(&mut self.snippet) {
+            cuts.fields.push("snippet");
+        }
+        if self.title.as_mut().is_some_and(shorten) {
+            cuts.omit_version_field(self, "title");
         }
         if size.measure(&self.tags)? > 2048 {
             self.tags.clear();
-            cuts.fields.push("tags");
+            cuts.omit_version_field(self, "tags");
         }
         if let Some(turn) = &mut self.turn
             && size.measure(&turn.tool)? > 2048
         {
             turn.tool = None;
-            cuts.omit_turn_field(self, "turn.tool");
+            cuts.omit_version_field(self, "turn.tool");
         }
         Ok(!cuts.fields.is_empty())
     }

@@ -3550,15 +3550,28 @@ mod other_stores {
         }
     }
 
+    fn assert_exact_read_request(advice: &str) {
+        assert!(
+            advice.contains("single-memory") && advice.contains("batch read access"),
+            "{advice}"
+        );
+        assert_eq!(advice.matches("batch read access").count(), 1);
+        assert!(advice.contains("memory UUID") && advice.contains("exact version"));
+        assert!(!advice.contains("uri"));
+    }
+
     #[tokio::test]
     async fn omitted_metadata_keeps_the_requested_body_and_its_original_truncation() {
         let mut display = remote_hit(1);
         display.title = Some("海".repeat(12_000));
+        let mut tagged = remote_hit(1);
+        tagged.tags = vec!["海".repeat(12_000)];
         let mut tool = remote_turn(1, 0);
         tool.turn.as_mut().unwrap().tool = Some("x".repeat(33_000));
         let text = format!("{} distinct tail", "🍏\u{1}\"".repeat(700));
         for (mut hit, omission, truncated) in [
             (display, "title", false),
+            (tagged, "tags", false),
             (tool, "turn.tool", true),
             (citing_fact(33_000), "citation", false),
             (remote_message_with_copies(2), "counting copies", false),
@@ -3597,10 +3610,12 @@ mod other_stores {
             let advice = answer.omitted.join(" ");
             assert!(advice.contains(omission), "{advice}");
             assert_eq!(advice.contains("body_truncated"), truncated);
-            assert_eq!(
-                advice.contains("batch read access"),
-                omission == "turn.tool"
-            );
+            if matches!(omission, "title" | "tags" | "turn.tool") {
+                assert_exact_read_request(&advice);
+            } else {
+                // A citation and a list of copies have their own recovery paths.
+                assert!(!advice.contains("batch read access"));
+            }
         }
     }
 
@@ -4612,6 +4627,51 @@ mod other_stores {
         assert_eq!(output.memories[0].score, 0.0);
         assert_eq!(output.memories[0].lexical_score, 0.0);
         assert_eq!(output.memories[0].similarity_score, 0.0);
+    }
+
+    #[tokio::test]
+    async fn text_recovery_requires_a_prefix_on_an_otherwise_complete_preview() {
+        for (include, cap, upstream) in [
+            (false, 1, false),
+            (true, 3, false),
+            (true, 1, false),
+            (true, 3, true),
+        ] {
+            let mut turn = remote_turn(1, 0);
+            turn.body = Some(RemoteBody {
+                text: "αβγ".into(),
+                truncated: upstream,
+            });
+            let port = Arc::new(CapturingStore::new(Ok(RemoteSearchResult {
+                hits: vec![turn],
+                degraded_to_lexical: false,
+                neighbor_edges: Vec::new(),
+            })));
+            let mut ctx = scoped_ctx(false);
+            ctx.try_insert_service(OtherStoresService::new(port))
+                .unwrap();
+            let mut request = remote_args(SearchMemoriesMode::Lexical);
+            request.include_body = include;
+            request.body_max_chars = Some(cap);
+            let answer = SearchMemoriesTool::call(ctx, request).await.unwrap();
+            assert_bounded(&answer);
+            assert!(answer.memories.is_empty());
+            assert!(
+                !serde_json::to_string(&answer)
+                    .unwrap()
+                    .contains("proxiima://")
+            );
+            let hit = &answer.conversations.as_ref().unwrap().turns[0];
+            assert_eq!(hit.body_truncated, include.then_some(upstream || cap < 3));
+            let advice = answer.omitted.join(" ");
+            assert_eq!(advice.contains("include_body=true"), !include);
+            if hit.body_truncated == Some(true) {
+                assert!(advice.contains("body_truncated"));
+                assert_exact_read_request(&advice);
+            } else {
+                assert!(!advice.contains("read access"));
+            }
+        }
     }
 
     #[tokio::test]
