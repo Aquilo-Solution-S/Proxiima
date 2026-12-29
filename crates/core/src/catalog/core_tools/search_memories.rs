@@ -392,7 +392,7 @@ impl Tool for SearchMemoriesTool {
         crate::ledger!(Proxiima.Search.pageSizeMax),
         ", or ",
         crate::ledger!(Proxiima.Search.listingPageSizeMax),
-        " in a listing. Hybrid score uses weighted RRF (k=20) over fixed candidate windows, comparable within its result list. With a query, conversation turns come apart in `conversations`; to page them pass schema_id core/utterance-v1. `next_turn` is the first line said after it. `turn` names the tool and the day (`said_at`): say those known in an answer drawn from one. Read on from a turn with proxiima://conversation?from=<memory>."
+        " in a listing, each about 350 tokens without its body. How many memories a space holds: read proxiima://memories/counts?space=<key>. Scores compare within one result list, with `ranking` rank within one space. With a query, conversation turns come apart in `conversations`; to page them pass schema_id core/utterance-v1. `next_turn` is the first line said after it. `turn` names the tool and the day (`said_at`): say those known in an answer drawn from one. Read on from a turn with proxiima://conversation?from=<memory>."
     );
     const EFFECT: Option<ToolEffect> = Some(ToolEffect::ReadOnly);
     // `stores` is rendered per caller (see `caller_input_schema`).
