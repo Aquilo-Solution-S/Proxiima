@@ -2,12 +2,13 @@
 
 use super::{
     Earlier, NAMED_GOALS, RecallConversations, RecallOutput, RecallReason, RecallSketch,
-    RecallTurn, cut_said, memory_uri, newest_first, start, start_of, truncate_sketch,
+    RecallTurn, cut_said, memories_uri, memory_uri, newest_first, start, start_of, truncate_sketch,
 };
 use crate::embedding::PASSAGE_CHARS;
+use crate::read_models::EARLIER_VERSIONS_MAX;
 use crate::storage_ports::other_stores::{OtherStoresError, RemoteRecall, rrf_merge};
 use crate::verbs::query::EntityKind;
-use crate::{NextTurn, ToolCtx};
+use crate::{MemoryId, NextTurn, ToolCtx};
 
 /// What another store found for the question, read where it enters: only what it
 /// holds itself, no more than it was asked for, and cut as the sketches here.
@@ -90,20 +91,55 @@ fn places(limit: u32) -> usize {
     usize::try_from(limit).unwrap_or(usize::MAX)
 }
 
-/// A memory has a text and is read here by its address. A Goal has what was
-/// changed, its title or its text, and is read in the store that holds it.
-fn earlier_of_store(ctx: &ToolCtx, is_goal: bool, there: Earlier) -> Option<Earlier> {
+/// Validate a remote memory's `earlier.read` link and rebuild it locally
+/// through [`memories_uri`]. Accepts only a bounded exact batch
+/// (`Proxiima.Query.earlierVersionsMax`) of hyphenated UUIDs belonging to
+/// `store` (omitted `version` or explicit `version=exact`), withholding any
+/// other selector, parameter, resource, foreign store, or over-cap list.
+fn remote_earlier_read(ctx: &ToolCtx, store: u16, remote_read: Option<&str>) -> Option<String> {
     const MEMORIES: &crate::spiice::ResourceContract =
         crate::spiice::spiice0::resource(crate::protocol::resource::MEMORIES);
+    let query = remote_read?
+        .strip_prefix("proxiima://")?
+        .strip_prefix(MEMORIES.path)?
+        .strip_prefix('?')?;
+    let mut raw_ids = None;
+    let mut seen_version = false;
+    for pair in query.split('&') {
+        let (key, value) = pair.split_once('=')?;
+        match key {
+            "ids" if raw_ids.is_none() => raw_ids = Some(value),
+            "version" if !seen_version && value == "exact" => seen_version = true,
+            _ => return None,
+        }
+    }
+    let max = usize::try_from(EARLIER_VERSIONS_MAX).unwrap_or(usize::MAX);
+    let mut versions = Vec::new();
+    for raw in raw_ids?.split(',') {
+        if versions.len() >= max {
+            return None;
+        }
+        let id = crate::catalog::parse_wire_uuid(raw).ok()?;
+        if crate::memory_store_number(id) != store {
+            return None;
+        }
+        versions.push(MemoryId::new(id));
+    }
+    memories_uri(ctx, &versions)
+}
+
+/// A memory has a text and is read here by its address. A Goal has what was
+/// changed, its title or its text, and is read in the store that holds it.
+fn earlier_of_store(ctx: &ToolCtx, store: u16, is_goal: bool, there: Earlier) -> Option<Earlier> {
     let title = there.title.filter(|_| is_goal);
     let title = title.as_deref().map(truncate_sketch);
     let text = there.text.as_deref().map(start_of);
     (title.is_some() || text.is_some()).then_some(Earlier {
         title,
         text,
-        read: there
-            .read
-            .filter(|_| !is_goal && ctx.may_read_resource(MEMORIES)),
+        read: (!is_goal)
+            .then(|| remote_earlier_read(ctx, store, there.read.as_deref()))
+            .flatten(),
     })
 }
 
@@ -146,7 +182,7 @@ fn of_store(ctx: &ToolCtx, store: u16, sketch: RecallSketch) -> RecallSketch {
         said: cut_said(said.map(|sentence| (sentence.speaker, sentence.text.as_str()))),
         earlier: sketch
             .earlier
-            .and_then(|earlier| earlier_of_store(ctx, is_goal, earlier)),
+            .and_then(|earlier| earlier_of_store(ctx, store, is_goal, earlier)),
         // Read in the store that holds the sentences.
         why: None,
         ..sketch
@@ -275,26 +311,34 @@ mod tests {
         }
     }
 
-    /// A memory is read here by the address the other store gives, a Goal only
-    /// there. What either said before is cut like everything of another store.
+    /// A memory is read here by the bounded exact batch address of its issuing
+    /// store, a Goal only there. What either said before is cut like everything
+    /// of another store, and invalid or ungranted links are withheld without
+    /// dropping the earlier text or sketch.
     #[test]
     fn an_earlier_wording_of_another_store_names_only_what_is_read_here() {
-        let ctx = test_ctx();
+        let batch_only = scoped_ctx(&["core_recall", "resource:memories"]);
+        let v1 = crate::new_memory_uuid(1);
+        let v2 = crate::new_memory_uuid(1);
+        let valid_exact = format!("proxiima://memories?ids={v2},{v1}");
+
         let shown = [EntityKind::Fact, EntityKind::Goal].map(|kind| {
             let mut found = sketch(1, kind, RecallReason::Question, "theirs");
             found.earlier = Some(Earlier {
                 title: Some("t".repeat(9_000)),
                 text: Some("w".repeat(9_000)),
-                read: Some("its address".into()),
+                read: Some(valid_exact.clone()),
             });
-            of_store(&ctx, 1, found).earlier.expect("still there")
+            of_store(&batch_only, 1, found)
+                .earlier
+                .expect("still there")
         });
         let (title, text) = ("t".repeat(9_000), "w".repeat(9_000));
         let text = Some(start_of(&text));
         let of_memory = Earlier {
             title: None,
             text: text.clone(),
-            read: Some("its address".into()),
+            read: Some(valid_exact.clone()),
         };
         let of_goal = Earlier {
             title: Some(truncate_sketch(&title)),
@@ -303,23 +347,102 @@ mod tests {
         };
         assert_eq!(shown, [of_memory, of_goal]);
 
-        // Without the batch memories resource, a remote memory's earlier read
-        // URI is withheld here too.
-        let limited = scoped_ctx(&["core_recall"]);
-        let mut found = sketch(1, EntityKind::Fact, RecallReason::Question, "theirs");
-        found.earlier = Some(Earlier {
-            title: None,
-            text: Some("before".into()),
-            read: Some("its address".into()),
-        });
-        assert_eq!(
-            of_store(&limited, 1, found).earlier,
-            Some(Earlier {
+        // Without the batch memories resource (including single-memory only), a
+        // valid remote earlier link is withheld while keeping earlier text.
+        for scopes in [
+            &["core_recall"][..],
+            &["core_recall", "resource:memory"][..],
+        ] {
+            let limited = scoped_ctx(scopes);
+            let mut found = sketch(1, EntityKind::Fact, RecallReason::Question, "theirs");
+            found.earlier = Some(Earlier {
                 title: None,
                 text: Some("before".into()),
-                read: None,
-            })
-        );
+                read: Some(valid_exact.clone()),
+            });
+            assert_eq!(
+                of_store(&limited, 1, found).earlier,
+                Some(Earlier {
+                    title: None,
+                    text: Some("before".into()),
+                    read: None,
+                }),
+                "{scopes:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn remote_earlier_read_withholds_unvalidated_links_without_losing_sketch() {
+        let batch_only = scoped_ctx(&["core_recall", "resource:memories"]);
+        let s1_a = crate::new_memory_uuid(1);
+        let s1_b = crate::new_memory_uuid(1);
+        let s2 = crate::new_memory_uuid(2);
+        let s0 = crate::new_memory_uuid(0);
+        let over_cap = (0..=crate::read_models::EARLIER_VERSIONS_MAX)
+            .map(|_| crate::new_memory_uuid(1).to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+
+        let run = |read: &str| {
+            let mut found = sketch(1, EntityKind::Fact, RecallReason::Question, "theirs");
+            found.earlier = Some(Earlier {
+                title: None,
+                text: Some("before".into()),
+                read: Some(read.into()),
+            });
+            let recalled = StoreRecall::of(&batch_only, 1, recalled(vec![found]), &ASKED)
+                .expect("sketch is kept even when earlier.read is invalid");
+            assert_eq!(recalled.matches.memories.len(), 1);
+            recalled.matches.memories[0]
+                .earlier
+                .clone()
+                .expect("earlier text is kept")
+        };
+
+        let canonical = format!("proxiima://memories?ids={s1_a},{s1_b}");
+        for valid in [
+            canonical.clone(),
+            format!("{canonical}&version=exact"),
+            format!("proxiima://memories?version=exact&ids={s1_a},{s1_b}"),
+        ] {
+            assert_eq!(
+                run(&valid),
+                Earlier {
+                    title: None,
+                    text: Some("before".into()),
+                    read: Some(canonical.clone()),
+                },
+                "{valid}"
+            );
+        }
+
+        for invalid in [
+            format!("proxiima://memories?ids={s1_a}&version=head"),
+            format!("proxiima://memories?version=head&ids={s1_a}"),
+            format!("proxiima://memories?ids={s1_a}&version=exact&version=exact"),
+            format!("proxiima://memories?ids={s1_a}&extra=1"),
+            format!("proxiima://goal/{s1_a}"),
+            format!("proxiima://goal/{s1_a}/versions"),
+            format!("proxiima://memory/{s1_a}"),
+            "proxiima://memories/forgotten".into(),
+            "its address".into(),
+            format!("proxiima://memories?ids={s2}"),
+            format!("proxiima://memories?ids={s0}"),
+            format!("proxiima://memories?ids={s1_a},{s2}"),
+            format!("proxiima://memories?ids={over_cap}"),
+            "proxiima://memories?ids=".into(),
+        ] {
+            assert_eq!(
+                run(&invalid),
+                Earlier {
+                    title: None,
+                    text: Some("before".into()),
+                    read: None,
+                },
+                "invalid link must be withheld: {invalid}"
+            );
+        }
     }
 
     /// Remote memories and turns get locally computed memory URIs when the
