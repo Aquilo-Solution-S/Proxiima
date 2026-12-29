@@ -533,7 +533,7 @@ fn push_capture_table(out: &mut String, s: Surface) {
     if s.has_goal_reads() {
         let mut reads = Vec::new();
         if s.get_goals {
-            reads.push("`proxiima://goals` (`?state=…&space=…`)");
+            reads.push("`proxiima://goals?include_text=true` (`&state=…&space=…`)");
         }
         if s.get_goal {
             reads.push("`proxiima://goal/{id}`");
@@ -544,7 +544,9 @@ fn push_capture_table(out: &mut String, s: Surface) {
         if s.goal_versions {
             reads.push("`proxiima://goal/{id}/versions`");
         }
-        let scope = if s.get_goal || s.goal_surroundings {
+        let scope = if s.goal_surroundings && !(s.get_goal || s.get_goals || s.goal_versions) {
+            "links, children, bound work"
+        } else if s.get_goal || s.goal_surroundings {
             "prompt text, state, evidence, motivations, children, bound work"
         } else {
             "prompt text, state, evidence, motivations"
@@ -865,7 +867,7 @@ fn goal_lifecycle_guide(s: Surface) -> Vec<(&'static str, String)> {
         (
             a::CORE_GOAL_DECOMPOSE,
             "- **decompose** creates Active child Goals under `goal`, which must be an \
-             Active or InProgress goal named by its latest version (`goal` in a Goal read). A child \
+             Active or InProgress goal named by its latest version (`goal` in a full Goal read). A child \
              carries payload fields (`schema_id`, `schema_version`, `title`, `text`, `body`) and `evidence`; \
              `motivated_by`, `space` and the required `idempotency_key` belong to the call, and \
              each child's key derives from that key. The parent keeps its head; the reply holds \
@@ -932,7 +934,7 @@ fn push_goals(out: &mut String, s: Surface, advertised: &BTreeSet<&str>) {
         out.push_str(
             "`core_goal` writes a Goal and its lifecycle. Each `action` takes only the fields the \
              schema lists for it, and every field's bounds are in the schema. A lifecycle action \
-             names the Goal by its latest version. A version's UUID is `goal` in a Goal read and \
+             names the Goal by its latest version. A version's UUID is `goal` in a full Goal read and \
              `handle` in a recall and in the answer of a write, whose `goal_handle` is the series; \
              a version that is not the latest is refused. `idempotency_key` is optional unless the schema requires it for the action; see Idempotency.\n\n",
         );
@@ -1349,23 +1351,38 @@ fn push_tiered_recall(out: &mut String, s: Surface) {
 
 fn push_conversations(out: &mut String, s: Surface) {
     let reads = match (s.search, s.recall) {
-        (true, true) => "A `core_search_memories` with a `query` and a `core_recall` answer",
-        (true, false) => "A `core_search_memories` with a `query` answers",
-        (false, true) => "A `core_recall` answers",
+        (true, true) => {
+            "A `core_search_memories` query without `schema_id` and a `core_recall` query show"
+        }
+        (true, false) => "A `core_search_memories` query without `schema_id` shows",
+        (false, true) => "A `core_recall` query shows",
         (false, false) => return,
     };
     let _ = write!(
         out,
         "## What was said in another tool\n\n\
-         {reads} the conversation turns that match in `conversations.turns`, apart from the \
-         memories. A turn's `turn` holds its `speaker`, the `tool` it was said in and the time \
-         it was said, `said_at`, in a search also its `conversation_id`; `null` means not known. \
-         An answer drawn from a turn names the tool and the day: \"You told Codex on 16 December \
-         that …\". Where \
-         one of them is not known, say what is known and leave the other out; `created_at` is \
-         only when the turn was stored, and so is `occurred_at` where `said_at` is `null`. When \
-         turns disagree, the one with the latest `said_at` \
-         holds. `copies` names the other turns that store the same message."
+         {reads} matching turns in `conversations.turns`, apart from the memories. "
+    );
+    if s.search {
+        out.push_str(
+            "In search results, including listings, `schema_id: \"core/utterance-v1\"` identifies a \
+             turn. Check `omitted` before grouping turns by `conversation_id` or attributing them. ",
+        );
+        if hydrate_read(s).is_some() {
+            out.push_str(
+                "If `turn` is missing, follow the hit's `uri` to read that exact version. ",
+            );
+        }
+        out.push_str(
+            "If `turn` is unavailable, report the gap and ask for exact read access before using it. ",
+        );
+    }
+    out.push_str(
+        "Read `speaker`, `tool` and `said_at` from `turn`. Name the tool and day \
+         when known, as in \"You told Codex on 16 December that …\". A `null` value is unknown. \
+         Leave it out. `created_at` is only when the turn was stored, and so is `occurred_at` \
+         where `said_at` is `null`. When turns disagree, the one with the latest `said_at` \
+         holds. `copies` names the other turns that store the same message.",
     );
     if s.conversation {
         out.push_str(
@@ -1740,6 +1757,47 @@ mod tests {
             assert!(taught(tool), "{tool}");
         }
         assert!(!taught(SearchMemoriesTool::NAME));
+    }
+
+    #[test]
+    fn goal_lookup_offers_full_rows_with_only_the_list() {
+        let guide = how_to_markdown(
+            &BTreeSet::new(),
+            &BTreeSet::from([protocol_resource::GOALS]),
+        );
+        let row = guide
+            .lines()
+            .find(|line| line.starts_with("| List or read goals"))
+            .expect("goal lookup");
+        assert!(row.contains("proxiima://goals?include_text=true"), "{row}");
+        assert!(!guide.contains("proxiima://goal/"));
+        assert!(!row.contains("children"));
+
+        let links = how_to_markdown(
+            &BTreeSet::new(),
+            &BTreeSet::from([protocol_resource::GOAL_SURROUNDINGS]),
+        );
+        assert!(!links.contains("proxiima://goals"));
+        assert!(!links.contains("prompt text"));
+    }
+
+    #[test]
+    fn missing_turn_guidance_uses_only_advertised_exact_reads() {
+        let search = BTreeSet::from([SearchMemoriesTool::NAME]);
+        let recovery = "follow the hit's `uri`";
+        for read in [
+            None,
+            Some(protocol_resource::MEMORY),
+            Some(protocol_resource::MEMORIES),
+        ] {
+            let resources = read.into_iter().collect();
+            let guide = how_to_markdown(&search, &resources);
+            assert!(guide.contains("ask for exact read access"));
+            assert_eq!(guide.contains(recovery), read.is_some(), "{read:?}");
+        }
+        let recall = how_to_markdown(&BTreeSet::from([RecallTool::NAME]), &full_resource_set());
+        assert!(!recall.contains(recovery));
+        assert!(!recall.contains("ask for exact read access"));
     }
 
     /// An action the caller may not run is taught nowhere, and a resource

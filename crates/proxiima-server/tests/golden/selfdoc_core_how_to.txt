@@ -46,7 +46,7 @@ In multi-space hosts, call `core_memory_spaces` before durable memory writes. Us
 | **Relate / connect memories** | derive an Abstraction/Perspective over them — there is no connect verb |
 | Claim what existing memories mean, with a confidence | `core_interpret` → interpretation Perspective |
 | Set an intent / objective to pursue | `core_goal` action=set (+ action=decompose) |
-| List or read goals (prompt text, state, evidence, motivations, children, bound work) | `proxiima://goals` (`?state=…&space=…`) / `proxiima://goal/{id}` / `proxiima://goal/{id}/surroundings` / `proxiima://goal/{id}/versions` |
+| List or read goals (prompt text, state, evidence, motivations, children, bound work) | `proxiima://goals?include_text=true` (`&state=…&space=…`) / `proxiima://goal/{id}` / `proxiima://goal/{id}/surroundings` / `proxiima://goal/{id}/versions` |
 | Retrieve Self / situation-conditioned sketches | `core_recall` (`query` ∪ `subjects`; no sidecar) |
 | Walk provenance / episode siblings | `core_think` (cursor pages, not a stream) |
 | Precision search (tags/schema/words) | `core_search_memories` → `proxiima://memory/{id}` (`?neighbor_edges=structural`) |
@@ -108,7 +108,7 @@ An `idempotency_key` names one request: the same key with the same content repla
 
 ## Goals
 
-`core_goal` writes a Goal and its lifecycle. Each `action` takes only the fields the schema lists for it, and every field's bounds are in the schema. A lifecycle action names the Goal by its latest version. A version's UUID is `goal` in a Goal read and `handle` in a recall and in the answer of a write, whose `goal_handle` is the series; a version that is not the latest is refused. `idempotency_key` is optional unless the schema requires it for the action; see Idempotency.
+`core_goal` writes a Goal and its lifecycle. Each `action` takes only the fields the schema lists for it, and every field's bounds are in the schema. A lifecycle action names the Goal by its latest version. A version's UUID is `goal` in a full Goal read and `handle` in a recall and in the answer of a write, whose `goal_handle` is the series; a version that is not the latest is refused. `idempotency_key` is optional unless the schema requires it for the action; see Idempotency.
 
 - **set** creates an Active goal from a Goal schema (`schema_id`, e.g. `core/simple-text-v1`, listed at `proxiima://schemas?kind=Goal`; an omitted `schema_version` is the registered one), a `title`, a `text` and an optional `body` payload (`{}` by default). `evidence` cites supporting Facts or Abstractions by UUID; `motivated_by` names the exact Perspective versions behind the goal. An omitted `space` is the session default.
 - **modify** changes an Active or InProgress goal. Send only what changes: an omitted `title`, `text` or `schema_id` stays as it is, and a schema with a `body` of its own needs the whole `body` on every modify. An omitted `evidence` or `motivated_by` keeps the links the goal has, and kept evidence is not read again; a list replaces them and an empty list removes them. An omitted `space` is the Goal's owner.
@@ -118,7 +118,7 @@ An `idempotency_key` names one request: the same key with the same content repla
 - **resume** takes a Paused goal back. An omitted `space` is the Goal's owner.
 - **abandon** ends an Active, InProgress or Paused goal and is refused while a child goal is open. An omitted `space` is the Goal's owner.
 - **mark_achieved** closes an Active or InProgress goal and may cite completion `evidence` (Fact or Abstraction UUIDs), added after the evidence the goal has. A goal with child goals needs every child Achieved or Abandoned, so close children before the parent. An omitted `space` is the Goal's owner.
-- **decompose** creates Active child Goals under `goal`, which must be an Active or InProgress goal named by its latest version (`goal` in a Goal read). A child carries payload fields (`schema_id`, `schema_version`, `title`, `text`, `body`) and `evidence`; `motivated_by`, `space` and the required `idempotency_key` belong to the call, and each child's key derives from that key. The parent keeps its head; the reply holds one head per child. A parent closes only after its children close. An omitted `space` is the parent's owner.
+- **decompose** creates Active child Goals under `goal`, which must be an Active or InProgress goal named by its latest version (`goal` in a full Goal read). A child carries payload fields (`schema_id`, `schema_version`, `title`, `text`, `body`) and `evidence`; `motivated_by`, `space` and the required `idempotency_key` belong to the call, and each child's key derives from that key. The parent keeps its head; the reply holds one head per child. A parent closes only after its children close. An omitted `space` is the parent's owner.
 
 Sharing, publishing and binding take the series or any version of a Goal as `goal`, and return the series:
 
@@ -175,7 +175,7 @@ Discover available reads with `resources/list` and `resources/templates/list`. S
 
 ## What was said in another tool
 
-A `core_search_memories` with a `query` and a `core_recall` answer the conversation turns that match in `conversations.turns`, apart from the memories. A turn's `turn` holds its `speaker`, the `tool` it was said in and the time it was said, `said_at`, in a search also its `conversation_id`; `null` means not known. An answer drawn from a turn names the tool and the day: "You told Codex on 16 December that …". Where one of them is not known, say what is known and leave the other out; `created_at` is only when the turn was stored, and so is `occurred_at` where `said_at` is `null`. When turns disagree, the one with the latest `said_at` holds. `copies` names the other turns that store the same message. The answer can stand beside the turn that matched: read on from it with `proxiima://conversation?from=<memory>`.
+A `core_search_memories` query without `schema_id` and a `core_recall` query show matching turns in `conversations.turns`, apart from the memories. In search results, including listings, `schema_id: "core/utterance-v1"` identifies a turn. Check `omitted` before grouping turns by `conversation_id` or attributing them. If `turn` is missing, follow the hit's `uri` to read that exact version. If `turn` is unavailable, report the gap and ask for exact read access before using it. Read `speaker`, `tool` and `said_at` from `turn`. Name the tool and day when known, as in "You told Codex on 16 December that …". A `null` value is unknown. Leave it out. `created_at` is only when the turn was stored, and so is `occurred_at` where `said_at` is `null`. When turns disagree, the one with the latest `said_at` holds. `copies` names the other turns that store the same message. The answer can stand beside the turn that matched: read on from it with `proxiima://conversation?from=<memory>`.
 
 ## Searching and listing
 

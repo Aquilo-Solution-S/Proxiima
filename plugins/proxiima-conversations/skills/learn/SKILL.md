@@ -41,24 +41,32 @@ is not yours.
    - Otherwise a new pass starts at the newest turn. The `created_at` of the
      first turn you get is its `pass top`.
 
+   Check `omitted` on every page, even when `has_more` is false. A hit with
+   `schema_id: "core/utterance-v1"` is a turn. If its `turn` object is missing,
+   follow the hit's `uri` to read that exact version before grouping or
+   attributing it, even if the snippet looks complete.
+   For a batch read, use the row with the matching `memory` UUID.
+   In `turn`, `speaker` distinguishes the user from the agent,
+   `conversation_id` groups the turns, and `tool` and `said_at` tell where
+   and when it was said. A `null` value is unknown.
+
+   Also read the full text through the hit's `uri` when a snippet shows
+   something to keep or cuts off before the outcome. If a required read
+   has no `uri`, fails or leaves `turn` unavailable, stop before writing
+   this page. Report the gap and ask for exact read access if needed.
+   Leave the marker unchanged so the next run retries the page.
+
    Before you write, list in your answer every `conversation_id` of the page,
    one line each, with how that conversation ended: the day, price, name, place
    or person, or the rule. Each such line becomes a decision or a note now. A
    line may say "nothing" only where the conversation settled nothing. Where
    the page cuts a conversation, read one page of its beginning at
-   `proxiima://conversation?id=<conversation_id>` (percent-encoded) and write it
-   now too.
+   `proxiima://conversation?id=<conversation_id>` (percent-encoded) if
+   advertised and write it now too.
 
-   For the next page, pass the page's `next_cursor` as `cursor`. The pass is
-   finished when a page's `has_more` is false. A page shows each turn's `title`
-   and `snippet`, and in the object `turn`, without a full read: `speaker`
-   (`user` or `agent`) tells the user's words from an agent's,
-   `conversation_id` groups the turns of one conversation, and `tool` and
-   `said_at` tell where and when it was said, `null` where that is not known.
-   Read a turn's full text at `proxiima://memory/{id}` only where a snippet
-   shows something to keep, or is cut off before it shows how the matter ended.
-   Read at most 8 pages in one run: a larger page does not fit into one tool
-   answer, and the rest of the pass waits for the next run.
+   Pass `next_cursor` as `cursor` for the next page. A pass finishes only
+   after all pages through `has_more: false` have been processed. Read at most
+   8 pages per run and leave the rest of the pass for the next run.
 
 3. **Decide what to keep.** Keep what a later session will need and cannot
    get from the code or a document:
@@ -116,6 +124,7 @@ is not yours.
    built the church organ, is on Friday the 22nd at ten".
 
 6. **Write the marker** with `core_remember` and `tags: ["learn-marker"]`.
+   Never advance past an unread turn, even on the last page.
    When a marker exists, give its handle as `supersedes` together with an
    `idempotency_key` you have not used before, such as `learn-marker-` and
    the time now: the tool asks for a new key with `supersedes`. The body:
