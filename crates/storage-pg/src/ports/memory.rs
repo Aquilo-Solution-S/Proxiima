@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use proxiima_core::read_models::{MemorySchemaSpec, MemorySnapshot};
 use proxiima_core::storage_ports::{
@@ -323,10 +323,33 @@ impl MemoryReadPort for PgStorage {
         // The next read takes this one's connection.
         drop(read);
         if let Some(decision) = &mut why.decision {
-            verbs::decision_sentences::put_in_order(&self.platform_scope, &mut decision.sentences)
-                .await?;
+            let decision = std::iter::once(&mut decision.sentences);
+            verbs::decision_sentences::put_in_order(&self.platform_scope, decision).await?;
         }
         Ok(why)
+    }
+
+    async fn decision_sentences(
+        &self,
+        owner_scope: Option<&proxiima_core::OwnerScope>,
+        read_owners: &[OwnerId],
+        memory_ids: &[MemoryId],
+    ) -> Result<HashMap<MemoryId, Vec<proxiima_core::verbs::decision::SentenceRow>>, StorageError>
+    {
+        let mut read = LifecycleRead::begin(&self.pool, owner_scope).await?;
+        let (connection, lifecycle) = read.parts();
+        let mut decisions = verbs::query::decision_sentences_on_connection(
+            connection,
+            lifecycle,
+            read_owners,
+            memory_ids,
+        )
+        .await?;
+        // The next read takes this one's connection.
+        drop(read);
+        verbs::decision_sentences::put_in_order(&self.platform_scope, decisions.values_mut())
+            .await?;
+        Ok(decisions)
     }
 
     async fn load_visible_goal_ids(

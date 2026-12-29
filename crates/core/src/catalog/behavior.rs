@@ -187,6 +187,19 @@ impl<'a> ToolDescriptorView<'a> {
 }
 
 impl ToolCtx {
+    /// Whether [`ScopeGateBehavior`] lets this caller read the core resource
+    /// `resource`. An answer names its address, and shows what it reads, to
+    /// nobody else.
+    #[must_use]
+    pub(crate) fn may_read_resource(&self, resource: &crate::spiice::ResourceContract) -> bool {
+        let declared = resource.declaration();
+        let key = ScopeKey::Resource(resource.key());
+        self.authz().capabilities().admits(&key, declared)
+            && self
+                .authz()
+                .may_run_tool(&self.owner(), declared.owner_access())
+    }
+
     /// Whether every request behavior of this context's registry lets the
     /// caller see `tool` ([`RequestBehavior::visible`]).
     #[must_use]
@@ -594,6 +607,10 @@ mod owner_role_tests {
 
     /// A group viewer: read on everything, write on nothing.
     fn viewer_ctx(tool_owner: OwnerId) -> ToolCtx {
+        ctx_of(tool_owner, Role::viewer())
+    }
+
+    fn ctx_of(tool_owner: OwnerId, role: Role) -> ToolCtx {
         let subject = UserId::new(uuid::Uuid::now_v7());
         let mut registry = SpiiceRegistry::new();
         registry.add_tool_or_panic_for_tests::<DeclaredReadTool>("proxiima-stub");
@@ -601,11 +618,29 @@ mod owner_role_tests {
             tool_owner,
             AuthzContext::for_subject_with_role(
                 subject,
-                [(tool_owner, Role::viewer())],
+                [(tool_owner, role)],
                 AuthPath::HostBearer,
             ),
             Arc::new(registry.freeze_or_panic_for_tests()),
         )
+    }
+
+    /// An answer names a resource to those alone whom the gate lets read it: not
+    /// to who only works the Goals of the space the session is bound to.
+    #[test]
+    fn a_resource_is_named_to_whom_the_gate_lets_read_it() {
+        const WHY: &crate::spiice::ResourceContract =
+            crate::spiice::spiice0::resource(crate::protocol::resource::MEMORY_WHY);
+        let goals_alone = Role::new(crate::AccessCeiling::None, crate::AccessCeiling::None)
+            .expect("reads and writes nothing")
+            .with_goals(crate::GoalAccess::Works);
+        for (role, reads) in [(Role::viewer(), true), (goals_alone, false)] {
+            let ctx = ctx_of(GroupId::new(uuid::Uuid::now_v7()).into(), role);
+            let gate =
+                ScopeGateBehavior::enforce_scope(WHY.scope_key, &serde_json::json!({}), &ctx);
+            assert_eq!(gate.is_ok(), reads, "{gate:?}");
+            assert_eq!(ctx.may_read_resource(WHY), reads);
+        }
     }
 
     /// A read-only role can call a spiice tool that declares itself read-only.

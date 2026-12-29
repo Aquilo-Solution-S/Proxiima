@@ -187,17 +187,13 @@ pub struct CameOf {
     pub at: OffsetDateTime,
 }
 
-/// On an answer that shows the decision `memory` without its reasons: the
-/// address that reads them. `None` for a memory that is no decision, and for a
-/// caller whose tool scope has no such resource.
+/// On an answer that shows the decision `memory`: the address that reads all
+/// its reasons. `None` for a memory that is no decision, and for a
+/// caller the gate would refuse it.
 pub(super) fn why_uri(ctx: &ToolCtx, schema_id: &str, memory: Uuid) -> Option<String> {
     const WHY: &crate::spiice::ResourceContract =
         crate::spiice::spiice0::resource(crate::protocol::resource::MEMORY_WHY);
-    let offered = || {
-        let why = crate::ScopeKey::Resource(WHY.key());
-        ctx.authz().tool_scope().allows(&why)
-    };
-    (schema_id == DecisionV1::SCHEMA_ID && offered())
+    (schema_id == DecisionV1::SCHEMA_ID && ctx.may_read_resource(WHY))
         .then(|| WHY.uri_template.replace("{id}", &memory.to_string()))
 }
 

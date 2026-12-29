@@ -86,7 +86,7 @@ impl Shop {
             .await?)
     }
 
-    /// Every answer that shows these two memories without the reasons of a
+    /// Every answer that shows these two memories without all the reasons of a
     /// decision, with the field that names each one's version.
     async fn shown_memories(
         &self,
@@ -121,6 +121,25 @@ impl Shop {
         }
         shown.push(("memory", each));
         Ok(shown)
+    }
+
+    /// What a recall of `reader` shows as said of each of `decisions`.
+    async fn recalled<const N: usize>(
+        &self,
+        (reader, authz): (OwnerId, &ResolvedAuthz),
+        decisions: [&str; N],
+    ) -> TestResult<[Option<Value>; N]> {
+        let named = json!({"subjects": decisions.to_vec()});
+        let packet = self
+            .env
+            .call_as_member(reader, authz, "core_recall", named)
+            .await?;
+        let sketches = packet["sketches"].as_array().ok_or("sketches")?;
+        Ok(decisions.map(|decision| {
+            let shown = sketches.iter().find(|sketch| sketch["handle"] == *decision);
+            let shown = shown.unwrap_or_else(|| panic!("{decision} is not in {packet}"));
+            shown.get("said").cloned()
+        }))
     }
 
     pub(super) async fn colleague_calls(&self, tool: &str, args: Value) -> TestResult<Value> {
@@ -543,8 +562,8 @@ async fn decision_why_shows_a_proven_and_a_noted_sentence() -> TestResult {
     Ok(())
 }
 
-/// An answer shows a decision without its reasons, so it names the resource
-/// that reads them, to a caller whose token reaches it.
+/// An answer that shows a decision names the resource that reads its reasons,
+/// to a caller whose token reaches it, and a recall shows them the start.
 #[tokio::test]
 async fn decision_is_shown_with_the_address_of_its_reasons() -> TestResult {
     let shop = Shop::new("proxiima_decision_address").await?;
@@ -563,6 +582,12 @@ async fn decision_is_shown_with_the_address_of_its_reasons() -> TestResult {
             |palette: &[&str]| super::host_authz(&shop.person, super::palette_of(palette));
         let offered = limited(&[&readers[..], &["resource:memory-why"]].concat());
         let unoffered = limited(&readers);
+        let said = json!([{"speaker": "person", "text": QUEUE},
+                          {"speaker": "person", "text": FIFTEEN}]);
+        for (reader, expected) in [(&shop.me, Some(&said)), (&unoffered, None)] {
+            let [shown] = shop.recalled((shop.person, reader), [&decision]).await?;
+            assert_eq!(shown.as_ref(), expected);
+        }
         for (reader, expected) in [
             (&shop.me, Some(&address)),
             (&offered, Some(&address)),
@@ -718,6 +743,9 @@ async fn decision_moved_to_a_group_leaves_no_word_handle_or_conversation() -> Te
     );
 
     // The sayer still reads their own sentences, and that the group has none.
+    assert_eq!(shop.recalled(colleague, [&decision]).await?, [None]);
+    let [recalled] = shop.recalled((shop.person, &shop.me), [&decision]).await?;
+    assert_eq!(recalled.ok_or("said")?[0]["text"], QUEUE);
     let mine = shop.why(&decision).await?;
     assert_eq!(texts(&mine), [QUEUE, FIFTEEN]);
     assert_eq!(mine["sentences"]["items"][0]["given"], false);
@@ -881,6 +909,11 @@ async fn decision_deleted_sentence_shows_as_deleted_to_its_sayer_alone() -> Test
     assert_eq!(texts(&mine), [FIFTEEN]);
     assert_eq!(mine["sentences"]["deleted"], 1);
     assert_eq!(mine["sentences"]["not_readable"], 0);
+    let [recalled] = shop.recalled((shop.person, &shop.me), [&decision]).await?;
+    assert_eq!(
+        recalled,
+        Some(json!([{"speaker": "person", "text": FIFTEEN}]))
+    );
 
     // The next version still tells its writer, and nobody else.
     let change = json!({"statement": "Pickup slots are 20 minutes", "supersedes": decision});
@@ -1123,6 +1156,7 @@ async fn decision_seen_through_a_goal_shows_only_a_count() -> TestResult {
     let authz = super::space_authz(guest, vec![guest], Role::viewer());
     assert!(shop.found_by_words(&shop.me).await?.contains(&decision));
     assert_eq!(shop.found_by_words(&authz).await?, [note]);
+    assert_eq!(shop.recalled((guest, &authz), [&decision]).await?, [None]);
 
     // Under the row policies alone the guest reads the statement and the slots,
     // which open no row.
@@ -1249,6 +1283,56 @@ async fn decision_corrected_by_a_viewer_stays_private() -> TestResult {
         assert!(!export.contains(&handle_of(&corrected)?), "{export}");
     }
     assert_eq!(group().await?, before, "the group reads nothing new");
+    shop.env.shutdown().await;
+    Ok(())
+}
+
+/// A recall of several decisions orders each by its own sentences. The first
+/// lost the place of its first sentence with the person who said it, and the
+/// second holds a later sentence of the same number.
+#[tokio::test]
+async fn decisions_recalled_together_keep_their_own_order() -> TestResult {
+    const LATER: &str = "The bell is too loud.";
+    let shop = Shop::new("proxiima_decision_together").await?;
+    let group = shop.group.into_inner();
+    let share = |made: &Value| -> TestResult<Value> {
+        let (decision, give) = (handle_of(made)?, [slot(made, 0)]);
+        Ok(json!({"action": "share", "decision": decision, "give": give, "to": group}))
+    };
+    // The version the group holds: a new one where a correction joined its own.
+    let holds = |made: &Value, shared: &Value| handle_of(shared).or_else(|_| handle_of(made));
+    let person = |words: &str| json!([{"said": words, "speaker": "person"}]);
+    let first = json!({"statement": SLOTS, "rests_on": person(QUEUE)});
+    let first = shop.call(DECIDE, first).await?;
+    let shared = shop.call("core_share", share(&first)?).await?;
+    let first = holds(&first, &shared)?;
+    let more = json!({"statement": SLOTS, "supersedes": first, "rests_on": person(FIFTEEN)});
+    let bell = json!({"statement": "The bell goes", "rests_on": person(LATER)});
+    let mut held = Vec::new();
+    for decision in [more, bell] {
+        let made = shop.colleague_calls(DECIDE, decision).await?;
+        let shared = shop.colleague_calls("core_share", share(&made)?).await?;
+        held.push(holds(&made, &shared)?);
+    }
+    let (system, person) = (shop.env.system(), shop.person.as_user());
+    let erase = shop
+        .env
+        .engine()
+        .erase_personal_owner(&system, person, "together".into());
+    erase.await?;
+
+    let colleague = (shop.colleague, &shop.theirs);
+    let recalled = shop.recalled(colleague, [&held[0], &held[1]]).await?;
+    let said = |text: &str| json!({"speaker": "person", "text": text});
+    assert_eq!(
+        recalled,
+        [
+            Some(json!([said(QUEUE), said(FIFTEEN)])),
+            Some(json!([said(LATER)]))
+        ]
+    );
+    let alone = shop.colleague_why(&held[0]).await?;
+    assert_eq!(texts(&alone), [QUEUE, FIFTEEN]);
     shop.env.shutdown().await;
     Ok(())
 }

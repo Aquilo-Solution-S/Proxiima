@@ -379,6 +379,40 @@ pub(crate) async fn why_rows_on_connection(
     })
 }
 
+/// The sentences of each live decision among `memories`, as
+/// [`why_rows_on_connection`] reads them.
+pub(crate) async fn decision_sentences_on_connection(
+    connection: &mut PgConnection,
+    _forgotten_too: &PgLifecycleScope,
+    read_owners: &[OwnerId],
+    memories: &[MemoryId],
+) -> Result<HashMap<MemoryId, Vec<SentenceRow>>, StorageError> {
+    let owners: Vec<Uuid> = read_owners.iter().map(|owner| owner.into_inner()).collect();
+    let memories: Vec<Uuid> = memories.iter().map(|memory| memory.into_inner()).collect();
+    let listed: Vec<(Uuid, Vec<Uuid>)> = sqlx::query_as(
+        "SELECT s.t, s.sentences
+           FROM proxiima_core.decision_statement s
+           JOIN proxiima_core.live_memory live ON live.t = s.t
+          WHERE s.t = ANY($1::uuid[])",
+    )
+    .bind(&memories)
+    .fetch_all(&mut *connection)
+    .await
+    .map_err(map_err)?;
+    let mut slots: Vec<Uuid> = listed.iter().flat_map(|(_, slots)| slots.clone()).collect();
+    slots.sort_unstable();
+    slots.dedup();
+    let sentences = sentence_rows(connection, &owners, slots).await?;
+    let of = |slots: Vec<Uuid>| {
+        let rows = sentences.iter().filter(|row| slots.contains(&row.slot));
+        rows.cloned().collect()
+    };
+    Ok(listed
+        .into_iter()
+        .map(|(decision, slots)| (MemoryId::new(decision), of(slots)))
+        .collect())
+}
+
 /// What `kind` of `proxiima_core.owners` names.
 fn space_kind(kind: &str) -> Result<SpaceKind, StorageError> {
     match kind {

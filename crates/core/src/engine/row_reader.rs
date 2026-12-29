@@ -322,20 +322,39 @@ impl RowReader<'_> {
         &self,
         memory_id: MemoryId,
     ) -> Result<crate::verbs::decision::WhyRows, ProtocolError> {
-        let held = self.authz.readable_owners(MemoryKind::Fact);
-        let spaces: Vec<OwnerId> = self
-            .owners
-            .iter()
-            .copied()
-            .filter(|owner| held.contains(owner))
-            .collect();
         why_rows_authorized(
             &self.engine.storage.query,
             self.authz.owner_scope(),
-            &spaces,
+            &self.held_spaces(),
             memory_id,
         )
         .await
+    }
+
+    /// The sentences of those of `memory_ids` that are decisions, as
+    /// [`Self::why_rows`] reads them for one.
+    pub(crate) async fn decision_sentences(
+        &self,
+        memory_ids: &[MemoryId],
+    ) -> Result<HashMap<MemoryId, Vec<crate::verbs::decision::SentenceRow>>, ProtocolError> {
+        if memory_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        self.engine
+            .storage
+            .query
+            .memory_read
+            .decision_sentences(self.authz.owner_scope(), &self.held_spaces(), memory_ids)
+            .await
+            .map_err(|err| super::errors::internal_storage_error("decision_sentences", &err))
+    }
+
+    /// The spaces the caller reads, without those of which a Goal opens single
+    /// memories.
+    fn held_spaces(&self) -> Vec<OwnerId> {
+        let held = self.authz.readable_owners(MemoryKind::Fact);
+        let owners = self.owners.iter().copied();
+        owners.filter(|owner| held.contains(owner)).collect()
     }
 
     /// [`Engine::lineage_nodes`].

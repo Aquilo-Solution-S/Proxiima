@@ -184,9 +184,9 @@ pub(super) async fn goals_to_read(
     reader: &crate::row_reader::RowReader<'_>,
     ids: &[crate::MemoryId],
 ) -> Vec<uuid::Uuid> {
-    let offered = crate::ScopeKey::parse(crate::protocol::resource::GOAL)
-        .is_ok_and(|goal| ctx.authz().tool_scope().allows(&goal));
-    if !offered {
+    const GOAL: &crate::spiice::ResourceContract =
+        crate::spiice::spiice0::resource(crate::protocol::resource::GOAL);
+    if !ctx.may_read_resource(GOAL) {
         return Vec::new();
     }
     reader.goals_among(ids).await

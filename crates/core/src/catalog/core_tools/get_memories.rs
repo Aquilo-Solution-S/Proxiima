@@ -57,12 +57,11 @@ pub struct GetMemoriesOutput {
 pub(super) fn memories_uri(ctx: &ToolCtx, versions: &[MemoryId]) -> Option<String> {
     const MEMORIES: &crate::spiice::ResourceContract =
         crate::spiice::spiice0::resource(crate::protocol::resource::MEMORIES);
-    let read = crate::ScopeKey::Resource(MEMORIES.key());
     let ids: Vec<String> = versions
         .iter()
         .map(|version| version.into_inner().to_string())
         .collect();
-    (!ids.is_empty() && ctx.authz().tool_scope().allows(&read)).then(|| {
+    (!ids.is_empty() && ctx.may_read_resource(MEMORIES)).then(|| {
         MEMORIES
             .uri_template
             .replace("{?ids}", &format!("?ids={}", ids.join(",")))

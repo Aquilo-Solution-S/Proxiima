@@ -203,10 +203,12 @@ them alone. `proven` says that the words stand in a stored turn, not who
 said them. The read serves every other memory too, with
 `"state": "not_a_decision"` in `sentences`.
 
-A recall, a search and a memory read show a decision without its reasons, so
-there a decision of this store carries `why`: this address, filled in. No other
-memory has the field, and no memory has it for a token whose scope lacks the
-resource.
+A recall, a search and a memory read show a decision of this store with `why`:
+this address, filled in. No other memory has the field, and no memory has it for
+a token whose scope lacks the resource. Beside it a recall shows in `said` the
+sentences the caller may read, in the order said: who spoke and the words, all
+together at most [`Proxiima.Query.recallTextChars`](ledger.md#query) characters
+and `…` where one is cut.
 
 Before revising or forgetting a memory, read
 `proxiima://memory/{id}/impact` with its exact version UUID. For each link,

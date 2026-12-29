@@ -362,6 +362,22 @@ pub trait MemoryReadPort: Send + Sync {
             "storage backend does not implement the why read".into(),
         ))
     }
+
+    /// The sentences of those of `memory_ids` that are decisions, as
+    /// [`Self::why_rows`] reads them for one.
+    async fn decision_sentences(
+        &self,
+        _owner_scope: Option<&OwnerScope>,
+        _read_owners: &[OwnerId],
+        _memory_ids: &[MemoryId],
+    ) -> Result<
+        std::collections::HashMap<MemoryId, Vec<crate::verbs::decision::SentenceRow>>,
+        StorageError,
+    > {
+        Err(StorageError::Internal(
+            "storage backend does not implement the sentences of decisions".into(),
+        ))
+    }
 }
 
 #[async_trait::async_trait]

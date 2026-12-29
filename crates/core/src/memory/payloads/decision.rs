@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 
 /// A decision, with the sentences it rests on.
 ///
-/// Every reader of the memory gets the statement. The sentences are read
-/// through the why alone, which shows each reader the ones they may read, so
+/// Every reader of the memory gets the statement. The sentences are read apart,
+/// by the why and by a recall, which show each reader the ones they may read, so
 /// [`Self::basis`] never leaves with the payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct DecisionV1 {

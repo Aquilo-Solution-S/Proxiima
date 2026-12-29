@@ -2,7 +2,7 @@
 //! one that follows the decision is blanked here, and the search text of every
 //! decision that lists it follows.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use proxiima_core::verbs::decision::{
     CorrectionJoin, GiveOutcome, GiveRefused, Given, GivenChange, Original, SentenceRow,
@@ -386,38 +386,56 @@ async fn number(
     Ok(())
 }
 
-/// Put the sentences a reader has words of first, in the order said
+/// Put the sentences a reader has words of first in each decision, in the order said
 /// (`Causa.Decisions.every_read_is_in_the_order_said`). The rows a reader gets
 /// do not tell it: the place is with the sayer, and a number says nothing about
-/// a sentence that another space holds. `rows` were read as the reader may
-/// read them, and nothing but their order comes back.
-pub(crate) async fn put_in_order(
+/// a sentence that another space holds. `decisions` were read as the reader may
+/// read them, and nothing but their order comes back. Each is ordered by its own
+/// sentences alone.
+pub(crate) async fn put_in_order<'a>(
     platform: &PgPlatformScope,
-    rows: &mut [SentenceRow],
+    decisions: impl Iterator<Item = &'a mut Vec<SentenceRow>>,
 ) -> Result<(), StorageError> {
-    let shown: Vec<Uuid> = rows
-        .iter()
-        .filter(|row| row.shown().words().is_some())
-        .map(|row| row.slot)
-        .collect();
-    let line = if shown.len() > 1 {
+    let mut decisions: Vec<_> = decisions.collect();
+    let (mut of, mut slots) = (Vec::new(), Vec::new());
+    for (decision, rows) in (0_i64..).zip(&decisions) {
+        let shown = rows.iter().filter(|row| row.shown().words().is_some());
+        for row in shown {
+            of.push(decision);
+            slots.push(row.slot);
+        }
+    }
+    // One sentence alone is in order.
+    let lines: Vec<(i64, Vec<Uuid>)> = if of.windows(2).any(|two| two[0] == two[1]) {
         let mut read = platform.begin_read().await?;
-        sqlx::query_scalar(concat!(
-            with_places!("s.slot = ANY($1::uuid[])"),
+        sqlx::query_as(concat!(
+            "SELECT listed.decision, ARRAY(",
+            with_places!("s.slot = ANY(listed.slots)"),
             "SELECT slot FROM placed ",
-            by_place!()
+            by_place!(),
+            ") FROM (SELECT decision, array_agg(slot) AS slots
+                       FROM unnest($1::bigint[], $3::uuid[]) AS shown(decision, slot)
+                      GROUP BY decision) listed"
         ))
-        .bind(&shown)
+        .bind(&of)
         .bind(Vec::<Uuid>::new())
+        .bind(&slots)
         .fetch_all(&mut *read)
         .await
         .map_err(map_err)?
     } else {
-        shown
+        let alone = of.into_iter().zip(slots);
+        alone
+            .map(|(decision, slot)| (decision, vec![slot]))
+            .collect()
     };
-    let place = |row: &SentenceRow| line.iter().position(|slot| *slot == row.slot);
-    // One that was erased since its row was read stands with the unread ones.
-    rows.sort_by_key(|row| (place(row).unwrap_or(line.len()), row.slot));
+    let lines: HashMap<i64, Vec<Uuid>> = lines.into_iter().collect();
+    for (decision, rows) in (0_i64..).zip(&mut decisions) {
+        let line = lines.get(&decision).map_or(&[][..], Vec::as_slice);
+        let place = |row: &SentenceRow| line.iter().position(|slot| *slot == row.slot);
+        // One that was erased since its row was read stands with the unread ones.
+        rows.sort_by_key(|row| (place(row).unwrap_or(line.len()), row.slot));
+    }
     Ok(())
 }
 

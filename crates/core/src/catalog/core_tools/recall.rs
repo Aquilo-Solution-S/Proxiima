@@ -13,11 +13,12 @@ use crate::MemoryId;
 use crate::engine::GetMemoriesReadRequest;
 use crate::protocol::tool as protocol_tool;
 use crate::read_models::{EARLIER_VERSIONS_MAX, MemorySnapshot};
+use crate::verbs::decision::SentenceRow;
 use crate::verbs::goal_write::GoalState;
 use crate::verbs::query::{
     EntityKind, GoalMotivationFilter, GoalRow, QueryRequest, SupersessionStatus,
 };
-use crate::{GoalHandle, GoalId, MemoryKind, NextTurn, Tool, ToolCtx, ToolError};
+use crate::{GoalHandle, GoalId, MemoryKind, NextTurn, SentenceSpeaker, Tool, ToolCtx, ToolError};
 use uuid::Uuid;
 
 use super::get_memories::memories_uri;
@@ -203,6 +204,11 @@ pub struct RecallSketch {
     /// rests on and the version it replaced. Absent on every other memory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
+    /// Beside `why`: the sentences the decision rests on, in the order said, as
+    /// far as they fit in the length of a `text`. `why` reads all of them, with
+    /// day and tool. Absent where the caller may read none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub said: Vec<SaidSentence>,
     /// On a memory that was revised: what it said before. Absent where nothing
     /// readable came before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -211,6 +217,32 @@ pub struct RecallSketch {
     /// kind and on a subject that names an earlier version of a Goal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<GoalState>,
+}
+
+/// A sentence a decision rests on.
+#[derive(Debug, Serialize, Deserialize, JsonSchema, Clone, PartialEq, Eq)]
+pub struct SaidSentence {
+    pub speaker: SentenceSpeaker,
+    /// `…` where it is cut.
+    pub text: String,
+}
+
+/// The first `TEXT_CHARS` characters of what `rows` show their reader
+/// (`Proxiima.Decisions.shows`).
+fn start_of_sentences(rows: &[SentenceRow]) -> Vec<SaidSentence> {
+    let mut left = TEXT_CHARS;
+    let mut said = Vec::new();
+    for sentence in rows.iter().filter_map(|row| row.shown().words()) {
+        if left == 0 {
+            break;
+        }
+        said.push(SaidSentence {
+            speaker: sentence.speaker,
+            text: start(&sentence.words, left),
+        });
+        left = left.saturating_sub(sentence.words.chars().count());
+    }
+    said
 }
 
 /// What a revised memory said before.
@@ -415,12 +447,26 @@ async fn read_shown(
     let memories = async {
         let memories = read(ids(false).map(MemoryId::new).collect()).await?;
         let last = |memory: &MemorySnapshot| memory.earlier.first().copied();
-        let replaced = read(memories.iter().filter_map(last).collect()).await?;
-        let replaced: HashMap<_, _> = replaced
-            .into_iter()
-            .map(|memory| (memory.memory_id, memory))
+        let replaced = async { read(memories.iter().filter_map(last).collect()).await };
+        let still_shown = |memory: &MemorySnapshot| {
+            let version = (memory.memory_id.into_inner(), memory.owner);
+            let mut shown = shown.iter();
+            shown.any(|entry| (entry.handle, entry.owner) == version)
+        };
+        // Read for whom `why` may be read, and for no other.
+        let decisions: Vec<_> = memories
+            .iter()
+            .filter(|memory| address_of_why(ctx, memory).is_some() && still_shown(memory))
+            .map(|memory| memory.memory_id)
             .collect();
-        Ok((memories, replaced))
+        let said = async { Ok(reader.decision_sentences(&decisions).await?) };
+        let (replaced, said) = futures::future::try_join(replaced, said).await?;
+        let replaced = replaced.into_iter();
+        let beside = Beside {
+            replaced: replaced.map(|memory| (memory.memory_id, memory)).collect(),
+            said,
+        };
+        Ok((memories, beside))
     };
     let goals = async {
         let versions: Vec<_> = ids(true).map(GoalId::new).collect();
@@ -429,20 +475,33 @@ async fn read_shown(
         }
         Ok(reader.goals(&goal_versions(versions)).await?.goals)
     };
-    let ((memories, replaced), goals) = futures::future::try_join(memories, goals).await?;
-    Ok(told(ctx, shown, memories, &replaced, goals))
+    let ((memories, beside), goals) = futures::future::try_join(memories, goals).await?;
+    Ok(told(ctx, shown, memories, &beside, goals))
 }
 
-/// `shown` with what `read` says of its memories, `replaced` of the versions
-/// they replaced and `goals` of its Goals: the start of their text, who said a
-/// turn and when, where a decision's reasons are and what a revised memory said
-/// before. A memory that was forgotten or handed to another space since it was
+fn address_of_why(ctx: &ToolCtx, memory: &MemorySnapshot) -> Option<String> {
+    let version = memory.memory_id.into_inner();
+    why_uri(ctx, memory.schema_id.as_str(), version)
+}
+
+/// What is read beside the shown memories.
+#[derive(Default)]
+struct Beside {
+    /// The versions they replaced.
+    replaced: HashMap<MemoryId, MemorySnapshot>,
+    /// What the decisions among them rest on.
+    said: HashMap<MemoryId, Vec<SentenceRow>>,
+}
+
+/// `shown` with what `read` and `beside` say of its memories and `goals` of its
+/// Goals: the start of their text, who said a turn and when, a decision's
+/// reasons and what a revised memory said before. A memory that was forgotten or handed to another space since it was
 /// found is left out, and so is a Goal the caller can read no more.
 fn told(
     ctx: &ToolCtx,
     mut shown: Vec<Entry>,
     read: Vec<MemorySnapshot>,
-    replaced: &HashMap<MemoryId, MemorySnapshot>,
+    beside: &Beside,
     goals: Vec<GoalRow>,
 ) -> Vec<Entry> {
     let mut goals: HashMap<Uuid, GoalRow> = goals
@@ -464,11 +523,13 @@ fn told(
         let Some(memory) = read.remove(&(entry.handle, entry.owner)) else {
             return false;
         };
-        entry.why = why_uri(ctx, memory.schema_id.as_str(), entry.handle);
+        entry.why = address_of_why(ctx, &memory);
         entry.earlier = memory
             .earlier
             .first()
-            .and_then(|last| Earlier::of(ctx, replaced.get(last)?));
+            .and_then(|last| Earlier::of(ctx, beside.replaced.get(last)?));
+        let said = beside.said.get(&memory.memory_id);
+        entry.said = said.map_or_else(Vec::new, |rows| start_of_sentences(rows));
         entry.turn = memory
             .payload
             .as_ref()
@@ -810,6 +871,7 @@ struct Entry {
     text: Option<String>,
     turn: Option<SaidBy>,
     why: Option<String>,
+    said: Vec<SaidSentence>,
     earlier: Option<Earlier>,
     state: Option<GoalState>,
 }
@@ -828,6 +890,7 @@ impl Entry {
             reason: self.reason,
             turn: self.turn,
             why: self.why,
+            said: self.said,
             earlier: self.earlier,
             state: self.state,
         }
@@ -969,6 +1032,7 @@ impl Packet {
             text: None,
             turn: None,
             why: None,
+            said: Vec::new(),
             earlier: None,
             state: None,
         });
@@ -1097,7 +1161,11 @@ fn truncate_sketch(text: &str) -> String {
 
 /// The first `TEXT_CHARS` characters of `body`, marked where more follows.
 fn start_of(body: &str) -> String {
-    let (mut start, cut) = super::search_memories::truncate_body(body.trim(), TEXT_CHARS);
+    start(body, TEXT_CHARS)
+}
+
+fn start(body: &str, chars: usize) -> String {
+    let (mut start, cut) = super::search_memories::truncate_body(body.trim(), chars);
     if cut {
         start.push('…');
     }
@@ -1267,7 +1335,7 @@ mod tests {
             &ctx,
             packet.finish(None, 4),
             now,
-            &HashMap::new(),
+            &Beside::default(),
             Vec::new(),
         )
         .into_iter()
@@ -1275,6 +1343,39 @@ mod tests {
         .collect();
 
         assert_eq!(shown, [("kept".into(), Some("its body".into()))]);
+    }
+
+    #[test]
+    fn the_sentences_of_a_decision_share_the_length_of_one_text() {
+        let row = |words: String| SentenceRow {
+            slot: Uuid::new_v4(),
+            home: None,
+            given: Some(crate::Sentence {
+                words,
+                speaker: SentenceSpeaker::Person,
+                proof: crate::SentenceProof::Typed,
+                said_at: None,
+                tool: crate::ConversationTool::Unknown,
+                answers: None,
+                recorded_apart: false,
+            }),
+            original: None,
+        };
+        let unread = SentenceRow {
+            given: None,
+            ..row(String::new())
+        };
+        let (half, most) = ("a".repeat(TEXT_CHARS / 2), "b".repeat(TEXT_CHARS));
+        let rows = [
+            row(half.clone()),
+            unread,
+            row(most.clone()),
+            row("c".into()),
+        ];
+        let said = start_of_sentences(&rows).into_iter();
+        let said: Vec<_> = said.map(|sentence| sentence.text).collect();
+        let rest = TEXT_CHARS - half.len();
+        assert_eq!(said, [half, format!("{}…", &most[..rest])]);
     }
 
     #[test]
@@ -1447,6 +1548,7 @@ mod wire_tests {
             reason: RecallReason::CueTouch,
             turn: None,
             why: None,
+            said: Vec::new(),
             earlier: None,
             state: None,
         };
