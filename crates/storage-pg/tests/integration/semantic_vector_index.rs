@@ -26,11 +26,13 @@ use uuid::Uuid;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-/// The reference index, recording each window the store asks for.
+/// The reference index, recording each window the store asks for and the exact
+/// versions it names.
 #[derive(Default)]
-struct RecordingIndex {
+pub(super) struct RecordingIndex {
     inner: InMemoryVectorIndex,
     windows: Mutex<Vec<u32>>,
+    pub(super) versions_named: Mutex<Vec<Vec<MemoryId>>>,
     put_batches: AtomicUsize,
     puts: AtomicUsize,
     reported_bound: Option<CandidateBound>,
@@ -105,6 +107,8 @@ impl VectorIndex for RecordingIndex {
         window: u32,
     ) -> Result<proxiima_core::storage_ports::VectorCandidatePage, StorageError> {
         self.windows.lock().unwrap().push(window);
+        let versions = filter.memories.clone();
+        self.versions_named.lock().unwrap().push(versions);
         let before = self
             .before_window
             .lock()

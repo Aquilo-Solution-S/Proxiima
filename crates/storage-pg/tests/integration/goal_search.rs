@@ -8,20 +8,25 @@ use proxiima_core::storage_ports::{
     VectorKey, VectorMetadataTarget,
 };
 use proxiima_core::test_fixtures::{authenticated_context, owner_scope_for_tests};
-use proxiima_core::verbs::query::{EntityKind, MemorySearchRequest, MemorySearchScope, SearchMode};
+use proxiima_core::verbs::query::{
+    EntityKind, MemorySearchRequest, MemorySearchScope, SearchMode, SupersessionStatus,
+};
 use proxiima_core::verbs::schema::PayloadKind;
 use proxiima_core::{
     AccessCeiling, AuthPath, AuthzContext, EmbeddableEntityRef, EmbeddingDim, EmbeddingSpace,
-    GoalAccess, GoalId, OwnerId, OwnerScope, Role, SpaceVector, UserId,
+    GoalAccess, GoalId, GroupId, OwnerId, OwnerScope, Relation, Role, SpaceVector, StorageError,
+    UserId,
 };
 use proxiima_pg_testkit::{db_url, drop_db};
-use proxiima_storage_pg::PgStorage;
 use proxiima_storage_pg::projection::ensure_projection_schema;
 use proxiima_storage_pg::test_fixtures::{
-    EmbeddingTarget, TestGoal, TestNote, create_core_db, create_embedding_of, create_user,
-    fresh_pg, fresh_pg_host_index, insert_goal_grant,
+    EmbeddingTarget, TestGoal, TestNote, add_member, create_core_db, create_embedding_of,
+    create_group, create_user, fresh_pg, fresh_pg_host_index, insert_goal_grant,
 };
+use proxiima_storage_pg::{PgStorage, begin_owner_transaction, publish_embedding_route_revisions};
 use uuid::Uuid;
+
+use super::semantic_vector_index::RecordingIndex;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -58,14 +63,34 @@ fn direct(reader: UserId) -> AuthzContext {
     authenticated_context(AuthzContext::for_subject(reader, AuthPath::HostBearer))
 }
 
-/// `guest` may read the Goal `handle` and nothing else of `owner`.
-async fn share(pg: &PgStorage, owner: OwnerId, handle: Uuid, guest: UserId) -> TestResult {
+/// `guest`, a person or a group, may read the Goal `handle` and nothing else of `owner`.
+async fn share(pg: &PgStorage, owner: OwnerId, handle: Uuid, guest: Uuid) -> TestResult {
     let mut platform = pg.platform_scope_for_host().begin().await?;
     let reads = Role::new(AccessCeiling::None, AccessCeiling::None)?.with_goals(GoalAccess::Reads);
-    let (guest, by) = (guest.into_inner(), owner.into_inner());
-    insert_goal_grant(&mut *platform, handle, guest, by, reads).await?;
+    insert_goal_grant(&mut *platform, handle, guest, owner.into_inner(), reads).await?;
     platform.commit().await?;
     Ok(())
+}
+
+/// `member` with `role` in the space of `owner`.
+fn in_space(member: UserId, owner: OwnerId, role: Role) -> AuthzContext {
+    let roles = [(owner, role)];
+    let member = AuthzContext::for_subject_with_role(member, roles, AuthPath::HostBearer);
+    authenticated_context(member)
+}
+
+/// How many spaces' route rows `reader` reads.
+async fn route_rows(pg: &PgStorage, reader: &OwnerScope) -> TestResult<i64> {
+    let mut tx = begin_owner_transaction(&pg.clone_pool_for_backend(), reader).await?;
+    let rows = "SELECT count(*) FROM proxiima_core.embedding_route_revisions";
+    Ok(sqlx::query_scalar(rows).fetch_one(&mut *tx).await?)
+}
+
+/// The entities whose record of vectors `reader` reads, oldest first.
+async fn vector_heads(pg: &PgStorage, reader: &OwnerScope) -> TestResult<Vec<Uuid>> {
+    let mut tx = begin_owner_transaction(&pg.clone_pool_for_backend(), reader).await?;
+    let heads = "SELECT entity_id FROM proxiima_core.embedding_heads ORDER BY entity_id";
+    Ok(sqlx::query_scalar(heads).fetch_all(&mut *tx).await?)
 }
 
 /// The owner and the person a Goal is shared with find it, a stranger who
@@ -93,7 +118,7 @@ async fn a_goal_is_found_by_whoever_reads_it_and_only_as_a_goal() -> TestResult 
         .title("insure the kiln")
         .create(&pg, owner)
         .await?;
-    share(&pg, owner, shared.handle, guest).await?;
+    share(&pg, owner, shared.handle, guest.into_inner()).await?;
 
     let own = owner_scope_for_tests(&[owner]);
     let goals_asked = asked(owner, Some(EntityKind::Goal), "kiln");
@@ -185,14 +210,16 @@ async fn a_store_without_the_index_of_the_goals_words_does_not_start() -> TestRe
 /// A Goal is found by its vector alone, by whoever reads its space's Goals, and
 /// never among the memories. An older version nearer to the question neither
 /// stands for its series nor takes the place of another Goal in the answer. A
-/// person a Goal is shared with finds it by its words in both stores, and by its
-/// vector where the store keeps the vectors itself.
+/// person a Goal is shared with finds it by its words and by its vector, in a
+/// store that keeps the vectors itself and in one with a host's index, for as
+/// long as it is shared. Of the store's records of vectors they read this Goal's
+/// alone.
 #[tokio::test]
 async fn a_goal_is_found_by_its_vector() -> TestResult {
     let (local, _db) = fresh_pg("proxiima_goal_search_vector").await;
     let index = Arc::new(InMemoryVectorIndex::default());
     let (hosted, _hosted_db) = fresh_pg_host_index("proxiima_goal_search_index", index).await;
-    for (pg, guest_finds_by_vector) in [(&local, true), (&hosted, false)] {
+    for pg in [&local, &hosted] {
         let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
         let [guest, stranger] = [(); 2].map(|()| UserId::new(Uuid::now_v7()));
         for user in [guest, stranger] {
@@ -213,7 +240,7 @@ async fn a_goal_is_found_by_its_vector() -> TestResult {
         embed(pg, owner, GoalId::new(second.t), 0.8).await?;
         let private = TestGoal::new("private").create(pg, owner).await?;
         embed(pg, owner, GoalId::new(private.t), 0.9).await?;
-        share(pg, owner, first.handle, guest).await?;
+        share(pg, owner, first.handle, guest.into_inner()).await?;
         pg.drain_vector_index_debt(100).await?;
 
         let own = owner_scope_for_tests(&[owner]);
@@ -231,17 +258,103 @@ async fn a_goal_is_found_by_its_vector() -> TestResult {
         let note = note.memory_id.into_inner();
         assert_eq!(answers(pg, &own, &memories).await?, [note]);
         let words = asked(owner, Some(EntityKind::Goal), "kiln");
-        let by_vector = Vec::from_iter(guest_finds_by_vector.then_some(second.t));
-        for (reader, by_words, by_vector) in [
-            (guest, vec![second.t], by_vector),
+        let (guest, stranger) = (direct(guest), direct(stranger));
+        let guest = guest.owner_scope().ok_or("a direct scope")?;
+        let stranger = stranger.owner_scope().ok_or("a direct scope")?;
+        for (reader, finds, heads) in [
+            (guest, vec![second.t], vec![first.t, second.t]),
             (stranger, vec![], vec![]),
         ] {
-            let context = direct(reader);
-            let scope = context.owner_scope().ok_or("a direct scope")?;
-            assert_eq!(answers(pg, scope, &words).await?, by_words, "{reader:?}");
-            assert_eq!(answers(pg, scope, &goals).await?, by_vector, "{reader:?}");
+            assert_eq!(answers(pg, reader, &words).await?, finds, "{reader:?}");
+            assert_eq!(answers(pg, reader, &goals).await?, finds, "{reader:?}");
+            assert!(answers(pg, reader, &memories).await?.is_empty());
+            assert_eq!(vector_heads(pg, reader).await?, heads, "{reader:?}");
         }
+        let mut platform = pg.platform_scope_for_host().begin().await?;
+        sqlx::query("DELETE FROM proxiima_core.goal_access_grant WHERE goal_handle = $1")
+            .bind(first.handle)
+            .execute(&mut *platform)
+            .await?;
+        platform.commit().await?;
+        assert!(answers(pg, guest, &goals).await?.is_empty());
+        assert!(vector_heads(pg, guest).await?.is_empty());
     }
+    Ok(())
+}
+
+/// A host's index is asked for the versions of a shared Goal the search is
+/// about, once each however often the Goal is shared with the reader, and not
+/// again where the reader reads the space's Goals anyway. A search with the
+/// vector of a model the space has left is refused, on either kind of store: the
+/// space's route row is read for a grant, and not for a role that reads no
+/// memory.
+#[tokio::test]
+async fn a_shared_goal_is_asked_for_by_version_and_at_its_spaces_model() -> TestResult {
+    let (local, _db) = fresh_pg("proxiima_goal_search_routed").await;
+    let index = Arc::new(RecordingIndex::default());
+    let (hosted, _hosted_db) =
+        fresh_pg_host_index("proxiima_goal_search_versions", index.clone()).await;
+    for pg in [&local, &hosted] {
+        let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
+        let guest = UserId::new(Uuid::now_v7());
+        let group = GroupId::new(Uuid::now_v7());
+        create_user(pg.pool_for_tests(), guest).await?;
+        create_group(pg.pool_for_tests(), group).await?;
+        add_member(pg.pool_for_tests(), group, guest, Relation::Viewer).await?;
+        let first = TestGoal::new("first").create(pg, owner).await?;
+        let second = TestGoal::new("second").version_of(first.handle);
+        let second = second.create(pg, owner).await?;
+        for (goal, score) in [(first.t, 1.0), (second.t, 0.8)] {
+            embed(pg, owner, GoalId::new(goal), score).await?;
+        }
+        for reader in [guest.into_inner(), group.into_inner()] {
+            share(pg, owner, first.handle, reader).await?;
+        }
+        pg.drain_vector_index_debt(100).await?;
+        let mut platform = pg.platform_scope_for_host().begin().await?;
+        publish_embedding_route_revisions(&mut platform, &[(owner, 2)]).await?;
+        platform.commit().await?;
+
+        let person = guest;
+        let guest = direct(person);
+        let guest = guest.owner_scope().ok_or("a direct scope")?;
+        let near = |supersession, revision| MemorySearchRequest {
+            mode: SearchMode::Semantic,
+            semantic: Some(vector(1.0)),
+            supersession,
+            route_revisions: vec![(owner, Some(revision))],
+            ..asked(owner, Some(EntityKind::Goal), "no word of it")
+        };
+        let [current, every] = [
+            SupersessionStatus::HeadsOnly,
+            SupersessionStatus::IncludeSuperseded,
+        ];
+        assert_eq!(answers(pg, guest, &near(current, 2)).await?, [second.t]);
+        let both = [first.t, second.t];
+        assert_eq!(answers(pg, guest, &near(every, 2)).await?, both);
+        assert_eq!(route_rows(pg, guest).await?, 1);
+        let colleague = in_space(person, owner, Role::viewer());
+        let colleague = colleague.owner_scope().ok_or("a member's scope")?;
+        assert_eq!(answers(pg, colleague, &near(current, 2)).await?, [second.t]);
+        let nothing = Role::new(AccessCeiling::None, AccessCeiling::None)?;
+        let reads_goals = nothing.with_goals(GoalAccess::Reads);
+        let elsewhere = in_space(UserId::new(Uuid::now_v7()), owner, reads_goals);
+        let elsewhere = elsewhere.owner_scope().ok_or("a member's scope")?;
+        assert_eq!(route_rows(pg, elsewhere).await?, 0);
+        let refused = answers(pg, guest, &near(current, 1)).await;
+        let refused = refused.expect_err("a vector of the model before");
+        let refused = refused.downcast_ref::<StorageError>();
+        let stale = matches!(refused, Some(StorageError::RouteRevisionStale(_)));
+        assert!(stale, "{refused:?}");
+    }
+    let named = index.versions_named.lock().unwrap();
+    let [head, versions, of_the_space, stale] = &named[..] else {
+        panic!("one question for each search: {named:?}");
+    };
+    assert_eq!((head.len(), versions.len()), (1, 2), "{named:?}");
+    assert!(versions.contains(&head[0]), "{named:?}");
+    assert!(of_the_space.is_empty(), "{named:?}");
+    assert_eq!(stale, head);
     Ok(())
 }
 

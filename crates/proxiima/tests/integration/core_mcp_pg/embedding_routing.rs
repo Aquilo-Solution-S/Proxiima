@@ -1908,10 +1908,77 @@ async fn a_members_goals_are_embedded_in_the_groups_space() {
     result.expect("a member's Goals were not embedded in the group's space");
 }
 
-/// Who holds a grant on one Goal and no role in its space reads nothing of that
-/// space's route row. An edit of theirs that waits while another replica raises
-/// the minimum revision is refused as the owner's own is, not queued in the
-/// space the owner left.
+/// A person with whom one Goal of another space is shared asks for it in words
+/// it does not have. They find it by the vector the question gets for their own
+/// space, where the two spaces share a model, and the other space's provider
+/// never sees the question. With another model of their own the Goal's words
+/// alone find it. A store with a host's vector index answers the same.
+#[tokio::test]
+async fn a_recall_finds_a_shared_goal_by_meaning_and_asks_no_other_provider() {
+    use proxiima_core::embedding::{EmbeddingDim, EmbeddingRoute};
+    let result: Result<(), Box<dyn std::error::Error>> = Box::pin(async {
+        for hosted in [false, true] {
+            let split_db = if hosted {
+                clone_split_core_db_host_index("proxiima_core_shared_goal_index").await?
+            } else {
+                clone_split_core_db("proxiima_core_shared_goal_meaning").await?
+            };
+            let index = hosted.then(|| {
+                Arc::new(proxiima_core::storage_ports::InMemoryVectorIndex::default()) as _
+            });
+            let policy = proxiima_core::EmbeddingRuntimePolicy::default();
+            let fixture = TwoOwnerFixture::boot_with(split_db.name(), policy, index).await?;
+            let theirs = RecordingRouteEmbedding::new("route-a", EmbeddingDim::D768);
+            route_both_at(&fixture, &theirs, 1);
+            let call = |authz: &AuthzContext, owner, tool, args| {
+                call_test_model_tool(&fixture.tools, authz.clone(), owner, tool, args)
+            };
+            let set = serde_json::json!({ "action": "set", "schema_id": "core/simple-text-v1",
+                "title": "Repair the boathouse roof", "text": "Before winter" });
+            let goal = call(&fixture.authz, fixture.personal, "core_goal", set).await?;
+            let person = OwnerId::from(UserId::new(Uuid::now_v7()));
+            let share = serde_json::json!({ "action": "grant_access", "goal": goal["handle"],
+                "subject": person.into_inner(), "read_ceiling": "None",
+                "write_ceiling": "None", "works_goals": false, "manage": false });
+            call(&fixture.authz, fixture.personal, "core_goal", share).await?;
+            fixture
+                .built
+                .host()
+                .engine()
+                .drain_embedding_jobs(10)
+                .await?;
+
+            let guest = space_authz(person, vec![person], Role::admin());
+            proxiima::testkit::store_sealed_memberships(&fixture.admin_pool, &guest).await?;
+            let finds = async |question: &str| -> Result<bool, CoreMcpError> {
+                let asked = serde_json::json!({ "query": question });
+                let recalled = call(&guest, person, "core_recall", asked).await?;
+                let sketches = recalled["sketches"].as_array().cloned().unwrap_or_default();
+                Ok(sketches
+                    .iter()
+                    .any(|sketch| sketch["handle"] == goal["handle"]))
+            };
+            let question = "Is the hut by the water still leaking?";
+            for (model, by_meaning) in [("route-a", true), ("route-b", false)] {
+                let own = RecordingRouteEmbedding::new(model, EmbeddingDim::D768);
+                let route = EmbeddingRoute::current(own.bound()).with_revision(1);
+                fixture.router.set_route(person, route);
+                assert_eq!(finds(question).await?, by_meaning, "{hosted} {model}");
+                assert!(finds("boathouse").await?, "{hosted} {model}");
+                assert_eq!(own.texts().len(), 2, "the question goes to their provider");
+            }
+            assert_eq!(theirs.texts(), ["Repair the boathouse roof\nBefore winter"]);
+            fixture.shutdown().await;
+        }
+        Ok(())
+    })
+    .await;
+    result.expect("a shared Goal was not found by its meaning");
+}
+
+/// Who holds a grant on one Goal has no role in its space. An edit of theirs
+/// that waits while another replica raises the space's minimum revision is
+/// refused as the owner's own is, not queued in the space the owner left.
 #[tokio::test]
 async fn an_edit_on_a_goal_grant_is_refused_below_the_controllers_minimum_revision() {
     use proxiima_core::embedding::EmbeddingDim;

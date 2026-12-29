@@ -3,11 +3,11 @@
 use super::conversations::{RECALL_TURNS, TurnSearch, only_page};
 use super::related::{Asked, FirstRead, RelatedPlaces, with_related};
 use super::{
-    Hit, LaneArm, OnlyPage, OwnerLane, PreparedSearch, RouteRevisions, SearchConversations,
-    SearchMemoriesArgs, SearchMemoriesMode, SearchMemoriesSupersession, Statement, StatementShared,
-    ToolCtx, ToolError, effective_body_max_chars, embed_owner_routes, per_space,
-    resolve_owner_routes, resolve_search_spaces, route_revisions, search_statement, shown_hits,
-    statements,
+    Hit, LaneArm, OnlyPage, OwnerLane, OwnerRoutePlan, PreparedSearch, RouteRevisions,
+    SearchConversations, SearchMemoriesArgs, SearchMemoriesMode, SearchMemoriesSupersession,
+    Statement, StatementShared, ToolCtx, ToolError, effective_body_max_chars, embed_owner_routes,
+    per_space, resolve_owner_routes, resolve_search_spaces, route_revisions, search_statement,
+    shown_hits, statements,
 };
 use crate::engine::row_reader::RowReader;
 use crate::verbs::query::{SearchMode, SearchOrder, SearchTimeBasis, TagMatch};
@@ -205,20 +205,25 @@ impl RecallQuestion<'_> {
         const MODE: SearchMode = SearchMode::Hybrid;
         let query = Some(self.query);
         let asked = |owner| spaces.iter().any(|space| space.owner == owner);
-        let mut routed = spaces.to_vec();
-        if let Some(reader) = goals {
-            let mut others = readable_spaces(ctx, reader.owners());
-            others.retain(|space| !asked(space.owner));
-            routed.extend(others);
-        }
-        let routed = resolve_owner_routes(ctx, MODE, query, routed, every_space, false).await?;
-        let revisions = route_revisions(&routed.plans);
-        let mut lanes = embed_owner_routes(MODE, query, routed).await?;
-        let goal_statements = goals.map_or_else(Vec::new, |reader| {
-            statements(goal_lanes(reader.owners(), &lanes, |owner| {
-                space_of(ctx, owner)
-            }))
-        });
+        let owners = goals.map_or(&[][..], RowReader::owners);
+        let mut read = spaces.to_vec();
+        let mut others = readable_spaces(ctx, owners);
+        others.retain(|space| !asked(space.owner));
+        read.extend(others);
+        let only_share = owners
+            .iter()
+            .filter(|owner| read.iter().all(|space| space.owner != **owner))
+            .map(|owner| space_of(ctx, *owner))
+            .collect();
+        let (read, only_share) = futures::future::try_join(
+            resolve_owner_routes(ctx, MODE, query, read, every_space, false),
+            resolve_owner_routes(ctx, MODE, query, only_share, true, false),
+        )
+        .await?;
+        let mut revisions = route_revisions(&read.plans);
+        revisions.extend(route_revisions(&only_share.plans));
+        let mut lanes = embed_owner_routes(MODE, query, read).await?;
+        let goal_statements = statements(goal_lanes(owners, &lanes, only_share.plans));
         lanes.retain(|lane| asked(lane.space.owner));
         Ok(Routed {
             statements: statements(lanes),
@@ -277,36 +282,49 @@ impl RecallQuestion<'_> {
     }
 }
 
-/// The lanes of `owners` for their Goals. An Owner that only shares a Goal with
-/// the caller is asked by words alone: the question goes to the embedding
-/// provider of no space the caller does not read. Its lane has the arm of the
-/// spaces that are asked by words too, so one statement ranks them
-/// (`Proxiima.Search.statementKeys`).
+/// The lanes of `owners` for their Goals. The question goes to the embedding
+/// provider of no space the caller does not read: an Owner that only shares a
+/// Goal with them (`only_share`) is asked with the vector the question has for a
+/// space they read, where both routes name one space of vectors and word the
+/// question alike, and by words alone where none does. Its lane has the arm of
+/// the spaces that are asked so too, so one statement ranks them
+/// (`Proxiima.Search.statementKeys`). As for any spaces of one statement, a model
+/// move in one of them while it runs answers all of them by words, and the recall
+/// says so.
 fn goal_lanes(
     owners: &[OwnerId],
     read: &[OwnerLane],
-    space_of: impl Fn(OwnerId) -> ResolvedMemorySpace,
+    only_share: Vec<OwnerRoutePlan>,
 ) -> Vec<OwnerLane> {
-    let by_words = read
-        .iter()
-        .map(|lane| &lane.arm)
-        .find(|arm| arm.semantic().is_none())
-        .unwrap_or(&LaneArm::Lexical);
-    owners
-        .iter()
-        .map(|owner| {
-            let read = read.iter().find(|lane| lane.space.owner == *owner);
-            read.cloned().unwrap_or_else(|| OwnerLane {
-                space: space_of(*owner),
-                arm: by_words.clone(),
-            })
-        })
+    let arms = || read.iter().map(|lane| &lane.arm);
+    let by_words = arms().find(|arm| arm.semantic().is_none());
+    let shared = only_share
+        .into_iter()
+        .map(|OwnerRoutePlan { space, route }| {
+            let by_meaning = route.as_ref().and_then(|route| {
+                arms().find(|arm| {
+                    arm.scoring_key() == Some(route.client.space())
+                        && arm.wording() == Some(route.wording.as_str())
+                })
+            });
+            let arm = by_meaning.or(by_words).unwrap_or(&LaneArm::Lexical).clone();
+            OwnerLane { space, arm }
+        });
+    let goals_of = |lane: &&OwnerLane| owners.contains(&lane.space.owner);
+    read.iter()
+        .filter(goals_of)
+        .cloned()
+        .chain(shared)
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::PlannedRoute;
     use super::*;
+    use crate::embedding::BoundEmbeddingClient;
+    use crate::test_fixtures::ConstantEmbedding;
+    use std::sync::Arc;
 
     #[test]
     fn only_a_recall_that_shows_memories_has_places_for_related_ones() {
@@ -326,8 +344,11 @@ mod tests {
         assert_eq!(places(true), RelatedPlaces::of(16));
     }
 
+    /// A space that only shares a Goal is asked with the vector the question
+    /// has anyway, where that one is of its model, and by words otherwise.
+    /// Spaces that are asked alike share a statement.
     #[test]
-    fn one_statement_ranks_every_goal_that_is_searched_by_words() {
+    fn a_space_that_only_shares_a_goal_is_asked_with_the_vector_at_hand() {
         let lane = |owner, arm| OwnerLane {
             arm,
             ..super::super::tests::lane(owner, None)
@@ -339,20 +360,38 @@ mod tests {
             };
             LaneArm::Hybrid { query, wording }
         };
-        let asked = |read: &[OwnerLane]| {
+        let routed = |model, wording: &str| {
+            let client = ConstantEmbedding::prefixed(model, &[]);
+            Some(PlannedRoute {
+                client: BoundEmbeddingClient::bind(Arc::new(client)).expect("1024 wide"),
+                wording: wording.to_owned(),
+                revision: None,
+            })
+        };
+        let asked = |read: &[OwnerLane], route| {
             let owners = [1, 2, 3].map(|owner| lane(owner, LaneArm::Lexical).space.owner);
-            let shared = |owner| ResolvedMemorySpace {
-                owner,
-                ..lane(3, LaneArm::Lexical).space
-            };
+            let space = lane(3, LaneArm::Lexical).space;
+            let only_shares = vec![OwnerRoutePlan { space, route }];
             let of = |statement: &Statement| (statement.arm.mode(), statement.spaces.len());
-            let asked = statements(goal_lanes(&owners, read, shared));
+            let asked = statements(goal_lanes(&owners, read, only_shares));
             asked.iter().map(of).collect::<Vec<_>>()
         };
         let (by_vectors, by_words) = (SearchMode::Hybrid, SearchMode::Lexical);
-        let without_route = [lane(1, vectors()), lane(2, LaneArm::Degraded)];
-        assert_eq!(asked(&without_route), [(by_vectors, 1), (by_words, 2)]);
-        let routed = [lane(1, vectors()), lane(2, vectors())];
-        assert_eq!(asked(&routed), [(by_vectors, 2), (by_words, 1)]);
+        let one_unrouted = [lane(1, vectors()), lane(2, LaneArm::Degraded)];
+        let both_routed = [lane(1, vectors()), lane(2, vectors())];
+        for (model, wording) in [("other", "needle"), ("m", "find: needle")] {
+            let elsewhere = || routed(model, wording);
+            let unrouted = asked(&one_unrouted, elsewhere());
+            assert_eq!(unrouted, [(by_vectors, 1), (by_words, 2)]);
+            let routed = asked(&both_routed, elsewhere());
+            assert_eq!(routed, [(by_vectors, 2), (by_words, 1)]);
+        }
+        assert_eq!(asked(&both_routed, None), [(by_vectors, 2), (by_words, 1)]);
+        let alike = || routed("m", "needle");
+        assert_eq!(
+            asked(&one_unrouted, alike()),
+            [(by_vectors, 2), (by_words, 1)]
+        );
+        assert_eq!(asked(&both_routed, alike()), [(by_vectors, 3)]);
     }
 }

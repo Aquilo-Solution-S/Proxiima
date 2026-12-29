@@ -193,6 +193,7 @@ BEGIN
       WHEN 'goal' THEN 'proxiima_core.goal_read_admitted(t)'
       WHEN 'goal_head' THEN 'proxiima_core.goal_read_admitted(t)'
       WHEN 'goal_projection' THEN 'proxiima_core.goal_read_admitted(memory_id)'
+      WHEN 'embedding_heads' THEN 'proxiima_core.goal_read_admitted(entity_id)'
       WHEN 'content' THEN 'EXISTS (SELECT 1 FROM proxiima_core.memory m WHERE m.content_id = content.content_id AND m.owner_id = content.owner_id AND proxiima_core.goal_memory_read_admitted(m.t))'
       WHEN 'sketch' THEN 'EXISTS (SELECT 1 FROM proxiima_core.memory m WHERE m.t=sketch.t AND m.owner_id=sketch.owner_id AND proxiima_core.goal_memory_read_admitted(m.t)) OR EXISTS (SELECT 1 FROM proxiima_core.goal g WHERE g.t=sketch.t AND g.owner_id=sketch.owner_id AND proxiima_core.goal_read_admitted(g.t))'
       ELSE NULL
@@ -311,9 +312,11 @@ SELECT proxiima_core.install_core_policy('embedding_jobs', 'owner_id');
 -- Every write a scope may make on an owner, and every search a scope may run
 -- over one, checks that owner's minimum route revision in its own
 -- transaction, whatever kind it writes: a hidden row would read as no
--- minimum. A search names the owners `assert_search_scope` admits: its
--- owner and write sets, and the owners of the memories an exact Goal
--- publication shows it. The row is routing bookkeeping and names no memory.
+-- minimum. A search of memories names the owners `assert_search_scope`
+-- admits: its owner and write sets, and the owners of the memories an exact
+-- Goal publication shows it. One of Goals also names the owners of the Goals
+-- shared with it. The row is routing bookkeeping and names no memory and no
+-- Goal.
 SELECT proxiima_core.install_core_policy('embedding_route_revisions', 'owner_id',
     read_expr => $expr$(
     owner_id = ANY ((SELECT COALESCE((NULLIF(current_setting('app.owner'::text, true), ''::text))::uuid[], '{}'::uuid[]))::uuid[])
@@ -322,8 +325,12 @@ SELECT proxiima_core.install_core_policy('embedding_route_revisions', 'owner_id'
     OR owner_id = ANY ((SELECT COALESCE((NULLIF(current_setting('app.write_perspective'::text, true), ''::text))::uuid[], '{}'::uuid[]))::uuid[])
     OR owner_id = ANY ((SELECT COALESCE((NULLIF(current_setting('app.work_goal'::text, true), ''::text))::uuid[], '{}'::uuid[]))::uuid[])
     OR (NULLIF(current_setting('app.goal_subject'::text, true), ''::text) IS NOT NULL
-        AND EXISTS (SELECT 1 FROM proxiima_core.goal_visible_memory_ids() gv
-                     WHERE gv.owner_id = proxiima_core.embedding_route_revisions.owner_id))
+        AND (EXISTS (SELECT 1 FROM proxiima_core.goal_visible_memory_ids() gv
+                      WHERE gv.owner_id = proxiima_core.embedding_route_revisions.owner_id)
+             OR EXISTS (SELECT 1 FROM proxiima_core.goal_grants_held() held
+                          JOIN proxiima_core.goal_head h ON h.handle = held.goal_handle
+                         WHERE held.reads_goal
+                           AND h.owner_id = proxiima_core.embedding_route_revisions.owner_id)))
 )$expr$,
 -- A write admitted above the owner's minimum raises it in its own
 -- transaction, whatever kind it writes: every write scope may insert and

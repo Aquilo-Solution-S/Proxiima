@@ -274,10 +274,10 @@ A `query` is asked in the space the request names, and without one in every
 space the caller may read. The same search finds and ranks the Goals, by the
 words and the meaning of their title and text: a match is a `question` sketch
 too, one shared with the caller included, in any state and after the memories.
-A space that only shares a Goal with the caller is asked by words alone, so the
-question reaches no embedding provider of a space the caller does not read. In a
-store with a host vector index a space whose Goals the caller does not read is
-asked for its shared ones by words alone too. At most
+The question reaches no embedding provider of a space the caller does not read:
+a space that only shares a Goal with them is asked with the vector the question
+has for a space they do read, where both spaces embed with one model and word a
+question for it alike, and by words alone otherwise. At most
 [`Proxiima.Query.recallNamedGoalsMax`](ledger.md#query) Goals are shown for the
 question, and where `limit` is full they stand beyond it, so an answer can
 hold that many sketches more. With `kind: "Goal"` they follow the `subjects`, as

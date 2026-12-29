@@ -1326,8 +1326,8 @@ One index holds the vectors of memories and of Goals, and a request ranks one
 of the two: `VectorCandidateFilter::kind` is `AnyMemory`, one memory layer, or
 `Goal`. Goals never take a place in the window of a search for memories, nor
 memories in one for Goals. A Goal's schema and current version narrow it as a
-memory's do. With a host index, a Goal shared with a reader from a space whose
-Goals they do not read is found by its words alone.
+memory's do. A Goal shared with a reader from a space whose Goals they do not
+read is asked for by its exact version, in `VectorCandidateFilter::memories`.
 
 When implementing a host index, persist `VectorPut::schema_id` and what
 `entity` is, a memory of its layer or a Goal, with the same generation as the

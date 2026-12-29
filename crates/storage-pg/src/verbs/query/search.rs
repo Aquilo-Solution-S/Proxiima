@@ -3561,11 +3561,9 @@ enum SemanticCandidates<'a> {
     },
 }
 
-/// The requested owners the scope reads, and the memories a Goal shows the
-/// caller, in one statement. A search for Goals asks the index for those owners
-/// alone: the admission checks a candidate's generation against its embedding
-/// head, and the head of a Goal shared from another space is not the caller's
-/// to read.
+/// The requested owners the scope reads, and what reaches the caller from the
+/// others through a Goal, in one statement: the memories a Goal shows, or the
+/// Goals shared with the caller.
 async fn remote_candidate_routes(
     connection: &mut PgConnection,
     req: &MemorySearchRequest,
@@ -3584,7 +3582,7 @@ async fn remote_candidate_routes(
         Searched::Goals => (
             VectorCandidateKind::Goal,
             "NULLIF(current_setting('app.read_goal', true), '')::uuid[]",
-            "SELECT NULL::uuid WHERE false",
+            shared_goals_sql(req.supersession),
         ),
     };
     sql.push(read_whole)
@@ -3640,6 +3638,28 @@ fn goal_visible_memories_sql(supersession: SupersessionStatus) -> &'static str {
             "SELECT memory_t FROM proxiima_core.goal_visible_memory_ids()
               WHERE NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL
                 AND owner_id=ANY($1::uuid[])"
+        }
+    }
+}
+
+/// The Goals shared with the caller of those of `$1`'s owners whose Goals they
+/// do not read anyway, each series' head or every version, once however many
+/// grants show it. Asked only with a Goal subject.
+fn shared_goals_sql(supersession: SupersessionStatus) -> &'static str {
+    match supersession {
+        SupersessionStatus::HeadsOnly => {
+            "SELECT DISTINCT h.t FROM proxiima_core.goal_grants_held() held
+               JOIN proxiima_core.goal_head h ON h.handle = held.goal_handle
+              WHERE held.reads_goal AND h.owner_id=ANY($1::uuid[])
+                AND h.owner_id <> ALL(COALESCE(
+                    NULLIF(current_setting('app.read_goal', true), '')::uuid[], '{}'))"
+        }
+        SupersessionStatus::IncludeSuperseded => {
+            "SELECT DISTINCT g.t FROM proxiima_core.goal_grants_held() held
+               JOIN proxiima_core.goal g ON g.handle = held.goal_handle
+              WHERE held.reads_goal AND g.owner_id=ANY($1::uuid[])
+                AND g.owner_id <> ALL(COALESCE(
+                    NULLIF(current_setting('app.read_goal', true), '')::uuid[], '{}'))"
         }
     }
 }
