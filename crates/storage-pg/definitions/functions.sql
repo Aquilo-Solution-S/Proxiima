@@ -4,9 +4,8 @@
 --
 -- Refusal contract: PX001 with a rule name in CONSTRAINT is a rule a caller can
 -- run into; Rust types it. PX002 is everything else and stays internal.
--- Two exceptions keep their own code: 40001 (cooled_forget_grounding) tells the
--- caller to retry, and P7677 (live_memory_owners_as) is control flow caught in
--- the same function.
+-- One exception keeps its own code: P7677 (live_memory_owners_as) is control
+-- flow caught in the same function.
 
 -- Assertion functions
 
@@ -978,62 +977,6 @@ BEGIN
     RETURN NEW;
 END;
 $function$;
-
--- Forget functions
-
--- Fires on memory.forgotten_at being set (#488). The name predates the
--- forget-is-a-state change; the trigger that calls it is memory_forget_grounding.
--- Since S13 it only takes the footprint and depender locks; it refuses nothing.
-CREATE OR REPLACE FUNCTION proxiima_core.cooled_forget_grounding()
- RETURNS trigger
- LANGUAGE plpgsql
- SECURITY DEFINER
- SET search_path TO 'pg_catalog', 'proxiima_core', 'pg_temp'
-AS $function$
-DECLARE
-    previous_scope text := current_setting('app.proxiima_scope', true);
-    dependent_ids uuid[];
-BEGIN
-    PERFORM set_config('app.proxiima_scope', 'platform', true);
-    IF NEW.kind = 'fact' THEN
-        PERFORM set_config('app.proxiima_scope', COALESCE(previous_scope, ''), true);
-        RETURN NEW;
-    END IF;
-    SELECT COALESCE(array_agg(m.t ORDER BY m.t), '{}'::uuid[])
-      INTO dependent_ids
-      FROM proxiima_core.memory_including_forgotten m
-     WHERE m.kind <> 'fact'
-       AND m.t <> NEW.t
-       AND (m.origins @> ARRAY[NEW.t] OR m.refs @> ARRAY[NEW.t]);
-    PERFORM proxiima_core.lock_pin_targets(ARRAY[NEW.t] || dependent_ids);
-    IF EXISTS (
-        SELECT 1
-          FROM proxiima_core.memory_including_forgotten m
-         WHERE m.kind <> 'fact'
-           AND m.t <> NEW.t
-           AND (m.origins @> ARRAY[NEW.t] OR m.refs @> ARRAY[NEW.t])
-           AND NOT (m.t = ANY (dependent_ids))
-    ) THEN
-        RAISE EXCEPTION
-            'forget depender footprint grew after lifecycle lock acquisition'
-            USING ERRCODE = '40001';
-    END IF;
-    -- Lock dependers only after the complete lifecycle set is held.
-    PERFORM 1
-      FROM proxiima_core.memory m
-     WHERE m.kind <> 'fact'
-       AND m.t <> NEW.t
-       AND (m.origins @> ARRAY[NEW.t] OR m.refs @> ARRAY[NEW.t])
-     ORDER BY m.t
-     FOR UPDATE;
-    -- No grounding refusal since #488 S13: a forgotten memory still grounds
-    -- what was derived from it. The locks above keep forget serialized with
-    -- a concurrent derive over the same targets.
-    PERFORM set_config('app.proxiima_scope', COALESCE(previous_scope, ''), true);
-    RETURN NEW;
-END;
-$function$;
-REVOKE ALL ON FUNCTION proxiima_core.cooled_forget_grounding() FROM PUBLIC;
 
 -- Immutability functions
 

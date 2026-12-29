@@ -6,8 +6,8 @@ use proxiima_core::{
     Credentials, GroupId, OwnerId, OwnerRoles, Role, StorageError, StorageRule, UserId,
 };
 use proxiima_storage_pg::{begin_owner_transaction, map_err};
+use sqlx::PgConnection;
 use sqlx::postgres::PgQueryResult;
-use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 /// What a refusal under test must be: a core storage rule, or a SQLSTATE
@@ -18,13 +18,12 @@ enum Raised {
     Sqlstate(&'static str, &'static str),
 }
 
-const BRIDGED_ROUTINES: [&str; 7] = [
+const BRIDGED_ROUTINES: [&str; 6] = [
     "assert_erased_pin_target_insert",
     "memory_erase_witness",
     "goal_erase_witness",
     "goal_pin_target_checks",
     "memory_pin_checks",
-    "cooled_forget_grounding",
     "pins_have_grounding_support",
 ];
 
@@ -136,28 +135,6 @@ async fn insert_memory(
     Ok(t)
 }
 
-/// Forget `t` as a superuser in a transaction that carries an owner scope,
-/// so the forget trigger runs and must hand that scope back. The verb's own
-/// lifecycle scope is crate-private; RLS is not what this file tests.
-async fn forget(admin: &PgPool, t: Uuid, path: &str) {
-    let mut tx = admin.begin().await.unwrap();
-    sqlx::query("SELECT set_config('app.proxiima_scope', 'owner', true)")
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-    let forgotten = sqlx::query(
-        "UPDATE proxiima_core.memory SET forgotten_at = now()
-          WHERE t = $1 AND forgotten_at IS NULL",
-    )
-    .bind(t)
-    .execute(&mut *tx)
-    .await
-    .unwrap();
-    assert_eq!(forgotten.rows_affected(), 1, "{path}");
-    assert_owner_scope(&mut tx, path).await;
-    tx.commit().await.unwrap();
-}
-
 async fn insert_goal(
     connection: &mut PgConnection,
     owner: Uuid,
@@ -255,16 +232,6 @@ async fn trigger_bridge_restores_caller_scope_on_return_and_refusal() {
     let mut seed = admin.acquire().await.unwrap();
     let fact = insert_memory(&mut seed, owner, "fact", &[]).await.unwrap();
     let hard_erase = insert_memory(&mut seed, owner, "fact", &[]).await.unwrap();
-    let grounding = insert_memory(&mut seed, owner, "abstraction", &[fact])
-        .await
-        .unwrap();
-    insert_memory(&mut seed, owner, "perspective", &[grounding])
-        .await
-        .unwrap();
-    let forget_fact = insert_memory(&mut seed, owner, "fact", &[]).await.unwrap();
-    let forget_abstraction = insert_memory(&mut seed, owner, "abstraction", &[fact])
-        .await
-        .unwrap();
     // Erase targets the runtime transaction has never locked: its own
     // lifecycle locks are transaction-scoped and would block the contender.
     let erase_goal = Uuid::now_v7();
@@ -317,18 +284,6 @@ async fn trigger_bridge_restores_caller_scope_on_return_and_refusal() {
         "goal_pin_target_checks",
         Raised::Rule(StorageRule::VersionTaken),
         outcome,
-    )
-    .await;
-
-    // cooled_forget_grounding, fired by memory_forget_grounding: the Fact
-    // early return, the non-Fact path, and since #488 S13 the last source of
-    // a remaining depender (no grounding refusal).
-    forget(&admin, forget_fact, "cooled_forget_grounding fact return").await;
-    forget(&admin, forget_abstraction, "cooled_forget_grounding return").await;
-    forget(
-        &admin,
-        grounding,
-        "cooled_forget_grounding last-source return",
     )
     .await;
 

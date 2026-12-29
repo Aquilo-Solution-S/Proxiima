@@ -63,16 +63,14 @@ def repairHead : (hasLive hasForgotten : Bool) → Option HeadChoice
   | false, true => some .newestForgotten
   | false, false => none
 
-/-- The lock footprint stages, shared by forget and restore. -/
+/-- The locks a forget, a restore and an erase of one version hold. -/
 inductive FootprintStep where
-  | lockSourceAndNonFactDependerHandles
-  | lockSourceAndNonFactDependerVersions
-  | revalidateFootprint
+  | lockSeries
+  | lockVersion
   deriving DecidableEq
 
-/-- The handle locks, version locks and revalidation of the dependent footprint. -/
-def footprintOrder : List FootprintStep :=
-  [.lockSourceAndNonFactDependerHandles, .lockSourceAndNonFactDependerVersions, .revalidateFootprint]
+/-- The series before the version, the order of every write that names a version. A write that pins the version waits for its lock, and one that appends to the series for the series lock. What was derived from the version keeps its rows, its pins and its grounds, so nothing of it is looked up or locked. -/
+def footprintOrder : List FootprintStep := [.lockSeries, .lockVersion]
 
 /-- The order of derived-state deletes during forget. -/
 inductive DerivedDelete where

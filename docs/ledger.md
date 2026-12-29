@@ -6665,11 +6665,10 @@ stateDiagram-v2
 - newestLive
 - newestForgotten
 
-**Footprint step**: The lock footprint stages, shared by forget and restore.
+**Footprint step**: The locks a forget, a restore and an erase of one version hold.
 
-- lockSourceAndNonFactDependerHandles
-- lockSourceAndNonFactDependerVersions
-- revalidateFootprint
+- lockSeries
+- lockVersion
 
 **Derived delete**: The order of derived-state deletes during forget.
 
@@ -6696,7 +6695,7 @@ stateDiagram-v2
 
 **restore steps** = \[clearMark, rebuildStampedProjectionsInStoredLanguage, enqueueRoutedEmbeddings, repairHead]: The mark, projection, embedding and head steps of restoring a forgotten admission.
 
-**footprint order** = \[lockSourceAndNonFactDependerHandles, lockSourceAndNonFactDependerVersions, revalidateFootprint]: The handle locks, version locks and revalidation of the dependent footprint.
+**footprint order** = \[lockSeries, lockVersion]: The series before the version, the order of every write that names a version. A write that pins the version waits for its lock, and one that appends to the series for the series lock. What was derived from the version keeps its rows, its pins and its grounds, so nothing of it is looked up or locked.
 
 **derived delete order** = \[searchProjections, embeddingJobs, otherGeneratedLegs]: Forget deletes linked search projections and takes embedding jobs before the other generated deletes.
 

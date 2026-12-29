@@ -723,8 +723,8 @@ pub(super) async fn take_write_fences(
 }
 
 /// The series head this admission must find under its locks, and the version
-/// that head was forked from: neither for a handle it minted, which no other
-/// transaction can name.
+/// that head was forked from, also when it is forgotten: neither for a handle
+/// it minted, which no other transaction can name.
 async fn expected_series_head(
     tx: &mut Transaction<'_, Postgres>,
     handle: Uuid,
@@ -734,19 +734,39 @@ async fn expected_series_head(
     match origin {
         HandleOrigin::Minted => Ok((None, None)),
         HandleOrigin::Named => {
-            let head: Option<(Uuid, Option<Uuid>)> = sqlx::query_as(
-                "SELECT h.t, m.forked_from
+            let head: Option<(Uuid, bool, Option<Uuid>)> = sqlx::query_as(
+                "SELECT h.t, m.t IS NOT NULL, m.forked_from
                    FROM proxiima_core.memory_head h
-                   LEFT JOIN proxiima_core.memory_including_forgotten m ON m.t = h.t
+                   LEFT JOIN proxiima_core.live_memory m ON m.t = h.t
                   WHERE h.handle = $1",
             )
             .bind(handle)
             .fetch_optional(tx.as_mut())
             .await
             .map_err(map_err)?;
-            Ok(head.map_or((None, None), |(t, forked_from)| (Some(t), forked_from)))
+            Ok(match head {
+                None => (None, None),
+                Some((t, true, forked_from)) => (Some(t), forked_from),
+                Some((t, false, _)) => (Some(t), source_of_forgotten(tx, t).await?),
+            })
         }
     }
+}
+
+/// The version that the forgotten version `t` was forked from.
+async fn source_of_forgotten(
+    tx: &mut Transaction<'_, Postgres>,
+    t: Uuid,
+) -> Result<Option<Uuid>, StorageError> {
+    let lifecycle = crate::lifecycle_scope::PgLifecycleScope::enter(tx.as_mut()).await?;
+    let source = sqlx::query_scalar(
+        "SELECT forked_from FROM proxiima_core.memory_including_forgotten WHERE t = $1",
+    )
+    .bind(t)
+    .fetch_optional(tx.as_mut())
+    .await
+    .map_err(map_err);
+    Ok(lifecycle.finish(tx.as_mut(), source).await?.flatten())
 }
 
 /// Only Facts can carry a source and ingest key together or an explicit occurrence time.

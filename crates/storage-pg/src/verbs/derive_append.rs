@@ -277,11 +277,12 @@ pub(crate) async fn validate_retained_pins_in_tx(
             "retained pins do not match revision destination".into(),
         ));
     }
+    // No lock: a version's pins never change, and a forget holds the series this
+    // write has yet to lock while it waits for the row.
     let row = sqlx::query(
         "SELECT owner_id, forked_from, kind, origins, refs, goal_refs
-         FROM proxiima_core.memory
-         WHERE t=$1 AND forgotten_at IS NULL
-         FOR SHARE",
+         FROM proxiima_core.live_memory
+         WHERE t=$1",
     )
     .bind(prior.into_inner())
     .fetch_optional(&mut **tx)

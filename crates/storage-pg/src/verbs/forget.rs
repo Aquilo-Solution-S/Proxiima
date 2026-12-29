@@ -770,84 +770,13 @@ pub(crate) async fn lock_lifecycle_targets_tx(
     Ok(())
 }
 
-/// `Proxiima.ForgetRestore.footprintOrder`.
-/// The SQL trigger takes the live set as a backstop. Growth retries to preserve lock order.
-async fn lock_forget_footprint_tx(
-    tx: &mut PgConnection,
-    source_t: Uuid,
-    source_handle: Uuid,
-) -> Result<(), StorageError> {
-    // Resolve every dependent handle before taking any lifecycle lock. A
-    // dependent append takes its handle first and may name `source_t`; taking
-    // only the source handle here would invert the order and leave the
-    // dependent handle outside this operation's serialization domain.
-    let dependent_handles: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT DISTINCT handle FROM proxiima_core.memory_including_forgotten
-          WHERE kind <> 'fact'
-            AND t <> $1
-            AND (origins @> ARRAY[$1]::uuid[] OR refs @> ARRAY[$1]::uuid[])
-          ORDER BY handle",
-    )
-    .bind(source_t)
-    .fetch_all(&mut *tx)
-    .await
-    .map_err(map_err)?;
-    let mut handles = Vec::with_capacity(1 + dependent_handles.len());
-    handles.push(source_handle);
-    handles.extend(dependent_handles.iter().copied());
-    lock_memory_handles_tx(tx, &handles).await?;
-
-    let grounded: Vec<(Uuid, Uuid)> = sqlx::query_as(
-        "SELECT t, handle FROM proxiima_core.memory_including_forgotten
-          WHERE kind <> 'fact'
-            AND t <> $1
-            AND (origins @> ARRAY[$1]::uuid[] OR refs @> ARRAY[$1]::uuid[])
-          ORDER BY t",
-    )
-    .bind(source_t)
-    .fetch_all(&mut *tx)
-    .await
-    .map_err(map_err)?;
-    // Recheck that every depender handle is locked before taking version locks.
-    // The SQL result is sorted; prepending the source made `handles` unsorted.
-    // Search its ordered tail to avoid a linear scan for every depender.
-    let handle_was_locked =
-        |handle: &Uuid| *handle == source_handle || dependent_handles.binary_search(handle).is_ok();
-    if grounded
-        .iter()
-        .any(|(_, handle)| !handle_was_locked(handle))
-    {
-        return Err(StorageError::Retryable(
-            "forget depender handle set grew before lifecycle lock acquisition".into(),
-        ));
-    }
-    let dependents: Vec<Uuid> = grounded.into_iter().map(|(t, _)| t).collect();
-    let mut targets = Vec::with_capacity(1 + dependents.len());
-    targets.push(source_t);
-    targets.extend(dependents.iter().copied());
-    lock_lifecycle_targets_tx(tx, &targets).await?;
-
-    let after: Vec<(Uuid, Uuid)> = sqlx::query_as(
-        "SELECT t, handle FROM proxiima_core.memory_including_forgotten
-          WHERE kind <> 'fact'
-            AND t <> $1
-            AND (origins @> ARRAY[$1]::uuid[] OR refs @> ARRAY[$1]::uuid[])
-          ORDER BY t",
-    )
-    .bind(source_t)
-    .fetch_all(&mut *tx)
-    .await
-    .map_err(map_err)?;
-    // Both queries `ORDER BY t` and exclude `source_t`, so target membership is
-    // a binary search over `dependents` rather than a scan of `targets`.
-    if after.iter().all(|(target, handle)| {
-        dependents.binary_search(target).is_ok() && handle_was_locked(handle)
-    }) {
-        return Ok(());
-    }
-    Err(StorageError::Retryable(
-        "forget depender footprint grew after lifecycle lock acquisition".into(),
-    ))
+/// What a forget, a restore and an erase of one version hold: its series, then
+/// the version (`Proxiima.ForgetRestore.footprintOrder`). A write that names
+/// the version waits for the second. What was derived from it keeps its rows
+/// and is not locked.
+async fn lock_version_tx(tx: &mut PgConnection, t: Uuid, handle: Uuid) -> Result<(), StorageError> {
+    lock_memory_handles_tx(tx, &[handle]).await?;
+    lock_lifecycle_targets_tx(tx, &[t]).await
 }
 
 /// The owner transfer's half of the forget serialization: the same
@@ -1147,11 +1076,12 @@ impl HostMemoryForget {
     /// Forget each memory of `ts` that `owner` holds live, on the caller's
     /// platform transaction, by the steps every forget takes
     /// (`Proxiima.ForgetRestore.retainedOnForget`): the owner's route
-    /// revision lock, then for each `t` in ascending order its lifecycle
-    /// scope, the owner's shared fence and the forget footprint locks, the
+    /// revision lock, its shared fence and the series of every `t`, then for
+    /// each `t` in ascending order its lifecycle scope, its version lock, the
     /// `forgotten_at` mark, its derived dependents, its undelivered
-    /// publications, and its series head. A `t` the owner does not hold, or
-    /// holds forgotten already, is skipped. Answers the forgotten `t`s.
+    /// publications, and its series head. A `t` the owner does not hold when
+    /// the call looks them up, or holds forgotten already, is skipped. Answers
+    /// the forgotten `t`s.
     ///
     /// No authorization runs: the host vouches for this forget as for its
     /// own rows. This function never begins, commits, rolls back, retries or
@@ -1161,21 +1091,37 @@ impl HostMemoryForget {
     ///
     /// # Errors
     ///
-    /// [`StorageError::Retryable`] when a dependent footprint grew while its
-    /// locks were taken, and the database's error otherwise.
+    /// The database's error, [`StorageError::Retryable`] where a new
+    /// transaction can succeed.
     pub async fn forget_memories_on_connection(
         &self,
         conn: &mut PgConnection,
         owner: OwnerId,
         ts: &[Uuid],
     ) -> Result<Vec<Uuid>, StorageError> {
-        let mut ts = ts.to_vec();
-        ts.sort_unstable();
-        ts.dedup();
+        if ts.is_empty() {
+            return Ok(Vec::new());
+        }
         crate::verbs::fact_embeddings::hold_route_revision_tx(conn, &owner).await?;
+        // Every series before any version: a write that revises one memory of
+        // the batch and pins another holds that series while it waits for the
+        // version. A memory stored after this lookup is not in the batch, since
+        // its series would come behind a version.
+        lock_owner_fence_shared_tx(conn, &owner).await?;
+        let held: Vec<(Uuid, Uuid)> = sqlx::query_as(
+            "SELECT t, handle FROM proxiima_core.memory_including_forgotten
+              WHERE t = ANY($1) AND owner_id = $2 ORDER BY t",
+        )
+        .bind(ts)
+        .bind(owner.into_inner())
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(map_err)?;
+        let series: Vec<Uuid> = held.iter().map(|(_, series)| *series).collect();
+        lock_memory_handles_tx(conn, &series).await?;
         let (sidecars, surfaces) = self.0.as_ref();
-        let mut forgotten = Vec::with_capacity(ts.len());
-        for t in ts {
+        let mut forgotten = Vec::with_capacity(held.len());
+        for (t, _) in held {
             if forget_marked(conn, sidecars, surfaces, t, owner.into_inner(), None).await? {
                 forgotten.push(t);
             }
@@ -1211,7 +1157,7 @@ async fn forget_in_lifecycle(
     let Some(handle) = probe_memory_handle_for_owner(tx, t, expected_owner_id).await? else {
         return Ok(false);
     };
-    lock_forget_footprint_tx(tx, t, handle).await?;
+    lock_version_tx(tx, t, handle).await?;
     let Some((locked_handle, kind)): Option<(Uuid, PgMemoryKind)> =
         sqlx::query_as(LOCK_LIVE_OWNED_SQL)
             .bind(t)
@@ -1251,7 +1197,7 @@ const LOCK_OWNED_FOR_RESTORE_SQL: &str = "SELECT handle, kind, schema_id, sideca
           WHERE t = $1 AND owner_id = $2
           FOR UPDATE";
 
-/// Takes the same lock footprint as forget, leaves lifecycle scope and commits `tx`.
+/// Takes the locks a forget takes, leaves lifecycle scope and commits `tx`.
 /// Answers whether the memory was forgotten and came back.
 pub(crate) async fn restore_memory_oneshot_in_transaction(
     mut tx: crate::platform_scope::RoleCheckedTransaction,
@@ -1295,7 +1241,7 @@ async fn restore_in_lifecycle(
     let handle = probe_memory_handle_for_owner(tx, t, reach.owner_id)
         .await?
         .ok_or(StorageError::NotFound)?;
-    lock_forget_footprint_tx(tx, t, handle).await?;
+    lock_version_tx(tx, t, handle).await?;
     let row: Option<(Uuid, PgMemoryKind, String, Vec<String>, String, bool)> =
         sqlx::query_as(LOCK_OWNED_FOR_RESTORE_SQL)
             .bind(t)
@@ -1393,8 +1339,7 @@ async fn erase_memory_in_lifecycle(
     let probed_handle = probe_memory_handle_for_owner(tx, t, owner.into_inner())
         .await?
         .ok_or(StorageError::NotFound)?;
-    lock_memory_handles_tx(tx, &[probed_handle]).await?;
-    lock_lifecycle_targets_tx(tx, &[t]).await?;
+    lock_version_tx(tx, t, probed_handle).await?;
     let handle = probe_memory_handle_for_owner(tx, t, owner.into_inner())
         .await?
         .ok_or(StorageError::NotFound)?;

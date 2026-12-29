@@ -443,18 +443,15 @@ fn using_value<'a>(statement: &'a str, key: &str) -> Option<&'a str> {
 }
 
 /// Core SQL refuses with two SQLSTATEs and nothing else: `PX001` names a
-/// storage rule through its CONSTRAINT, `PX002` is a backstop. Two raises are
-/// control flow of their own function and keep their code.
+/// storage rule through its CONSTRAINT, `PX002` is a backstop. One raise is
+/// control flow of its own function and keeps its code.
 #[tokio::test]
 async fn every_core_raise_carries_a_refusal_code() {
     use proxiima_core::StorageRule;
 
     const BACKSTOP: &str = proxiima_core::ledger!(Proxiima.DatabaseAuthority.backstopSqlstate);
     const RULE: &str = proxiima_core::ledger!(Proxiima.DatabaseAuthority.ruleSqlstate);
-    const CONTROL_FLOW: [(&str, &str); 2] = [
-        ("cooled_forget_grounding", "40001"),
-        ("live_memory_owners_as", "P7677"),
-    ];
+    const CONTROL_FLOW: [(&str, &str); 1] = [("live_memory_owners_as", "P7677")];
     let db_name = format!("proxiima_test_{}", Uuid::now_v7().simple());
     if let Err(e) = create_db(&db_name).await {
         panic!("PG required for tests but admin connect failed: {e}");

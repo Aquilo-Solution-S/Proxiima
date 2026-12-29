@@ -6,7 +6,7 @@ use std::sync::Arc;
 use crate::PgStorage;
 use crate::core_pg_sidecars;
 use crate::test_fixtures::{
-    TestNote, create_core_db, create_external_origin, enqueue_embedding_job,
+    TestNote, create_core_db, create_external_origin, enqueue_embedding_job, fresh_pg,
 };
 use crate::verbs::forget::{
     ColdPurgeEntry, ColdPurgePlan, MemoryColdStore, erase_memory, erase_memory_series,
@@ -1803,131 +1803,124 @@ async fn forget_pinless_abstraction_is_refused() {
     result.expect("pinless abstraction test failed");
 }
 
+/// What was derived from a memory keeps its rows and its pins when the memory
+/// is forgotten and when it comes back. So neither waits for a write that holds
+/// a conclusion, and both sources of one conclusion can be forgotten at once.
 #[tokio::test]
-async fn concurrent_forgets_of_both_sources_both_commit() {
-    let db_name = format!("proxiima_test_{}", Uuid::now_v7().simple());
-    if let Err(e) = create_core_db(&db_name).await {
-        panic!("PG required for tests but admin connect failed: {e}");
-    }
-    let url = db_url(&db_name);
-    let result: Result<(), Box<dyn std::error::Error>> = async {
-        let pg = PgStorage::connect_for_tests(url.clone()).await?;
-        let p1 = OwnerWritePermit::new_for_tests(
+async fn a_forget_waits_for_nothing_derived_from_the_memory() {
+    let (pg, _db) = fresh_pg("proxiima_forget_beside_conclusion").await;
+    let pool = pg.pool_for_tests().clone();
+    let permit = || {
+        OwnerWritePermit::new_for_tests(
             OwnerId::from(UserId::new(Uuid::now_v7())),
-            MemoryKind::Fact,
-        );
-        let p2 = OwnerWritePermit::new_for_tests(
-            OwnerId::from(UserId::new(Uuid::now_v7())),
-            MemoryKind::Fact,
-        );
-        let p3 = OwnerWritePermit::new_for_tests(
-            OwnerId::from(UserId::new(Uuid::now_v7())),
-            MemoryKind::Fact,
-        );
-        let pool = pg.pool_for_tests().clone();
-        let f1 = pg.ingest_fact_atomic(&p1, &draft(None), None).await?;
-        let f2 = pg.ingest_fact_atomic(&p2, &draft(None), None).await?;
-        pg.ingest_fact_atomic(&p3, &draft(None), None).await?;
-        let a1 = pg
-            .ingest_fact_atomic(
-                &p1,
-                &derived_abstraction(MemoryKind::Fact, f1.memory_id.into_inner()),
-                None,
-            )
-            .await?;
-        let a2 = pg
-            .ingest_fact_atomic(
-                &p2,
-                &derived_abstraction(MemoryKind::Fact, f2.memory_id.into_inner()),
-                None,
-            )
-            .await?;
-        let mut both = draft(None);
-        both.kind = MemoryKind::Abstraction;
-        both.additional_references = vec![
-            EdgeEndpoint::memory(MemoryKind::Abstraction, a1.memory_id),
-            EdgeEndpoint::memory(MemoryKind::Abstraction, a2.memory_id),
-        ];
-        let dep = pg.ingest_fact_atomic(&p3, &both, None).await?;
-
-        let a1_t = a1.memory_id.into_inner();
-        let a2_t = a2.memory_id.into_inner();
-        let dep_t = dep.memory_id.into_inner();
-        let mut gate = pool.begin().await?;
-        let _: Uuid =
-            sqlx::query_scalar("SELECT t FROM proxiima_core.memory WHERE t = $1 FOR UPDATE")
-                .bind(dep_t)
-                .fetch_one(&mut *gate)
-                .await?;
-
-        let pool_a = pool.clone();
-        let pool_b = pool.clone();
-        let a1_owner = p1.owner().into_inner();
-        let a2_owner = p2.owner().into_inner();
-        let f1 = tokio::spawn(async move {
-            let mut tx = pool_a.begin().await.map_err(|err| err.to_string())?;
-            let r = forget_memory(&mut tx, &core_pg_sidecars(), &surfaces(), a1_t, a1_owner).await;
-            match &r {
-                Ok(()) => tx.commit().await.map_err(|err| err.to_string())?,
-                Err(_) => tx.rollback().await.map_err(|err| err.to_string())?,
-            }
-            Ok::<_, String>(r)
-        });
-        let f2 = tokio::spawn(async move {
-            let mut tx = pool_b.begin().await.map_err(|err| err.to_string())?;
-            let r = forget_memory(&mut tx, &core_pg_sidecars(), &surfaces(), a2_t, a2_owner).await;
-            match &r {
-                Ok(()) => tx.commit().await.map_err(|err| err.to_string())?,
-                Err(_) => tx.rollback().await.map_err(|err| err.to_string())?,
-            }
-            Ok::<_, String>(r)
-        });
-
-        for _ in 0..50 {
-            if f1.is_finished() || f2.is_finished() {
-                break;
-            }
-            let waiting: i64 =
-                sqlx::query_scalar("SELECT count(*)::bigint FROM pg_locks WHERE NOT granted")
-                    .fetch_one(&pool)
-                    .await?;
-            if waiting >= 2 {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        assert!(
-            !f1.is_finished() && !f2.is_finished(),
-            "both forgets must wait on the depender FOR UPDATE"
-        );
-        gate.rollback().await?;
-
-        let r1 = f1.await.expect("join a1").expect("tx a1");
-        let r2 = f2.await.expect("join a2").expect("tx a2");
-        let ok_count = usize::from(r1.is_ok()) + usize::from(r2.is_ok());
-        assert_eq!(
-            ok_count, 2,
-            "a forgotten source still grounds, so both forgets commit; {r1:?} {r2:?}"
-        );
-        let remaining: i64 = sqlx::query_scalar(
-            "SELECT count(*)::bigint
-               FROM unnest(
-                    (SELECT origins || refs FROM proxiima_core.memory WHERE t = $1)
-               ) AS p(id)
-              WHERE EXISTS (SELECT 1 FROM proxiima_core.memory h WHERE h.t = p.id)",
+            MemoryKind::Perspective,
         )
-        .bind(dep.memory_id.into_inner())
-        .fetch_one(&pool)
-        .await?;
-        assert_eq!(
-            remaining, 2,
-            "the dependent keeps both pins, each to a forgotten memory row"
-        );
-        Ok(())
+    };
+    let (left, right, reader) = (permit(), permit(), permit());
+    let mut sources = Vec::new();
+    for permit in [&left, &right] {
+        let fact = pg
+            .ingest_fact_atomic(permit, &draft(None), None)
+            .await
+            .unwrap();
+        let source = derived_abstraction(MemoryKind::Fact, fact.memory_id.into_inner());
+        let source = pg.ingest_fact_atomic(permit, &source, None).await.unwrap();
+        sources.push(source.memory_id);
     }
-    .await;
-    let _ = drop_db(&db_name).await;
-    result.expect("concurrent forget grounding test failed");
+    let mut both = draft(None);
+    both.kind = MemoryKind::Abstraction;
+    both.additional_references = sources
+        .iter()
+        .map(|source| EdgeEndpoint::memory(MemoryKind::Abstraction, *source))
+        .collect();
+    let conclusion = pg.ingest_fact_atomic(&reader, &both, None).await.unwrap();
+    let derived = conclusion.memory_id.into_inner();
+    let forgotten_pins = async || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM proxiima_core.memory d
+               JOIN proxiima_core.memory s ON s.t = ANY (d.origins || d.refs)
+              WHERE d.t = $1 AND d.forgotten_at IS NULL AND s.forgotten_at IS NOT NULL",
+        )
+        .bind(derived)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+
+    // Another write holds the conclusion: its row, its series, its version.
+    let mut held = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM proxiima_core.memory WHERE t = $1 FOR UPDATE")
+        .bind(derived)
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    super::lock_version_tx(&mut held, derived, conclusion.handle)
+        .await
+        .unwrap();
+    let patience = std::time::Duration::from_secs(10);
+    let forgets = async {
+        tokio::try_join!(
+            pg.forget_memory(&left, sources[0]),
+            pg.forget_memory(&right, sources[1]),
+        )
+    };
+    let forgotten = tokio::time::timeout(patience, forgets).await;
+    forgotten.expect("no forget waits").unwrap();
+    assert_eq!(forgotten_pins().await, 2);
+    let spaces = proxiima_core::WriteSpaces::declined();
+    let restore = pg.restore_memory(&left, sources[0], &spaces);
+    let restored = tokio::time::timeout(patience, restore).await;
+    assert!(restored.expect("no restore waits").unwrap());
+    assert_eq!(forgotten_pins().await, 1);
+    held.rollback().await.unwrap();
+}
+
+/// A host forgets a memory and its conclusion in one call, while a write that
+/// holds the conclusion's series goes on to pin the memory. The call waits for
+/// the series before it holds a version the write needs.
+#[tokio::test]
+async fn a_batch_forget_holds_every_series_before_a_version() {
+    let (pg, _db) = fresh_pg("proxiima_forget_batch_order").await;
+    let pool = pg.pool_for_tests().clone();
+    let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
+    let permit = OwnerWritePermit::new_for_tests(owner, MemoryKind::Perspective);
+    let fact = pg
+        .ingest_fact_atomic(&permit, &draft(None), None)
+        .await
+        .unwrap();
+    let source = fact.memory_id.into_inner();
+    let conclusion = derived_abstraction(MemoryKind::Fact, source);
+    let conclusion = pg
+        .ingest_fact_atomic(&permit, &conclusion, None)
+        .await
+        .unwrap();
+    let batch = [source, conclusion.memory_id.into_inner()];
+
+    let mut writer = pool.begin().await.unwrap();
+    super::lock_memory_handles_tx(&mut writer, &[conclusion.handle])
+        .await
+        .unwrap();
+    let host = {
+        let (pool, forget) = (pool.clone(), pg.memory_forget_for_host());
+        tokio::spawn(async move {
+            let mut tx = pool.begin().await.unwrap();
+            let forgotten = forget
+                .forget_memories_on_connection(&mut tx, owner, &batch)
+                .await;
+            tx.commit().await.unwrap();
+            forgotten
+        })
+    };
+    wait_for_advisory_waiters(&pool, 1).await.unwrap();
+    sqlx::query("SET LOCAL lock_timeout = '5s'")
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+    super::lock_lifecycle_targets_tx(&mut writer, &[source])
+        .await
+        .expect("the waiting batch holds no version");
+    writer.commit().await.unwrap();
+    assert_eq!(host.await.unwrap().unwrap(), batch);
 }
 
 #[tokio::test]
@@ -2071,7 +2064,7 @@ async fn admission_locks_pins_before_series_head() {
         // The forget holds its whole lock footprint and pauses before it
         // marks the row: the point the writer must queue behind.
         let mut forget = pool.begin().await?;
-        super::lock_forget_footprint_tx(&mut forget, target_t, target.handle).await?;
+        super::lock_version_tx(&mut forget, target_t, target.handle).await?;
 
         let writer_pg = pg.clone();
         let writer = tokio::spawn(async move {
@@ -2161,7 +2154,7 @@ async fn admission_locks_existing_head_without_declared_pins() {
         let prior_t = prior.memory_id.into_inner();
         let handle = prior.handle;
         let mut forget = pool.begin().await?;
-        super::lock_forget_footprint_tx(&mut forget, prior_t, handle).await?;
+        super::lock_version_tx(&mut forget, prior_t, handle).await?;
 
         let writer_pg = pg.clone();
         let writer = tokio::spawn(async move {

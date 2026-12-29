@@ -273,16 +273,10 @@ RETURNS text[]\n LANGUAGE sql\n IMMUTABLE\n SET search_path TO 'pg_catalog'\nAS 
 /// in the definitions.
 #[must_use]
 pub fn definition_artifacts() -> Vec<SqlText> {
-    let mut grounding = SqlText::new("(");
-    grounding
-        .push_text(&grounding_predicate("m.", "NEW.t"))
-        .push(")");
     vec![
         // functions.sql: schema-evolution `source_pins`.
         all_pins("source."),
         memory_pin_kinds_function(),
-        // functions.sql: forget grounding dependers.
-        grounding,
         // functions.sql: append-only comparison.
         changed_array_pins(),
         // functions.sql: `memory_pin_checks` variables.
@@ -297,22 +291,6 @@ pub fn definition_artifacts() -> Vec<SqlText> {
         // policies.sql: the erased-target read policy.
         memory_pin_predicate("pinning.", "erased_pin_target.t"),
     ]
-}
-
-/// Whether `row` lists `target` in a grounding column.
-#[must_use]
-pub fn grounding_predicate(row: &'static str, target: &'static str) -> SqlText {
-    join_terms(
-        grounding_fields().map(|field| {
-            let mut term = SqlText::new(row);
-            term.push(field.spec().column)
-                .push(" @> ARRAY[")
-                .push(target)
-                .push("]");
-            term
-        }),
-        " OR ",
-    )
 }
 
 fn changed_array_pins() -> SqlText {

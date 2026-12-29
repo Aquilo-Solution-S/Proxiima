@@ -357,7 +357,6 @@ CREATE OR REPLACE TRIGGER blob_schema_evolution_guard
     BEFORE UPDATE ON proxiima_core.blob
     FOR EACH ROW EXECUTE FUNCTION proxiima_core.schema_evolution_blob_guard();
 CREATE OR REPLACE TRIGGER memory_erased_pin_target BEFORE DELETE ON proxiima_core.memory FOR EACH ROW EXECUTE FUNCTION proxiima_core.memory_erase_witness();
-CREATE OR REPLACE TRIGGER memory_forget_grounding BEFORE UPDATE OF forgotten_at ON proxiima_core.memory FOR EACH ROW WHEN (((old.forgotten_at IS NULL) AND (new.forgotten_at IS NOT NULL))) EXECUTE FUNCTION proxiima_core.cooled_forget_grounding();
 CREATE OR REPLACE TRIGGER memory_pin_checks BEFORE INSERT ON proxiima_core.memory FOR EACH ROW EXECUTE FUNCTION proxiima_core.memory_pin_checks();
 CREATE OR REPLACE TRIGGER memory_sidecar_stamp_declared BEFORE INSERT OR UPDATE OF sidecar_tables ON proxiima_core.memory FOR EACH ROW WHEN ((new.sidecar_tables <> '{}'::text[])) EXECUTE FUNCTION proxiima_core.assert_sidecar_stamp_declared();
 

@@ -14,10 +14,12 @@ use proxiima_core::verbs::query::{
     EdgeFilter, EdgeReadRequest, EntityKind, QueryRequest, SupersessionStatus,
 };
 use proxiima_core::{
-    AuthPath, AuthzContext, DerivationIdentity, DerivedMemory, EdgeKind, EntityRef, FactWrite,
-    ForkMemoryRequest, GoalAudienceGrantInput, GoalHandle, GoalPublicationInput, InputContractId,
-    InterpretationV1, MemoryDestination, MemoryId, MemoryKind, MemoryTarget, OperatorId, OwnerId,
-    PublicationUse, ReadPin, ReadSet, Role, SeriesHandle, SimpleTextGoalV1, SpiiceRegistry, UserId,
+    AuthPath, AuthzContext, ContentFingerprint, DerivationIdentity, DerivedMemory,
+    DerivedMemoryOutcome, EdgeKind, EntityRef, FactWrite, ForkMemoryRequest,
+    GoalAudienceGrantInput, GoalHandle, GoalPublicationInput, InputContractId, InterpretationV1,
+    KeyScope, MemoryDestination, MemoryId, MemoryKind, MemoryTarget, OperatorId, OwnerId,
+    ProtocolError, PublicationUse, ReadPin, ReadSet, RequestKey, Role, SeriesHandle,
+    SimpleTextGoalV1, SpiiceRegistry, UserId,
 };
 use proxiima_example::NoteV1;
 use proxiima_storage_pg::test_fixtures::cited_abstraction_from_template;
@@ -1544,20 +1546,32 @@ async fn route_locks(pool: &sqlx::PgPool, owner: OwnerId, mode: &str, granted: b
     .expect("route lock probe")
 }
 
-/// A standalone revision of a fork takes its Owner's route revision lock
-/// before it takes the owner fence or locks the fork it revises. A purge
-/// holds the route revision lock exclusively and then acquires the owner
-/// fence and locks the Owner's rows (`Proxiima.SchemaEvolution.eraseFenceOrder`);
-/// the held lock here stands in for it. Because the waiting revision holds
-/// neither the owner fence nor any lock on the fork, the purge takes both
-/// without waiting while the revision still waits, and once the purge
-/// releases its locks the revision completes. A revision that locked the
-/// fork `FOR SHARE` or took the owner fence first would block the purge
-/// while waiting on the purge's route lock: a deadlock.
-#[tokio::test(flavor = "multi_thread")]
-#[allow(clippy::too_many_lines)]
-async fn a_fork_revision_waits_on_its_route_lock_before_it_locks_the_fork() {
-    let host = ExampleEngine::new("proxiima_fork_revision_route_order", |_| {}).await;
+/// A person's Fact and their fork of an interpretation of it.
+struct Forked {
+    authz: AuthzContext,
+    owner: OwnerId,
+    fact: MemoryId,
+    fork: MemoryId,
+}
+
+impl Forked {
+    /// A new version of the fork, written beside the test.
+    fn revise(
+        &self,
+        host: &ExampleEngine,
+    ) -> tokio::task::JoinHandle<Result<DerivedMemoryOutcome, ProtocolError>> {
+        let (engine, authz) = (host.engine.clone(), self.authz.clone());
+        let revision = DerivedMemory::interpretation(
+            MemoryTarget::Revision(self.fork),
+            self.owner,
+            "revised fork",
+            interpretation(self.fact, "revised"),
+        );
+        tokio::spawn(async move { engine.derive_memory(&authz, revision).await })
+    }
+}
+
+async fn forked_perspective(host: &ExampleEngine) -> Forked {
     let user = UserId::new(Uuid::now_v7());
     let owner = OwnerId::from(user);
     let authz = direct(user);
@@ -1601,6 +1615,29 @@ async fn a_fork_revision_waits_on_its_route_lock_before_it_locks_the_fork() {
         )
         .await
         .expect("fork");
+    Forked {
+        authz,
+        owner,
+        fact,
+        fork: fork.memory_id,
+    }
+}
+
+/// A standalone revision of a fork takes its Owner's route revision lock
+/// before it takes the owner fence or locks the fork it revises. A purge
+/// holds the route revision lock exclusively and then acquires the owner
+/// fence and locks the Owner's rows (`Proxiima.SchemaEvolution.eraseFenceOrder`);
+/// the held lock here stands in for it. Because the waiting revision holds
+/// neither the owner fence nor any lock on the fork, the purge takes both
+/// without waiting while the revision still waits, and once the purge
+/// releases its locks the revision completes. A revision that locked the
+/// fork `FOR SHARE` or took the owner fence first would block the purge
+/// while waiting on the purge's route lock: a deadlock.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fork_revision_waits_on_its_route_lock_before_it_locks_the_fork() {
+    let host = ExampleEngine::new("proxiima_fork_revision_route_order", |_| {}).await;
+    let forked = forked_perspective(&host).await;
+    let (owner, fork) = (forked.owner, forked.fork);
 
     let mut purge = host.pool.begin().await.expect("purge stand-in");
     sqlx::query(
@@ -1610,23 +1647,7 @@ async fn a_fork_revision_waits_on_its_route_lock_before_it_locks_the_fork() {
     .execute(&mut *purge)
     .await
     .expect("hold the owner's route revision lock");
-    let revision = {
-        let engine = host.engine.clone();
-        let authz = authz.clone();
-        tokio::spawn(async move {
-            engine
-                .derive_memory(
-                    &authz,
-                    DerivedMemory::interpretation(
-                        MemoryTarget::Revision(fork.memory_id),
-                        owner,
-                        "revised fork",
-                        interpretation(fact, "revised"),
-                    ),
-                )
-                .await
-        })
-    };
+    let revision = forked.revise(&host);
     eventually(
         "the revision to wait on the route revision lock",
         || async { route_locks(&host.pool, owner, "ShareLock", false).await == 1 },
@@ -1647,7 +1668,7 @@ async fn a_fork_revision_waits_on_its_route_lock_before_it_locks_the_fork() {
     let fork_handle: Uuid = sqlx::query_scalar(
         "SELECT handle FROM proxiima_core.memory WHERE t = $1 FOR UPDATE NOWAIT",
     )
-    .bind(fork.memory_id.into_inner())
+    .bind(fork.into_inner())
     .fetch_one(&mut *purge)
     .await
     .expect("waiting revision must not lock the fork version row before its route lock");
@@ -1670,6 +1691,138 @@ async fn a_fork_revision_waits_on_its_route_lock_before_it_locks_the_fork() {
         .await
         .expect("join")
         .expect("the revision commits once the purge releases the route lock");
-    assert_ne!(revised.memory_id, fork.memory_id);
+    assert_ne!(revised.memory_id, fork);
+    host.pool.close().await;
+}
+
+/// A forget of a fork holds its series and then waits for its row. A revision
+/// of the fork that waits for the series holds no lock on the row, so the
+/// forget goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fork_revision_waits_for_the_series_before_it_locks_the_fork() {
+    let host = ExampleEngine::new("proxiima_fork_revision_series_order", |_| {}).await;
+    let forked = forked_perspective(&host).await;
+    let fork = forked.fork;
+    let mut forget = host.pool.begin().await.expect("forget stand-in");
+    let hold = "SELECT pg_advisory_xact_lock(proxiima_core.memory_handle_lock_key(handle))
+                  FROM proxiima_core.memory WHERE t = $1";
+    sqlx::query(hold)
+        .bind(fork.into_inner())
+        .execute(&mut *forget)
+        .await
+        .expect("hold the fork's series");
+    let revision = forked.revise(&host);
+    eventually("the revision to wait on the series", || async {
+        let waiting = "SELECT count(*) FROM pg_locks l JOIN pg_database d ON d.oid = l.database
+                        WHERE d.datname = current_database() AND l.locktype = 'advisory'
+                          AND NOT l.granted";
+        let waiting = sqlx::query_scalar::<_, i64>(waiting);
+        waiting.fetch_one(&host.pool).await.expect("lock probe") == 1
+    })
+    .await;
+    sqlx::query("SELECT 1 FROM proxiima_core.memory WHERE t = $1 FOR UPDATE NOWAIT")
+        .bind(fork.into_inner())
+        .execute(&mut *forget)
+        .await
+        .expect("the waiting revision leaves the row free");
+    forget.rollback().await.expect("release the series");
+    let revised = revision.await.expect("join").expect("the revision goes on");
+    assert_ne!(revised.memory_id, fork);
+    host.pool.close().await;
+}
+
+/// A revision that found the fork live and stores after a forget of it committed
+/// counts as written before the forget. It names what the fork was made from,
+/// though the head that says so is hidden by then.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fork_revision_that_meets_a_forget_keeps_the_forks_source() {
+    let host = ExampleEngine::new("proxiima_fork_revision_meets_forget", |_| {}).await;
+    let forked = forked_perspective(&host).await;
+    let source = "SELECT forked_from FROM proxiima_core.memory WHERE t = $1";
+    let source = sqlx::query_scalar::<_, Option<Uuid>>(source);
+    let made_from = source
+        .bind(forked.fork.into_inner())
+        .fetch_one(&host.pool)
+        .await
+        .expect("the fork's source");
+    assert!(made_from.is_some());
+    let mut forget = host.pool.begin().await.expect("forget stand-in");
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtextextended('proxiima-owner-fence:' || $1::text, 0))",
+    )
+    .bind(forked.owner.into_inner())
+    .execute(&mut *forget)
+    .await
+    .expect("hold the owner fence");
+    let revision = forked.revise(&host);
+    eventually("the revision to wait on the owner fence", || async {
+        let waiting = "SELECT count(*) FROM pg_locks l JOIN pg_database d ON d.oid = l.database
+                        WHERE d.datname = current_database() AND l.locktype = 'advisory'
+                          AND NOT l.granted";
+        let waiting = sqlx::query_scalar::<_, i64>(waiting);
+        waiting.fetch_one(&host.pool).await.expect("lock probe") == 1
+    })
+    .await;
+    sqlx::query("UPDATE proxiima_core.memory SET forgotten_at = now() WHERE t = $1")
+        .bind(forked.fork.into_inner())
+        .execute(&mut *forget)
+        .await
+        .expect("forget the fork");
+    forget.commit().await.expect("the forget commits");
+    let revised = revision.await.expect("join");
+    let revised = revised.expect("the revision goes on");
+    assert_ne!(revised.memory_id, forked.fork);
+    let kept = "SELECT forked_from FROM proxiima_core.memory WHERE t = $1";
+    let kept = sqlx::query_scalar::<_, Option<Uuid>>(kept);
+    let kept = kept.bind(revised.memory_id.into_inner());
+    assert_eq!(
+        kept.fetch_one(&host.pool).await.expect("the revision"),
+        made_from
+    );
+    host.pool.close().await;
+}
+
+/// A write into the series of a fork whose only version is forgotten names what
+/// the fork was made from, as every version of it does (`Causa.ForkAnchorAligned`).
+#[tokio::test]
+async fn a_version_written_after_the_fork_was_forgotten_keeps_its_source() {
+    let host = ExampleEngine::new("proxiima_fork_series_after_forget", |_| {}).await;
+    let forked = forked_perspective(&host).await;
+    let (series, made_from): (Uuid, Option<Uuid>) =
+        sqlx::query_as("SELECT handle, forked_from FROM proxiima_core.memory WHERE t = $1")
+            .bind(forked.fork.into_inner())
+            .fetch_one(&host.pool)
+            .await
+            .expect("the fork");
+    assert!(made_from.is_some());
+    let engine = &host.engine;
+    engine
+        .forget_memory(&forked.authz, forked.owner, forked.fork)
+        .await
+        .expect("forget the fork");
+    let scope = KeyScope::Perspective;
+    let written = DerivedMemory::interpretation(
+        MemoryTarget::Series(SeriesHandle::new(series)),
+        forked.owner,
+        "written anew",
+        interpretation(forked.fact, "written anew"),
+    )
+    .request_key(RequestKey::new(
+        scope,
+        IdempotencyKey::new("written-anew").expect("key"),
+        ContentFingerprint::builder(scope)
+            .text("body", "written anew")
+            .build(),
+    ));
+    let written = engine.derive_memory(&forked.authz, written).await;
+    let written = written.expect("a new version of the series").memory_id;
+    assert_ne!(written, forked.fork);
+    let kept: Option<Uuid> =
+        sqlx::query_scalar("SELECT forked_from FROM proxiima_core.memory WHERE t = $1")
+            .bind(written.into_inner())
+            .fetch_one(&host.pool)
+            .await
+            .expect("the new version");
+    assert_eq!(kept, made_from);
     host.pool.close().await;
 }
