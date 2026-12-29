@@ -2055,6 +2055,178 @@ async fn every_listed_tool_states_its_three_hints() {
 }
 
 #[tokio::test]
+async fn write_limits_reach_clients_in_argument_descriptions() {
+    use proxiima_core::protocol::tool;
+
+    let response = first_message(
+        mcp_service(),
+        authed_rpc("tools/list", auth_for(personal_owner())),
+    )
+    .await;
+    let tools = response["result"]["tools"].as_array().unwrap();
+    let fields = |name: &str| {
+        let tool = tools.iter().find(|t| t["name"] == name).unwrap();
+        &tool["inputSchema"]["properties"]
+    };
+    let describes = |field: &serde_json::Value, text: String| {
+        assert!(
+            field["description"].as_str().unwrap().contains(&text),
+            "{text} missing from {field}"
+        );
+    };
+    let trimmed = |field: &serde_json::Value| {
+        let max = field["maxLength"].as_u64().unwrap();
+        describes(field, format!("1 to {max} characters after trimming"));
+    };
+    let interpret = fields(tool::CORE_INTERPRET);
+    let episode = fields(tool::CORE_EPISODE_COMMIT);
+    let stance = &episode["stance"]["items"]["properties"];
+    for args in [interpret, stance] {
+        trimmed(&args["claim"]);
+        let confidence = &args["confidence"];
+        assert_eq!(confidence["type"], "integer");
+        describes(
+            confidence,
+            format!("whole number from 0 to {}", confidence["maximum"]),
+        );
+        describes(confidence, format!("Defaults to {}", confidence["default"]));
+        describes(
+            &args["subjects"],
+            format!("1 to {} ", interpret["subjects"]["maxItems"]),
+        );
+    }
+    for args in [interpret, fields(tool::CORE_DERIVE)] {
+        let model = &args["model_id"];
+        describes(
+            model,
+            format!("up to {} characters after trimming", model["maxLength"]),
+        );
+    }
+    for item in ["remember", "stance", "goal", "bind"] {
+        describes(&episode[item], format!("to {} ", episode[item]["maxItems"]));
+    }
+    for name in [tool::CORE_REMEMBER, tool::CORE_DERIVE] {
+        let args = fields(name);
+        trimmed(&args["title"]);
+        trimmed(&args["body"]);
+        trimmed(&args["idempotency_key"]);
+        let tags = &args["tags"];
+        describes(tags, format!("{} distinct", tags["maxItems"]));
+        describes(
+            tags,
+            format!("1 to {} characters", tags["items"]["maxLength"]),
+        );
+    }
+    let sources = proxiima_core::ledger!(Proxiima.Edges.maxDeriveSources);
+    describes(
+        &fields(tool::CORE_DERIVE)["source_handles"],
+        format!("1 to {sources} "),
+    );
+    let key_max = proxiima_core::IdempotencyKey::MAX_CHARS;
+    describes(
+        &fields(tool::CORE_FORK)["idempotency_key"],
+        format!("1 to {key_max} characters after trimming"),
+    );
+    let decide = fields(tool::CORE_DECIDE);
+    let sentences = &decide["rests_on"];
+    describes(sentences, format!("{} sentences", sentences["maxItems"]));
+    trimmed(&decide["statement"]);
+    trimmed(&decide["idempotency_key"]);
+    let batch = &fields(tool::CORE_RECORD_UTTERANCE_BATCH)["turns"];
+    for args in [
+        fields(tool::CORE_RECORD_UTTERANCE),
+        &batch["items"]["properties"],
+    ] {
+        trimmed(&args["text"]);
+        trimmed(&args["idempotency_key"]);
+    }
+    describes(batch, format!("1 to {} ", batch["maxItems"]));
+    describes(
+        batch,
+        format!("{} UTF-8 bytes", batch["x-proxiima-max-bytes"]),
+    );
+}
+
+#[tokio::test]
+async fn write_limits_refuse_bad_arguments_before_storage() {
+    use proxiima_core::protocol::tool;
+    use serde_json::json;
+
+    let service = mcp_service();
+    let call = |name: &str, arguments: serde_json::Value| {
+        let mut request = per_request_rpc(
+            "2026-07-28",
+            "tools/call",
+            json!({"name": name, "arguments": arguments}),
+        );
+        request
+            .headers_mut()
+            .insert("Mcp-Name", name.parse().unwrap());
+        request.extensions_mut().insert(auth_for(personal_owner()));
+        first_message(service.clone(), request)
+    };
+    let max = proxiima_core::ledger!(Proxiima.Memory.claimMax);
+    let scale = proxiima_core::ledger!(Proxiima.Memory.confidenceMax);
+    let at_cap = format!(" {} ", "é".repeat(max));
+    for (claim, confidence, reason) in [
+        (at_cap.as_str(), json!(scale), "at least one memory"),
+        (" ", json!(scale), "claim must not be blank"),
+        (&"é".repeat(max + 1), json!(scale), "claim must be at most"),
+        ("claim", json!(scale + 1), "confidence"),
+        ("claim", json!(0.8), "confidence"),
+    ] {
+        let message = call(
+            tool::CORE_INTERPRET,
+            json!({
+                "claim": claim, "confidence": confidence, "subjects": [], "space": "current"
+            }),
+        )
+        .await;
+        assert_eq!(message["result"]["isError"], true, "{message}");
+        let text = message["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains(reason), "{text}");
+    }
+
+    let sources = proxiima_core::ledger!(Proxiima.Edges.maxDeriveSources);
+    let message = call(
+        tool::CORE_DERIVE,
+        json!({
+            "kind":"Abstraction", "title":"t", "body":"b", "space":"current",
+            "source_handles": vec![uuid::Uuid::now_v7(); sources + 1]
+        }),
+    )
+    .await;
+    assert_eq!(message["result"]["isError"], true, "{message}");
+    let text = message["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains(&format!("source_handles must contain at most {sources}")),
+        "{text}"
+    );
+
+    for name in [tool::CORE_REMEMBER, tool::CORE_DERIVE] {
+        for (field, max) in [
+            ("title", proxiima_core::ledger!(Proxiima.Memory.titleMax)),
+            ("body", proxiima_core::ledger!(Proxiima.Memory.bodyMax)),
+            ("idempotency_key", proxiima_core::IdempotencyKey::MAX_CHARS),
+        ] {
+            let mut args = json!({"title":"t", "body":"b", "space":"current"});
+            if name == tool::CORE_DERIVE {
+                args["kind"] = json!("Abstraction");
+                args["source_handles"] = json!([]);
+            }
+            args[field] = json!("é".repeat(max + 1));
+            let message = call(name, args).await;
+            assert_eq!(message["result"]["isError"], true, "{message}");
+            let text = message["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(
+                text.contains(&format!("{field} must be at most {max}")),
+                "{text}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn registered_tool_reach_reaches_mcp_tool_list() {
     let response = first_message(
         mcp_service_for(stub_host()),

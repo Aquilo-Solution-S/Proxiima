@@ -2,7 +2,6 @@ use std::sync::Arc;
 
 use super::*;
 use crate::auth::AuthContext;
-use proxiima_core::catalog::core_tools::get_memory::VersionSelector;
 use proxiima_core::catalog::core_tools::walk_memory_lineage::WalkMemoryLineageDirectionArg;
 use proxiima_core::catalog::{
     ActionArgSpec, HostToolCall, OwnerNeed, ToolAnswer, ToolAudience, ToolContent,
@@ -530,12 +529,104 @@ fn parse_resource_uri_serves_memories_batch_and_counts() {
     assert_eq!(batch.scope_key(), protocol_resource::MEMORIES);
     assert!(matches!(
         batch,
-        ParsedResource::Memories(GetMemoriesArgs { memories }) if memories == ["00000000-0000-8000-8000-000000000001", "00000000-0000-8000-8000-000000000002"]
+        ParsedResource::Memories(GetMemoriesArgs { memories, version: VersionSelector::Exact }) if memories == ["00000000-0000-8000-8000-000000000001", "00000000-0000-8000-8000-000000000002"]
     ));
     assert_eq!(
         parse_resource_uri("proxiima://memories").unwrap_err(),
         ResourceUriError::MissingParam { param: "ids" }
     );
+}
+
+#[test]
+fn batch_reads_select_the_version_of_each_memory() {
+    for (selector, expected) in [
+        ("head", VersionSelector::Head),
+        ("exact", VersionSelector::Exact),
+    ] {
+        let uri = format!("proxiima://memories?version={selector}&ids={MEMORY}");
+        let ParsedResource::Memories(args) = parse_resource_uri(&uri).expect("batch read") else {
+            panic!("expected memories");
+        };
+        assert_eq!(args.memories, [MEMORY]);
+        assert_eq!(args.version, expected);
+    }
+}
+
+#[test]
+fn malformed_read_options_name_the_parameter_and_recovery() {
+    for (path, message) in [
+        ("memories?ids=a&version=newest", "exact, head"),
+        ("memories?ids=a&version=", "exact, head"),
+        ("memories?ids=a&version", "expected key=value"),
+        (
+            "memories?ids=a&version=head&%76ersion=head",
+            "duplicate field `version`",
+        ),
+        ("memories?ids=a&ids=b", "duplicate field `ids`"),
+        ("memories?ids=a&versions=head", "unknown field `versions`"),
+        ("goal/a/surroundings?version=exact", "expected `head`"),
+        ("goal/a/surroundings?version=", "expected `head`"),
+        ("goal/a/surroundings?version", "expected key=value"),
+        (
+            "goal/a/surroundings?version=head&version=head",
+            "duplicate field `version`",
+        ),
+        ("goals?include_text", "expected key=value"),
+        ("goals?include_text=", "`true` or `false`"),
+        ("goals?include_text=1", "`true` or `false`"),
+        ("goals?include_text=True", "`true` or `false`"),
+        (
+            "goals?include_text=true&include_text=false",
+            "duplicate field `include_text`",
+        ),
+    ] {
+        let uri = format!("proxiima://{path}");
+        let err = parse_resource_uri(&uri)
+            .unwrap_err()
+            .into_invocation_error(&uri);
+        assert!(matches!(
+            err,
+            ToolInvocationError::Tool(ToolError::InvalidInput(_))
+        ));
+        assert!(err.to_string().contains(message), "{err}");
+    }
+}
+
+#[tokio::test]
+async fn shortened_uuids_get_the_same_recovery_before_any_lookup() {
+    let server = make_server();
+    let auth = owner_auth();
+    let short = &MEMORY[..13];
+    let expected = proxiima_core::catalog::parse_wire_uuid(short)
+        .unwrap_err()
+        .to_string();
+    assert!(expected.contains("Use the full UUID"), "{expected}");
+    for uri in [
+        format!("proxiima://memory/{short}"),
+        format!("proxiima://memories?ids={MEMORY},{short}&version=head"),
+        format!("proxiima://goal/{short}"),
+        format!("proxiima://goal/{short}/surroundings?version=head"),
+        format!("proxiima://goal/{short}/versions"),
+    ] {
+        let err = server
+            .read_resource(&uri, author(), Some(auth.clone()))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains(&expected), "{uri}: {err}");
+    }
+    for (tool, args) in [
+        ("core_think", serde_json::json!({"seeds": [short]})),
+        (
+            "core_recall",
+            serde_json::json!({"subjects": [short], "space": "current"}),
+        ),
+    ] {
+        let err = server
+            .call_tool(tool, args, author(), Some(auth.clone()))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains(&expected), "{tool}: {err}");
+    }
 }
 
 /// A query is split as written and then percent-decoded once: an encoded
@@ -560,7 +651,7 @@ fn parse_resource_uri_percent_decodes_query_values_once() {
     let batch = parse_resource_uri("proxiima://memories?ids=a%2Cb").expect("an encoded comma");
     assert!(matches!(
         batch,
-        ParsedResource::Memories(GetMemoriesArgs { memories }) if memories == ["a", "b"]
+        ParsedResource::Memories(GetMemoriesArgs { memories, .. }) if memories == ["a", "b"]
     ));
     for bad in ["%", "%4", "%zz", "%+1", "%C3", "a%00"] {
         assert!(
@@ -683,13 +774,23 @@ fn parse_resource_uri_serves_goals_and_refuses_unknown_params() {
     assert_eq!(args.limit, None);
     assert_eq!(args.cursor, None);
 
+    assert!(!args.include_text);
+    assert!(matches!(
+        parse_resource_uri("proxiima://goals?include_text=false"),
+        Ok(ParsedResource::Goals(ListGoalsArgs {
+            include_text: false,
+            ..
+        }))
+    ));
+
     let filtered = parse_resource_uri(
-        "proxiima://goals?state=Active,Paused&space=current&limit=12&cursor=abc",
+        "proxiima://goals?state=Active,Paused&space=current&limit=12&cursor=abc&include_text=true",
     )
     .expect("filtered goals resource");
     let ParsedResource::Goals(args) = filtered else {
         panic!("expected Goals");
     };
+    assert!(args.include_text);
     assert_eq!(args.state.as_deref(), Some("Active,Paused"));
     assert_eq!(args.space.as_deref(), Some("current"));
     assert_eq!(args.limit, Some(12));
@@ -760,12 +861,12 @@ fn goal_surroundings_resource_parses_defaults_and_pagination() {
         panic!("expected Goal surroundings");
     };
     assert_eq!(args.goal, MEMORY);
-    assert_eq!(args.depth, 3);
+    assert_eq!(args.depth, 1);
     assert_eq!(args.limit, 50);
     assert_eq!(args.cursor, None);
 
     let parsed = parse_resource_uri(&format!(
-        "proxiima://goal/{MEMORY}/surroundings?depth=2&limit=7&cursor=next-page"
+        "proxiima://goal/{MEMORY}/surroundings?depth=2&version=head&limit=7&cursor=next-page"
     ))
     .expect("Goal surroundings page");
     let ParsedResource::GoalSurroundings(args) = parsed else {

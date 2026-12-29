@@ -315,9 +315,10 @@ async fn goal_resources_list_and_paginate() -> Result<(), Box<dyn std::error::Er
     let mut seen = Vec::new();
     let mut cursor: Option<String> = None;
     loop {
+        let base = "proxiima://goals?state=Active&include_text=true&limit=2";
         let uri = match &cursor {
-            Some(token) => format!("proxiima://goals?state=Active&limit=2&cursor={token}"),
-            None => "proxiima://goals?state=Active&limit=2".to_string(),
+            Some(token) => format!("{base}&cursor={token}"),
+            None => base.to_owned(),
         };
         let page = server
             .read_resource(&uri, author_ctx(), Some(auth.clone()))
@@ -434,8 +435,9 @@ async fn goal_resources_carry_text_set_at_and_changed_at() -> Result<(), Box<dyn
         authz: owner_authz(owner),
     };
 
+    let uri = "proxiima://goals?include_text=true";
     let listing = server
-        .read_resource("proxiima://goals", author_ctx(), Some(auth.clone()))
+        .read_resource(uri, author_ctx(), Some(auth.clone()))
         .await?;
     let listed = |goal: uuid::Uuid| {
         listing["goals"]

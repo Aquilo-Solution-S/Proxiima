@@ -90,34 +90,34 @@ pub struct DeriveArgs {
     pub kind: DerivedKind,
     #[schemars(
         length(min = 1, max = AUTHORING_TITLE_MAX),
-        description = "Short title, trimmed before the length check."
+        description = super::title_doc()
     )]
     pub title: String,
     #[schemars(
         length(min = 1, max = AUTHORING_BODY_MAX),
-        description = "Body text, trimmed before the length check."
+        description = super::body_doc()
     )]
     pub body: String,
     #[serde(default)]
     #[schemars(
         length(max = super::util::MAX_TAGS),
         inner(length(min = 1, max = super::util::MAX_TAG_CHARS)),
-        description = "Search tags; stored and matched lowercase."
+        description = super::tags_doc()
     )]
     pub tags: Vec<String>,
     #[schemars(
-        description = "At least one handle the new memory is made from: Facts or Abstractions, in any mix, for an Abstraction; Abstractions for a Perspective."
+        description = format!("1 to {MAX_SOURCE_HANDLES} memory UUIDs, at least one from this store. Use Facts or Abstractions for an Abstraction, only Abstractions for a Perspective.")
     )]
     pub source_handles: Vec<String>,
     #[serde(default)]
     #[schemars(
-        length(max = 120),
-        description = "Label of the model/agent authoring this, e.g. `example-model`. Omit for the host-supplied model id."
+        length(max = crate::catalog::MAX_OPERATOR_LABEL_CHARS),
+        description = super::model_id_doc()
     )]
     pub model_id: Option<String>,
     #[schemars(
         length(min = 1, max = crate::IdempotencyKey::MAX_CHARS),
-        description = "Optional key naming this one request: same key and content replays; changed content is `idempotency_conflict`. Omit to key on title, body, tags and sources. Use `supersedes` for a new version."
+        description = format!("{} Omit to key on content. Use `supersedes` for a new version.", super::replay_key_doc())
     )]
     pub idempotency_key: Option<String>,
     #[serde(default)]

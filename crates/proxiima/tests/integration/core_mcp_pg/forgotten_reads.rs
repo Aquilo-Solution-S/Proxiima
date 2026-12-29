@@ -14,6 +14,101 @@ use super::{
     AgentMemoryApp, call_test_model_tool, read_test_model_resource, space_authz, test_embedding,
 };
 
+#[tokio::test]
+async fn batch_memory_heads_require_a_readable_input_and_name_each_answer() {
+    use super::decisions::Shop;
+    use super::goal_evidence_kinds::handle_of;
+    use serde_json::json;
+
+    let shop = Shop::new("proxiima_batch_heads")
+        .await
+        .expect("PG required for tests");
+    let env = &shop.env;
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let old = env.remember("old hours").await?;
+        let guest = shop.publish(&[&old]).await?;
+        let other = env.remember("location").await?;
+        let revision = async |previous: &str, body: &str| {
+            env.call(
+                "core_remember",
+                json!({
+                    "space": "current", "title": "hours", "body": body,
+                    "supersedes": previous, "idempotency_key": body,
+                }),
+            )
+            .await
+        };
+        let gone = handle_of(&revision(&old, "interim hours").await?)?;
+        let newest = handle_of(&revision(&gone, "new hours").await?)?;
+        let stance = env.interpret("verify the location", &other).await?;
+        let goal = handle_of(&env.set_goal(&[&other], &stance, "visit").await?)?;
+        let absent = proxiima_core::new_memory_uuid(0).to_string();
+        let batch = format!(
+            "proxiima://memories?ids={old},{gone},{goal},{other},{absent},{newest},{old}"
+        );
+        let heads = format!("{batch}&version=head");
+        let before = env.read(&heads).await?;
+        assert_eq!(before["memories"][1]["requested_memory"], gone);
+        assert_eq!(before["memories"][1]["memory"], newest);
+        env.call("core_forget", json!({"memory": gone, "space": "current"}))
+            .await?;
+
+        let exact = env.read(&batch).await?;
+        assert_eq!(exact, env.read(&format!("{batch}&version=exact")).await?);
+        assert_eq!(
+            exact["memories"][0],
+            env.read(&format!("proxiima://memory/{old}")).await?
+        );
+        assert_eq!(exact["memories"][0]["body"], "old hours");
+        let page = env.read(&heads).await?;
+        assert_eq!(page["missing"], json!([gone, absent]));
+        assert_eq!(page["goals"], json!([format!("proxiima://goal/{goal}")]));
+        assert_eq!(page["unanswered"], json!([]));
+        let rows = page["memories"].as_array().ok_or("head rows")?;
+        assert_eq!(rows.len(), 3);
+        for (row, (input, returned)) in rows.iter().zip([
+            (&old, &newest),
+            (&other, &other),
+            (&newest, &newest),
+        ]) {
+            let single = format!("proxiima://memory/{input}?version=head");
+            let mut expected = env.read(&single).await?;
+            assert_eq!(expected["memory"], *returned);
+            assert_eq!(expected["kind"], "Fact");
+            assert_eq!(expected["uri"], format!("proxiima://memory/{returned}"));
+            expected["requested_memory"] = json!(input);
+            assert_eq!(*row, expected);
+        }
+
+        let limited = super::host_authz(&env.owner, super::palette_of(&["resource:memories"]));
+        let limited = env.read_as_member(env.owner, &limited, &heads).await?;
+        assert_eq!(limited["missing"], json!([gone, goal, absent]));
+        assert!(limited.get("goals").is_none());
+        assert_eq!(limited["memories"][0]["memory"], newest);
+        assert!(limited["memories"][0].get("uri").is_none());
+        // A Goal guest sees only the published admission. Knowing a
+        // different, private version's id cannot open even that admission.
+        let published = env.read_as(guest, &heads).await?;
+        assert_eq!(published["missing"], json!([gone, goal, other, absent, newest]));
+        let single = format!("proxiima://memory/{old}?version=head");
+        let mut visible = env.read_as(guest, &single).await?;
+        assert_eq!(visible["memory"], old);
+        visible["requested_memory"] = json!(old);
+        assert_eq!(published["memories"], json!([visible]));
+
+        let stranger = OwnerId::from(UserId::new(Uuid::now_v7()));
+        let denied = env.read_as(stranger, &heads).await?;
+        assert_eq!(
+            denied,
+            json!({"memories": [], "missing": [old, gone, goal, other, absent, newest], "unanswered": []})
+        );
+        Ok(())
+    }
+    .await;
+    shop.env.shutdown().await;
+    result.expect("a forgotten seed cannot reveal its readable head");
+}
+
 fn handles(rows: &serde_json::Value, list: &str, field: &str) -> Vec<String> {
     rows[list]
         .as_array()
@@ -416,6 +511,28 @@ async fn a_forgotten_memory_reads_as_absent_everywhere_and_redacted_from_another
         assert!(handles(&found, "memories", "memory").is_empty(), "{found}");
         let found = first_call("core_search_memories", remote_search).await?;
         assert!(!has(&found), "remote search: {found}");
+
+        // One batch joins the local and connected stores without changing
+        // the pinned default or reviving the forgotten input.
+        let revised = call(
+            "core_remember",
+            serde_json::json!({
+                "space": "current", "title": "revised", "body": "new body",
+                "supersedes": kept, "idempotency_key": "remote-revision"
+            }),
+        )
+        .await?["handle"]
+            .as_str()
+            .ok_or("revised")?
+            .to_owned();
+        let mixed = format!("proxiima://memories?ids={kept},{gone},{local}");
+        let exact = first_read(mixed.clone()).await?;
+        assert_eq!(exact["memories"][0]["memory"], kept);
+        let newest = first_read(format!("{mixed}&version=head")).await?;
+        assert_eq!(newest["missing"], serde_json::json!([gone]));
+        assert_eq!(handles(&newest, "memories", "requested_memory"), [kept, local.clone()]);
+        assert_eq!(handles(&newest, "memories", "memory"), [revised.clone(), local]);
+        assert_eq!(newest["memories"][0]["uri"], format!("proxiima://memory/{revised}"));
 
         first.shutdown().await;
         second.shutdown().await;

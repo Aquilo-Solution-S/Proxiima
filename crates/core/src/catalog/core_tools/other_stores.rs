@@ -440,7 +440,7 @@ pub(crate) async fn recall_remotes(
     let caller = caller(ctx);
     ask_each(service, stores, |store| async move {
         let recalled = service.port().recall(caller, store, asked).await?;
-        StoreRecall::of(store, recalled, asked)
+        StoreRecall::of(ctx, store, recalled, asked)
     })
     .await
 }

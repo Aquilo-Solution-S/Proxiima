@@ -353,9 +353,12 @@ async fn remote_version_admission_matches_ledger_vectors() {
             other => panic!("unexpected version relation {other}"),
         };
         let result = service.read_bounded(caller, requested, at).await;
-        assert_eq!(
-            result.is_ok(),
-            row["out"].as_bool().expect("version admission")
+        let expected = row["out"].as_bool().expect("version admission");
+        assert_eq!(result.is_ok(), expected, "single read: {row}");
+        let batch = service.read_many_at(caller, &[requested], at).await;
+        assert!(
+            matches!(batch.as_slice(), [answer] if answer.is_ok() == expected),
+            "batch read: {row}"
         );
     }
 }

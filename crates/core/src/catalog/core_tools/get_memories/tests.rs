@@ -10,13 +10,13 @@ use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
 use super::{GetMemoriesArgs, GetMemoriesOutput, MAX_BATCH_GET_MEMORIES, get_memories};
-use crate::catalog::core_tools::get_memory::GetMemoryOutput;
+use crate::catalog::core_tools::get_memory::{GetMemoryOutput, VersionSelector};
 use crate::catalog::core_tools::memory_spaces::test_ctx::ctx_for;
 use crate::read_models::{MemorySchemaSpec, MemorySnapshot};
 use crate::storage_ports::other_stores::{
     DEFAULT_REMOTE_BATCH_DEADLINE, MAX_REMOTE_READS_PER_STORE, OtherStores, OtherStoresError,
-    OtherStoresService, RemoteMemory, RemoteRead, RemoteSearch, RemoteSearchResult, StoreCaller,
-    StoreInfo,
+    OtherStoresService, ReadAt, RemoteMemory, RemoteRead, RemoteSearch, RemoteSearchResult,
+    StoreCaller, StoreInfo,
 };
 use crate::{EntityKind, MemoryId, MemoryInspectPort, OwnerId, OwnerScope, StorageError, UserId};
 use crate::{ToolCtx, ToolError};
@@ -26,7 +26,7 @@ const REMOTE_WRITER: crate::WriterAttribution = crate::WriterAttribution {
     by: Uuid::from_u128(3),
     via: Some(Uuid::from_u128(4)),
 };
-type StartedRead = (Uuid, oneshot::Sender<RemoteRead>);
+type StartedRead = (Uuid, ReadAt, oneshot::Sender<RemoteRead>);
 
 struct ControlledStore {
     owner: OwnerId,
@@ -70,7 +70,7 @@ impl OtherStores for ControlledStore {
         &'a self,
         caller: StoreCaller<'a>,
         id: Uuid,
-        _at: crate::storage_ports::other_stores::ReadAt,
+        at: ReadAt,
     ) -> BoxFuture<'a, Result<RemoteRead, OtherStoresError>> {
         Box::pin(async move {
             assert_eq!(caller.owner, self.owner, "remote reads retain the caller");
@@ -79,7 +79,7 @@ impl OtherStores for ControlledStore {
             let _active = ActiveRead(&self.active);
             let (answer, reply) = oneshot::channel();
             self.started
-                .send((id, answer))
+                .send((id, at, answer))
                 .expect("read observer lives");
             reply
                 .await
@@ -227,6 +227,35 @@ fn memory(id: Uuid) -> RemoteMemory {
     }
 }
 
+#[test]
+fn batch_validates_the_selector_and_counts_ids_before_deduplication() {
+    let ctx = ctx_for(UserId::new(Uuid::now_v7()), Vec::new());
+    let id = crate::new_memory_uuid(0).to_string();
+    let parse = serde_json::from_value::<GetMemoriesArgs>;
+    let args = parse(serde_json::json!({"memories": [id]})).expect("default");
+    assert_eq!(args.version, VersionSelector::Exact);
+    for bad in [
+        serde_json::json!({"memories": [id], "version": "latest"}),
+        serde_json::json!({"memories": [id], "versions": "head"}),
+    ] {
+        assert!(parse(bad).is_err());
+    }
+    for memories in [
+        vec![],
+        vec![id.clone(), "invalid".to_owned()],
+        vec![id; MAX_BATCH_GET_MEMORIES + 1],
+    ] {
+        let args = GetMemoriesArgs {
+            memories,
+            version: VersionSelector::Head,
+        };
+        assert!(matches!(
+            args.requested(&ctx),
+            Err(ToolError::InvalidInput(_))
+        ));
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn slow_remote_batch_finishes_at_one_deadline() {
     let Fixture {
@@ -242,6 +271,7 @@ async fn slow_remote_batch_finishes_at_one_deadline() {
         ctx,
         GetMemoriesArgs {
             memories: requested.clone(),
+            version: VersionSelector::Exact,
         },
     );
     tokio::pin!(call);
@@ -310,11 +340,13 @@ async fn batch_preserves_request_order_with_erased_missing_and_mismatched_unansw
         ctx,
         GetMemoriesArgs {
             memories: requested.iter().map(ToString::to_string).collect(),
+            version: VersionSelector::Exact,
         },
     );
     tokio::pin!(call);
     let started = started_reads(&mut call, &mut receiver, 6).await;
-    for (id, answer) in started.into_iter().rev() {
+    for (id, at, answer) in started.into_iter().rev() {
+        assert_eq!(at, ReadAt::Version);
         if id == failed {
             // Dropping the reply fails the read: the store did not answer.
             drop(answer);
@@ -370,6 +402,7 @@ async fn batch_preserves_request_order_with_erased_missing_and_mismatched_unansw
         [owner.as_str(), "current", owner.as_str(), owner.as_str()]
     );
     for row in output.memories {
+        assert_eq!(row.requested_memory, None);
         assert_read_projection(&row, &local.memory);
     }
     assert_eq!(port.active.load(Ordering::SeqCst), 0);
@@ -384,6 +417,7 @@ async fn batch_preserves_request_order_with_erased_missing_and_mismatched_unansw
 
 fn assert_read_projection(row: &GetMemoryOutput, local: &MemorySnapshot) {
     assert_eq!(row.kind, crate::EntityKind::Fact);
+    assert_eq!(row.uri, Some(format!("proxiima://memory/{}", row.memory)));
     let writer = if row.memory == local.memory_id.into_inner().to_string() {
         assert_eq!(row.owner, local.owner.into_inner());
         assert_eq!(row.body.as_deref(), Some("local body"));
@@ -402,4 +436,73 @@ fn assert_read_projection(row: &GetMemoryOutput, local: &MemorySnapshot) {
         REMOTE_WRITER
     };
     assert_eq!((row.by, row.via), (writer.by, writer.via));
+}
+
+#[tokio::test(start_paused = true)]
+async fn batch_heads_keep_their_inputs_and_never_retry_as_exact() {
+    let Fixture {
+        ctx,
+        mut receiver,
+        local,
+        ..
+    } = fixture();
+    // The local port can serve this exact version but has no readable head.
+    let no_head = local.memory.memory_id.into_inner();
+    let [old, head, denied, erased, unavailable, wrong_store] =
+        std::array::from_fn(|_| crate::new_memory_uuid(1));
+    let requested = [
+        old,
+        no_head,
+        denied,
+        head,
+        old,
+        erased,
+        unavailable,
+        wrong_store,
+    ];
+    let args: GetMemoriesArgs = serde_json::from_value(serde_json::json!({
+        "memories": requested, "version": "head"
+    }))
+    .expect("head selector");
+    let call = get_memories(ctx, args);
+    tokio::pin!(call);
+    let started = started_reads(&mut call, &mut receiver, 6).await;
+    for (id, at, answer) in started.into_iter().rev() {
+        assert_eq!(at, ReadAt::SeriesHead);
+        let reply = if id == unavailable {
+            drop(answer);
+            continue;
+        } else if id == denied {
+            RemoteRead::NotFound
+        } else if id == erased {
+            RemoteRead::Erased
+        } else if id == wrong_store {
+            RemoteRead::Found(Box::new(memory(crate::new_memory_uuid(2))))
+        } else {
+            RemoteRead::Found(Box::new(memory(head)))
+        };
+        answer.send(reply).expect("waiting read");
+    }
+    let output = call.await.expect("partial head read");
+    assert_eq!(output.memories.len(), 2);
+    for (row, input) in output.memories.iter().zip([old, head]) {
+        assert_eq!(row.requested_memory, Some(input.to_string()));
+        assert_eq!(row.memory, head.to_string());
+        assert_read_projection(row, &local.memory);
+    }
+    assert_eq!(
+        output.missing,
+        [no_head, denied, erased].map(|id| id.to_string())
+    );
+    assert_eq!(
+        output.unanswered,
+        [unavailable, wrong_store].map(|id| id.to_string())
+    );
+    assert!(
+        local
+            .requested
+            .lock()
+            .expect("local request log")
+            .is_empty()
+    );
 }

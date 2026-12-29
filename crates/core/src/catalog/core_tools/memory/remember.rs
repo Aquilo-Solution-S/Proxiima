@@ -24,24 +24,24 @@ pub(crate) const NOTE_NAMESPACE: uuid::Uuid = uuid::Uuid::from_bytes([
 pub struct RememberArgs {
     #[schemars(
         length(min = 1, max = AUTHORING_TITLE_MAX),
-        description = "Short title, trimmed before measuring."
+        description = super::title_doc()
     )]
     pub title: String,
     #[schemars(
         length(min = 1, max = AUTHORING_BODY_MAX),
-        description = "Fact text, trimmed before measuring."
+        description = super::body_doc()
     )]
     pub body: String,
     #[serde(default)]
     #[schemars(
         length(max = super::util::MAX_TAGS),
         inner(length(min = 1, max = super::util::MAX_TAG_CHARS)),
-        description = "Search tags are stored and matched in lowercase."
+        description = super::tags_doc()
     )]
     pub tags: Vec<String>,
     #[schemars(
         length(min = 1, max = crate::IdempotencyKey::MAX_CHARS),
-        description = "Reuse to replay. Changed content returns `idempotency_conflict`."
+        description = super::replay_key_doc()
     )]
     pub idempotency_key: Option<String>,
     #[serde(default)]

@@ -54,7 +54,7 @@ async fn a_listed_goal_names_the_series_decompose_split_it_from() {
             .await?;
         let prerequisite_series = prerequisite.goal_handle.into_inner().to_string();
 
-        let list = env.read("proxiima://goals").await?;
+        let list = env.read("proxiima://goals?include_text=true").await?;
         let row = |series: &str| {
             list["goals"]
                 .as_array()

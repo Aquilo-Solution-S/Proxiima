@@ -1,8 +1,7 @@
-//! A queryless recency listing pages past the search page size: a group's
-//! whole window comes in one page with every edge that touches it, and an
-//! older window continues through its cursor without repeating or dropping a
-//! row.
+//! The tool pages a group's whole window under the answer byte limit.
+//! The engine still reads the requested number of rows and edges.
 
+use super::goal_evidence_kinds::{Env, handle_of};
 use super::{
     AgentMemoryApp, GroupId, OwnerId, PgStorage, Proxiima, Relation, Role, UserId, Uuid,
     call_test_model_tool, clone_split_core_db, seed_group_membership,
@@ -11,11 +10,12 @@ use super::{
 use proxiima::MAX_SEARCH_PAGE_LIMIT;
 use proxiima_core::engine::SearchReadRequest;
 use proxiima_core::verbs::query::{MemorySearchRequest, MemorySearchScope};
+use serde_json::{Value, json};
+use std::collections::HashSet;
 
 /// Facts under each Abstraction: every episode adds this many origin edges.
 const SOURCES: usize = 4;
-/// Episodes enough that one page holds more rows than a search page and
-/// more edges than one search page's edge budget.
+/// More rows and origin edges than one search answer can hold.
 const EPISODES: usize = 60;
 /// Rows a window passes over before its first page.
 const SKIP: usize = 7;
@@ -117,43 +117,50 @@ async fn a_group_listing_pages_past_the_search_page_size() {
         let rows = EPISODES * (SOURCES + 1);
         assert!(rows > WINDOW_PAGE && WINDOW_PAGE > MAX_SEARCH_PAGE_LIMIT as usize);
 
-        let whole = call_test_model_tool(
-            &tools,
-            authz.clone(),
-            member,
-            "core_search_memories",
-            serde_json::json!({
-                "order": "recency", "spaces": [group_key], "limit": rows,
-                "include_body": true, "neighbor_edges": "structural",
-            }),
-        )
-        .await?;
-        let listed = ids(&whole);
-        assert_eq!(listed.len(), rows, "the whole group window is one page");
+        let mut args = json!({
+            "order": "recency", "spaces": [group_key], "limit": rows,
+            "include_body": true, "neighbor_edges": "structural",
+        });
+        let mut listed = Vec::new();
+        let mut edges = HashSet::new();
+        loop {
+            let page = call_test_model_tool(
+                &tools,
+                authz.clone(),
+                member,
+                "core_search_memories",
+                args.clone(),
+            )
+            .await?;
+            assert_page(&page);
+            let page_ids = ids(&page);
+            for hit in page["memories"].as_array().unwrap() {
+                assert!(hit["body"].is_string(), "every listed row carries its body");
+                assert_eq!(hit["space"], group_key);
+            }
+            for edge in page["neighbor_edges"].as_array().unwrap() {
+                assert!(
+                    page_ids
+                        .iter()
+                        .any(|id| edge["source"] == *id || edge["target"] == *id)
+                );
+                edges.insert(edge.to_string());
+            }
+            listed.extend(page_ids);
+            assert!(listed.len() <= rows, "the cursor must advance");
+            if page["has_more"] == false {
+                break;
+            }
+            args["cursor"] = page["next_cursor"].clone();
+        }
+        assert_eq!(listed.len(), rows);
+        assert_eq!(listed.iter().cloned().collect::<HashSet<_>>(), written);
         assert_eq!(
-            listed
-                .iter()
-                .cloned()
-                .collect::<std::collections::HashSet<_>>(),
-            written,
-            "the page lists the group's rows and nothing else"
-        );
-        assert_eq!(whole["has_more"], false);
-        assert!(whole["next_cursor"].is_null());
-        assert!(
-            whole["memories"]
-                .as_array()
-                .expect("memories")
-                .iter()
-                .all(|hit| hit["body"].is_string()),
-            "every listed row carries its body"
-        );
-        assert_eq!(
-            whole["neighbor_edges"].as_array().expect("edges").len(),
+            edges.len(),
             EPISODES * SOURCES,
-            "every origin edge on the page is hydrated"
+            "every origin edge is hydrated"
         );
-        // The engine's own search reads the same edges for the same page.
+        // The engine still admits this group's entire window in one read.
         let engine_page = built
             .host()
             .engine()
@@ -170,10 +177,19 @@ async fn a_group_listing_pages_past_the_search_page_size() {
             )
             .await?;
         assert_eq!(engine_page.memories.len(), rows);
+        assert_eq!(
+            engine_page
+                .memories
+                .iter()
+                .map(|row| row.memory_id.into_inner().to_string())
+                .collect::<Vec<_>>(),
+            listed,
+            "the tool resumes in the engine's exact order"
+        );
         assert_eq!(engine_page.neighbor_edges.len(), EPISODES * SOURCES);
 
         let mut window_args = serde_json::json!({
-            "order": "recency", "spaces": [group_key], "limit": WINDOW_PAGE, "skip": SKIP,
+            "spaces": [group_key], "limit": WINDOW_PAGE, "skip": SKIP,
         });
         let mut windowed = Vec::new();
         let mut pages = Vec::new();
@@ -186,14 +202,27 @@ async fn a_group_listing_pages_past_the_search_page_size() {
                 window_args.clone(),
             )
             .await?;
+            assert_page(&page);
+            assert!(
+                page["memories"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|hit| hit.get("body").is_none())
+            );
             pages.push(ids(&page).len());
             windowed.extend(ids(&page));
+            assert!(windowed.len() <= rows - SKIP);
             if page["has_more"] == false {
                 break;
             }
             window_args["cursor"] = page["next_cursor"].clone();
         }
-        assert_eq!(pages, [WINDOW_PAGE, rows - SKIP - WINDOW_PAGE]);
+        assert!(
+            pages.len() > 2,
+            "the byte limit shortens the requested pages"
+        );
+        assert!(pages.iter().all(|size| *size <= WINDOW_PAGE));
         assert_eq!(
             windowed,
             listed[SKIP..],
@@ -214,4 +243,78 @@ fn ids(page: &serde_json::Value) -> Vec<String> {
         .iter()
         .map(|hit| hit["memory"].as_str().expect("listed id").to_owned())
         .collect()
+}
+
+fn assert_page(page: &Value) {
+    let bytes = serde_json::to_vec(page).unwrap().len();
+    assert!(
+        bytes <= 32 * 1024,
+        "serialized search page had {bytes} bytes"
+    );
+    assert!(
+        !ids(page).is_empty(),
+        "a page of matching rows must advance"
+    );
+    assert_eq!(page["has_more"], page["next_cursor"].is_string());
+    if page["has_more"] == true {
+        assert!(page["omitted"].to_string().contains("next_cursor"));
+    } else {
+        assert!(page["next_cursor"].is_null());
+    }
+    for hit in page["memories"].as_array().unwrap() {
+        let version = hit["memory"].as_str().unwrap();
+        assert_eq!(hit["uri"], format!("proxiima://memory/{version}"));
+        assert!(hit["kind"].is_string());
+    }
+}
+
+#[tokio::test]
+async fn oversized_bodies_advance_by_exact_version_in_either_order()
+-> Result<(), Box<dyn std::error::Error>> {
+    let env = Env::new("proxiima_search_answer_bytes").await?;
+    // Each control character costs six bytes when serialized. A short escaped
+    // string and a four-byte character do not cost the same as a Rust char.
+    let body = format!("needle {} end", "\u{1}\u{2}\u{3}\\\"🐳".repeat(1320));
+    let mut written = Vec::new();
+    for index in 0..4 {
+        written.push(handle_of(
+            &env.call(
+                "core_remember",
+                json!({
+                    "title": format!("needle {index}"), "body": body, "tags": ["bounded"]
+                }),
+            )
+            .await?,
+        )?);
+    }
+    written.reverse();
+    for mut args in [
+        json!({}),
+        json!({"query":"needle"}),
+        json!({"query":"needle", "mode":"lexical", "order":"recency"}),
+    ] {
+        args["include_body"] = json!(true);
+        args["tags"] = json!([" BOUNDED "]);
+        let mut actual = Vec::new();
+        for _ in 0..written.len() {
+            let page = env.call("core_search_memories", args.clone()).await?;
+            assert_page(&page);
+            let hit = &page["memories"][0];
+            assert_eq!(hit["body_truncated"], true);
+            let prefix = hit["body"].as_str().unwrap();
+            assert!(!prefix.is_empty() && prefix.len() < body.len() && body.starts_with(prefix));
+            assert!(page["omitted"].to_string().contains("uri"));
+            let hydrated = env.read(hit["uri"].as_str().unwrap()).await?;
+            assert_eq!(hydrated["memory"], hit["memory"]);
+            assert_eq!(hydrated["body"], body);
+            actual.extend(ids(&page));
+            if page["has_more"] == false {
+                break;
+            }
+            args["cursor"] = page["next_cursor"].clone();
+        }
+        assert_eq!(actual, written, "tied scores resume by descending ID");
+    }
+    env.shutdown().await;
+    Ok(())
 }

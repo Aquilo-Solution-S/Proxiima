@@ -25,7 +25,13 @@ async fn offered(
     )
     .await?;
     assert_eq!(read["goal"], goal, "the same revision for {who:?}: {read}");
-    let page = read_test_model_resource(tools, authz.clone(), who, "proxiima://goals").await?;
+    let page = read_test_model_resource(
+        tools,
+        authz.clone(),
+        who,
+        "proxiima://goals?include_text=true",
+    )
+    .await?;
     let row = page["goals"]
         .as_array()
         .ok_or("goals")?

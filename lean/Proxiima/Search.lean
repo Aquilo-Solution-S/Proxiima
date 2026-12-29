@@ -25,6 +25,34 @@ theorem searchKind_eq_memoryKind (kind : Proxiima.Memory.EntityKind) :
 /-- The shared ceiling in characters for tool text and hydrated search bodies. -/
 def textMaxChars : Nat := 8000
 
+/-- Maximum bytes of a serialized search answer. -/
+def answerBytesMax : Nat := 32768
+
+/-- A maximal unescaped ASCII body leaves room for metadata in a single answer. Escaped text and multibyte characters require measuring the serialized result. -/
+theorem unescaped_ascii_fits :
+    Proxiima.Memory.bodyMax < answerBytesMax := by
+  decide
+
+/-- Which order the caller requested, if any. -/
+inductive RequestedOrder where
+  | omitted
+  | relevance
+  | recency
+  deriving DecidableEq
+
+/-- The order of an admitted search, or refusal of a ranking without a query. -/
+inductive SearchOrder where
+  | relevance
+  | recency
+  | refused
+  deriving DecidableEq
+
+/-- Default to relevance with a query and recency without one. A listing cannot rank by relevance. -/
+def effectiveOrder : (hasQuery : Bool) → RequestedOrder → SearchOrder
+  | true, .omitted | true, .relevance => .relevance
+  | true, .recency | false, .recency | false, .omitted => .recency
+  | false, .relevance => .refused
+
 /-- The default requested search page size. -/
 def defaultPageSize : Nat := 8
 

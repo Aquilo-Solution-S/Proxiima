@@ -64,7 +64,13 @@ async fn offered(
         &format!("proxiima://goal/{series}"),
     )
     .await?;
-    let page = read_test_model_resource(tools, authz.clone(), who, "proxiima://goals").await?;
+    let page = read_test_model_resource(
+        tools,
+        authz.clone(),
+        who,
+        "proxiima://goals?include_text=true",
+    )
+    .await?;
     let row = page["goals"]
         .as_array()
         .ok_or("goals")?

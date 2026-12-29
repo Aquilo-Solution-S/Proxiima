@@ -2,7 +2,7 @@
 
 mod bind;
 
-use super::memory::{AUTHORING_BODY_MAX, AUTHORING_TITLE_MAX, IF_HEAD_DOC};
+use super::memory::{self, AUTHORING_BODY_MAX, AUTHORING_TITLE_MAX, IF_HEAD_DOC};
 use crate::catalog::{Replay, ToolEffect};
 use futures::future::BoxFuture;
 use schemars::JsonSchema;
@@ -47,15 +47,15 @@ pub struct EpisodeCommitTool;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct EpisodeRememberItem {
-    #[schemars(length(max = AUTHORING_TITLE_MAX), description = "1-240 chars.")]
+    #[schemars(length(max = AUTHORING_TITLE_MAX), description = memory::title_doc())]
     pub title: String,
-    #[schemars(length(max = AUTHORING_BODY_MAX), description = "1-20000 chars.")]
+    #[schemars(length(max = AUTHORING_BODY_MAX), description = memory::body_doc())]
     pub body: String,
     #[serde(default)]
-    #[schemars(description = "Up to 16, 1-48 chars each; lowercased.")]
+    #[schemars(description = memory::tags_doc())]
     pub tags: Vec<String>,
     #[serde(default)]
-    #[schemars(description = "1-180 chars, unique among remember items.")]
+    #[schemars(description = format!("{} Unique among remember items.", memory::key_length_doc()))]
     pub idempotency_key: Option<String>,
     #[serde(default)]
     #[schemars(description = "Agent-note Fact to revise; needs a new `idempotency_key`.")]
@@ -72,30 +72,30 @@ fn episode_source_description() -> String {
         .map(|kind| format!("{}s", kind.as_str()))
         .collect::<Vec<_>>()
         .join(" or ");
-    format!("At least one: {kinds} by UUID, or `remember:N`.")
+    format!("1 to {MAX_SOURCE_HANDLES} sources, {kinds} by UUID or `remember:N`.")
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct EpisodeDeriveItem {
-    #[schemars(length(max = AUTHORING_TITLE_MAX), description = "1-240 chars.")]
+    #[schemars(length(max = AUTHORING_TITLE_MAX), description = memory::title_doc())]
     pub title: String,
     #[schemars(
         length(max = AUTHORING_BODY_MAX),
-        description = "1-20000 chars."
+        description = memory::body_doc()
     )]
     pub body: String,
     #[serde(default)]
-    #[schemars(description = "Up to 16, 1-48 chars each; lowercased.")]
+    #[schemars(description = memory::tags_doc())]
     pub tags: Vec<String>,
     #[schemars(
         description = episode_source_description()
     )]
     pub source_handles: Vec<String>,
     #[serde(default)]
-    #[schemars(description = "Author label, 1-120 chars.")]
+    #[schemars(description = memory::model_id_doc())]
     pub model_id: Option<String>,
     #[serde(default)]
-    #[schemars(description = "1-180 chars.")]
+    #[schemars(description = memory::key_length_doc())]
     pub idempotency_key: Option<String>,
     #[serde(default)]
     #[schemars(description = "Abstraction to revise; needs a new `idempotency_key`.")]
@@ -112,18 +112,18 @@ pub struct EpisodeDeriveItem {
 pub struct EpisodeStanceItem {
     #[schemars(
         length(max = MAX_CLAIM_CHARS),
-        description = "1-1000 chars."
+        description = interpret::claim_doc()
     )]
     pub claim: String,
     #[serde(default = "default_confidence")]
-    #[schemars(range(max = CONFIDENCE_MAX), description = "0..=100; default 80.")]
+    #[schemars(range(max = CONFIDENCE_MAX), description = interpret::confidence_doc())]
     pub confidence: u8,
     #[schemars(
-        description = "1-64 memory UUIDs, or this call's `remember:N`, `derive`, earlier `stance:N`."
+        description = format!("1 to {MAX_SUBJECTS} memory UUIDs or slots from this call (`remember:N`, `derive`, earlier `stance:N`).")
     )]
     pub subjects: Vec<String>,
     #[serde(default)]
-    #[schemars(description = "Author label, 1-120 chars.")]
+    #[schemars(description = memory::model_id_doc())]
     pub model_id: Option<String>,
 }
 
@@ -138,28 +138,28 @@ pub struct EpisodeGoalItem {
     #[schemars(description = "Motivating Perspective versions.")]
     pub motivated_by: Vec<String>,
     #[serde(default)]
-    #[schemars(description = "1-180 chars, unique among goal items.")]
+    #[schemars(description = format!("{} Unique among goal items.", memory::key_length_doc()))]
     pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct EpisodeCommitArgs {
     #[serde(default)]
-    #[schemars(length(max = 16), description = "Facts to write.")]
+    #[schemars(length(max = MAX_REMEMBER), description = format!("Up to {MAX_REMEMBER} Facts to write."))]
     pub remember: Vec<EpisodeRememberItem>,
     #[serde(default)]
     #[schemars(description = "Abstraction to derive.")]
     pub derive: Option<EpisodeDeriveItem>,
     #[serde(default)]
-    #[schemars(length(max = 16), description = "Perspectives to write.")]
+    #[schemars(length(max = MAX_STANCE), description = format!("Up to {MAX_STANCE} Perspectives to write."))]
     pub stance: Vec<EpisodeStanceItem>,
     #[serde(default)]
-    #[schemars(length(max = 16), description = "Active Goals to set.")]
+    #[schemars(length(max = MAX_GOAL), description = format!("Up to {MAX_GOAL} active Goals to set."))]
     pub goal: Vec<EpisodeGoalItem>,
     #[serde(default)]
     #[schemars(
-        length(max = 32),
-        description = "Keys to link to the write-act Fact: `remember:N`, `derive`, `stance:N`, `goal:N`; each must be new."
+        length(max = MAX_BIND),
+        description = format!("Link up to {MAX_BIND} new items to the write-act Fact by key (`remember:N`, `derive`, `stance:N`, `goal:N`).")
     )]
     pub bind: Vec<String>,
     #[serde(default)]

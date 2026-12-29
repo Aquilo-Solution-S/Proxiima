@@ -187,20 +187,25 @@ on `proxiima://graph` to track the asynchronous backlog.
 Reads return committed rows admitted by owner or Goal authority. In a stored
 row, `t` identifies one version and `handle` its series. A read of
 `proxiima://memory/{id}` names the version `memory` and the series `series`. A
-Goal read (`proxiima://goals`, `proxiima://goal/{id}`, its versions) names the
-version `goal` and the series `handle`. A `core_recall` sketch of a Goal and a
-Goal write name the version `handle`; the write names the series `goal_handle`.
+full Goal read (`proxiima://goals?include_text=true`, `proxiima://goal/{id}`,
+its versions) names the version `goal` and the series `handle`. A `core_recall`
+sketch of a Goal and a Goal write name the version `handle`. The write names
+the series `goal_handle`.
 To change or split a Goal, `core_goal` takes its latest version. Every other
 field that names a Goal by its series (`prerequisites`, `follows`,
 `working_goal`, and `goal` where `core_goal` shares, publishes or binds) and
 `proxiima://goal/{id}` take the series or any version the caller reads;
 `core_goal` answers with the series. Its `memory` is the exact version to
-publish, and for a working binding the series or any version of it. Head
-queries and exact-version reads are different operations. A Goal handle read returns its current head; explicit
-version selectors can retrieve historical rows. An explicit `space` on a
+publish, and for a working binding the series or any version of it. A Goal
+handle read returns its current head. Read `proxiima://goal/{id}/versions`
+for earlier versions. An explicit `space` on a
 `proxiima://memory/{id}` read must be readable, including when the memory comes from
 another store. When `space` is omitted, only the local route requires read
 access to the session's own space.
+
+Where a result includes `uri`, use it to open the item. A memory URI names
+the exact version returned. A Goal URI opens its current head. For a tool
+argument that takes an ID, copy the full hyphenated UUID.
 
 To see why a decision was made, read `proxiima://memory/{id}/why` with the
 handle `core_decide` returned. It answers the sentences the decision rests
@@ -528,8 +533,10 @@ page follows, not the count.
 
 ## Search across stores
 
-`core_search_memories` also lists memories newest first when `query` is omitted
-and `order=recency` is explicit, without embedding or text matching.
+`core_search_memories` defaults to relevance with a `query`. Omit `query` to
+list memories newest first without embedding or text matching. A listing
+accepts only recency order. Follow `next_cursor` for the next local page and
+check `omitted` for how to retrieve details left out of the answer.
 `exclude_schema_ids` removes schemas before the page limit for listings and
 query searches, including searches of other stores. See the
 [live catalog](#protocol) for arguments and defaults.
@@ -632,19 +639,22 @@ or unreadable target other than one the request named
 Goal-owned motivation is read through the Goal resource. Owner export keeps
 the stored declarations, including historical assignments.
 
-`proxiima://goals{?state,space,limit,cursor}` lists readable Goal heads across
+`proxiima://goals{?state,space,limit,cursor,include_text}` lists readable Goal heads across
 accessible spaces (including guest-shared goals), optionally filtered by a
 comma-separated `state` union and/or a `space` key where the caller holds an
-owner role (`current` or an owner UUID from `core_memory_spaces`).
+owner role (`current` or an owner UUID from `core_memory_spaces`). The default
+list is compact. Add `include_text=true` for full rows with prompt text,
+evidence, readiness and the version UUID needed for edits.
 `proxiima://goal/{id}` and `proxiima://goal/{id}/surroundings` also name the
 Goal's children, bound work, dependents (the Goals whose current head waits
 on it as a prerequisite) and follow-ups (the Goals that follow it up), each as its series `handle` and the readable `head`
 version to read it by; their fields are in the answer schemas
 (`proxiima://schemas`).
 
-`proxiima://goal/{id}/surroundings` reads the declarations around a Goal in both
-directions, including dependencies, evidence, motivation, guidance and memory
-pins. The memories that name any version of the Goal are listed, and an edge's
+`proxiima://goal/{id}/surroundings` reads one hop in both directions around
+the current head. Explicit `version=head` has the same effect. Set `depth=2`
+through `8` to go further along dependencies, evidence, motivation, guidance
+and memory pins. The memories that name any version of the Goal are listed, and an edge's
 `target` is the version the memory named; an earlier version is a node at
 distance 0, and its own declarations are not listed. The read reports distances
 from the Goal and pages the declarations without a client-side walk. Other-store
@@ -914,7 +924,9 @@ answer `not_found`. `proxiima://memory/{id}` reads the version
 named (`version=exact`, the default); `?version=head` returns the newest
 version of its series the caller may read, from this store or from the store
 that issued the UUID, and the output's `memory` and `series` say which version
-and series that is.
+and series that is. The same choice applies to a batch of comma-separated
+full UUIDs. Use `proxiima://memories?ids=…` for exact versions or
+`proxiima://memories?ids=…&version=head` for readable heads.
 
 Each Goal version reads in `change` what its write did: `kind` (`set`,
 `modify`, `decompose_child`, `start`, `release`, `pause`, `resume`,

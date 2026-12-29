@@ -16,7 +16,7 @@ const MAX_BYTES: usize = crate::ledger!(Proxiima.Admission.utteranceBatchBytes);
 #[serde(deny_unknown_fields)]
 pub struct RecordUtteranceBatchArgs {
     #[schemars(
-        description = "Distinct trimmed keys. The UTF-8 bytes of all decoded strings including space, before trimming, count toward x-proxiima-max-bytes."
+        description = format!("1 to {MAX_TURNS} turns with distinct trimmed keys. At most {MAX_BYTES} UTF-8 bytes across all decoded strings, including `space`, before trimming.")
     )]
     #[serde(deserialize_with = "decode_turns")]
     #[schemars(
@@ -68,11 +68,12 @@ struct BatchTurn {
     /// Stable conversation ID, trimmed.
     #[schemars(length(min = 1))]
     conversation_id: String,
-    /// Turn text, trimmed before measuring.
-    #[schemars(length(min = 1, max = AUTHORING_BODY_MAX))]
+    #[schemars(length(min = 1, max = AUTHORING_BODY_MAX), description = super::turn_text_doc())]
     text: String,
-    /// Same key as for a single turn.
-    #[schemars(length(min = 1, max = crate::IdempotencyKey::MAX_CHARS))]
+    #[schemars(
+        length(min = 1, max = crate::IdempotencyKey::MAX_CHARS),
+        description = format!("{} Same key as for a single turn.", super::super::key_length_doc())
+    )]
     idempotency_key: String,
     #[schemars(description = super::super::SAID_AT_DOC)]
     observed_at: Option<String>,

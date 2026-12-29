@@ -17,7 +17,7 @@ pub struct ForkArgs {
     pub owner: Option<String>,
     /// Destination Goal UUID. Its working binding receives the copy. Omit when `owner` is set.
     pub working_goal: Option<String>,
-    /// Optional idempotency key (1-180 chars). The same key replays this copy.
+    #[schemars(description = format!("{} The same key replays this copy.", super::key_length_doc()))]
     pub idempotency_key: Option<String>,
 }
 

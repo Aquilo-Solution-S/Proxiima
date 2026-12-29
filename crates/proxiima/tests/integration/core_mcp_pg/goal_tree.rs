@@ -372,18 +372,29 @@ async fn read(env: &Env, uri: String) -> TestResult<serde_json::Value> {
 
 /// Each link is a series handle with the head version its read returned.
 fn assert_links(read: &serde_json::Value, children: &[Link], work: &[Link]) {
-    let entries = |links: &[Link]| {
+    let entries = |links: &[Link], kind: &str| {
         links
             .iter()
-            .map(|(handle, head)| serde_json::json!({"handle": handle, "head": head}))
+            .map(|(handle, head)| {
+                let uri = if kind == "Goal" {
+                    format!("proxiima://goal/{handle}")
+                } else {
+                    format!("proxiima://memory/{head}")
+                };
+                serde_json::json!({"handle": handle, "head": head, "uri": uri, "kind": kind})
+            })
             .collect::<Vec<_>>()
     };
     assert_eq!(
         read["children"],
-        serde_json::json!(entries(children)),
+        serde_json::json!(entries(children, "Goal")),
         "{read}"
     );
-    assert_eq!(read["work"], serde_json::json!(entries(work)), "{read}");
+    assert_eq!(
+        read["work"],
+        serde_json::json!(entries(work, "Fact")),
+        "{read}"
+    );
 }
 
 type Link<'a> = (&'a str, &'a str);

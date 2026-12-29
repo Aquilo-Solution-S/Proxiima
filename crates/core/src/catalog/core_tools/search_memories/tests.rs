@@ -1,5 +1,5 @@
 use super::{
-    LaneArm, MemoryKind, MergeKind, OwnerLane, PageCursor, SearchMemoriesArgs, SearchMemoriesMode,
+    LaneArm, MemoryKind, MergeKind, OwnerLane, PageCursor, ResumePoint, SearchMemoriesArgs, SearchMemoriesMode,
     SearchMemoriesSupersession, cursor_positions, decode_cursor, encode_cursor, statements,
     truncate_body, validate_body_max_chars, validate_list_caps, validate_listing_args,
     validate_score_args,
@@ -31,7 +31,7 @@ fn args(mode: SearchMemoriesMode) -> SearchMemoriesArgs {
         time_basis: super::SearchTimeBasis::Created,
         since: None,
         until: None,
-        order: SearchOrder::Relevance,
+        order: Some(SearchOrder::Relevance),
         min_score: None,
         semantic_weight: None,
         neighbor_edges: crate::NeighborEdges::None,
@@ -46,13 +46,54 @@ fn args(mode: SearchMemoriesMode) -> SearchMemoriesArgs {
 }
 
 #[test]
+fn effective_order_matches_the_ledger_and_binds_the_same_cursor_when_omitted() {
+    use serde_json::json;
+    let vectors: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../tests/ledger_vectors.json")).unwrap();
+    let rows = vectors["Proxiima.Search.effectiveOrder"]
+        .as_array()
+        .unwrap();
+    assert_eq!(rows.len(), 6);
+    for row in rows {
+        let query = row["in"][0].as_bool().unwrap().then_some("needle");
+        let mut wire = json!({"tags": ["test"]});
+        if let Some(text) = query {
+            wire["query"] = json!(text);
+        }
+        let omitted = row["in"][1] == "omitted";
+        if !omitted {
+            wire["order"] = row["in"][1].clone();
+        }
+        let parsed: SearchMemoriesArgs = serde_json::from_value(wire.clone()).unwrap();
+        let actual = match validate_listing_args(&parsed, query.is_some()) {
+            Ok(()) => json!(parsed.order()),
+            Err(ToolError::InvalidInput(_)) => json!("refused"),
+            Err(other) => panic!("unexpected failure {other}"),
+        };
+        assert_eq!(actual, row["out"], "{wire}");
+        if omitted {
+            wire["order"] = row["out"].clone();
+            let explicit: SearchMemoriesArgs = serde_json::from_value(wire).unwrap();
+            let fingerprint = |args| super::search_fingerprint(query, args, None, None, &[]);
+            assert_eq!(fingerprint(&parsed), fingerprint(&explicit));
+        }
+    }
+    let recency: SearchMemoriesArgs =
+        serde_json::from_value(json!({"query":"needle","order":"Recency"})).unwrap();
+    assert_eq!(recency.order(), SearchOrder::Recency);
+    for bad in [json!("unknown"), json!(null), json!(false)] {
+        assert!(serde_json::from_value::<SearchMemoriesArgs>(json!({"order":bad})).is_err());
+    }
+}
+
+#[test]
 fn listing_requires_recency_and_rejects_query_only_knobs() {
     let mut listing = args(SearchMemoriesMode::Lexical);
     listing.query = None;
     listing.mode = None;
-    listing.order = SearchOrder::Relevance;
+    listing.order = Some(SearchOrder::Relevance);
     assert!(validate_listing_args(&listing, false).is_err());
-    listing.order = SearchOrder::Recency;
+    listing.order = Some(SearchOrder::Recency);
     listing.min_score = Some(0.1);
     assert!(validate_listing_args(&listing, false).is_err());
     listing.min_score = None;
@@ -68,7 +109,7 @@ fn skip_windows_only_a_recency_listing() {
     let mut search = args(SearchMemoriesMode::Lexical);
     search.skip = 3;
     for order in [SearchOrder::Relevance, SearchOrder::Recency] {
-        search.order = order;
+        search.order = Some(order);
         assert!(matches!(
             super::validate_skip(&search, true),
             Err(ToolError::InvalidInput(message)) if message.starts_with("skip applies only to a listing")
@@ -77,9 +118,9 @@ fn skip_windows_only_a_recency_listing() {
     let mut listing = search;
     listing.query = None;
     listing.mode = None;
-    listing.order = SearchOrder::Relevance;
+    listing.order = Some(SearchOrder::Relevance);
     assert!(super::validate_skip(&listing, false).is_err());
-    listing.order = SearchOrder::Recency;
+    listing.order = Some(SearchOrder::Recency);
     assert!(super::validate_skip(&listing, false).is_ok());
 }
 
@@ -90,21 +131,21 @@ fn a_cursor_continues_only_the_window_that_minted_it() {
     let mut listing = args(SearchMemoriesMode::Lexical);
     listing.query = None;
     listing.mode = None;
-    listing.order = SearchOrder::Recency;
+    listing.order = Some(SearchOrder::Recency);
     let fingerprint = |skip: u32| {
         let mut window = args(SearchMemoriesMode::Lexical);
         window.query = None;
         window.mode = None;
-        window.order = SearchOrder::Recency;
+        window.order = Some(SearchOrder::Recency);
         window.skip = skip;
         super::search_fingerprint(None, &window, None, None, &[])
     };
-    let cursor = PageCursor::Keyset(SearchCursor::Recency {
+    let cursor = PageCursor::Plain(ResumePoint::Keyset(SearchCursor::Recency {
         time_basis: crate::verbs::query::SearchTimeBasis::Created,
         recency_at: time::OffsetDateTime::UNIX_EPOCH,
         memory_id: MemoryId::new(crate::new_memory_uuid(0)),
         seen: 2,
-    });
+    }));
     assert_eq!(
         fingerprint(0),
         super::search_fingerprint(None, &listing, None, None, &[]),
@@ -422,10 +463,13 @@ fn cursor_round_trips_and_rejects_foreign_or_garbled_tokens() {
         memory_id: MemoryId::new(crate::new_memory_uuid(0)),
         seen: 42,
     };
-    let token = encode_cursor(&PageCursor::Keyset(cursor), "fp-aaaa");
+    let token = encode_cursor(&PageCursor::Plain(ResumePoint::Keyset(cursor)), "fp-aaaa");
+    assert_eq!(token, super::SEARCH_CURSOR.encode("fp-aaaa", &cursor), "retain the plain keyset wire shape");
+    let empty = super::SEARCH_CURSOR.encode("fp-aaaa", &serde_json::Value::Null);
+    assert!(decode_cursor(&empty, "fp-aaaa").is_err());
     assert_eq!(
         decode_cursor(&token, "fp-aaaa").unwrap(),
-        PageCursor::Keyset(cursor)
+        PageCursor::Plain(ResumePoint::Keyset(cursor))
     );
 
     // Same token replayed against a different query shape.
@@ -522,7 +566,7 @@ async fn listing_does_not_call_embedding_client() {
     let mut listing = args(SearchMemoriesMode::Lexical);
     listing.query = None;
     listing.mode = None;
-    listing.order = SearchOrder::Recency;
+    listing.order = Some(SearchOrder::Recency);
     let listed = <super::SearchMemoriesTool as Tool>::call(ctx(), listing)
         .await
         .expect("a listing passes validation");
@@ -670,12 +714,12 @@ fn hybrid_cursor_rejects_legacy_rank_offset_fingerprint() {
             None,
         );
         let old_cursor = encode_cursor(
-            &PageCursor::Keyset(SearchCursor::Relevance {
+            &PageCursor::Plain(ResumePoint::Keyset(SearchCursor::Relevance {
                 time_basis: crate::verbs::query::SearchTimeBasis::Created,
                 score_bits: (0.5_f32 / 61.0_f32).to_bits(),
                 memory_id: MemoryId::new(uuid::Uuid::from_u128(1)),
                 seen: 1,
-            }),
+            })),
             &old_fp,
         );
         match decode_cursor(&old_cursor, &current_fp) {
@@ -825,20 +869,20 @@ fn a_cursor_does_not_continue_a_reworded_route() {
 
     let old = fingerprint(vec![worded_lane(1, "a", "needle")]);
     let new = fingerprint(vec![worded_lane(1, "a", "Query: needle")]);
-    rejected(&PageCursor::Keyset(after), &old, &new);
+    rejected(&PageCursor::Plain(ResumePoint::Keyset(after)), &old, &new);
 
     let old = fingerprint(vec![worded_lane(1, "a", "needle"), lane(2, Some("b"))]);
     let new = fingerprint(vec![
         worded_lane(1, "a", "Query: needle"),
         lane(2, Some("b")),
     ]);
-    let ranked = PageCursor::Ranked(super::RankedCursor {
+    let ranked = PageCursor::Plain(ResumePoint::Ranked(super::RankedCursor {
         lists: vec![super::RankedListCursor {
             owner: lane(1, None).space.owner.to_string(),
             after,
             consumed: 1,
         }],
-    });
+    }));
     rejected(&ranked, &old, &new);
 
     // A single-owner vectorless query keeps the legacy base fingerprint.
@@ -882,7 +926,7 @@ fn a_cursor_does_not_continue_a_reworded_route() {
     );
     assert_ne!(legacy_multi_fp, grouped_multi_fp);
     rejected(
-        &PageCursor::Keyset(after),
+        &PageCursor::Plain(ResumePoint::Keyset(after)),
         &legacy_multi_fp,
         &grouped_multi_fp,
     );
@@ -1671,6 +1715,12 @@ fn ranked_row(owner: u128, id: u128, score: f32) -> super::RankedMemoryOutput {
     }
 }
 
+/// The cursor for a count-limited page whose rows all fit the answer.
+fn whole_window(window: super::pagination::Window) -> (Vec<super::SearchMemoryOutput>, bool, Option<String>) {
+    let next = window.positions.token(window.hits.len(), window.more, "fp", None);
+    (super::shown_hits(window.hits), window.more, next)
+}
+
 /// Three Owners on two models page as two lists: the ranked cursor carries
 /// one entry per statement, and each statement resumes from its own last row.
 #[test]
@@ -1704,7 +1754,7 @@ fn a_ranked_cursor_resumes_each_statement_from_its_own_list() {
             vec![ranked_row(3, 20, 0.2), ranked_row(3, 21, 0.1)],
         ),
     ];
-    let (page, has_more, cursor) = super::paginate_rank_fused(first, 2, false, "fp");
+    let (page, has_more, cursor) = whole_window(super::pagination::ranked(first, super::SearchTimeBasis::Created, 2, false));
     assert_eq!(
         ids(&page),
         [20, 10],
@@ -1712,7 +1762,7 @@ fn a_ranked_cursor_resumes_each_statement_from_its_own_list() {
     );
     assert!(has_more);
     let cursor = decode_cursor(&cursor.expect("a next page"), "fp").expect("own cursor");
-    let PageCursor::Ranked(ranked) = &cursor else {
+    let PageCursor::Plain(ResumePoint::Ranked(ranked)) = &cursor else {
         panic!("statements on two scales page by rank: {cursor:?}")
     };
     assert_eq!(
@@ -1733,7 +1783,7 @@ fn a_ranked_cursor_resumes_each_statement_from_its_own_list() {
         ),
         list(&split[1], positions[1], vec![ranked_row(3, 21, 0.1)]),
     ];
-    let (page, _, _) = super::paginate_rank_fused(second, 2, false, "fp");
+    let (page, _, _) = whole_window(super::pagination::ranked(second, super::SearchTimeBasis::Created, 2, false));
     assert_eq!(ids(&page), [21, 11], "rank 2 of each list");
 }
 
@@ -1750,7 +1800,7 @@ fn one_statement_pages_across_owners_by_score() {
         ]
     };
     let (page, has_more, cursor) =
-        super::paginate_merged_outputs(rows(), SearchOrder::Relevance, 2, false, None, "fp");
+        whole_window(super::pagination::keyset(rows(), SearchOrder::Relevance, super::SearchTimeBasis::Created, 2, false, None, None));
     let owners = |page: &[super::SearchMemoryOutput]| -> Vec<u128> {
         page.iter().map(|hit| hit.owner.as_u128()).collect()
     };
@@ -1764,7 +1814,7 @@ fn one_statement_pages_across_owners_by_score() {
         .filter(|row| row.output.score < f32::from_bits(after_score(after)))
         .collect();
     let (page, has_more, _) =
-        super::paginate_merged_outputs(rest, SearchOrder::Relevance, 2, false, Some(after), "fp");
+        whole_window(super::pagination::keyset(rest, SearchOrder::Relevance, super::SearchTimeBasis::Created, 2, false, None, Some(after)));
     assert_eq!(owners(&page), [2, 1]);
     assert!(!has_more);
 }
@@ -1779,12 +1829,12 @@ fn after_score(cursor: SearchCursor) -> u32 {
 #[test]
 fn a_cursor_of_the_other_merge_kind_is_rejected() {
     let lanes = statements(vec![lane(1, Some("m"))]);
-    let keyset = PageCursor::Keyset(crate::verbs::query::SearchCursor::Relevance {
+    let keyset = PageCursor::Plain(ResumePoint::Keyset(crate::verbs::query::SearchCursor::Relevance {
         time_basis: crate::verbs::query::SearchTimeBasis::Created,
         score_bits: 0.5_f32.to_bits(),
         memory_id: MemoryId::new(uuid::Uuid::from_u128(1)),
         seen: 1,
-    });
+    }));
     assert!(matches!(
         cursor_positions(Some(&keyset), MergeKind::Rank, &lanes),
         Err(ToolError::InvalidInput(message)) if message.contains("malformed cursor")
@@ -1945,6 +1995,17 @@ fn twenty_readable_spaces(
     Vec<OwnerId>,
     Arc<crate::test_fixtures::TestEmbeddingRouter>,
 ) {
+    twenty_spaces_with_snippet(registry, "")
+}
+
+fn twenty_spaces_with_snippet(
+    registry: crate::SpiiceRegistry,
+    snippet: &str,
+) -> (
+    crate::ToolCtx,
+    Vec<OwnerId>,
+    Arc<crate::test_fixtures::TestEmbeddingRouter>,
+) {
     use crate::embedding::BoundEmbeddingClient;
     let subject = crate::UserId::new(uuid::Uuid::now_v7());
     let own = OwnerId::from(subject);
@@ -1968,7 +2029,7 @@ fn twenty_readable_spaces(
             schema_id: crate::SchemaId::new("core/agent-note-v1".into()),
             created_at: time::OffsetDateTime::UNIX_EPOCH,
             occurred_at: None,
-            snippet: String::new(),
+            snippet: snippet.to_owned(),
             score: 0.5,
             lexical_score: 0.0,
             similarity_score: 0.5,
@@ -2006,6 +2067,38 @@ fn twenty_readable_spaces(
     (ctx, owners, router)
 }
 
+/// The same twenty rows fill a recall, but only a prefix fits the tool's
+/// answer. The vector plan must be available even when storage had no more.
+#[tokio::test]
+async fn a_byte_cut_freezes_the_plan_and_never_limits_recalls_inner_search() {
+    use super::recall_question::{NamedGoals, RecallQuestion};
+    let (ctx, owners, _) = twenty_spaces_with_snippet(crate::SpiiceRegistry::new(), &"🪸".repeat(900));
+    let mut request = args(SearchMemoriesMode::Hybrid);
+    request.all_spaces = true;
+    request.limit = 20;
+    request.kind = Some(MemoryKind::Abstraction);
+    let search = super::SearchMemoriesTool::call(ctx.clone(), request).await.unwrap();
+    assert!(!search.memories.is_empty() && search.memories.len() < owners.len());
+    let token = search.next_cursor.expect("byte-limited search has a continuation");
+    let Some(PageCursor::Routed(routed)) = super::SEARCH_CURSOR.peek::<PageCursor>(&token) else {
+        panic!("routed continuation");
+    };
+    let ResumePoint::Keyset(key) = routed.resume else {panic!("one shared score scale")};
+    assert_eq!(key.seen() as usize, search.memories.len());
+    assert!(ctx.engine().search_continuations().peek_search_continuation(routed.plan).await.unwrap().is_some());
+    let recall = RecallQuestion {
+        query: "needle",
+        other_words: None,
+        kind: Some(MemoryKind::Abstraction),
+        limit: 20,
+        shows_memories: true,
+        goals: NamedGoals::None,
+        goals_read: 0,
+        space: None,
+    }.ask(&ctx).await.unwrap();
+    assert_eq!(recall.memories.len(), owners.len());
+}
+
 /// "Every space" is the engine's set: a recency listing and a lexical and a
 /// hybrid search over a reader of 20 spaces answer from all 20, though an
 /// explicit `spaces` list stops at 16.
@@ -2020,7 +2113,7 @@ async fn every_space_answers_from_all_twenty_readable_spaces() {
     let mut listing = args(SearchMemoriesMode::Lexical);
     listing.query = None;
     listing.mode = None;
-    listing.order = SearchOrder::Recency;
+    listing.order = Some(SearchOrder::Recency);
     for (what, search) in [
         ("recency listing", listing),
         ("lexical search", args(SearchMemoriesMode::Lexical)),
@@ -2433,6 +2526,7 @@ mod other_stores {
             series: uuid::Uuid::nil(),
             is_current: true,
             memory: memory_id,
+            uri: None,
             space: "current".into(),
             owner: uuid::Uuid::from_u128(4),
             written_by: None,
@@ -2577,6 +2671,8 @@ mod other_stores {
         let memories = std::mem::take(&mut output.memories);
         Page {
             asker: crate::catalog::core_tools::written_by::Asker::person(1),
+            local: None,
+            omitted_remote: std::collections::BTreeMap::new(),
             memories: memories.into_iter().map(super::super::Hit::new).collect(),
             turns: None,
             output,
@@ -2630,6 +2726,7 @@ mod other_stores {
             unanswered: None,
             inventory_unanswered: None,
             unsearched_spaces: Vec::new(),
+            omitted: Vec::new(),
         });
         merge_store_hits(
             &mut page,
@@ -2735,6 +2832,7 @@ mod other_stores {
             unanswered: None,
             inventory_unanswered: None,
             unsearched_spaces: Vec::new(),
+            omitted: Vec::new(),
         });
         let answer = |hits| RemoteSearchResult {
             hits,
@@ -2779,6 +2877,7 @@ mod other_stores {
             unanswered: None,
             inventory_unanswered: None,
             unsearched_spaces: Vec::new(),
+            omitted: Vec::new(),
         });
         merge_store_hits(
             &mut page,
@@ -2894,10 +2993,21 @@ mod other_stores {
         fn read<'a>(
             &'a self,
             _caller: StoreCaller<'a>,
-            _handle: uuid::Uuid,
+            handle: uuid::Uuid,
             _at: crate::storage_ports::other_stores::ReadAt,
         ) -> BoxFuture<'a, Result<RemoteRead, OtherStoresError>> {
-            Box::pin(async { Ok(RemoteRead::NotFound) })
+            Box::pin(async move {
+                use crate::storage_ports::other_stores::RemoteMemory;
+                let reply = self.reply.as_ref().map_err(Clone::clone)?;
+                let Some(hit) = reply.hits.iter().find(|hit| hit.handle == handle) else {
+                    return Ok(RemoteRead::NotFound);
+                };
+                let mut memory = RemoteMemory::fixture(handle);
+                if let Some(body) = &hit.body {
+                    memory.body.clone_from(&body.text);
+                }
+                Ok(RemoteRead::Found(Box::new(memory)))
+            })
         }
     }
 
@@ -2915,6 +3025,334 @@ mod other_stores {
         let mut request = super::args(mode);
         request.stores = Some(vec![1]);
         request
+    }
+
+    fn page_from(window: super::super::pagination::Window) -> Page {
+        let request = super::args(SearchMemoriesMode::Lexical);
+        let mut page = page_of(super::super::remote_only_output(&request, true));
+        page.memories = window.hits;
+        page.local = Some(super::super::answer::LocalPage {
+            positions: window.positions,
+            more: window.more,
+            merges_copies: false,
+            fingerprint: "binding".into(),
+            plan: None,
+        });
+        page
+    }
+
+    fn assert_bounded(output: &SearchMemoriesOutput) {
+        let wire = serde_json::to_value(output).unwrap();
+        assert!(serde_json::to_vec(&wire).unwrap().len() <= 32 * 1024);
+        assert_eq!(output.has_more, output.next_cursor.is_some());
+    }
+
+    fn scoped_ctx(read: bool) -> crate::ToolCtx {
+        use crate::catalog::core_tools::memory_spaces::test_ctx::make_ctx;
+        use crate::{AuthPath, AuthzContext, OwnerId, ScopeKey, ToolScope, UserId};
+        let subject = UserId::new(uuid::Uuid::from_u128(1));
+        let authz = AuthzContext::for_subject(subject, AuthPath::HostBearer);
+        let scope = if read {
+            ToolScope::All
+        } else {
+            ToolScope::Palette([ScopeKey::parse("core_search_memories").unwrap()].into())
+        };
+        make_ctx(OwnerId::from(subject), authz.with_tool_scope(scope))
+    }
+
+    #[tokio::test]
+    async fn a_single_remote_store_names_the_first_held_back_hit_and_honors_read_scope() {
+        let hits: Vec<_> = (0..3)
+            .map(|_| RemoteHit {
+                body: Some(RemoteBody {
+                    text: "🪸".repeat(7800),
+                    truncated: false,
+                }),
+                ..remote_hit(1)
+            })
+            .collect();
+        let ids: Vec<_> = hits.iter().map(|hit| hit.handle).collect();
+        let port = Arc::new(CapturingStore::new(Ok(RemoteSearchResult {
+            hits,
+            degraded_to_lexical: false,
+            neighbor_edges: Vec::new(),
+        })));
+        for read in [true, false] {
+            let mut ctx = scoped_ctx(read);
+            ctx.try_insert_service(OtherStoresService::new(port.clone()))
+                .unwrap();
+            let mut args = remote_args(SearchMemoriesMode::Lexical);
+            args.schema_id = Some("remote/note".into());
+            args.include_body = true;
+            let answer = SearchMemoriesTool::call(ctx.clone(), args.clone())
+                .await
+                .unwrap();
+            assert_bounded(&answer);
+            assert!(!answer.has_more, "remote hits have no local continuation");
+            assert_eq!(answer.memories.len(), 1);
+            let advice = answer.omitted.join(" ");
+            assert!(advice.contains("2 hits omitted") && advice.contains("stores=[1]"));
+            assert!(advice.contains("include_body=false"));
+            let uri = |id| format!("proxiima://memory/{id}");
+            if read {
+                assert_eq!(answer.memories[0].uri, Some(uri(ids[0])));
+                assert!(advice.contains(&uri(ids[1])));
+                let read = crate::catalog::core_tools::get_memory::remote_memory_output(
+                    &ctx, ids[1], crate::catalog::core_tools::get_memory::VersionSelector::Exact,
+                    crate::NeighborEdges::None,
+                ).await.unwrap();
+                assert_eq!(read.uri, Some(uri(ids[1])));
+                assert_eq!(read.body, Some("🪸".repeat(7800)));
+            } else {
+                assert!(
+                    !serde_json::to_string(&answer)
+                        .unwrap()
+                        .contains("proxiima://memory/")
+                );
+            }
+            args.include_body = false;
+            let shorter = SearchMemoriesTool::call(ctx, args).await.unwrap();
+            assert_bounded(&shorter);
+            assert_eq!(
+                shorter
+                    .memories
+                    .iter()
+                    .map(|hit| hit.memory)
+                    .collect::<Vec<_>>(),
+                ids
+            );
+            assert!(shorter.memories.iter().all(|hit| hit.body.is_none()));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_remote_first_page_displaces_no_local_hit_even_when_it_takes_every_place() {
+        let ctx = scoped_ctx(true);
+        let local = ctx.engine().store_number();
+        let mut args = super::args(SearchMemoriesMode::Lexical);
+        args.order = Some(SearchOrder::Recency);
+        for keep_local in [true, false] {
+            let initial = super::super::pagination::keyset(
+                vec![super::ranked_row(1, 11, 0.6), super::ranked_row(1, 10, 0.5)],
+                SearchOrder::Recency,
+                args.time_basis,
+                2,
+                false,
+                None,
+                None,
+            );
+            let mut page = page_from(initial);
+            let mut remote = remote_hit(1);
+            remote.created_at = time::OffsetDateTime::UNIX_EPOCH + time::Duration::days(1);
+            remote.occurred_at = Some(remote.created_at);
+            let id = remote.handle;
+            let limit = if keep_local { 2 } else { 1 };
+            merge_store_hits(
+                &mut page,
+                vec![(
+                    1,
+                    RemoteSearchResult {
+                        hits: vec![remote],
+                        degraded_to_lexical: false,
+                        neighbor_edges: Vec::new(),
+                    },
+                )],
+                &remote_request(limit, SearchOrder::Recency),
+                local,
+            );
+            let output = page.answer(&ctx, &args).await.unwrap();
+            assert_bounded(&output);
+            assert_eq!(output.memories[0].memory, id);
+            let next =
+                super::decode_cursor(output.next_cursor.as_ref().unwrap(), "binding").unwrap();
+            if keep_local {
+                assert!(
+                    matches!(next.keyset(), Some(super::SearchCursor::Recency {memory_id, seen:1, ..}) if memory_id.into_inner().as_u128()==11)
+                );
+            } else {
+                assert_eq!(next, super::PageCursor::Plain(super::ResumePoint::LocalStart));
+                let statements = super::statements(vec![super::lane(1, None)]);
+                let positions =
+                    super::cursor_positions(Some(&next), super::MergeKind::Keyset, &statements)
+                        .unwrap();
+                assert_eq!(positions, [super::super::ListPosition::default()]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_byte_cut_resumes_each_rank_at_its_original_score_bits_before_store_fusion() {
+        let ctx = scoped_ctx(true);
+        let args = super::args(SearchMemoriesMode::Lexical);
+        let score = f32::from_bits(0.7_f32.to_bits() + 1);
+        let lists = [1, 2].map(|owner| {
+            let mut row = super::ranked_row(owner, owner * 10, score);
+            row.output.snippet = "\u{1}€".repeat(2200);
+            super::super::RankedList {
+                owner: super::lane(owner, None).space.owner,
+                position: super::super::ListPosition::default(),
+                rows: vec![row],
+            }
+        });
+        let mut page = page_from(super::super::pagination::ranked(
+            lists.into(),
+            args.time_basis,
+            50,
+            false,
+        ));
+        let store = ctx.engine().store_number();
+        let mut far = remote_hit(1);
+        far.snippet = "猫".repeat(7000);
+        let far_id = far.handle;
+        merge_store_hits(
+            &mut page,
+            vec![(
+                1,
+                RemoteSearchResult {
+                    hits: vec![far],
+                    degraded_to_lexical: false,
+                    neighbor_edges: Vec::new(),
+                },
+            )],
+            &remote_request(50, SearchOrder::Relevance),
+            store,
+        );
+        let answer = page.answer(&ctx, &args).await.unwrap();
+        assert_bounded(&answer);
+        assert_eq!(answer.memories.len(), 1);
+        assert_eq!(answer.memories[0].memory.as_u128(), 20);
+        assert!(
+            answer
+                .omitted
+                .join(" ")
+                .contains(&format!("proxiima://memory/{far_id}"))
+        );
+        let cursor = super::decode_cursor(answer.next_cursor.as_ref().unwrap(), "binding").unwrap();
+        let super::PageCursor::Plain(super::ResumePoint::Ranked(ranked)) = cursor else {
+            panic!("one ranked position")
+        };
+        assert_eq!(ranked.lists.len(), 1);
+        assert_eq!(ranked.lists[0].consumed, 1);
+        assert!(
+            matches!(ranked.lists[0].after, super::SearchCursor::Relevance{ score_bits, memory_id, .. } if score_bits==score.to_bits() && memory_id.into_inner().as_u128()==20)
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_first_hit_without_a_body_beats_the_older_scan_frontier() {
+        let ctx = scoped_ctx(true);
+        let mut args = super::args(SearchMemoriesMode::Lexical);
+        args.order = Some(SearchOrder::Recency);
+        let first = super::ranked_row(1, 14, 0.75);
+        let second = super::ranked_row(1, 13, 0.5);
+        let frontier = (
+            first.recency_at,
+            super::MemoryId::new(uuid::Uuid::from_u128(6)),
+        );
+        let mut page = page_from(super::super::pagination::keyset(
+            vec![first, second],
+            SearchOrder::Recency,
+            args.time_basis,
+            50,
+            false,
+            Some(frontier),
+            None,
+        ));
+        let hit = page.memories[0].shown_mut();
+        let text = "🍎\u{1}ß\"".repeat(4000);
+        hit.title = Some(text.clone());
+        hit.tags = vec![text.clone()];
+        hit.snippet.clone_from(&text);
+        let answer = page.answer(&ctx, &args).await.unwrap();
+        assert_bounded(&answer);
+        assert_eq!(answer.memories.len(), 1);
+        let hit = &answer.memories[0];
+        assert!(!hit.snippet.is_empty() && text.starts_with(&hit.snippet));
+        assert!(text.starts_with(hit.title.as_ref().unwrap()));
+        assert!(hit.body.is_none() && hit.body_truncated.is_none());
+        let advice = answer.omitted.join(" ");
+        for field in [
+            "title",
+            "tags",
+            "snippet",
+            "include_body",
+            "next_cursor",
+            "uri",
+        ] {
+            assert!(advice.contains(field), "{field}");
+        }
+        let cursor = super::decode_cursor(answer.next_cursor.as_ref().unwrap(), "binding").unwrap();
+        assert!(
+            matches!(cursor.keyset(), Some(super::SearchCursor::Recency{memory_id,seen:1,..}) if memory_id.into_inner()==hit.memory)
+        );
+    }
+
+    #[tokio::test]
+    async fn edge_samples_and_turn_previews_share_the_answer_limit() {
+        let ctx = scoped_ctx(true);
+        let mut args = super::args(SearchMemoriesMode::Lexical);
+        args.neighbor_edges = crate::NeighborEdges::All;
+        let mut page = page_from(super::super::pagination::keyset(
+            vec![super::ranked_row(1, 1, 0.5)],
+            args.order(),
+            args.time_basis,
+            50,
+            false,
+            None,
+            None,
+        ));
+        let source = page.memories[0].shown().memory.to_string();
+        page.output.neighbor_edges = (0..400)
+            .map(|_| super::super::NeighborEdge {
+                source: source.clone(),
+                target: crate::new_memory_uuid(0).to_string(),
+                kind: crate::EdgeKind::Reference,
+            })
+            .collect();
+        page.turns = Some(OnlyPage {
+            hits: vec![Listed::new(local_hit())],
+            has_more: false,
+        });
+        let answer = page.answer(&ctx, &args).await.unwrap();
+        assert_bounded(&answer);
+        let advice = answer.omitted.join(" ");
+        assert!(answer.conversations.as_ref().unwrap().has_more);
+        assert!(advice.contains("core/utterance-v1"));
+        assert!(answer.neighbor_edges.len() < 400);
+        assert!(advice.contains("?neighbor_edges=all"));
+    }
+
+    #[tokio::test]
+    async fn an_oversized_conversation_id_is_not_presented_as_a_different_id() {
+        let ctx = scoped_ctx(true);
+        let args = super::args(SearchMemoriesMode::Lexical);
+        let mut page = page_of(super::super::remote_only_output(&args, true));
+        let mut turn = remote_turn(1, 0);
+        turn.turn.as_mut().unwrap().conversation_id = "🍏".repeat(10000);
+        let hit = super::super::remote_hit_output(page.asker, 1, turn, false, 1);
+        page.turns = Some(OnlyPage {
+            hits: vec![Listed::new(hit)],
+            has_more: false,
+        });
+        let answer = page.answer(&ctx, &args).await.unwrap();
+        assert_bounded(&answer);
+        let hit = &answer.conversations.as_ref().unwrap().turns[0];
+        assert_eq!(hit.uri, Some(format!("proxiima://memory/{}", hit.memory)));
+        assert!(hit.turn.as_ref().unwrap().conversation_id.is_empty());
+        assert!(answer.omitted.join(" ").contains("turn.conversation_id"));
+    }
+
+    #[tokio::test]
+    async fn a_page_that_cannot_even_name_its_unsearched_spaces_refuses_instead_of_hiding_them() {
+        let args = super::args(SearchMemoriesMode::Semantic);
+        let mut page = page_of(super::super::remote_only_output(&args, true));
+        page.output.unsearched_spaces = (0..1000)
+            .map(|_| uuid::Uuid::now_v7().to_string())
+            .collect();
+        let refusal = page.answer(&scoped_ctx(true), &args).await.unwrap_err();
+        assert!(
+            matches!(refusal,ToolError::InvalidInput(message) if message.contains("Narrow the spaces"))
+        );
     }
 
     #[tokio::test]
@@ -2944,7 +3382,7 @@ mod other_stores {
                     .unwrap(),
             );
             request.time_basis = super::super::SearchTimeBasis::Observed;
-            request.order = SearchOrder::Recency;
+            request.order = Some(SearchOrder::Recency);
             request.supersession = SearchMemoriesSupersession::All;
             request.min_score = Some(0.4);
             request.semantic_weight = matches!(mode, SearchMemoriesMode::Hybrid).then_some(0.7);
@@ -3109,7 +3547,7 @@ mod other_stores {
         let mut request = remote_args(SearchMemoriesMode::Lexical);
         request.query = None;
         request.mode = None;
-        request.order = SearchOrder::Recency;
+        request.order = Some(SearchOrder::Recency);
         request.skip = 1;
         let refused = SearchMemoriesTool::call(remote_ctx(&port), request).await;
         assert!(
@@ -3133,7 +3571,7 @@ mod other_stores {
         let mut request = remote_args(SearchMemoriesMode::Lexical);
         request.query = None;
         request.mode = None;
-        request.order = SearchOrder::Recency;
+        request.order = Some(SearchOrder::Recency);
         request.stores = Some(vec![local, 1]);
         request.skip = 1;
         let refused = SearchMemoriesTool::call(ctx, request).await;
@@ -3163,7 +3601,7 @@ mod other_stores {
             let mut request = remote_args(SearchMemoriesMode::Lexical);
             request.query = None;
             request.mode = None;
-            request.order = SearchOrder::Recency;
+            request.order = Some(SearchOrder::Recency);
             request.stores = Some(Vec::new());
             request.skip = skip;
             let refused = SearchMemoriesTool::call(remote_ctx(&port), request).await;
@@ -3207,7 +3645,7 @@ mod other_stores {
         let mut request = remote_args(SearchMemoriesMode::Lexical);
         request.query = None;
         request.mode = None;
-        request.order = SearchOrder::Recency;
+        request.order = Some(SearchOrder::Recency);
         request.exclude_schema_ids = vec!["b".into(), "a".into()];
         let output = SearchMemoriesTool::call(remote_ctx(&port), request)
             .await
@@ -3396,6 +3834,7 @@ mod other_stores {
                 unanswered: None,
                 inventory_unanswered: None,
                 unsearched_spaces: Vec::new(),
+                omitted: Vec::new(),
             });
             let request = RemoteSearch {
                 neighbor_edges,
@@ -4209,7 +4648,7 @@ fn mixed_recency_full_page_uses_last_emitted_row_instead_of_older_resume_frontie
     // Page 1 (limit=1): stmt 1 returns [t=100] with has_more=true (holding t=90),
     // stmt 2 (degraded lexical) returns [] with recency_resume_before=t=80.
     let resume_80 = (at(80), MemoryId::new(uuid::Uuid::from_u128(80)));
-    let (page1, has_more1, cursor1) = super::paginate_merged_outputs_with_plan(
+    let (page1, has_more1, cursor1) = whole_window(super::pagination::keyset(
         vec![recency_row(1, 100, 100)],
         SearchOrder::Recency,
         super::SearchTimeBasis::Created,
@@ -4217,11 +4656,9 @@ fn mixed_recency_full_page_uses_last_emitted_row_instead_of_older_resume_frontie
         true,
         Some(resume_80),
         None,
-        "fp",
-        || None,
-    );
+    ));
     assert_eq!(page1.len(), 1);
-    assert_eq!(page1[0].shown().memory.as_u128(), 100);
+    assert_eq!(page1[0].memory.as_u128(), 100);
     assert!(has_more1);
     assert_eq!(
         recency_cursor(cursor1.clone()),
@@ -4234,7 +4671,7 @@ fn mixed_recency_full_page_uses_last_emitted_row_instead_of_older_resume_frontie
     let after1 = decode_cursor(cursor1.as_deref().unwrap(), "fp")
         .unwrap()
         .keyset();
-    let (page2, has_more2, cursor2) = super::paginate_merged_outputs_with_plan(
+    let (page2, has_more2, cursor2) = whole_window(super::pagination::keyset(
         vec![recency_row(1, 90, 90)],
         SearchOrder::Recency,
         super::SearchTimeBasis::Created,
@@ -4242,11 +4679,9 @@ fn mixed_recency_full_page_uses_last_emitted_row_instead_of_older_resume_frontie
         false,
         Some(resume_80),
         after1,
-        "fp",
-        || None,
-    );
+    ));
     assert_eq!(page2.len(), 1);
-    assert_eq!(page2[0].shown().memory.as_u128(), 90);
+    assert_eq!(page2[0].memory.as_u128(), 90);
     assert!(
         has_more2,
         "older degraded statement still has unscanned rows"
@@ -4262,7 +4697,7 @@ fn mixed_recency_full_page_uses_last_emitted_row_instead_of_older_resume_frontie
     let after2 = decode_cursor(cursor2.as_deref().unwrap(), "fp")
         .unwrap()
         .keyset();
-    let (page3, has_more3, cursor3) = super::paginate_merged_outputs_with_plan(
+    let (page3, has_more3, cursor3) = whole_window(super::pagination::keyset(
         Vec::new(),
         SearchOrder::Recency,
         super::SearchTimeBasis::Created,
@@ -4270,9 +4705,7 @@ fn mixed_recency_full_page_uses_last_emitted_row_instead_of_older_resume_frontie
         false,
         Some(resume_80),
         after2,
-        "fp",
-        || None,
-    );
+    ));
     assert!(page3.is_empty());
     assert!(has_more3);
     assert_eq!(recency_cursor(cursor3.clone()), resume_80);
@@ -4281,7 +4714,7 @@ fn mixed_recency_full_page_uses_last_emitted_row_instead_of_older_resume_frontie
     let after3 = decode_cursor(cursor3.as_deref().unwrap(), "fp")
         .unwrap()
         .keyset();
-    let (page4, has_more4, cursor4) = super::paginate_merged_outputs_with_plan(
+    let (page4, has_more4, cursor4) = whole_window(super::pagination::keyset(
         vec![recency_row(2, 70, 70)],
         SearchOrder::Recency,
         super::SearchTimeBasis::Created,
@@ -4289,9 +4722,7 @@ fn mixed_recency_full_page_uses_last_emitted_row_instead_of_older_resume_frontie
         false,
         None,
         after3,
-        "fp",
-        || None,
-    );
+    ));
     assert_eq!(page4.len(), 1);
     assert_eq!(page4[0].shown().memory.as_u128(), 70);
     assert!(!has_more4);

@@ -7076,6 +7076,12 @@ stateDiagram-v2
 - withinBound
 - oversized
 
+**List text**: The three requests a Goal list accepts for its head rows.
+
+- omitted
+- withoutText
+- withText
+
 **Goal cue**: What brings a Goal that is no subject of its own into a recall.
 
 - question: The question finds it as it finds a memory.
@@ -7147,6 +7153,8 @@ stateDiagram-v2
 **operator authorship** = "system\_operator": Operators use their authorship category in the durable command and its replay identity.
 
 **admission order** = \[fenceOwners, admitRelations, reserveFactIdentity, lockLifecycleUnion, lockGoalHeads, revalidateTargets]: Goal revision persistence steps, in order.
+
+**default surroundings depth** = 1: The number of hops from a Goal when the reader omits depth. Explicit depths keep the walk bounds.
 
 | goal state | is open | terminal | state label |
 | --- | --- | --- | --- |
@@ -7504,6 +7512,14 @@ stateDiagram-v2
 
 - edit space matches: An edit uses the named Goal's owner and an explicit space can only narrow that selection.
 
+| list text | full list rows |
+| --- | --- |
+| omitted | no |
+| withoutText | no |
+| withText | yes |
+
+- full list rows: Of the same readable heads, only an explicit request for text gives the complete rows.
+
 | filter omitted | in canonical set | state filter |
 | --- | --- | --- |
 | yes | yes | yes |
@@ -7675,6 +7691,10 @@ stateDiagram-v2
 ✓ **evidence stated only where declarable**: Only a change that may declare evidence states any.
 
 `∀ (e : Proxiima.Goals.Event) (supplied : Bool), Proxiima.Goals.evidenceStatement e supplied ≠ Proxiima.Goals.EvidenceStatement.silent → Proxiima.Goals.mayDeclareEvidence e = true`
+
+✓ **short reads by default**: By default the list leaves out detail and surroundings reach direct neighbours only. A deeper walk remains available.
+
+`Proxiima.Goals.fullListRows Proxiima.Goals.ListText.omitted = false ∧ Proxiima.Goals.defaultSurroundingsDepth = 1 ∧ Proxiima.Goals.defaultSurroundingsDepth < Proxiima.Edges.maxWalkDepth`
 
 ✓ **every head move names a head**: No admitted move names neither a prior nor a current head.
 
@@ -12226,6 +12246,18 @@ duration, so without the bound a search over every space would claim as many as
 the reader has spaces. The results keep their order: the bound changes how long
 a search takes, never what it answers.
 
+**Requested order**: Which order the caller requested, if any.
+
+- omitted
+- relevance
+- recency
+
+**Search order**: The order of an admitted search, or refusal of a ranking without a query.
+
+- relevance
+- recency
+- refused
+
 **Candidate bound**: What a candidate source can conclude about the search window.
 
 - complete
@@ -12427,6 +12459,8 @@ a search takes, never what it answers.
 
 **text max chars** = 8000: The shared ceiling in characters for tool text and hydrated search bodies.
 
+**answer bytes max** = 32768: Maximum bytes of a serialized search answer.
+
 **default page size** = 8: The default requested search page size.
 
 **page size max** = 50: The maximum number of hits in a Memory search page.
@@ -12571,6 +12605,17 @@ a search takes, never what it answers.
 | Goal | — |
 
 - search kind: The kind a search of memories may ask for is a Memory layer. A Goal is none of them: a recall asks the same search for Goals by itself, so they never stand among the memories of a page.
+
+| has query | requested order | effective order |
+| --- | --- | --- |
+| yes | omitted | relevance |
+| yes | relevance | relevance |
+| yes | recency | recency |
+| no | omitted | recency |
+| no | relevance | refused |
+| no | recency | recency |
+
+- effective order: Default to relevance with a query and recency without one. A listing cannot rank by relevance.
 
 | ranked | windowed | time sent | window holds turn |
 | --- | --- | --- | --- |
@@ -12884,6 +12929,10 @@ stateDiagram-v2
 ✓ **search kind eq memory kind**: Search kinds are the Memory layers.
 
 `∀ (kind : Proxiima.Memory.EntityKind), Proxiima.Search.searchKind kind = Proxiima.Memory.memoryKind kind`
+
+✓ **unescaped ascii fits**: A maximal unescaped ASCII body leaves room for metadata in a single answer. Escaped text and multibyte characters require measuring the serialized result.
+
+`Proxiima.Memory.bodyMax < Proxiima.Search.answerBytesMax`
 
 ✓ **no window holds every turn**: Without a window a search finds a turn whether or not its time was sent.
 

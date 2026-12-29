@@ -572,7 +572,7 @@ async fn a_recall_sketch_carries_the_dates_of_the_other_reads() {
         assert_eq!(subject["occurred_at"], observed, "{subject}");
         assert_ne!(subject["created_at"], subject["occurred_at"], "{subject}");
 
-        let goals = env.read("proxiima://goals").await?;
+        let goals = env.read("proxiima://goals?include_text=true").await?;
         let read = row(&goals, "goals", "goal", &goal);
         assert_ne!(read["changed_at"], read["set_at"], "{read}");
         let sketch = row(&asked, "sketches", "handle", &goal);

@@ -21,6 +21,43 @@ pub use restore::RestoreTool;
 pub(super) const AUTHORING_TITLE_MAX: usize = crate::ledger!(Proxiima.Memory.titleMax);
 pub(super) const AUTHORING_BODY_MAX: usize = crate::ledger!(Proxiima.Memory.bodyMax);
 
+pub(super) fn title_doc() -> String {
+    format!("Short title, 1 to {AUTHORING_TITLE_MAX} characters after trimming.")
+}
+
+pub(super) fn body_doc() -> String {
+    format!("Body text, 1 to {AUTHORING_BODY_MAX} characters after trimming.")
+}
+
+pub(super) fn tags_doc() -> String {
+    format!(
+        "Up to {} distinct search tags after trimming and lowercasing ASCII, 1 to {} characters each.",
+        util::MAX_TAGS,
+        util::MAX_TAG_CHARS
+    )
+}
+
+pub(super) fn key_length_doc() -> String {
+    format!(
+        "1 to {} characters after trimming.",
+        crate::IdempotencyKey::MAX_CHARS
+    )
+}
+
+fn replay_key_doc() -> String {
+    format!(
+        "{} Reuse to replay. Changed content returns `idempotency_conflict`.",
+        key_length_doc()
+    )
+}
+
+pub(super) fn model_id_doc() -> String {
+    format!(
+        "Author label, up to {} characters after trimming. Omit or leave blank for the host's model ID.",
+        crate::catalog::MAX_OPERATOR_LABEL_CHARS
+    )
+}
+
 pub(super) const IF_HEAD_DOC: &str =
     "With `supersedes`: fails with `head_moved` unless it names the head.";
 const LANGUAGE_DOC: &str = "For lexical search, use a PostgreSQL config, ISO or BCP-47 code or `auto`. Omission or uncertain detection uses the database default.";

@@ -2,12 +2,12 @@
 
 use super::{
     Earlier, NAMED_GOALS, RecallConversations, RecallOutput, RecallReason, RecallSketch,
-    RecallTurn, cut_said, newest_first, start, start_of, truncate_sketch,
+    RecallTurn, cut_said, memory_uri, newest_first, start, start_of, truncate_sketch,
 };
-use crate::NextTurn;
 use crate::embedding::PASSAGE_CHARS;
 use crate::storage_ports::other_stores::{OtherStoresError, RemoteRecall, rrf_merge};
 use crate::verbs::query::EntityKind;
+use crate::{NextTurn, ToolCtx};
 
 /// What another store found for the question, read where it enters: only what it
 /// holds itself, no more than it was asked for, and cut as the sketches here.
@@ -30,6 +30,7 @@ impl StoreRecall {
     ///
     /// The store did not answer safely where it names a memory of another one.
     pub(crate) fn of(
+        ctx: &ToolCtx,
         store: u16,
         recalled: RecallOutput,
         asked: &RemoteRecall,
@@ -55,7 +56,7 @@ impl StoreRecall {
         for sketch in recalled.sketches {
             // What stands there for another reason is of a space there.
             if sketch.reason == RecallReason::Question {
-                matches.push(of_store(store, sketch));
+                matches.push(of_store(ctx, store, sketch));
             }
         }
         matches.memories.truncate(places(asked.limit));
@@ -66,7 +67,7 @@ impl StoreRecall {
                 turns: found
                     .turns
                     .into_iter()
-                    .map(|turn| turn_of_store(store, turn))
+                    .map(|turn| turn_of_store(ctx, store, turn))
                     .collect(),
                 has_more: found.has_more,
             }),
@@ -91,28 +92,61 @@ fn places(limit: u32) -> usize {
 
 /// A memory has a text and is read here by its address. A Goal has what was
 /// changed, its title or its text, and is read in the store that holds it.
-fn earlier_of_store(is_goal: bool, there: Earlier) -> Option<Earlier> {
+fn earlier_of_store(ctx: &ToolCtx, is_goal: bool, there: Earlier) -> Option<Earlier> {
+    const MEMORIES: &crate::spiice::ResourceContract =
+        crate::spiice::spiice0::resource(crate::protocol::resource::MEMORIES);
     let title = there.title.filter(|_| is_goal);
     let title = title.as_deref().map(truncate_sketch);
     let text = there.text.as_deref().map(start_of);
     (title.is_some() || text.is_some()).then_some(Earlier {
         title,
         text,
-        read: there.read.filter(|_| !is_goal),
+        read: there
+            .read
+            .filter(|_| !is_goal && ctx.may_read_resource(MEMORIES)),
     })
 }
 
-fn of_store(store: u16, sketch: RecallSketch) -> RecallSketch {
+fn remote_memory_uri(ctx: &ToolCtx, handle: &str) -> Option<String> {
+    crate::catalog::parse_wire_uuid(handle)
+        .ok()
+        .and_then(|id| memory_uri(ctx, id))
+}
+
+fn remote_goal_guidance(ctx: &ToolCtx, store: u16, remote_uri: Option<&str>) -> Option<String> {
+    const GOAL: &crate::spiice::ResourceContract =
+        crate::spiice::spiice0::resource(crate::protocol::resource::GOAL);
+    if !ctx.may_read_resource(GOAL) {
+        return None;
+    }
+    let raw = remote_uri?.strip_prefix("proxiima://goal/")?;
+    let id = crate::catalog::parse_wire_uuid(raw).ok()?;
+    (crate::memory_store_number(id) == store)
+        .then(|| format!("Read at store {store}: proxiima://goal/{id}"))
+}
+
+fn of_store(ctx: &ToolCtx, store: u16, sketch: RecallSketch) -> RecallSketch {
     let said = sketch.said.iter();
     let is_goal = sketch.kind == EntityKind::Goal;
+    // A remote memory is read here through `proxiima://memory/{id}`; a remote
+    // Goal has no local Goal read and gets guidance to its issuing store when
+    // both stores allow `resource:goal`.
+    let uri = (!is_goal)
+        .then(|| remote_memory_uri(ctx, &sketch.handle))
+        .flatten();
+    let read_at_store = is_goal
+        .then(|| remote_goal_guidance(ctx, store, sketch.uri.as_deref()))
+        .flatten();
     RecallSketch {
+        uri,
+        read_at_store,
         store: Some(store),
         sketch: truncate_sketch(&sketch.sketch),
         text: sketch.text.as_deref().map(cut_there),
         said: cut_said(said.map(|sentence| (sentence.speaker, sentence.text.as_str()))),
         earlier: sketch
             .earlier
-            .and_then(|earlier| earlier_of_store(is_goal, earlier)),
+            .and_then(|earlier| earlier_of_store(ctx, is_goal, earlier)),
         // Read in the store that holds the sentences.
         why: None,
         ..sketch
@@ -126,9 +160,12 @@ fn cut_there(text: &str) -> String {
     start(text, PASSAGE_CHARS + MARKS)
 }
 
-fn turn_of_store(store: u16, turn: RecallTurn) -> RecallTurn {
+fn turn_of_store(ctx: &ToolCtx, store: u16, turn: RecallTurn) -> RecallTurn {
     let first_line = |text: String| NextTurn::of(crate::Speaker::User, &text).line;
+    let uri = remote_memory_uri(ctx, &turn.handle);
     RecallTurn {
+        uri,
+        kind: EntityKind::Fact,
         store: Some(store),
         sketch: cut_there(&turn.sketch),
         next_turn: turn
@@ -190,11 +227,30 @@ impl RecallOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::catalog::core_tools::memory_spaces::test_ctx::{ctx_for, make_ctx};
     use crate::verbs::goal_write::GoalState;
+    use crate::{AuthPath, AuthzContext, OwnerId, ScopeKey, ToolScope, UserId};
+
+    fn test_ctx() -> ToolCtx {
+        ctx_for(UserId::new(uuid::Uuid::from_u128(1)), Vec::new())
+    }
+
+    fn scoped_ctx(scopes: &[&str]) -> ToolCtx {
+        let subject = UserId::new(uuid::Uuid::from_u128(1));
+        let palette = scopes
+            .iter()
+            .map(|scope| ScopeKey::parse(scope).expect("scope key"))
+            .collect();
+        let authz = AuthzContext::for_subject(subject, AuthPath::HostBearer)
+            .with_tool_scope(ToolScope::Palette(palette));
+        make_ctx(OwnerId::from(subject), authz)
+    }
 
     fn sketch(store: u16, kind: EntityKind, reason: RecallReason, title: &str) -> RecallSketch {
         RecallSketch {
             handle: crate::new_memory_uuid(store).to_string(),
+            uri: None,
+            read_at_store: None,
             store: None,
             space: Some("current".into()),
             written_by: None,
@@ -223,6 +279,7 @@ mod tests {
     /// there. What either said before is cut like everything of another store.
     #[test]
     fn an_earlier_wording_of_another_store_names_only_what_is_read_here() {
+        let ctx = test_ctx();
         let shown = [EntityKind::Fact, EntityKind::Goal].map(|kind| {
             let mut found = sketch(1, kind, RecallReason::Question, "theirs");
             found.earlier = Some(Earlier {
@@ -230,7 +287,7 @@ mod tests {
                 text: Some("w".repeat(9_000)),
                 read: Some("its address".into()),
             });
-            of_store(1, found).earlier.expect("still there")
+            of_store(&ctx, 1, found).earlier.expect("still there")
         });
         let (title, text) = ("t".repeat(9_000), "w".repeat(9_000));
         let text = Some(start_of(&text));
@@ -245,6 +302,101 @@ mod tests {
             read: None,
         };
         assert_eq!(shown, [of_memory, of_goal]);
+
+        // Without the batch memories resource, a remote memory's earlier read
+        // URI is withheld here too.
+        let limited = scoped_ctx(&["core_recall"]);
+        let mut found = sketch(1, EntityKind::Fact, RecallReason::Question, "theirs");
+        found.earlier = Some(Earlier {
+            title: None,
+            text: Some("before".into()),
+            read: Some("its address".into()),
+        });
+        assert_eq!(
+            of_store(&limited, 1, found).earlier,
+            Some(Earlier {
+                title: None,
+                text: Some("before".into()),
+                read: None,
+            })
+        );
+    }
+
+    /// Remote memories and turns get locally computed memory URIs when the
+    /// caller's scope allows `resource:memory`; remote Goals never get a local
+    /// URI, and untrusted remote URI/kind fields are ignored.
+    #[test]
+    fn remote_uris_honor_kind_and_local_resource_scope() {
+        let full = test_ctx();
+        let limited = scoped_ctx(&["core_recall"]);
+
+        let mut memory = sketch(1, EntityKind::Fact, RecallReason::Question, "theirs");
+        memory.uri = Some("proxiima://goal/spoofed".into());
+        let memory_handle = memory.handle.clone();
+
+        let mut goal = sketch(1, EntityKind::Goal, RecallReason::Question, "their goal");
+        let goal_series = crate::new_memory_uuid(1);
+        goal.uri = Some(format!("proxiima://goal/{goal_series}"));
+
+        let mut foreign_goal = sketch(1, EntityKind::Goal, RecallReason::Question, "spoofed goal");
+        foreign_goal.uri = Some(format!("proxiima://goal/{}", crate::new_memory_uuid(2)));
+
+        let turn_handle = crate::new_memory_uuid(1).to_string();
+        let older_turn = serde_json::json!({
+            "handle": turn_handle,
+            "space": "current",
+            "sketch": "said there",
+            "turn": {"speaker": "user", "tool": null, "said_at": null}
+        });
+        let parsed_turn: RecallTurn =
+            serde_json::from_value(older_turn).expect("older turn without uri/kind reads");
+        assert_eq!(parsed_turn.uri, None);
+        assert_eq!(parsed_turn.kind, EntityKind::Fact);
+
+        let turn = RecallTurn {
+            uri: Some("proxiima://goal/spoofed".into()),
+            kind: EntityKind::Goal,
+            ..parsed_turn
+        };
+
+        let remote = || RecallOutput {
+            sketches: vec![memory.clone(), goal.clone(), foreign_goal.clone()],
+            conversations: Some(RecallConversations {
+                turns: vec![turn.clone()],
+                has_more: false,
+            }),
+            ..RecallOutput::empty("current".into())
+        };
+
+        let full_recall = StoreRecall::of(&full, 1, remote(), &ASKED).expect("full");
+        assert_eq!(
+            full_recall.matches.memories[0].uri.as_deref(),
+            Some(format!("proxiima://memory/{memory_handle}").as_str())
+        );
+        assert_eq!(full_recall.matches.memories[0].read_at_store, None);
+        assert_eq!(full_recall.matches.memories[0].kind, EntityKind::Fact);
+        assert_eq!(full_recall.matches.goals[0].uri, None);
+        assert_eq!(
+            full_recall.matches.goals[0].read_at_store.as_deref(),
+            Some(format!("Read at store 1: proxiima://goal/{goal_series}").as_str())
+        );
+        assert_eq!(full_recall.matches.goals[0].kind, EntityKind::Goal);
+        assert_eq!(full_recall.matches.goals[1].uri, None);
+        assert_eq!(full_recall.matches.goals[1].read_at_store, None);
+        let full_turn = &full_recall.conversations.expect("turns").turns[0];
+        assert_eq!(
+            full_turn.uri.as_deref(),
+            Some(format!("proxiima://memory/{turn_handle}").as_str())
+        );
+        assert_eq!(full_turn.kind, EntityKind::Fact);
+
+        let limited_recall = StoreRecall::of(&limited, 1, remote(), &ASKED).expect("limited");
+        assert_eq!(limited_recall.matches.memories[0].uri, None);
+        assert_eq!(limited_recall.matches.goals[0].uri, None);
+        assert_eq!(limited_recall.matches.goals[0].read_at_store, None);
+        let limited_turn = &limited_recall.conversations.expect("turns").turns[0];
+        assert_eq!(limited_turn.uri, None);
+        assert_eq!(limited_turn.kind, EntityKind::Fact);
     }
 
     const ASKED: RemoteRecall = RemoteRecall {
@@ -260,6 +412,7 @@ mod tests {
     fn another_stores_matches_stand_between_those_here() {
         use EntityKind::{Fact, Goal};
         use RecallReason::{AssignedGoal, Question, Subject};
+        let ctx = test_ctx();
         let mut here = recalled(vec![
             sketch(0, Fact, Subject, "subject"),
             sketch(0, Fact, Question, "ours 1"),
@@ -275,7 +428,9 @@ mod tests {
             sketch(1, Goal, Question, "their goal"),
             sketch(1, Goal, AssignedGoal, "of their space"),
         ]);
-        here.add(vec![StoreRecall::of(1, there, &ASKED).expect("its own")]);
+        here.add(vec![
+            StoreRecall::of(&ctx, 1, there, &ASKED).expect("its own"),
+        ]);
         let shown = here.sketches.iter();
         let shown = shown.map(|found| (found.store, found.sketch.as_str(), found.why.is_some()));
         assert_eq!(
@@ -296,10 +451,11 @@ mod tests {
 
     #[test]
     fn a_store_answers_for_its_own_memories_alone_and_no_longer_than_here() {
+        let ctx = test_ctx();
         let of = |store, text: String| {
             let mut found = sketch(store, EntityKind::Fact, RecallReason::Question, "found");
             found.text = Some(text);
-            StoreRecall::of(1, recalled(vec![found]), &ASKED)
+            StoreRecall::of(&ctx, 1, recalled(vec![found]), &ASKED)
         };
         let foreign = of(2, "short".into()).expect_err("a memory of store 2");
         assert!(foreign.to_string().contains("another store"), "{foreign}");

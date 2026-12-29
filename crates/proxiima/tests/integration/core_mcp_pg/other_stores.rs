@@ -575,6 +575,8 @@ async fn goal_surroundings_reads_both_ways_pages_and_hides_unreadable_leaves() {
             let expected_owner = if id == &remote_text { remote_owner } else { shared };
             assert_eq!(node["owner"], expected_owner.to_string(), "{node}");
         }
+        assert!(nodes.values().all(|node| node.get("uri").is_none()), "surroundings alone cannot open detail resources");
+        assert!(whole["children"][0].get("uri").is_none());
         assert_eq!(nodes[&goal]["kind"], "Goal");
         assert_eq!(nodes[&child]["kind"], "Goal");
         assert_eq!(nodes[&remote_text]["kind"], "Fact");
@@ -594,7 +596,17 @@ async fn goal_surroundings_reads_both_ways_pages_and_hides_unreadable_leaves() {
         ].into_iter().map(|(source, target, field)| (source, target, field.to_owned())).collect();
         assert_eq!(surroundings_edges(&whole), expected_edges, "{whole}");
 
+        let detail_authz = space_authz(viewer, vec![viewer, shared], Role::viewer());
+        let linked = read_test_model_resource(&tools, detail_authz.clone(), viewer, &format!("proxiima://goal/{goal}/surroundings?depth=2")).await?;
+        let linked_nodes = surroundings_nodes(&linked);
+        let uri = linked_nodes[&remote_text]["uri"].as_str().ok_or("remote URI")?;
+        assert_eq!(uri, format!("proxiima://memory/{remote_text}"));
+        let detail = read_test_model_resource(&tools, detail_authz, viewer, uri).await?;
+        assert_eq!(detail["memory"], remote_text);
+        assert_eq!(detail["kind"], "Fact");
+        assert_eq!(fake.take_reads(), [(viewer, viewer.as_user(), remote); 2]);
         let shallow = read(serde_json::json!({"goal": goal, "depth": 1})).await?;
+        assert_eq!(read(serde_json::json!({"goal": goal})).await?, shallow);
         assert!(!surroundings_nodes(&shallow).contains_key(&remote_text), "{shallow}");
         assert!(fake.take_reads().is_empty(), "a depth-one read never reaches the other store");
         let (mut shallow_nodes, mut shallow_edges) = (BTreeMap::new(), std::collections::BTreeSet::new());
@@ -2618,8 +2630,13 @@ async fn goal_evidence_in_another_store_resolves_to_its_series_head() {
         // The goal names the remote version; the memory is not copied.
         let set = goal(vec![v1.to_string()], "goal-remote").await?;
         assert_eq!(local_rows_named(&platform_url, v1).await, 0);
-        let goals =
-            read_test_model_resource(&tools, authz.clone(), owner, "proxiima://goals").await?;
+        let goals = read_test_model_resource(
+            &tools,
+            authz.clone(),
+            owner,
+            "proxiima://goals?include_text=true",
+        )
+        .await?;
         let named: Vec<&str> = goals["goals"][0]["evidence"]
             .as_array()
             .expect("evidence")
@@ -2641,8 +2658,13 @@ async fn goal_evidence_in_another_store_resolves_to_its_series_head() {
             }),
         )
         .await?;
-        let goals =
-            read_test_model_resource(&tools, authz.clone(), owner, "proxiima://goals").await?;
+        let goals = read_test_model_resource(
+            &tools,
+            authz.clone(),
+            owner,
+            "proxiima://goals?include_text=true",
+        )
+        .await?;
         let kept = goals["goals"]
             .as_array()
             .expect("goals")
@@ -3091,8 +3113,13 @@ async fn a_goal_revision_that_omits_evidence_reads_no_other_store() {
             fake.take_reads().is_empty(),
             "an omitted list reads no other store"
         );
-        let goals =
-            read_test_model_resource(&tools, authz.clone(), owner, "proxiima://goals").await?;
+        let goals = read_test_model_resource(
+            &tools,
+            authz.clone(),
+            owner,
+            "proxiima://goals?include_text=true",
+        )
+        .await?;
         let version = goals["goals"]
             .as_array()
             .ok_or("goals")?

@@ -25,6 +25,7 @@ use proxiima_core::catalog::core_tools::{
 };
 use proxiima_core::protocol::action as protocol_action;
 use proxiima_core::protocol::resource as protocol_resource;
+use proxiima_core::spiice::spiice0::resource as core_resource;
 
 use crate::host_tools::MAX_HOST_INSTRUCTIONS_CHARS;
 
@@ -956,12 +957,12 @@ fn push_goals(out: &mut String, s: Surface, advertised: &BTreeSet<&str>) {
             } else {
                 "a space key"
             };
+            let template = core_resource(protocol_resource::GOALS).uri_template;
             let _ = writeln!(
                 out,
-                "- `proxiima://goals{{?state,space,limit,cursor}}` — list readable goal heads \
-                 across accessible spaces (each item carries its `space`, head version id `goal`, \
-                 stable series `handle`, `title`, `text`, `state`, `dependencies`, \
-                 `parent_handle`, the `evidence` in force at that version, and `motivated_by`). \
+                "- `{template}` — list readable goal heads \
+                 across accessible spaces. Use `include_text=true` for full rows with the head \
+                 version UUID `goal`, prompt `text`, `space`, evidence, motivations and readiness. \
                  Filter with comma-separated \
                  `state` (`Active`, `InProgress`, `Paused`, `Achieved`, `Abandoned`; omit for all \
                  states) and optional `space` ({space_key} for a space you hold a role in; omit \
@@ -977,11 +978,12 @@ fn push_goals(out: &mut String, s: Surface, advertised: &BTreeSet<&str>) {
             );
         }
         if s.goal_surroundings {
-            out.push_str(
-                "- `proxiima://goal/{id}/surroundings{?depth,limit,cursor}` — paged bidirectional \
-                 walk of declared Goal and memory links (dependencies, evidence, motivation, \
-                 guidance, and memory pins) up to `depth` (1–8), plus `children` and bound \
-                 `work`.\n",
+            let template = core_resource(protocol_resource::GOAL_SURROUNDINGS).uri_template;
+            let _ = writeln!(
+                out,
+                "- `{template}` — walk declared Goal and memory links in both directions around \
+                 the current head (optional `version=head`). The default is one hop. Set \
+                 `depth=2` through `8` to go further. Each page includes `children` and bound `work`."
             );
         }
         if s.goal_versions {
@@ -1030,8 +1032,8 @@ fn push_search_arguments(out: &mut String, s: Surface) {
     }
     out.push_str("## Searching and listing\n\n");
     out.push_str(
-        "`core_search_memories` searches by `query` or lists: omit `query` and pass \
-         `order: \"recency\"`, which a listing requires and which takes no `mode`. A \
+        "`core_search_memories` defaults to relevance with a `query`. Omit `query` to list \
+         memories newest first. A listing takes only recency order and no `mode`. A \
          listing's `skip` starts it after the newest `skip` memories it would list. `mode` \
          defaults to hybrid, which falls back to lexical search without embeddings; `semantic` \
          requires them. A `limit` above the page maximum is clamped. `supersession` is \
@@ -1131,7 +1133,8 @@ fn push_upload(out: &mut String, s: Surface, advertised: &BTreeSet<&str>) {
 }
 
 fn push_reading(out: &mut String, s: Surface) {
-    if !s.search && !s.recall && !s.has_goal_reads() && !s.impact && !s.conversation {
+    if !(s.search || s.recall || s.get_memories || s.has_goal_reads() || s.impact || s.conversation)
+    {
         return;
     }
     out.push_str("## Reading: which surface first\n\n");
@@ -1220,6 +1223,16 @@ fn push_reading(out: &mut String, s: Surface) {
             "{n}. `proxiima://memory/{{id}}/impact` — Preview which local memories and current Goals rely on this exact version. Follow `next_cursor` for more links. The preview shows the readable head that would remain after forgetting."
         );
     }
+    push_read_discovery(out, s);
+}
+
+fn push_read_discovery(out: &mut String, s: Surface) {
+    if s.get_memories {
+        out.push_str(
+            "\nRead exact versions with `proxiima://memories?ids=…`. Add `&version=head` for the \
+             latest readable version of each series.\n",
+        );
+    }
     out.push_str(
         "\nDiscover available reads with `resources/list` and `resources/templates/list`.",
     );
@@ -1239,7 +1252,7 @@ fn push_goal_reading(out: &mut String, s: Surface, n: &mut u8) {
         let _ = writeln!(
             out,
             "{n}. `proxiima://goals` — list readable goal heads across spaces or in one `space`, \
-             optionally filtered by `state` (`proxiima://goals{{?state,space,limit,cursor}}`)."
+             optionally filtered by `state`. Add `include_text=true` for full rows."
         );
         *n += 1;
     }
@@ -1469,8 +1482,9 @@ fn push_forget_goals(out: &mut String, s: Surface) {
         return;
     }
     out.push_str(
-        "\n**Goals can hold the subject too.** Read every page of `proxiima://goals` and look for \
-         it in each title, text and the `reason` or `note` of `change`.",
+        "\n**Goals can hold the subject too.** Read every page of \
+         `proxiima://goals?include_text=true` and look for it in each title, text and the \
+         `reason` or `note` of `change`.",
     );
     if s.goal_versions {
         out.push_str(

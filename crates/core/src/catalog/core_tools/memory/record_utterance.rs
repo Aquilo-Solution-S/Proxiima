@@ -19,6 +19,10 @@ const UTTERANCE_NAMESPACE: uuid::Uuid = uuid::Uuid::from_bytes([
     0x23, 0xa5, 0x64, 0x58, 0x2b, 0x71, 0x49, 0x29, 0x8b, 0x7d, 0xb9, 0x49, 0xd2, 0x52, 0xe2, 0x11,
 ]);
 
+fn turn_text_doc() -> String {
+    format!("Turn text, 1 to {AUTHORING_BODY_MAX} characters after trimming.")
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct RecordUtteranceArgs {
     #[schemars(description = "Turn author.")]
@@ -27,12 +31,12 @@ pub struct RecordUtteranceArgs {
     pub conversation_id: String,
     #[schemars(
         length(min = 1, max = AUTHORING_BODY_MAX),
-        description = "Turn text, trimmed before measuring."
+        description = turn_text_doc()
     )]
     pub text: String,
     #[schemars(
         length(min = 1, max = crate::IdempotencyKey::MAX_CHARS),
-        description = "Reuse to replay. Changed content returns `idempotency_conflict`."
+        description = super::replay_key_doc()
     )]
     pub idempotency_key: Option<String>,
     #[serde(default)]

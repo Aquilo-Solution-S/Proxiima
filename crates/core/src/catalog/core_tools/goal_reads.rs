@@ -37,6 +37,9 @@ pub struct ListGoalsArgs {
     /// for a space where the caller holds a role). Omit to list all goals the
     /// caller can read, including guest-shared goals.
     pub space: Option<String>,
+    /// Return the complete row for each head, including prompt text.
+    #[serde(default)]
+    pub include_text: bool,
     /// Max goals per page; values above 200 are clamped, 0 is rejected,
     /// default 50.
     pub limit: Option<u32>,
@@ -47,30 +50,68 @@ pub struct ListGoalsArgs {
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct ListGoalsOutput {
-    pub goals: Vec<GoalItem>,
+    pub goals: GoalRows,
+    /// How to recover fields left out of the compact listing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub omitted: Option<String>,
     pub next_cursor: Option<String>,
     pub has_more: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
-pub struct GoalItem {
-    /// Goal reference (`<uuid>`), as accepted by `core_goal`.
-    pub goal: String,
-    /// Stable series handle (`<uuid>`). `goal` is this version's `t` and is
-    /// retained for write references.
+#[serde(untagged)]
+pub enum GoalRows {
+    Complete(Vec<GoalItem>),
+    Compact(Vec<GoalSummary>),
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct GoalSummary {
+    pub kind: EntityKind,
+    /// Read the current head where the caller has the Goal resource.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uri: Option<String>,
+    /// Stable series handle, retained across head changes.
     pub handle: String,
+    pub title: String,
+    pub state: String,
+}
+
+impl GoalSummary {
+    fn new(ctx: &ToolCtx, handle: uuid::Uuid, title: String, state: GoalState) -> Self {
+        Self {
+            kind: EntityKind::Goal,
+            uri: readable_goal_uri(ctx, handle),
+            handle: handle.to_string(),
+            title,
+            state: state.list_label().to_owned(),
+        }
+    }
+}
+
+pub(super) fn readable_goal_uri(ctx: &ToolCtx, id: uuid::Uuid) -> Option<String> {
+    const GOAL: &crate::spiice::ResourceContract =
+        crate::spiice::spiice0::resource(crate::protocol::resource::GOAL);
+    ctx.may_read_resource(GOAL)
+        .then(|| super::get_memory::goal_uri(id))
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct GoalItem {
+    #[serde(flatten)]
+    pub summary: GoalSummary,
+    /// This version's Goal reference, as accepted by `core_goal`.
+    pub goal: String,
     /// The space the goal lives in: `current` for the caller's own, otherwise
     /// the owner's `<uuid>` (for spaces where the caller holds a role, the key
     /// `core_memory_spaces` lists for it).
     pub space: String,
     pub by: uuid::Uuid,
     pub via: Option<uuid::Uuid>,
-    pub title: String,
     /// The goal's prompt text as of this version; `null` when unknown (a
     /// version written before the text was stored, with no recorded
     /// declaration to recover it from).
     pub text: Option<String>,
-    pub state: String,
     pub schema_id: String,
     /// When the goal was set: the time of its first version (RFC 3339).
     #[serde(with = "time::serde::rfc3339")]
@@ -156,16 +197,26 @@ pub struct GoalStructure {
 /// `proxiima://memory/{id}` for work and `proxiima://goal/{id}` for a child.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct GoalLinkItem {
+    pub kind: EntityKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uri: Option<String>,
     pub handle: String,
     pub head: String,
 }
 
-impl From<crate::verbs::query::GoalLinks> for GoalStructure {
-    fn from(links: crate::verbs::query::GoalLinks) -> Self {
+impl GoalStructure {
+    fn project(ctx: &ToolCtx, links: crate::verbs::query::GoalLinks) -> Self {
         let items = |links: Vec<crate::verbs::query::GoalLink>| {
             links
                 .into_iter()
                 .map(|link| GoalLinkItem {
+                    kind: link.kind,
+                    uri: match link.kind {
+                        EntityKind::Goal => readable_goal_uri(ctx, link.handle),
+                        EntityKind::Fact | EntityKind::Abstraction | EntityKind::Perspective => {
+                            super::get_memory::memory_uri(ctx, link.head)
+                        }
+                    },
                     handle: link.handle.to_string(),
                     head: link.head.to_string(),
                 })
@@ -314,7 +365,7 @@ pub async fn list_goals(ctx: ToolCtx, args: ListGoalsArgs) -> Result<ListGoalsOu
         None => reader.query(&req).await?,
     };
 
-    let goals = project_goals(&ctx, response.goals);
+    let goals = project_goals(&ctx, response.goals, args.include_text);
     let next_cursor = response.next_cursor.and_then(|cursor| match cursor {
         QueryCursor::Goal { handle, goal_id } => Some(encode_goal_cursor(
             handle,
@@ -326,6 +377,9 @@ pub async fn list_goals(ctx: ToolCtx, args: ListGoalsArgs) -> Result<ListGoalsOu
     });
     let has_more = next_cursor.is_some();
     Ok(ListGoalsOutput {
+        omitted: matches!(&goals, GoalRows::Compact(rows) if !rows.is_empty()).then(|| {
+            "Prompt text, version, space, evidence and other details omitted. Repeat this page with include_text=true for complete rows.".to_owned()
+        }),
         goals,
         next_cursor,
         has_more,
@@ -347,7 +401,7 @@ pub async fn list_goals(ctx: ToolCtx, args: ListGoalsArgs) -> Result<ListGoalsOu
 pub async fn get_goal(ctx: ToolCtx, raw: &str) -> Result<GoalRead, ToolError> {
     let named = ctx.resolve_goal(raw)?;
     let reader = ctx.engine().row_reader(ctx.authz()).await?;
-    let (row, structure) = head_of(&reader, named).await?;
+    let (row, structure) = head_of(&ctx, &reader, named).await?;
     let before = reader.earlier_goal_words(&[row.id]).await?;
     let before = before.get(&row.id);
     Ok(GoalRead {
@@ -360,6 +414,7 @@ pub async fn get_goal(ctx: ToolCtx, raw: &str) -> Result<GoalRead, ToolError> {
 /// The current version of the series `named` belongs to, and what it is linked
 /// with.
 pub(super) async fn head_of(
+    ctx: &ToolCtx,
     reader: &RowReader<'_>,
     named: GoalId,
 ) -> Result<(GoalRow, GoalStructure), ToolError> {
@@ -377,7 +432,7 @@ pub(super) async fn head_of(
         .next()
         .ok_or_else(|| ToolError::NotFound(format!("goal {id} not found")))?;
     let links = reader.goal_links(row.handle).await?;
-    Ok((row, links.into()))
+    Ok((row, GoalStructure::project(ctx, links)))
 }
 
 /// Read a Goal series' versions, newest first, each as at that version.
@@ -467,20 +522,27 @@ fn decode_versions_cursor(raw: &str, handle: uuid::Uuid) -> Result<QueryCursor, 
     })
 }
 
-fn project_goals(ctx: &ToolCtx, rows: Vec<GoalRow>) -> Vec<GoalItem> {
-    rows.into_iter().map(|row| project_goal(ctx, row)).collect()
+// `Proxiima.Goals.fullListRows`. Select only the projection, after admission and paging.
+fn project_goals(ctx: &ToolCtx, rows: Vec<GoalRow>, include_text: bool) -> GoalRows {
+    if include_text {
+        GoalRows::Complete(rows.into_iter().map(|row| project_goal(ctx, row)).collect())
+    } else {
+        GoalRows::Compact(
+            rows.into_iter()
+                .map(|row| GoalSummary::new(ctx, row.handle, row.title, row.state))
+                .collect(),
+        )
+    }
 }
 
-pub(super) fn project_goal(ctx: &ToolCtx, row: GoalRow) -> GoalItem {
+fn project_goal(ctx: &ToolCtx, row: GoalRow) -> GoalItem {
     GoalItem {
         goal: row.id.into_inner().to_string(),
-        handle: row.handle.to_string(),
+        summary: GoalSummary::new(ctx, row.handle, row.title, row.state),
         space: super::memory_spaces::space_key_for_owner(ctx, row.owner),
         by: row.writer.by,
         via: row.writer.via,
-        title: row.title,
         text: row.text,
-        state: row.state.list_label().to_string(),
         schema_id: row.schema_id.as_str().to_string(),
         set_at: row.set_at,
         changed_at: row.changed_at,
@@ -574,6 +636,64 @@ mod tests {
         )
     }
 
+    fn stored_goal() -> super::GoalRow {
+        crate::verbs::query::GoalRow {
+            handle: crate::new_memory_uuid(0),
+            id: crate::GoalId::new(crate::new_memory_uuid(0)),
+            schema_id: crate::SchemaId::new("core/goal-v1".into()),
+            owner: crate::OwnerId::new(uuid::Uuid::from_u128(4)),
+            writer: crate::WriterAttribution {
+                by: uuid::Uuid::from_u128(1),
+                via: None,
+            },
+            title: "stored goal".into(),
+            text: Some("stored prompt".into()),
+            state: super::GoalState::Active,
+            dependency_goal_ids: Vec::new(),
+            historical_assignment: None,
+            motivated_by: Vec::new(),
+            evidence: Vec::new(),
+            parent_handle: None,
+            prerequisites: Vec::new(),
+            readiness: crate::GoalReadiness::Ready,
+            follows: None,
+            change: crate::GoalRevisionChange::Unrecorded,
+            completion: crate::GoalCompletion::undecided(),
+            set_at: time::OffsetDateTime::UNIX_EPOCH,
+            changed_at: time::OffsetDateTime::UNIX_EPOCH,
+        }
+    }
+
+    #[test]
+    fn list_projection_replays_goal_text_requests() {
+        let row = stored_goal();
+        let vectors: serde_json::Value =
+            serde_json::from_str(include_str!("../../../tests/ledger_vectors.json")).unwrap();
+        for case in vectors["Proxiima.Goals.fullListRows"]
+            .as_array()
+            .expect("list decisions")
+        {
+            let input = match case["in"][0].as_str().unwrap() {
+                "omitted" => serde_json::json!({}),
+                "withoutText" => serde_json::json!({"include_text": false}),
+                "withText" => serde_json::json!({"include_text": true}),
+                other => panic!("unknown list request {other}"),
+            };
+            let args: super::ListGoalsArgs = serde_json::from_value(input).unwrap();
+            let answer = serde_json::to_value(super::project_goals(
+                &ctx(),
+                vec![row.clone()],
+                args.include_text,
+            ))
+            .unwrap();
+            assert_eq!(
+                answer[0].get("text").is_some(),
+                case["out"].as_bool().unwrap(),
+                "{case}"
+            );
+        }
+    }
+
     #[test]
     fn goal_reads_keep_each_versions_recorded_writer() {
         let handle = crate::new_memory_uuid(0);
@@ -587,35 +707,20 @@ mod tests {
                 via: None,
             },
         ];
-        let rows = writers
+        let rows: Vec<_> = writers
             .into_iter()
-            .map(|writer| crate::verbs::query::GoalRow {
+            .map(|writer| super::GoalRow {
                 handle,
-                id: crate::GoalId::new(crate::new_memory_uuid(0)),
-                schema_id: crate::SchemaId::new("core/goal-v1".into()),
-                owner: crate::OwnerId::new(uuid::Uuid::from_u128(4)),
                 writer,
-                title: "stored goal".into(),
-                text: Some("stored prompt".into()),
-                state: super::GoalState::Active,
-                dependency_goal_ids: Vec::new(),
-                historical_assignment: None,
-                motivated_by: Vec::new(),
-                evidence: Vec::new(),
-                parent_handle: None,
-                prerequisites: Vec::new(),
-                readiness: crate::GoalReadiness::Ready,
-                follows: None,
-                change: crate::GoalRevisionChange::Unrecorded,
-                completion: crate::GoalCompletion::undecided(),
-                set_at: time::OffsetDateTime::UNIX_EPOCH,
-                changed_at: time::OffsetDateTime::UNIX_EPOCH,
+                ..stored_goal()
             })
             .collect();
-        let goals = super::project_goals(&ctx(), rows);
-        let single = serde_json::to_value(&goals[0]).expect("single goal output");
+        let single = serde_json::to_value(super::project_goal(&ctx(), rows[0].clone()))
+            .expect("single goal output");
+        let goals = super::project_goals(&ctx(), rows, true);
         let list = serde_json::to_value(super::ListGoalsOutput {
             goals,
+            omitted: None,
             next_cursor: None,
             has_more: false,
         })
@@ -631,7 +736,8 @@ mod tests {
 
     #[test]
     fn a_goal_read_carries_its_structure_beside_its_row() {
-        let link = |handle, head| crate::verbs::query::GoalLink {
+        let link = |kind, handle, head| crate::verbs::query::GoalLink {
+            kind,
             handle: uuid::Uuid::from_u128(handle),
             head: uuid::Uuid::from_u128(head),
         };
@@ -639,52 +745,39 @@ mod tests {
             earlier: None,
             goal: super::project_goal(
                 &ctx(),
-                crate::verbs::query::GoalRow {
-                    handle: crate::new_memory_uuid(0),
-                    id: crate::GoalId::new(crate::new_memory_uuid(0)),
-                    schema_id: crate::SchemaId::new("core/goal-v1".into()),
-                    owner: crate::OwnerId::new(uuid::Uuid::from_u128(4)),
-                    writer: crate::WriterAttribution {
-                        by: uuid::Uuid::from_u128(1),
-                        via: None,
-                    },
-                    title: "stored goal".into(),
+                super::GoalRow {
                     text: None,
-                    state: super::GoalState::Active,
-                    dependency_goal_ids: Vec::new(),
-                    historical_assignment: None,
-                    motivated_by: Vec::new(),
-                    evidence: Vec::new(),
-                    parent_handle: None,
-                    prerequisites: Vec::new(),
-                    readiness: crate::GoalReadiness::Ready,
-                    follows: None,
-                    change: crate::GoalRevisionChange::Unrecorded,
-                    completion: crate::GoalCompletion::undecided(),
-                    set_at: time::OffsetDateTime::UNIX_EPOCH,
-                    changed_at: time::OffsetDateTime::UNIX_EPOCH,
+                    ..stored_goal()
                 },
             ),
-            structure: crate::verbs::query::GoalLinks {
-                children: vec![link(5, 7)],
-                work: vec![link(6, 8)],
-                dependents: vec![link(9, 10)],
-                follow_ups: vec![link(11, 12)],
-            }
-            .into(),
+            structure: super::GoalStructure::project(
+                &ctx(),
+                crate::verbs::query::GoalLinks {
+                    children: vec![link(crate::EntityKind::Goal, 5, 7)],
+                    work: vec![link(crate::EntityKind::Fact, 6, 8)],
+                    dependents: vec![link(crate::EntityKind::Goal, 9, 10)],
+                    follow_ups: vec![link(crate::EntityKind::Goal, 11, 12)],
+                },
+            ),
         };
         let wire = serde_json::to_value(&read).expect("goal read output");
         assert_eq!(wire["title"], "stored goal");
-        let entry = |handle, head| {
+        let entry = |kind: &str, handle, head| {
+            let uri = if kind == "Goal" {
+                format!("proxiima://goal/{}", uuid::Uuid::from_u128(handle))
+            } else {
+                format!("proxiima://memory/{}", uuid::Uuid::from_u128(head))
+            };
             serde_json::json!([{
+                "kind": kind, "uri": uri,
                 "handle": uuid::Uuid::from_u128(handle).to_string(),
                 "head": uuid::Uuid::from_u128(head).to_string(),
             }])
         };
-        assert_eq!(wire["children"], entry(5, 7));
-        assert_eq!(wire["work"], entry(6, 8));
-        assert_eq!(wire["dependents"], entry(9, 10));
-        assert_eq!(wire["follow_ups"], entry(11, 12));
+        assert_eq!(wire["children"], entry("Goal", 5, 7));
+        assert_eq!(wire["work"], entry("Fact", 6, 8));
+        assert_eq!(wire["dependents"], entry("Goal", 9, 10));
+        assert_eq!(wire["follow_ups"], entry("Goal", 11, 12));
         assert_eq!(wire["prerequisites"], serde_json::json!([]));
         assert_eq!(wire["readiness"], "Ready");
         assert_eq!(wire["follows"], serde_json::Value::Null);

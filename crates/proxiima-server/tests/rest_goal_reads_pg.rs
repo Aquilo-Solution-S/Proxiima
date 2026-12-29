@@ -68,6 +68,30 @@ fn set(key: &str, follows: Option<&str>) -> serde_json::Value {
     body
 }
 
+async fn assert_compact_list(router: &Router, ctx: &AuthContext, next_series: &str) -> TestResult {
+    let compact = get(router, ctx, "/v1/resources/goals").await?;
+    assert_eq!(
+        compact,
+        get(router, ctx, "/v1/resources/goals?include_text=false").await?
+    );
+    assert!(
+        compact["omitted"]
+            .as_str()
+            .ok_or("recovery hint")?
+            .contains("include_text=true")
+    );
+    assert!(
+        compact["goals"]
+            .as_array()
+            .ok_or("goals")?
+            .contains(&serde_json::json!({
+                "handle": next_series, "title": "next", "state": "Active",
+                "kind": "Goal", "uri": format!("proxiima://goal/{next_series}")
+            }))
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn goal_reads_over_rest_carry_closure_and_follow_ups() -> TestResult {
     let db_name = create_core_db().await?;
@@ -126,7 +150,9 @@ async fn goal_reads_over_rest_carry_closure_and_follow_ups() -> TestResult {
             "the owner's open head"
         );
 
-        let page = get(&router, &ctx, "/v1/resources/goals").await?;
+        assert_compact_list(&router, &ctx, &next_series).await?;
+        let page = get(&router, &ctx, "/v1/resources/goals?include_text=true").await?;
+        assert!(page.get("omitted").is_none());
         let offered: Vec<(String, bool)> = page["goals"]
             .as_array()
             .ok_or("goals")?
