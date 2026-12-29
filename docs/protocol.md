@@ -494,16 +494,20 @@ Goal read through a share of it alone, and of every text of a store that keeps
 its vectors in a host's index. A Goal's `text` is of what it asks for. `text` is absent where `sketch` says all of it. A memory
 that was forgotten before a recall reads the memories it shows is left out.
 
-A memory that was revised carries `earlier`: in `text` the start of what the
-version before it said, cut like `text`, and in `read` the address that reads
-that version and those before it, newest first, at most
-[`Proxiima.Query.earlierVersionsMax`](ledger.md#query) versions. Only live
-versions the caller reads count, and without one `earlier` is absent. `read` is
-absent where the caller's token does not offer that resource.
+For a revised memory, `earlier.text` shows the start of the previous version.
+Only live versions the caller can read count. Without one, `earlier` is absent.
+The optional `earlier.read` links to earlier versions, newest first, up to
+[`Proxiima.Query.earlierVersionsMax`](ledger.md#query). It requires batch read
+access here. For a connected store, recall rebuilds the link only if that
+store supplies `proxiima://memories?ids=…` with a nonempty list of its own
+hyphenated UUIDs within that bound. The only other parameter allowed is
+`version=exact`. Without a usable link, the sketch keeps the earlier text.
 
-A Goal carries `earlier` too, here and in `proxiima://goal/{id}`, once its title
-or `text` was changed: in `title` and `text` what of them was another one, and in
-`read` the address of all its versions. A change of its state is none.
+In recall and `proxiima://goal/{id}`, a Goal's `earlier` shows the previous
+`title` or `text` where either changed. A state change alone does not count.
+For a local Goal, `earlier.read` links to all its versions when the token
+grants that read. Recall omits `earlier.read` for a remote Goal. Read its
+versions in the store that holds it.
 
 A turn's `since`, `until` and recency are the time it was said, unless
 `time_basis` is `created`. One sent without a time was said on no known day: a
