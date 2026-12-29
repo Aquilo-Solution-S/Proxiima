@@ -1081,9 +1081,13 @@ fn push_search_arguments(out: &mut String, s: Surface) {
     out.push_str(
         "empty or omitted, the host chooses: to search one space, name it (`current` is this \
          session's space). `all_spaces: true`, `spaces` empty, searches all you may \
-         read. `cursor`, a response's `next_cursor`, pages on: keep query, mode, \
-         filters, order, spaces, score arguments and `skip`; `limit`, `include_body` and \
-         `neighbor_edges` may vary.\n\n",
+         read. Pass `next_cursor` as `cursor` for the next local page, even after an empty \
+         page. Keep query, mode, filters, order, spaces, score arguments and `skip` unchanged. \
+         `limit`, `include_body` and `neighbor_edges` may vary. Other stores answer only on \
+         the first page.\n\n\
+         Check `omitted` on every page, even when `has_more` is `false`. At the relevance \
+         depth limit, restart without `cursor` and narrow the query or set `order: \"recency\"`. \
+         For exhaustive coverage, list directly on each store without `query` or `mode`.\n\n",
     );
 }
 
@@ -1386,13 +1390,13 @@ fn push_forgetting(out: &mut String, s: Surface) {
          stops at a forgotten memory, so find everything before you forget anything:\n\n",
     );
     out.push_str(
-        "1. **Find every version that holds the subject.** Search each `kind` (`Fact`, \
-         `Abstraction`, `Perspective`) with the subject's words, `supersession: \"all\"` and \
-         `include_body: true`, in the space you forget in (`spaces`) and, where the search \
-         offers `stores`, in this store alone: a search of every store can push this store's \
-         hits off a page. Follow `next_cursor` until `has_more` is `false`; a page without a \
-         match is not the end. Where a query may miss a wording, list the space instead: the \
-         same calls without `query`, with `order: \"recency\"`. Keep the later replies that \
+        "1. **Find every version that holds the subject.** In each requested space \
+         (`spaces`), list each `kind` (`Fact`, `Abstraction`, `Perspective`) with \
+         `supersession: \"all\"`, `include_body: true` and `order: \"recency\"`. Omit `query` and \
+         `mode` to cover alternate wordings and avoid the relevance depth limit. Where \
+         `stores` is offered, select this store alone. Follow every `next_cursor`, even after \
+         an empty page. Check `omitted` even when `has_more` is `false` and recover missing \
+         details before forgetting anything. Keep the later replies that \
          repeated the subject in other words",
     );
     if let Some(read) = hydrate_read(s) {
