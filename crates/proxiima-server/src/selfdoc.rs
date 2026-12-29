@@ -261,9 +261,9 @@ pub fn build_instructions(
     if s.remember {
         let _ = write!(
             out,
-            " when the user states, even in passing, a preference,{} who does what or another lasting fact \
-             about a person, customer, project or process, remember it right away with `core_remember`;",
-            if s.decide { "" } else { " a decision," }
+            " before you answer, store with `core_remember` each preference,{} who does what or other lasting \
+             fact about a person, customer, project or process that the user states, even in passing;",
+            if s.decide { "" } else { " decision," }
         );
         out.push_str(
             " when work is done or the user ends the session, first store what a later session \
@@ -2156,7 +2156,7 @@ mod tests {
             with.contains("record it in that turn with `core_decide`, not `core_remember`;"),
             "{with}"
         );
-        assert!(!with.contains("a decision, who does what"), "{with}");
+        assert!(!with.contains("decision, who does what"), "{with}");
         assert!(
             with.contains("its reason, also from an earlier message"),
             "{with}"
@@ -2165,7 +2165,7 @@ mod tests {
         tools.remove(DecideTool::NAME);
         let without = build_instructions(&tools, &resources);
         assert!(
-            without.contains("a preference, a decision, who does what or another lasting fact"),
+            without.contains("each preference, decision, who does what or other lasting fact"),
             "{without}"
         );
     }

@@ -16,7 +16,7 @@ const DECIDE: &str = "core_decide";
 const TURN: &str = "At nine there were forty people outside. It was cold.";
 const QUEUE: &str = "At nine there were forty people outside.";
 /// What the instructions say of a decision where nobody can record one.
-const REMEMBER_A_DECISION: &str = "a preference, a decision, who does what";
+const REMEMBER_A_DECISION: &str = "each preference, decision, who does what";
 
 /// The host's own sign-in: the bearer names a person and the one space it is
 /// confined to, a group or the person's own.
