@@ -59,6 +59,20 @@ series: a later write under the same key, a changed `core_remember` or
 of a forgotten version answers with that version and `forgotten: true` and
 writes nothing.
 
+`proxiima://memories/forgotten` lists what was forgotten, last forgotten first:
+the UUID a restore takes, space, kind, title and when, so that a forget can be
+undone in a later session. The title is the one a live memory shows: that of a
+short decision is its statement, and an interpretation has none. The list names an
+entry only to a caller who reads its space and whose restore would be admitted there
+now: by their tools, by their role as it is stored and by the host
+([`Proxiima.ForgetRestore.namedAfterForget`](ledger.md#forget-and-restore)).
+A host whose `RequestBehavior` shows `core_restore` and refuses its calls in
+`handle` has to refuse this resource there too: such a refusal is known only when
+the tool is called.
+A restored or erased entry leaves the list. Apart from it, a live memory made from
+a forgotten one names it by UUID as a forgotten ground, to whoever may read both
+([declared inverses](#declared-inverses)).
+
 Restore (`core_restore`) clears the mark: the search
 projection is rebuilt in the language the memory was written in, embedding jobs
 are queued for the spaces the owner's route names now, and the memory is the

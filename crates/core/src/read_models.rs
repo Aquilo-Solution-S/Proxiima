@@ -1,8 +1,9 @@
 //! Backend-neutral read DTOs shared by engine and storage ports.
 
+use crate::storage_ports::WriteAuthority;
 use crate::{
-    EntityKind, GoalId, MemoryId, OwnerId, SchemaId, SchemaVersion, SidecarPayload, StorageError,
-    WriterAttribution,
+    EntityKind, GoalId, MemoryId, OwnerId, Role, SchemaId, SchemaVersion, SidecarPayload,
+    StorageError, WriterAttribution,
 };
 
 /// Persisted recall/think one-liner. Plumbing; not a kernel sort.
@@ -238,15 +239,15 @@ pub struct RetractedGroundsEntry {
     pub summary: RetractedGroundsSummary,
 }
 
-/// Validated page ceiling for [`RetractedGroundsRequest`], always within
+/// Validated page ceiling of a paged listing, always within
 /// `1..=maxPageLimit` (`Proxiima.Query.maxPageLimit`).
 ///
 /// Constructed once at the boundary so inner engine and storage paths cannot
 /// receive a zero or unbounded page size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct RetractedGroundsLimit(std::num::NonZeroU32);
+pub struct PageLimit(std::num::NonZeroU32);
 
-impl RetractedGroundsLimit {
+impl PageLimit {
     /// Maximum page size (`Proxiima.Query.maxPageLimit`).
     pub const MAX: u32 = crate::ledger!(Proxiima.Query.maxPageLimit);
     /// Default page size (`Proxiima.Query.defaultPageLimit`).
@@ -320,7 +321,7 @@ pub struct RetractedGroundsRequest {
     /// Abstractions and Perspectives.
     pub kind: Option<DerivedMemoryKind>,
     /// Validated page ceiling in `1..=maxPageLimit`.
-    pub limit: RetractedGroundsLimit,
+    pub limit: PageLimit,
     /// Exclusive keyset resume point: heads strictly older than this `t`.
     pub after: Option<MemoryId>,
 }
@@ -332,6 +333,69 @@ pub struct RetractedGroundsPage {
     pub memories: Vec<RetractedGroundsEntry>,
     /// Keyset resume point when more entries follow; `None` on the last page.
     pub next_cursor: Option<MemoryId>,
+}
+
+/// What the engine admits a caller to restore, before a stored role is read
+/// (`Proxiima.ForgetRestore.namedAfterForget`). Only [`crate::Engine::forgotten`]
+/// makes one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Restorable(pub(crate) Vec<AdmittedRestore>);
+
+/// The memories of `space` up to a kind, or its Goals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AdmittedRestore {
+    pub(crate) space: OwnerId,
+    pub(crate) authority: WriteAuthority,
+    pub(crate) held_through_membership: bool,
+}
+
+impl Restorable {
+    /// The spaces where a restore would commit, and on what authority. `current` is
+    /// the caller's sealed role on a space met with the one stored now. It is asked
+    /// where the role is held through membership
+    /// (`Proxiima.OwnerAuthority.recheckedAtCommit`).
+    pub fn given_by(
+        &self,
+        current: impl Fn(OwnerId) -> Option<Role>,
+    ) -> Vec<(OwnerId, WriteAuthority)> {
+        let restores = self.0.iter().filter(|restore| {
+            !restore.held_through_membership
+                || current(restore.space).is_some_and(|role| restore.authority.given_by(role))
+        });
+        restores
+            .map(|restore| (restore.space, restore.authority))
+            .collect()
+    }
+}
+
+/// Where a page of forgotten entries ends: entries forgotten earlier follow, and
+/// of those forgotten at once the ones with a smaller id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ForgottenPosition {
+    #[serde(with = "time::serde::rfc3339")]
+    pub forgotten_at: time::OffsetDateTime,
+    pub id: uuid::Uuid,
+}
+
+/// One forgotten memory version or Goal, as the listing for its restore names
+/// it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForgottenEntry {
+    /// The memory's version, or a Goal's series: what a restore takes.
+    pub id: uuid::Uuid,
+    pub owner: OwnerId,
+    pub kind: EntityKind,
+    /// The title a read shows of it while it is live.
+    pub title: Option<String>,
+    pub forgotten_at: time::OffsetDateTime,
+}
+
+/// The entries forgotten last, at most the limit asked for.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ForgottenPage {
+    pub entries: Vec<ForgottenEntry>,
+    /// Where the next page starts; `None` on the last one.
+    pub next: Option<ForgottenPosition>,
 }
 
 /// The most earlier versions [`MemorySnapshot::earlier`] names.
@@ -476,8 +540,8 @@ pub fn resolve_memory_schema<'a>(
 #[cfg(test)]
 mod tests {
     use super::{
-        DerivedMemoryKind, MemoryCounts, MemorySchemaSpec, RetractedGroundsCounts,
-        RetractedGroundsLimit, resolve_memory_schema,
+        DerivedMemoryKind, MemoryCounts, MemorySchemaSpec, PageLimit, RetractedGroundsCounts,
+        resolve_memory_schema,
     };
     use crate::{EntityKind, SchemaId, SchemaVersion, StorageError};
 
@@ -731,15 +795,11 @@ mod tests {
 
     #[test]
     fn retracted_grounds_limit_refuses_zero_and_clamps_above_max() {
-        assert_eq!(RetractedGroundsLimit::clamped(0), None);
+        assert_eq!(PageLimit::clamped(0), None);
+        assert_eq!(PageLimit::clamped(1).map(PageLimit::get), Some(1));
         assert_eq!(
-            RetractedGroundsLimit::clamped(1).map(RetractedGroundsLimit::get),
-            Some(1)
-        );
-        assert_eq!(
-            RetractedGroundsLimit::clamped(RetractedGroundsLimit::MAX + 50)
-                .map(RetractedGroundsLimit::get),
-            Some(RetractedGroundsLimit::MAX)
+            PageLimit::clamped(PageLimit::MAX + 50).map(PageLimit::get),
+            Some(PageLimit::MAX)
         );
     }
 }

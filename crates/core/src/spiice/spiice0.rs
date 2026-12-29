@@ -16,6 +16,7 @@
 //!   declared comparable projections from every spiice, independently of ordinal.
 
 use crate::SearchProjectionColumnKind as ColumnKind;
+use crate::catalog::core_tools::forgotten::ForgottenOutput;
 use crate::catalog::core_tools::get_conversation::ConversationOutput;
 use crate::catalog::core_tools::get_graph::GetGraphOutput;
 use crate::catalog::core_tools::get_memories::GetMemoriesOutput;
@@ -2088,6 +2089,32 @@ const RESOURCES: &[ResourceContract] = &[
             "proxiima_core.owners",
         ],
         answer: ResourceAnswer::of::<RetractedGroundsOutput>(),
+    },
+    ResourceContract {
+        uri_template: "proxiima://memories/forgotten{?space,limit,cursor}",
+        path: "memories",
+        name: "proxiima-memory-forgotten",
+        title: "Proxiima Forgotten Memories",
+        description: "What core_forget hid and the caller may restore, last forgotten first: the UUID core_restore takes, title, kind and when. Read it to undo a forget or to say what was forgotten.",
+        scope_key: scope::MEMORY_FORGOTTEN,
+        is_template: true,
+        read_only: true,
+        reads: &[
+            "proxiima_core.memory",
+            "proxiima_core.goal",
+            "proxiima_core.goal_head",
+            "proxiima_core.goal_change_v1",
+            "proxiima_core.write_act_v1",
+            "proxiima_core.agent_note_v1",
+            "proxiima_core.decision_statement",
+            "proxiima_core.utterance_v1",
+            "proxiima_core.upload_v1",
+            "proxiima_core.agent_derivation_v1",
+            "proxiima_core.interpretation_v1",
+            "proxiima_core.group_role_projection",
+            "proxiima_core.owners",
+        ],
+        answer: ResourceAnswer::of::<ForgottenOutput>(),
     },
 ];
 

@@ -51,8 +51,9 @@ pub struct InboundPinQuery<'a> {
 
 use crate::edge::{EdgeKind, PinNode};
 use crate::read_models::{
-    GroundingSchemaSpec, MemoryCounts, MemorySchemaSpec, MemorySnapshot, RetractedGroundsPage,
-    RetractedGroundsRequest, RetractedGroundsSummary,
+    ForgottenPage, ForgottenPosition, GroundingSchemaSpec, MemoryCounts, MemorySchemaSpec,
+    MemorySnapshot, PageLimit, Restorable, RetractedGroundsPage, RetractedGroundsRequest,
+    RetractedGroundsSummary,
 };
 use crate::storage::{
     AuthorDerivedOutcome, AuthorDerivedRequest, MemoryGraphIdentity, MemoryGraphPayloadRow,
@@ -310,6 +311,19 @@ pub trait MemoryReadPort: Send + Sync {
         grounding: &[GroundingSchemaSpec],
         schemas: &[MemorySchemaSpec],
     ) -> Result<RetractedGroundsPage, StorageError>;
+
+    /// The entries of `restorable` that are forgotten, last forgotten first, from
+    /// `after` on, each with the title its schema displays. What
+    /// [`MemoryAuthoringPort::restore_memory`] refuses is not named: a Fact that
+    /// tells of a change of a forgotten Goal, and one of a retired schema.
+    async fn forgotten(
+        &self,
+        owner_scope: Option<&OwnerScope>,
+        restorable: &Restorable,
+        limit: PageLimit,
+        after: Option<ForgottenPosition>,
+        schemas: &[MemorySchemaSpec],
+    ) -> Result<ForgottenPage, StorageError>;
 
     /// Inspect direct-ground retraction for the given live derived `memory_ids`.
     ///

@@ -689,15 +689,12 @@ impl MembershipRole {
 
     /// Refuse unless the caller's `stored` roles still give every need.
     fn judge(&self, stored: &proxiima_core::OwnerRoles) -> Result<(), StorageError> {
-        use proxiima_core::storage_ports::WriteAuthority;
         let current =
             |owner| crate::ports::goal_collaboration::current_role(&self.scope, stored, owner);
         let admitted = self.needs.iter().all(|&(owner, need)| match need {
-            RoleNeed::Write(authority) => current(owner).is_some_and(|role| match authority {
-                WriteAuthority::Memory(kind) => role.may_write(kind),
-                WriteAuthority::Administration => role.administers(),
-                WriteAuthority::GoalWork => role.works_goals(),
-            }),
+            RoleNeed::Write(authority) => {
+                current(owner).is_some_and(|role| authority.given_by(role))
+            }
             RoleNeed::MoveGroup => {
                 current(owner).is_some_and(|role| role.administers() && role.manages())
             }

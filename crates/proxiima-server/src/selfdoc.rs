@@ -20,7 +20,8 @@ use proxiima_core::Tool;
 use proxiima_core::catalog::core_tools::{
     CoreGoalTool, CorePreviewShareTool, CoreShareTool, CoreUploadTool, DecideTool, DeriveTool,
     EpisodeCommitTool, ForgetTool, InterpretTool, MemorySpacesTool, RecallTool,
-    RecordUtteranceBatchTool, RecordUtteranceTool, RememberTool, SearchMemoriesTool, ThinkTool,
+    RecordUtteranceBatchTool, RecordUtteranceTool, RememberTool, RestoreTool, SearchMemoriesTool,
+    ThinkTool,
 };
 use proxiima_core::protocol::action as protocol_action;
 use proxiima_core::protocol::resource as protocol_resource;
@@ -67,6 +68,8 @@ struct Surface {
     get_memory: bool,
     get_memories: bool,
     retracted_grounds: bool,
+    /// The list of what was forgotten, and the tool that brings it back.
+    undo_forget: bool,
     lineage: bool,
     impact: bool,
     conversation: bool,
@@ -117,6 +120,8 @@ impl Surface {
             get_memory: has_resource(protocol_resource::MEMORY),
             get_memories: has_resource(protocol_resource::MEMORIES),
             retracted_grounds: has_resource(protocol_resource::MEMORY_RETRACTED_GROUNDS),
+            undo_forget: has_tool(RestoreTool::NAME)
+                && has_resource(protocol_resource::MEMORY_FORGOTTEN),
             lineage: has_resource(protocol_resource::MEMORY_LINEAGE),
             impact: has_resource(protocol_resource::MEMORY_IMPACT),
             conversation: has_resource(protocol_resource::CONVERSATION),
@@ -420,6 +425,7 @@ pub fn how_to_markdown(
     push_conversations(&mut out, s);
     push_search_arguments(&mut out, s);
     push_forgetting(&mut out, s);
+    push_undo_forget(&mut out, s);
     push_upload(&mut out, s, advertised_tools);
 
     out.push_str("## Recall before acting\n\n");
@@ -1445,6 +1451,19 @@ fn push_forgetting(out: &mut String, s: Surface) {
     out.push('\n');
 }
 
+fn push_undo_forget(out: &mut String, s: Surface) {
+    if !s.undo_forget {
+        return;
+    }
+    out.push_str(
+        "## Undoing a forget\n\n\
+         To bring back what was forgotten, also in an earlier session, find it in \
+         `proxiima://memories/forgotten` (last forgotten first; page with `cursor`) by title, \
+         kind and time, since not every entry has a title, and `core_restore` its `memory`. \
+         Read that list only when the user asks what was forgotten or wants it back.\n\n",
+    );
+}
+
 fn push_forget_goals(out: &mut String, s: Surface) {
     if !s.get_goals {
         return;
@@ -1548,6 +1567,7 @@ mod tests {
             protocol_resource::MEMORY,
             protocol_resource::MEMORIES,
             protocol_resource::MEMORY_RETRACTED_GROUNDS,
+            protocol_resource::MEMORY_FORGOTTEN,
             protocol_resource::MEMORY_LINEAGE,
             protocol_resource::MEMORY_IMPACT,
             protocol_resource::CONVERSATION,
@@ -1642,7 +1662,7 @@ mod tests {
     }
 
     /// Every tool id the generated texts can name.
-    const NAMEABLE_TOOLS: [&str; 16] = [
+    const NAMEABLE_TOOLS: [&str; 17] = [
         "core_remember",
         "core_decide",
         "core_preview_share",
@@ -1657,6 +1677,7 @@ mod tests {
         "core_goal",
         "core_memory_spaces",
         "core_forget",
+        "core_restore",
         "core_episode_commit",
         "core_upload",
     ];
@@ -1664,6 +1685,24 @@ mod tests {
     /// The whole surface, every nameable tool advertised.
     fn whole_surface() -> BTreeSet<&'static str> {
         with_actions(NAMEABLE_TOOLS.into_iter().collect())
+    }
+
+    /// The list of what was forgotten is taught to whoever has it and the restore,
+    /// whatever else they have.
+    #[test]
+    fn undoing_a_forget_needs_the_restore_and_its_list_alone() {
+        const LIST: &str = "proxiima://memories/forgotten";
+        let restore = || BTreeSet::from([RestoreTool::NAME]);
+        let list = || BTreeSet::from([protocol_resource::MEMORY_FORGOTTEN]);
+        for (tools, resources, taught) in [
+            (restore(), list(), true),
+            (whole_surface(), full_resource_set(), true),
+            (BTreeSet::new(), list(), false),
+            (restore(), BTreeSet::new(), false),
+        ] {
+            let guide = how_to_markdown(&tools, &resources);
+            assert_eq!(guide.contains(LIST), taught, "{tools:?} {resources:?}");
+        }
     }
 
     #[test]

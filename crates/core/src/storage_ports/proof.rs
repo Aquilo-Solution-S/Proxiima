@@ -34,6 +34,16 @@ impl WriteAuthority {
             Self::Administration => Some(MemoryKind::Perspective),
         }
     }
+
+    /// Whether `role` on the owner gives this authority.
+    #[must_use]
+    pub const fn given_by(self, role: crate::Role) -> bool {
+        match self {
+            Self::Memory(kind) => role.may_write(kind),
+            Self::GoalWork => role.works_goals(),
+            Self::Administration => role.administers(),
+        }
+    }
 }
 
 /// Sealed owner-write carrier for storage-tier writes.

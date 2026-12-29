@@ -163,6 +163,9 @@ mod forget_by_handle;
 #[path = "core_mcp_pg/forgotten_goals.rs"]
 mod forgotten_goals;
 
+#[path = "core_mcp_pg/forgotten_list.rs"]
+mod forgotten_list;
+
 #[path = "core_mcp_pg/read_everything.rs"]
 mod read_everything;
 

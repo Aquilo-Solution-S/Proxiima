@@ -16,8 +16,8 @@ use proxiima_core::read_models::{
 };
 use proxiima_core::verbs::schema::MemorySearchProjection;
 use proxiima_core::{
-    EdgeKind, EdgeTargetProjection, MemoryId, OwnerId, RetractedGroundClassification, SchemaId,
-    SeriesHandle, SidecarPayload, SqlText, StorageError,
+    EdgeKind, EdgeTargetProjection, EntityKind, MemoryId, OwnerId, RetractedGroundClassification,
+    SchemaId, SeriesHandle, SidecarPayload, SqlText, StorageError,
 };
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -71,6 +71,25 @@ struct CandidateRow {
     sidecar_tables: Vec<String>,
     created_at: time::OffsetDateTime,
     origins: Vec<Uuid>,
+}
+
+impl CandidateRow {
+    fn stamped(&self) -> StampedRow<'_> {
+        StampedRow {
+            t: self.t,
+            kind: self.kind.into(),
+            schema_id: &self.schema_id,
+            sidecar_tables: &self.sidecar_tables,
+        }
+    }
+}
+
+/// What says where the payload of a memory row is.
+pub(super) struct StampedRow<'a> {
+    pub(super) t: Uuid,
+    pub(super) kind: EntityKind,
+    pub(super) schema_id: &'a str,
+    pub(super) sidecar_tables: &'a [String],
 }
 
 /// Wire row returned by `meta LEFT JOIN live_memory` so each SQL round-trip
@@ -918,7 +937,7 @@ async fn inspect_rows_on_connection(
     if rows.is_empty() {
         return Ok((HashMap::new(), HashMap::new()));
     }
-    let payload_rows: Vec<&CandidateRow> = rows
+    let payload_rows = rows
         .iter()
         .filter(|row| {
             DerivedMemoryKind::of_memory_kind(row.kind.into()).is_some_and(|kind| {
@@ -928,9 +947,9 @@ async fn inspect_rows_on_connection(
                 )
             })
         })
-        .collect();
+        .map(CandidateRow::stamped);
     let payloads =
-        load_typed_payloads_on_connection(connection, ctx.sidecars, ctx.schemas, &payload_rows)
+        load_typed_payloads_on_connection(connection, ctx.sidecars, ctx.schemas, payload_rows)
             .await?;
 
     let (per_row, all_local_grounds) = collect_local_grounds(rows, ctx.grounding, &payloads);
@@ -1093,20 +1112,18 @@ async fn load_external_ground_counts_on_connection(
     Ok(counts)
 }
 
-async fn load_typed_payloads_on_connection(
+/// The typed payloads of `rows`. A row whose schema this composition does not
+/// know has none.
+pub(super) async fn load_typed_payloads_on_connection(
     connection: &mut PgConnection,
     pg_sidecars: &PgSidecarRegistryFrozen,
     schemas: &[MemorySchemaSpec],
-    rows: &[&CandidateRow],
+    rows: impl Iterator<Item = StampedRow<'_>>,
 ) -> Result<HashMap<MemoryId, SidecarPayload>, StorageError> {
-    if rows.is_empty() {
-        return Ok(HashMap::new());
-    }
     let mut ids_by_key: HashMap<PgSidecarKey, Vec<MemoryId>> = HashMap::new();
     for row in rows {
-        let kind = proxiima_core::EntityKind::from(row.kind);
-        let schema_id = SchemaId::new(row.schema_id.clone());
-        let Ok(spec) = resolve_memory_schema(schemas, kind, &schema_id) else {
+        let schema_id = SchemaId::new(row.schema_id.to_owned());
+        let Ok(spec) = resolve_memory_schema(schemas, row.kind, &schema_id) else {
             continue;
         };
         let Some(table) = spec.sidecar_table.as_deref() else {
@@ -1145,13 +1162,13 @@ async fn hydrate_entries_on_connection(
     if verified.is_empty() {
         return Ok(Vec::new());
     }
-    let unloaded: Vec<&CandidateRow> = verified
+    let unloaded = verified
         .iter()
         .map(|(row, _)| row)
         .filter(|row| !payloads.contains_key(&MemoryId::new(row.t)))
-        .collect();
-    payloads
-        .extend(load_typed_payloads_on_connection(connection, sidecars, schemas, &unloaded).await?);
+        .map(CandidateRow::stamped);
+    let loaded = load_typed_payloads_on_connection(connection, sidecars, schemas, unloaded).await?;
+    payloads.extend(loaded);
 
     let keys = verified
         .iter()

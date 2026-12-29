@@ -73,6 +73,7 @@ pub mod resource {
     pub const MEMORY_LINEAGE: &str = "resource:memory-lineage";
     pub const MEMORY_COUNTS: &str = "resource:memory-counts";
     pub const MEMORY_RETRACTED_GROUNDS: &str = "resource:memory-retracted-grounds";
+    pub const MEMORY_FORGOTTEN: &str = "resource:memory-forgotten";
     pub const TOOLS: &str = "resource:tools";
     pub const GRAPH: &str = "resource:graph";
     pub const SCHEMAS: &str = "resource:schemas";

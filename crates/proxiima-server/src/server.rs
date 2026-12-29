@@ -4,6 +4,7 @@ use std::sync::Arc;
 #[cfg(test)]
 use proxiima_core::AuthPath;
 use proxiima_core::catalog::core_tools::{
+    forgotten::{ForgottenArgs, forgotten},
     get_conversation::{ConversationArgs, get_conversation},
     get_graph::{GetGraphArgs, get_graph},
     get_memories::{GetMemoriesArgs, get_memories},
@@ -872,6 +873,7 @@ async fn dispatch_resource(
         ParsedResource::MemoryRetractedGrounds(args) => {
             resource_output_value(retracted_grounds(ctx, args).await?)
         }
+        ParsedResource::MemoryForgotten(args) => resource_output_value(forgotten(ctx, args).await?),
         ParsedResource::MemoryImpact(args) => {
             resource_output_value(memory_impact(ctx, args).await?)
         }
@@ -999,6 +1001,7 @@ enum ParsedResource {
     Conversation(ConversationArgs),
     MemoryCounts(MemoryCountsArgs),
     MemoryRetractedGrounds(RetractedGroundsArgs),
+    MemoryForgotten(ForgottenArgs),
     MemoryImpact(MemoryImpactArgs),
     MemoryWhy(MemoryWhyArgs),
     MemoryLineage(WalkMemoryLineageArgs),
@@ -1020,6 +1023,7 @@ impl ParsedResource {
             Self::Conversation(_) => protocol_resource::CONVERSATION,
             Self::MemoryCounts(_) => protocol_resource::MEMORY_COUNTS,
             Self::MemoryRetractedGrounds(_) => protocol_resource::MEMORY_RETRACTED_GROUNDS,
+            Self::MemoryForgotten(_) => protocol_resource::MEMORY_FORGOTTEN,
             Self::MemoryImpact(_) => protocol_resource::MEMORY_IMPACT,
             Self::MemoryWhy(_) => protocol_resource::MEMORY_WHY,
             Self::MemoryLineage(_) => protocol_resource::MEMORY_LINEAGE,
@@ -1054,6 +1058,9 @@ mod resource_path {
     /// resource; pinned to the contract's template by
     /// `memory_retracted_grounds_tail_is_the_contract_template`.
     pub const MEMORY_RETRACTED_GROUNDS_TAIL: &str = "retracted-grounds";
+    /// The segment after [`MEMORIES`] that names the forgotten resource; pinned
+    /// to the contract's template by `memory_forgotten_tail_is_the_contract_template`.
+    pub const MEMORY_FORGOTTEN_TAIL: &str = "forgotten";
     pub const MEMORY: &str = core_resource(protocol_resource::MEMORY).path;
     pub const GOALS: &str = core_resource(protocol_resource::GOALS).path;
     pub const GOAL: &str = core_resource(protocol_resource::GOAL).path;
@@ -1121,6 +1128,11 @@ fn parse_resource_uri(uri: &str) -> Result<ParsedResource, ResourceUriError> {
             == Some(resource_path::MEMORY_RETRACTED_GROUNDS_TAIL) =>
         {
             query_args_with_id(None, &query).map(ParsedResource::MemoryRetractedGrounds)
+        }
+        path if resource_path::tail(path, resource_path::MEMORIES)
+            == Some(resource_path::MEMORY_FORGOTTEN_TAIL) =>
+        {
+            query_args_with_id(None, &query).map(ParsedResource::MemoryForgotten)
         }
         resource_path::GOALS => query_args_with_id(None, &query).map(ParsedResource::Goals),
         resource_path::CONVERSATION => {

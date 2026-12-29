@@ -471,14 +471,22 @@ impl PgAuthorityPerson<'_> {
     /// Returns database failures and invalid membership-role refusals.
     // Fenced effective-role reads are for people and use the composed membership projection.
     pub async fn effective_roles(&mut self) -> Result<OwnerRoles, StorageError> {
-        let rows = resolve_membership(self.conn, &OwnerId::from(self.person)).await?;
-        OwnerRoles::for_subject(
-            self.person,
-            rows.into_iter()
-                .map(|row| (OwnerId::from(row.group), row.role)),
-        )
-        .map_err(|error| refused(&error.to_string()))
+        stored_roles(self.conn, self.person).await
     }
+}
+
+/// `person`'s roles as they are stored, as far as the scope of `conn` reads them.
+pub(crate) async fn stored_roles(
+    conn: &mut PgConnection,
+    person: UserId,
+) -> Result<OwnerRoles, StorageError> {
+    let rows = resolve_membership(conn, &OwnerId::from(person)).await?;
+    OwnerRoles::for_subject(
+        person,
+        rows.into_iter()
+            .map(|row| (OwnerId::from(row.group), row.role)),
+    )
+    .map_err(|error| refused(&error.to_string()))
 }
 
 /// The rows `person` holds in `group_memberships`, one entry per row, in

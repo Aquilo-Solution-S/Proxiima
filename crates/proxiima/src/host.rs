@@ -554,7 +554,7 @@ pub use proxiima_core::{
 /// `list_members`, `move_group_to_personal`, `drain_embedding_jobs`, `reconcile_embeddings`,
 /// `embedding_coverage`, `purge_embedding_spaces`, `complete_upload_as_fact`,
 /// `inbound_pin_nodes`, `load_sketches`, `memory_counts`,
-/// `list_retracted_grounds`, `retracted_grounds_for`,
+/// `list_retracted_grounds`, `retracted_grounds_for`, `forgotten`,
 /// `try_compose`. Without them a host can call each verb and cannot
 /// write its argument or result in a signature.
 pub use proxiima_core::{
@@ -562,10 +562,11 @@ pub use proxiima_core::{
     EmbeddingJobState, EmbeddingPurgeBatch, EmbeddingPurgeOutcome, EmbeddingReconcileOptions,
     EmbeddingReconcileOutcome, EmbeddingReconcileScope, EmbeddingSpaceCounts,
     EmbeddingSpaceCoverage, EmbeddingSpaceRole, FactCitationReadRequest,
-    FactsCitingObjectReadRequest, GetGraphReadRequest, GetGraphReadResponse, GroundingProvenance,
-    GroundingSchemaSpec, GroupMemberPage, GroupMoveCounts, InboundPinFilter, InboundPinQuery,
-    MAX_EMBEDDING_DIAGNOSTIC_UNITS, MemoryCounts, MemoryGraphPayloadRow, MemorySketch, PinNode,
-    RetractedGroundsCounts, RetractedGroundsEntry, RetractedGroundsLimit, RetractedGroundsPage,
+    FactsCitingObjectReadRequest, ForgottenEntry, ForgottenPage, ForgottenPosition,
+    GetGraphReadRequest, GetGraphReadResponse, GroundingProvenance, GroundingSchemaSpec,
+    GroupMemberPage, GroupMoveCounts, InboundPinFilter, InboundPinQuery,
+    MAX_EMBEDDING_DIAGNOSTIC_UNITS, MemoryCounts, MemoryGraphPayloadRow, MemorySketch, PageLimit,
+    PinNode, Restorable, RetractedGroundsCounts, RetractedGroundsEntry, RetractedGroundsPage,
     RetractedGroundsRequest, RetractedGroundsSummary, StoragePorts, UploadCompleted,
     UploadCompletionExpectation, query::FactCitationPage, storage_ports::StoragePortsBuilder,
 };

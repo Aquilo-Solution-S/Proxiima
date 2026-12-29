@@ -762,6 +762,19 @@ impl proxiima::MemoryReadPort for ForwardingMemoryReads {
             .await
     }
 
+    async fn forgotten(
+        &self,
+        owner_scope: Option<&proxiima::OwnerScope>,
+        restorable: &proxiima::Restorable,
+        limit: proxiima::PageLimit,
+        after: Option<proxiima::ForgottenPosition>,
+        schemas: &[proxiima::MemorySchemaSpec],
+    ) -> Result<proxiima::ForgottenPage, proxiima::StorageError> {
+        self.0
+            .forgotten(owner_scope, restorable, limit, after, schemas)
+            .await
+    }
+
     async fn retracted_grounds_for(
         &self,
         owner_scope: Option<&proxiima::OwnerScope>,

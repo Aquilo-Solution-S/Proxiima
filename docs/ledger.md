@@ -6724,6 +6724,15 @@ stateDiagram-v2
 
 - visible in scope: Whether a Memory or a Goal version is visible in the selected owner scope given its forgotten mark.
 
+| reads space | may restore | named after forget |
+| --- | --- | --- |
+| yes | yes | yes |
+| yes | no | no |
+| no | yes | no |
+| no | no | no |
+
+- named after forget: Whether the list of what was forgotten names an entry, with its title and when it was forgotten. `mayRestore` is what a restore by this caller would be admitted to now. It rules this list alone: a live Memory that was made from a forgotten one names it by UUID as a forgotten ground (`Proxiima.Edges.retractedGround`), to whoever may read both.
+
 | goal state | awaited | goal forget admission |
 | --- | --- | --- |
 | Active | yes | goalIsOpen |
@@ -6774,6 +6783,10 @@ stateDiagram-v2
 ✓ **forgotten is hidden outside lifecycle**: A forgotten Memory or Goal version is read in the lifecycle scope alone.
 
 `∀ (lifecycle : Bool), Proxiima.ForgetRestore.visibleInScope lifecycle true = true ↔ lifecycle = true`
+
+✓ **only who restores is told**: The list tells nobody of an entry they may not bring back.
+
+`∀ (readsSpace mayRestore : Bool), Proxiima.ForgetRestore.namedAfterForget readsSpace mayRestore = true → mayRestore = true`
 
 ✓ **only a closed goal is forgotten**: A forgotten Goal is closed.
 

@@ -2284,6 +2284,11 @@
   {"out": "newestLive", "in": [true, false]},
   {"out": "newestForgotten", "in": [false, true]},
   {"out": null, "in": [false, false]}],
+ "Proxiima.ForgetRestore.namedAfterForget":
+ [{"out": true, "in": [true, true]},
+  {"out": false, "in": [true, false]},
+  {"out": false, "in": [false, true]},
+  {"out": false, "in": [false, false]}],
  "Proxiima.ForgetRestore.goalForgetAdmission":
  [{"out": "goalIsOpen", "in": ["Active", true]},
   {"out": "goalIsOpen", "in": ["Active", false]},

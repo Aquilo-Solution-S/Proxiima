@@ -25,4 +25,6 @@ adds what to forget and what to report.
    Perspectives you forgot, which conclusions you derived again and which
    Goals you forgot, ended or set anew, and, apart, the matches you could not
    forget: those in another store or in a space you cannot write, and open
-   Goals that still hold it. Do not repeat what was forgotten.
+   Goals that still hold it. Do not repeat what was forgotten. Its titles stay
+   in `proxiima://memories/forgotten`, for whoever may restore it, until it is
+   restored or erased: say so when the user wants no trace left.

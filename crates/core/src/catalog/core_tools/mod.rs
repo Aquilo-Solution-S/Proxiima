@@ -12,6 +12,7 @@ pub mod recall;
 pub mod search_memories;
 pub mod think;
 
+pub mod forgotten;
 pub mod get_conversation;
 pub mod get_graph;
 pub mod get_memories;

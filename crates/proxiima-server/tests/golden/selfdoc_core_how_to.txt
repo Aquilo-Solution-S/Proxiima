@@ -199,6 +199,10 @@ Filters: `kind` (omit for all kinds), `schema_id` (ids at `proxiima://schemas`),
 
 To audit existing live heads whose direct grounds were already forgotten or erased (for example during consolidation or after a partial forget), read `proxiima://memories/retracted-grounds` (optional `space`, `kind`, `limit`, `cursor`). Each entry names its readable `forgotten` ground UUIDs, counts any `erased` grounds without identities, and reports total `grounds`. Detection is one hop: forgetting a stale head surfaces any downstream head that rested on it on the next pass, while superseding leaves the older version live.
 
+## Undoing a forget
+
+To bring back what was forgotten, also in an earlier session, find it in `proxiima://memories/forgotten` (last forgotten first; page with `cursor`) by title, kind and time, since not every entry has a title, and `core_restore` its `memory`. Read that list only when the user asks what was forgotten or wants it back.
+
 ## Uploading a file
 
 Artefact bytes never travel through a tool call: `core_upload` hands out a presigned S3 `PUT` and records the arrival. `space` selects where the upload is recorded; omitted, the current owner.

@@ -89,6 +89,11 @@ pub trait RequestBehavior: Send + Sync + std::fmt::Debug {
     /// visible. Only a listing asks: the call path never does, so a
     /// behavior that hides a tool still refuses its call in [`Self::handle`],
     /// where the arguments are known.
+    ///
+    /// `proxiima://memories/forgotten` asks it too: it lists nothing for a
+    /// caller who may not see `core_restore`. A behavior that shows
+    /// `core_restore` and refuses its calls in [`Self::handle`] refuses this
+    /// resource there too, or its caller reads what they may not restore.
     fn visible(&self, _ctx: &ToolCtx, _tool: &ToolDescriptorView<'_>) -> bool {
         true
     }
@@ -198,6 +203,17 @@ impl ToolCtx {
             && self
                 .authz()
                 .may_run_tool(&self.owner(), declared.owner_access())
+    }
+
+    /// Whether this caller may call `tool` at all, whatever space the call
+    /// names, as far as that is known without the call: the palette admits it
+    /// and every behavior shows it.
+    #[must_use]
+    pub(crate) fn may_call(&self, tool: &str) -> bool {
+        self.registry().mcp_tool(tool).is_some_and(|tool| {
+            tool.advertised_by(self.authz().capabilities())
+                && self.behaviors_show(&ToolDescriptorView::registry(tool, None))
+        })
     }
 
     /// Whether every request behavior of this context's registry lets the

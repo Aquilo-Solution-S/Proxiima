@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::catalog::cursor as wire_cursor;
 use crate::read_models::{
-    DerivedMemoryKind, RetractedGroundsEntry, RetractedGroundsLimit, RetractedGroundsRequest,
+    DerivedMemoryKind, PageLimit, RetractedGroundsEntry, RetractedGroundsRequest,
 };
 use crate::{MemoryId, OwnerId, ToolCtx, ToolError};
 
@@ -110,9 +110,9 @@ pub async fn retracted_grounds(
         None => None,
     };
     let limit = match args.limit {
-        Some(value) => RetractedGroundsLimit::clamped(value)
+        Some(value) => PageLimit::clamped(value)
             .ok_or_else(|| ToolError::InvalidInput("limit must be at least 1".into()))?,
-        None => RetractedGroundsLimit::DEFAULT,
+        None => PageLimit::DEFAULT,
     };
     let fp = fingerprint(target_owner, args.kind);
     let after = args

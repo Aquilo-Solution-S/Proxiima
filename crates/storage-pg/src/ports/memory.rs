@@ -15,6 +15,7 @@ use proxiima_core::{
 
 use crate::error::with_bounded_retry;
 use crate::lifecycle_scope::LifecycleRead;
+use crate::ports::goal_collaboration::current_role;
 use crate::{PgStorage, verbs};
 
 #[async_trait::async_trait]
@@ -535,6 +536,31 @@ impl MemoryReadPort for PgStorage {
             grounding,
             schemas,
             &self.search_projections,
+        )
+        .await
+    }
+
+    async fn forgotten(
+        &self,
+        owner_scope: Option<&proxiima_core::OwnerScope>,
+        restorable: &proxiima_core::read_models::Restorable,
+        limit: proxiima_core::read_models::PageLimit,
+        after: Option<proxiima_core::read_models::ForgottenPosition>,
+        schemas: &[MemorySchemaSpec],
+    ) -> Result<proxiima_core::read_models::ForgottenPage, StorageError> {
+        let scope = crate::owner_scope::require_owner_scope(owner_scope)?;
+        // One snapshot: nothing forgotten after the caller's role ended is in it, and an
+        // entry erased during the read keeps its title.
+        let mut read = LifecycleRead::begin_snapshot(&self.pool, scope).await?;
+        let (connection, lifecycle) = read.parts();
+        let stored = crate::access::stored_roles(connection, scope.subject()).await?;
+        verbs::query::forgotten_on_connection(
+            connection,
+            lifecycle,
+            &self.sidecars,
+            &restorable.given_by(|space| current_role(scope, &stored, space)),
+            (limit, after),
+            schemas,
         )
         .await
     }

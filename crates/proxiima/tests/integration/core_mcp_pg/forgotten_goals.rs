@@ -205,9 +205,9 @@ impl Home {
     }
 }
 
-/// No read the catalog lists shows a word of a forgotten Goal, to nobody, and
-/// a restore brings back each answer as it was, a search by word and by vector
-/// included.
+/// No read the catalog lists shows a word of a forgotten Goal, but the list of
+/// what was forgotten, and a restore brings back each answer as it was, a search
+/// by word and by vector included.
 #[tokio::test]
 async fn a_forgotten_goal_is_in_no_read_and_comes_back_whole() -> TestResult {
     let home = Home::new("proxiima_forgotten_goal_reads").await?;
@@ -238,8 +238,14 @@ async fn a_forgotten_goal_is_in_no_read_and_comes_back_whole() -> TestResult {
 
     home.forget(&kin.first).await?;
     let forgotten = home.everything(&kin.cue).await?;
-    for (reader, answers) in &forgotten {
-        assert_eq!(holding(answers, WORD), Vec::<&str>::new(), "{reader}");
+    // Who may bring it back is told its title in the one list made for that.
+    let listed = vec!["proxiima://memories/forgotten"];
+    for (reader, shown) in [
+        ("admin", listed.clone()),
+        ("member", listed),
+        ("guest", vec![]),
+    ] {
+        assert_eq!(holding(&forgotten[reader], WORD), shown, "{reader}");
     }
     assert_eq!(holding(&forgotten["guest"], PUBLISHED), Vec::<&str>::new());
     assert!(!holding(&forgotten["member"], PUBLISHED).is_empty());

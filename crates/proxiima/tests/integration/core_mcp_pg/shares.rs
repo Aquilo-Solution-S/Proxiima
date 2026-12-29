@@ -264,6 +264,9 @@ impl Shop {
                 "proxiima://memories/retracted-grounds{?space,kind,limit,cursor}" => {
                     vec!["proxiima://memories/retracted-grounds".to_owned()]
                 }
+                "proxiima://memories/forgotten{?space,limit,cursor}" => {
+                    vec!["proxiima://memories/forgotten".to_owned()]
+                }
                 "proxiima://how-to" => vec!["proxiima://how-to".to_owned()],
                 other => panic!("{other} is a read this test does not make"),
             };

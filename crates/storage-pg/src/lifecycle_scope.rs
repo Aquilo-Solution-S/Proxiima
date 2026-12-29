@@ -120,6 +120,20 @@ impl LifecycleRead {
         })
     }
 
+    /// [`Self::begin`] for statements that must see one state of the store.
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::owner_scope::begin_owner_read_snapshot`].
+    pub(crate) async fn begin_snapshot(
+        pool: &PgPool,
+        scope: &OwnerScope,
+    ) -> Result<Self, StorageError> {
+        let mut read = crate::owner_scope::begin_owner_read_snapshot(pool, Some(scope)).await?;
+        let lifecycle = PgLifecycleScope::enter(&mut read).await?;
+        Ok(Self { read, lifecycle })
+    }
+
     /// The connection, and the proof a statement about forgotten memories
     /// asks for.
     pub(crate) fn parts(&mut self) -> (&mut PgConnection, &PgLifecycleScope) {

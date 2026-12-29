@@ -26,7 +26,7 @@ impl Tool for ForgetTool {
     const OPEN_WORLD: bool = false;
     const NAME: &'static str = protocol_tool::CORE_FORGET;
     const TITLE: &'static str = "Forget a memory or Goal";
-    const DESCRIPTION: &'static str = "Hide a memory version or whole closed Goal from every read until core_restore; erase removes it.";
+    const DESCRIPTION: &'static str = "Hide a memory version or whole closed Goal from reads until core_restore; erase removes it.";
     const EFFECT: Option<ToolEffect> = Some(ToolEffect::Destructive(Replay::NonIdempotent));
     const OMITTED_SPACE: OmittedSpace = OmittedSpace::Memory;
     type Args = ForgetArgs;

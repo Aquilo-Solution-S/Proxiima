@@ -9,11 +9,11 @@ pub(crate) mod transfer;
 pub mod upload_completion;
 pub mod upload_keys;
 
-pub(crate) use authority::registered_owner_held;
 pub use authority::{
     AuthorityTargets, DirectGroupMembership, DirectUserMembership, GroupContainment,
     PgAuthorityGroup, PgAuthorityPerson, PgAuthoritySession, RegisteredOwner,
 };
+pub(crate) use authority::{registered_owner_held, stored_roles};
 pub use transfer::PgGroupMoveTransaction;
 
 use async_trait::async_trait;

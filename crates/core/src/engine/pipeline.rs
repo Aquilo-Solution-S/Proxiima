@@ -234,12 +234,7 @@ impl Engine {
     where
         A: EngineAuthority + ?Sized,
     {
-        let kind = self
-            .operation_authority(authority)?
-            .authz()
-            .role_for_owner(owner)
-            .and_then(|role| role.write_ceiling().top())
-            .unwrap_or(MemoryKind::Fact);
+        let kind = write_limit(self.operation_authority(authority)?.authz(), owner);
         self.write_permit(
             authority,
             owner,
@@ -286,15 +281,10 @@ impl Engine {
     {
         let authority = self.operation_authority(authority)?;
         let authz = authority.authz();
-        let operation = match need {
-            WriteAuthority::Memory(kind) => AuthzOperation::Write { kind },
-            WriteAuthority::GoalWork => AuthzOperation::GoalWork,
-            WriteAuthority::Administration => AuthzOperation::OwnerAdmin,
-        };
         let resolved = self.gate(
             authz,
             owner,
-            (operation, naming),
+            (operation_of(need), naming),
             authority.redeemed_phase(),
             allows,
         )?;
@@ -506,28 +496,24 @@ impl Engine {
         Ok(resolved)
     }
 
-    /// Whether the owner-admin gate admits `authz` on `owner` for a write
-    /// that names committed state, as [`Self::authorize_owner_admin`] would,
-    /// without observing a decision.
-    pub(in crate::engine) fn owner_admin_admitted(
+    /// The owner on whom [`Self::write_permit`] would admit `authz` for
+    /// `need`, for a write on `owner` that names committed state, without
+    /// observing a decision. A role held through stored Group membership is
+    /// read again where the write commits
+    /// (`Proxiima.OwnerAuthority.recheckedAtCommit`).
+    pub(in crate::engine) fn write_admitted(
         &self,
         authz: &AuthzContext,
         owner: &OwnerId,
-    ) -> bool {
-        let Ok(authority) = self.operation_authority(authz) else {
-            return false;
-        };
-        let redeemed = authority.redeemed_phase();
-        (!redeemed || authz.expires_at().is_some())
-            && self
-                .gate_decision(
-                    authz,
-                    owner,
-                    (AuthzOperation::OwnerAdmin, Naming::Committed),
-                    redeemed,
-                    allows,
-                )
-                .is_ok()
+        need: WriteAuthority,
+    ) -> Option<OwnerId> {
+        let redeemed = self.operation_authority(authz).ok()?.redeemed_phase();
+        if redeemed && authz.expires_at().is_none() {
+            return None;
+        }
+        let gated = (operation_of(need), Naming::Committed);
+        self.gate_decision(authz, owner, gated, redeemed, allows)
+            .ok()
     }
 
     /// The refusal of `operation`, naming what `naming` says, by this
@@ -880,6 +866,24 @@ impl GateRefusal {
         match self {
             Self::Raw(error) | Self::Observed { error, .. } => error,
         }
+    }
+}
+
+/// The highest kind `authz` writes on `owner`: what a write asks for whose row
+/// only storage reads.
+pub(in crate::engine) fn write_limit(authz: &AuthzContext, owner: &OwnerId) -> MemoryKind {
+    authz
+        .role_for_owner(owner)
+        .and_then(|role| role.write_ceiling().top())
+        .unwrap_or(MemoryKind::Fact)
+}
+
+/// The operation the gate judges for a write that needs `need`.
+const fn operation_of(need: WriteAuthority) -> AuthzOperation {
+    match need {
+        WriteAuthority::Memory(kind) => AuthzOperation::Write { kind },
+        WriteAuthority::GoalWork => AuthzOperation::GoalWork,
+        WriteAuthority::Administration => AuthzOperation::OwnerAdmin,
     }
 }
 

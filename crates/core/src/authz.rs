@@ -692,8 +692,9 @@ pub struct AuthzContext {
     /// owner `owner_roles` carries; see [`AuthzContext::with_default_owner`].
     default_owner: Option<OwnerId>,
     /// The registered tool whose handler this context was handed to. Stamped
-    /// by the registration's call wrapper, never by a caller, and read by
-    /// verbs whose admission depends on the calling tool's declaration
+    /// by the registration's call wrapper, never by a caller, and by
+    /// [`crate::Engine::forgotten`] on the copy it judges a restore with.
+    /// Read by verbs whose admission depends on the calling tool's declaration
     /// ([`crate::UnitOfWork::erase_own_series`]).
     invoking_tool: Option<InvokingTool>,
     /// The seal [`Self::for_system`], [`Self::for_system_with_writer`] or a
@@ -1702,8 +1703,9 @@ impl AuthzContext {
     }
 
     /// The registered tool whose handler received this context, or `None`
-    /// outside a tool call. Set only by the tool registration's call
-    /// wrapper; no argument, header or host builder reaches it.
+    /// outside a tool call. Set by the tool registration's call wrapper, and
+    /// by [`crate::Engine::forgotten`], which judges writes as `core_restore`
+    /// asks for them; no argument, header or host builder reaches it.
     #[must_use]
     pub const fn invoking_tool(&self) -> Option<InvokingTool> {
         self.invoking_tool

@@ -6,6 +6,7 @@ mod counts;
 mod earlier_goal_words;
 mod edges;
 mod embedding_candidates;
+mod forgotten;
 mod goal_link_rows;
 mod goals;
 mod lineage;
@@ -38,6 +39,7 @@ pub(crate) use edges::{
     load_inbound_pin_nodes_on_connection, load_pin_nodes_on_connection,
     load_visible_goal_ids_on_connection,
 };
+pub(crate) use forgotten::forgotten_on_connection;
 pub(crate) use goal_link_rows::goal_link_rows_on_connection;
 #[cfg(any(test, feature = "testkit"))]
 pub use goals::goal_page_sql_for_tests;

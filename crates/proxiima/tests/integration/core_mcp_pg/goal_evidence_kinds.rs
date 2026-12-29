@@ -1,7 +1,7 @@
 //! Goal evidence admits Facts and Abstractions through every MCP Goal write.
 
 use proxiima::testkit::SplitRoleDb;
-use proxiima::{BuiltProxiima, CoreMcpError, CoreMcpTools, Proxiima};
+use proxiima::{BuiltProxiima, CoreMcpError, CoreMcpTools, Proxiima, SpiiceApp};
 use proxiima_core::{OwnerId, Relation, Role, UserId};
 use proxiima_pg_testkit::db_url;
 use uuid::Uuid;
@@ -29,7 +29,7 @@ impl Env {
     /// erase the owner through the engine.
     pub(super) async fn erasable(prefix: &str) -> TestResult<Self> {
         let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
-        Self::built(
+        Self::built::<AgentMemoryApp>(
             prefix,
             owner,
             owner,
@@ -48,8 +48,18 @@ impl Env {
         subject: OwnerId,
         client: std::sync::Arc<dyn proxiima_core::embedding::EmbeddingClient>,
     ) -> TestResult<Self> {
+        Self::telling_in::<AgentMemoryApp>(prefix, owner, subject, client).await
+    }
+
+    /// [`Self::telling`] in the host `App`.
+    pub(super) async fn telling_in<App: SpiiceApp + 'static>(
+        prefix: &str,
+        owner: OwnerId,
+        subject: OwnerId,
+        client: std::sync::Arc<dyn proxiima_core::embedding::EmbeddingClient>,
+    ) -> TestResult<Self> {
         let proof = std::sync::Arc::new(EveryDropProven);
-        Self::built(prefix, owner, subject, Some(proof), Some(client), true).await
+        Self::built::<App>(prefix, owner, subject, Some(proof), Some(client), true).await
     }
 
     /// An env that embeds through `client`.
@@ -58,7 +68,7 @@ impl Env {
         client: std::sync::Arc<dyn proxiima_core::embedding::EmbeddingClient>,
     ) -> TestResult<Self> {
         let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
-        Self::built(prefix, owner, owner, None, Some(client), false).await
+        Self::built::<AgentMemoryApp>(prefix, owner, owner, None, Some(client), false).await
     }
 
     /// Stop the env's embedding worker, so queued jobs stay queued.
@@ -76,10 +86,10 @@ impl Env {
         owner: OwnerId,
         subject: OwnerId,
     ) -> TestResult<Self> {
-        Self::built(prefix, owner, subject, None, None, false).await
+        Self::built::<AgentMemoryApp>(prefix, owner, subject, None, None, false).await
     }
 
-    async fn built(
+    async fn built<App: SpiiceApp + 'static>(
         prefix: &str,
         owner: OwnerId,
         subject: OwnerId,
@@ -90,7 +100,7 @@ impl Env {
         use proxiima_core::publication::{PublicationConfig, PublicationSource};
         let source = PublicationSource::new("urn:proxiima:goal-test")?;
         let split_db = clone_split_core_db(prefix).await?;
-        let built = Proxiima::<AgentMemoryApp>::app()
+        let built = Proxiima::<App>::app()
             .configure(|b| {
                 let b = b
                     .database_url(split_db.runtime_url().to_owned())

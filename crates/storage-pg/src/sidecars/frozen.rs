@@ -82,6 +82,12 @@ impl PgSidecarRegistryFrozen {
             .find(|surface| surface.table == table)
     }
 
+    /// The schemas [`Self::ensure_schema_restorable`] refuses.
+    pub(crate) fn retired_schema_ids(&self) -> Vec<&str> {
+        let retired = self.retired_schema_ids.iter();
+        retired.map(proxiima_core::SchemaId::as_str).collect()
+    }
+
     /// Refuse restore of a schema whose payload has been retired.
     ///
     /// # Errors

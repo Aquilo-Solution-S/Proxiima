@@ -30,8 +30,9 @@ pub struct RestoreTool;
 impl Tool for RestoreTool {
     const OPEN_WORLD: bool = false;
     const NAME: &'static str = protocol_tool::CORE_RESTORE;
-    const TITLE: &'static str = "Restore a memory or Goal";
-    const DESCRIPTION: &'static str = "Bring back what core_forget hid; a live one stays.";
+    const TITLE: &'static str = "Undo a forget";
+    const DESCRIPTION: &'static str =
+        "Bring back what core_forget hid: proxiima://memories/forgotten lists it.";
     const EFFECT: Option<ToolEffect> = Some(ToolEffect::Additive(Replay::Idempotent));
     const OMITTED_SPACE: OmittedSpace = OmittedSpace::Memory;
     type Args = RestoreArgs;

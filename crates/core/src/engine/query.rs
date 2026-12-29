@@ -3,7 +3,7 @@ use crate::MemoryKind;
 use crate::authz::AuthzContext;
 use crate::error::ProtocolError;
 use crate::read_models::MemorySchemaSpec;
-use crate::storage_ports::QueryStoragePorts;
+use crate::storage_ports::{QueryStoragePorts, WriteAuthority};
 use crate::verbs::query::{
     EdgeExistsRequest, EdgeExistsResponse, EdgeReadRequest, EdgeReadResponse, MemoryLineageRequest,
     MemoryLineageResponse, QueryCursor, QueryRequest, QueryResponse, SidecarAtom,
@@ -71,9 +71,10 @@ impl Engine {
         let mut owner_route = std::collections::HashMap::new();
         for row in rows.iter() {
             if authz.may_administer(&row.owner) {
-                owner_route
-                    .entry(row.owner)
-                    .or_insert_with(|| self.owner_admin_admitted(authz, &row.owner));
+                owner_route.entry(row.owner).or_insert_with(|| {
+                    self.write_admitted(authz, &row.owner, WriteAuthority::Administration)
+                        .is_some()
+                });
             }
         }
         let rechecked: Vec<OwnerId> = owner_route

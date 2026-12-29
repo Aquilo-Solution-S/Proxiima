@@ -641,6 +641,37 @@ fn parse_resource_uri_serves_memory_retracted_grounds() {
 }
 
 #[test]
+fn memory_forgotten_tail_is_the_contract_template() {
+    assert!(
+        core_resource(protocol_resource::MEMORY_FORGOTTEN)
+            .uri_template
+            .starts_with(&format!(
+                "proxiima://{}/{}{{?",
+                resource_path::MEMORIES,
+                resource_path::MEMORY_FORGOTTEN_TAIL
+            ))
+    );
+}
+
+#[test]
+fn parse_resource_uri_serves_memory_forgotten() {
+    let read =
+        parse_resource_uri("proxiima://memories/forgotten?space=current&limit=12&cursor=abc")
+            .expect("the list of what was forgotten");
+    assert_eq!(read.scope_key(), protocol_resource::MEMORY_FORGOTTEN);
+    let ParsedResource::MemoryForgotten(args) = read else {
+        panic!("expected MemoryForgotten");
+    };
+    assert_eq!(args.space.as_deref(), Some("current"));
+    assert_eq!(args.limit, Some(12));
+    assert_eq!(args.cursor.as_deref(), Some("abc"));
+    for bad in ["query=oops", "kind=Fact", "limit=many"] {
+        let bad = format!("proxiima://memories/forgotten?{bad}");
+        assert!(parse_resource_uri(&bad).is_err(), "{bad} must be refused");
+    }
+}
+
+#[test]
 fn parse_resource_uri_serves_goals_and_refuses_unknown_params() {
     let default_read = parse_resource_uri("proxiima://goals").expect("default goals resource");
     assert_eq!(default_read.scope_key(), protocol_resource::GOALS);

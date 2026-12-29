@@ -317,6 +317,25 @@ async fn inventory_and_pages_reach_unretained_forgotten_and_older_versions() {
     drop(db);
 }
 
+/// A restore refuses a retired Fact, so the list of what was forgotten leaves it out.
+#[tokio::test]
+async fn a_forgotten_retired_fact_is_not_listed_for_a_restore() {
+    let Harness {
+        engine, pool, db, ..
+    } = harness().await;
+    let person = owner();
+    let retired = seed(&pool, person, 1, 1, true, None).await[0];
+    let authz = AuthzContext::for_subject(person.as_user(), AuthPath::HostBearer);
+    let authz = proxiima_core::test_fixtures::authenticated_context(authz);
+    let restored = engine.restore_memory(&authz, person, retired).await;
+    assert!(restored.is_err(), "{restored:?}");
+    let limit = proxiima::PageLimit::DEFAULT;
+    let listed = engine.forgotten(&authz, None, limit, None).await.unwrap();
+    assert_eq!(listed, proxiima::ForgottenPage::default());
+    pool.close().await;
+    drop(db);
+}
+
 #[tokio::test]
 async fn retirement_rejects_active_undeclared_foreign_targets_and_another_engines_authority() {
     let Harness {

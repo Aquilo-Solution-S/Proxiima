@@ -5,8 +5,8 @@
 use std::sync::Arc;
 
 use proxiima_core::read_models::{
-    DerivedMemoryKind, GroundingSchemaSpec, MemorySchemaSpec, RetractedGroundsLimit,
-    RetractedGroundsPage, RetractedGroundsRequest, grounding_schema_specs,
+    DerivedMemoryKind, GroundingSchemaSpec, MemorySchemaSpec, PageLimit, RetractedGroundsPage,
+    RetractedGroundsRequest, grounding_schema_specs,
 };
 use proxiima_core::storage_ports::{
     FactIngestPort, MemoryAuthoringPort, MemoryReadPort, OwnerWritePermit,
@@ -166,7 +166,7 @@ async fn page_all(
     read_owners: &[OwnerId],
     target_owner: Option<OwnerId>,
     kind: Option<DerivedMemoryKind>,
-    limit: RetractedGroundsLimit,
+    limit: PageLimit,
     grounding: &[GroundingSchemaSpec],
     schemas: &[MemorySchemaSpec],
     reverse_cap: usize,
@@ -374,7 +374,7 @@ async fn reverse_overlap_and_forward_window_scans_return_identical_pages() -> Te
             Some(DerivedMemoryKind::Perspective),
         ] {
             for raw_limit in [1_u32, 2, 10] {
-                let limit = RetractedGroundsLimit::clamped(raw_limit).expect("nonzero");
+                let limit = PageLimit::clamped(raw_limit).expect("nonzero");
                 let baseline = page_all(
                     &pg,
                     &authz_a,
@@ -424,7 +424,7 @@ async fn reverse_overlap_and_forward_window_scans_return_identical_pages() -> Te
             &RetractedGroundsRequest {
                 target_owner: None,
                 kind: None,
-                limit: RetractedGroundsLimit::DEFAULT,
+                limit: PageLimit::DEFAULT,
                 after: None,
             },
             &grounding,
@@ -577,7 +577,7 @@ fn plan_total_cost(plan: &serde_json::Value) -> f64 {
 }
 
 /// Forced-RLS `EXPLAIN (FORMAT JSON, ANALYZE)` plan-shape guards:
-/// - Forgotten probe uses `memory_forgotten_owner_t_idx`.
+/// - Forgotten probe uses `memory_forgotten_recent_idx`.
 /// - Reverse and forward head windows (both owner-only and goal-routed) read
 ///   `memory_head_owner_abstraction_t_idx` and `memory_head_owner_perspective_t_idx`
 ///   with zero Fact-head scans and estimated cost well below `jit_above_cost` (100,000).
@@ -645,8 +645,8 @@ async fn retracted_grounds_plans_use_partial_indexes_under_forced_rls() -> TestR
         let plan = explain_retracted_grounds_forgotten_probe_for_tests(&mut tx, &owner_ids).await?;
         tx.rollback().await?;
         assert!(
-            plan.to_string().contains("memory_forgotten_owner_t_idx"),
-            "forgotten probe must use memory_forgotten_owner_t_idx under forced RLS: {plan}"
+            plan.to_string().contains("memory_forgotten_recent_idx"),
+            "forgotten probe must use memory_forgotten_recent_idx under forced RLS: {plan}"
         );
     }
 

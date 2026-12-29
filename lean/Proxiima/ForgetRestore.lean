@@ -28,6 +28,16 @@ theorem forgotten_is_hidden_outside_lifecycle (lifecycle : Bool) :
     visibleInScope lifecycle true = true ↔ lifecycle = true := by
   cases lifecycle <;> decide
 
+/-- Whether the list of what was forgotten names an entry, with its title and when it was forgotten. `mayRestore` is what a restore by this caller would be admitted to now. It rules this list alone: a live Memory that was made from a forgotten one names it by UUID as a forgotten ground (`Proxiima.Edges.retractedGround`), to whoever may read both. -/
+def namedAfterForget : (readsSpace mayRestore : Bool) → Bool
+  | true, true => true
+  | true, false | false, true | false, false => false
+
+/-- The list tells nobody of an entry they may not bring back. -/
+theorem only_who_restores_is_told (readsSpace mayRestore : Bool)
+    (named : namedAfterForget readsSpace mayRestore = true) : mayRestore = true := by
+  cases readsSpace <;> cases mayRestore <;> first | rfl | cases named
+
 /-- What carries the mark of a forgotten Goal. -/
 inductive GoalMarkHolder where
   | series

@@ -309,6 +309,19 @@ impl MemoryReadPort for RejectingStorage {
         ))
     }
 
+    async fn forgotten(
+        &self,
+        _scope: Option<&crate::OwnerScope>,
+        _restorable: &crate::read_models::Restorable,
+        _limit: crate::read_models::PageLimit,
+        _after: Option<crate::read_models::ForgottenPosition>,
+        _schemas: &[crate::read_models::MemorySchemaSpec],
+    ) -> Result<crate::read_models::ForgottenPage, StorageError> {
+        Err(StorageError::Internal(
+            "RejectingStorage rejects forgotten entries".into(),
+        ))
+    }
+
     async fn retracted_grounds_for(
         &self,
         _scope: Option<&crate::OwnerScope>,

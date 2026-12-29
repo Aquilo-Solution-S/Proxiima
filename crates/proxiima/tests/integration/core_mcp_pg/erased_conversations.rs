@@ -494,7 +494,7 @@ macro_rules! stop_at {
     }};
 }
 
-async fn waiting_locks(pool: &sqlx::PgPool) -> TestResult<i64> {
+pub(super) async fn waiting_locks(pool: &sqlx::PgPool) -> TestResult<i64> {
     Ok(sqlx::query_scalar(
         "SELECT count(*) FROM pg_stat_activity
           WHERE datname = current_database() AND wait_event_type = 'Lock'",

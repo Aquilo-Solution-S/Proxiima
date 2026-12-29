@@ -1,25 +1,27 @@
 use crate::MemoryKind;
 use crate::SearchProjectionColumnKind;
-use crate::authz::AuthzContext;
+use crate::authz::{AuthzContext, InvokingTool};
+use crate::catalog::core_tools::memory::RestoreTool;
 use crate::edge::{Edge, EdgeScope, NeighborEdges};
 use crate::error::ProtocolError;
 use crate::read_models::{
-    GroundingSchemaSpec, MemoryCounts, MemorySchemaSpec, MemorySnapshot, RetractedGroundsPage,
+    AdmittedRestore, ForgottenPage, ForgottenPosition, GroundingSchemaSpec, MemoryCounts,
+    MemorySchemaSpec, MemorySnapshot, PageLimit, Restorable, RetractedGroundsPage,
     RetractedGroundsRequest, RetractedGroundsSummary,
 };
 use crate::storage::{MemoryGraphIdentity, MemoryGraphPayloadRow, StorageError};
-use crate::storage_ports::ReadVerbStoragePorts;
 use crate::storage_ports::other_stores::ReadAt;
+use crate::storage_ports::{ReadVerbStoragePorts, WriteAuthority, role_held_through_membership};
 use crate::verbs::query::{
     FactCitationReadback, FactCitations, MAX_RELEVANCE_SEARCH_DEPTH, MemorySearchRequest,
     MemorySearchResult, SearchCursor, SearchMode, SearchOrder, SearchTimeBasis,
 };
 use crate::verbs::schema::{MemorySearchProjection, payload_entity_kind};
-use crate::{FactPayload as _, UtteranceV1};
+use crate::{FactPayload as _, Tool as _, UtteranceV1};
 use crate::{MemoryId, OwnerId, SchemaId, SchemaVersion};
 
 use super::Engine;
-use super::pipeline::ENTRY_NOT_FOUND_MESSAGE;
+use super::pipeline::{ENTRY_NOT_FOUND_MESSAGE, write_limit};
 
 const NEIGHBOR_EDGE_LIMIT: usize = crate::ledger!(Proxiima.Edges.maxNeighborPins);
 
@@ -418,6 +420,63 @@ impl Engine {
             .list_retracted_grounds(authz.owner_scope(), &read_owners, req, &grounding, &schemas)
             .await
             .map_err(|err| storage_error("list_retracted_grounds", &err))
+    }
+
+    /// Page what is forgotten in the spaces `authz` reads, or in `space` alone,
+    /// as far as it could restore it now, last forgotten first. Whoever may not
+    /// restore an entry gets no sign of it.
+    ///
+    /// # Errors
+    ///
+    /// `Forbidden` when read authorization fails; `Internal` on storage.
+    pub async fn forgotten(
+        &self,
+        authz: &AuthzContext,
+        space: Option<OwnerId>,
+        limit: PageLimit,
+        after: Option<ForgottenPosition>,
+    ) -> Result<ForgottenPage, ProtocolError> {
+        let mut spaces = self.authorize_read(authz).await?;
+        spaces.retain(|owner| space.is_none_or(|space| space == *owner));
+        let restorable = self.restorable(authz, spaces);
+        if restorable.0.is_empty() {
+            return Ok(ForgottenPage::default());
+        }
+        let port = &self.storage.read_verb.memory_read;
+        let schemas = self.memory_schema_specs();
+        port.forgotten(authz.owner_scope(), &restorable, limit, after, &schemas)
+            .await
+            .map_err(|err| storage_error("forgotten", &err))
+    }
+
+    /// What `core_restore` would be admitted to in `spaces`: memories as
+    /// [`Self::restore_memory_in_its_space`] asks, Goals as
+    /// [`Self::restore_goal`] asks. No decision is observed.
+    // `Proxiima.ForgetRestore.namedAfterForget`,
+    // `Proxiima.ForgetRestore.only_who_restores_is_told`.
+    fn restorable(&self, authz: &AuthzContext, spaces: Vec<OwnerId>) -> Restorable {
+        let authz = authz.clone().invoked_by_tool(InvokingTool {
+            name: RestoreTool::NAME,
+            effect: RestoreTool::EFFECT,
+        });
+        // A write the host resolves to another owner reaches nothing here.
+        let admitted = |authz: &AuthzContext, space: OwnerId, authority: WriteAuthority| {
+            (self.write_admitted(authz, &space, authority) == Some(space)).then(|| {
+                AdmittedRestore {
+                    space,
+                    authority,
+                    held_through_membership: role_held_through_membership(authz, space),
+                }
+            })
+        };
+        let of_space = |space: OwnerId| {
+            let memories = authz.clone().narrowed_to_owner(space).and_then(|own| {
+                let authority = WriteAuthority::Memory(write_limit(&own, &space));
+                admitted(&own, space, authority)
+            });
+            [memories, admitted(&authz, space, WriteAuthority::GoalWork)]
+        };
+        Restorable(spaces.into_iter().flat_map(of_space).flatten().collect())
     }
 
     /// Direct-ground retraction summary for the given live derived `memory_ids`.
