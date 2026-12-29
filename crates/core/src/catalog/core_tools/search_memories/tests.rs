@@ -3099,15 +3099,21 @@ mod other_stores {
     }
 
     fn scoped_ctx(read: bool) -> crate::ToolCtx {
+        use crate::ToolScope;
+        if read {
+            context_with(ToolScope::All)
+        } else {
+            context_with(ToolScope::Palette(
+                [crate::ScopeKey::parse("core_search_memories").unwrap()].into(),
+            ))
+        }
+    }
+
+    fn context_with(scope: crate::ToolScope) -> crate::ToolCtx {
         use crate::catalog::core_tools::memory_spaces::test_ctx::make_ctx;
-        use crate::{AuthPath, AuthzContext, OwnerId, ScopeKey, ToolScope, UserId};
+        use crate::{AuthPath, AuthzContext, OwnerId, UserId};
         let subject = UserId::new(uuid::Uuid::from_u128(1));
         let authz = AuthzContext::for_subject(subject, AuthPath::HostBearer);
-        let scope = if read {
-            ToolScope::All
-        } else {
-            ToolScope::Palette([ScopeKey::parse("core_search_memories").unwrap()].into())
-        };
         make_ctx(OwnerId::from(subject), authz.with_tool_scope(scope))
     }
 
@@ -3346,37 +3352,104 @@ mod other_stores {
 
     #[tokio::test]
     async fn edge_samples_and_turn_previews_share_the_answer_limit() {
-        let ctx = scoped_ctx(true);
-        let mut args = super::args(SearchMemoriesMode::Lexical);
-        args.neighbor_edges = crate::NeighborEdges::All;
-        let mut page = page_from(super::super::pagination::keyset(
-            vec![super::ranked_row(1, 1, 0.5)],
-            args.order(),
-            args.time_basis,
-            50,
-            false,
-            None,
-            None,
-        ));
-        let source = page.memories[0].shown().memory.to_string();
-        page.output.neighbor_edges = (0..400)
-            .map(|_| super::super::NeighborEdge {
-                source: source.clone(),
-                target: crate::new_memory_uuid(0).to_string(),
-                kind: crate::EdgeKind::Reference,
-            })
-            .collect();
-        page.turns = Some(OnlyPage {
-            hits: vec![Listed::new(local_hit())],
-            has_more: false,
-        });
-        let answer = page.answer(&ctx, &args).await.unwrap();
-        assert_bounded(&answer);
-        let advice = answer.omitted.join(" ");
-        assert!(answer.conversations.as_ref().unwrap().has_more);
-        assert!(advice.contains("core/utterance-v1"));
-        assert!(answer.neighbor_edges.len() < 400);
-        assert!(advice.contains("?neighbor_edges=all"));
+        let batch = ["core_search_memories", "resource:memories"]
+            .map(|key| crate::ScopeKey::parse(key).unwrap());
+        for (ctx, single) in [
+            (scoped_ctx(true), true),
+            (context_with(crate::ToolScope::Palette(batch.into())), false),
+        ] {
+            let mut args = super::args(SearchMemoriesMode::Lexical);
+            args.neighbor_edges = crate::NeighborEdges::All;
+            let mut page = page_from(super::super::pagination::keyset(
+                vec![super::ranked_row(1, 1, 0.5)],
+                args.order(),
+                args.time_basis,
+                50,
+                false,
+                None,
+                None,
+            ));
+            let source = page.memories[0].shown().memory.to_string();
+            page.output.neighbor_edges = (0..400)
+                .map(|_| super::super::NeighborEdge {
+                    source: source.clone(),
+                    target: crate::new_memory_uuid(0).to_string(),
+                    kind: crate::EdgeKind::Reference,
+                })
+                .collect();
+            page.turns = Some(OnlyPage {
+                hits: vec![Listed::new(local_hit())],
+                has_more: false,
+            });
+            let answer = page.answer(&ctx, &args).await.unwrap();
+            assert_bounded(&answer);
+            let advice = answer.omitted.join(" ");
+            assert!(answer.conversations.as_ref().unwrap().has_more);
+            assert!(advice.contains("core/utterance-v1"));
+            assert!(answer.neighbor_edges.len() < 400);
+            assert_eq!(advice.contains("?neighbor_edges=all"), single);
+            if !single {
+                assert!(
+                    answer.memories[0]
+                        .uri
+                        .as_ref()
+                        .unwrap()
+                        .starts_with("proxiima://memories?ids=")
+                );
+                assert!(!advice.contains("?neighbor_edges="));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn shortening_a_large_hit_preserves_the_filtered_schema_and_conversation() {
+        let schema = format!("remote/{}", "a".repeat(3000));
+        let conversation = format!("codex/{}", "ß".repeat(1500));
+        let mut note = remote_hit(1);
+        note.schema_id.clone_from(&schema);
+        let mut turn = remote_turn(1, 0);
+        turn.turn
+            .as_mut()
+            .unwrap()
+            .conversation_id
+            .clone_from(&conversation);
+        for mut hit in [note, turn] {
+            hit.snippet = "猫".repeat(12000);
+            let mut args = remote_args(SearchMemoriesMode::Lexical);
+            args.schema_id = Some(hit.schema_id.clone());
+            let port = Arc::new(CapturingStore::new(Ok(RemoteSearchResult {
+                hits: vec![hit],
+                degraded_to_lexical: false,
+                neighbor_edges: Vec::new(),
+            })));
+            let answer = SearchMemoriesTool::call(remote_ctx(&port), args.clone())
+                .await
+                .unwrap();
+            assert_bounded(&answer);
+            let shown = &answer.memories[0];
+            assert_eq!(Some(&shown.schema_id), args.schema_id.as_ref());
+            if shown.schema_id != schema {
+                assert_eq!(shown.turn.as_ref().unwrap().conversation_id, conversation);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unrepresentable_required_schema_refuses_with_only_an_authorized_read_hint() {
+        for read in [true, false] {
+            let args = super::args(SearchMemoriesMode::Lexical);
+            let mut page = page_of(super::super::remote_only_output(&args, true));
+            let mut hit = local_hit();
+            hit.schema_id = "x".repeat(33000);
+            let uri = format!("proxiima://memory/{}", hit.memory);
+            page.memories.push(Listed::new(hit));
+            let refusal = page.answer(&scoped_ctx(read), &args).await.unwrap_err();
+            let ToolError::InvalidInput(message) = refusal else {
+                panic!("required identity")
+            };
+            assert_eq!(message.contains(&uri), read);
+            assert!(message.len() < 512);
+        }
     }
 
     #[tokio::test]
@@ -3395,8 +3468,8 @@ mod other_stores {
         assert_bounded(&answer);
         let hit = &answer.conversations.as_ref().unwrap().turns[0];
         assert_eq!(hit.uri, Some(format!("proxiima://memory/{}", hit.memory)));
-        assert!(hit.turn.as_ref().unwrap().conversation_id.is_empty());
-        assert!(answer.omitted.join(" ").contains("turn.conversation_id"));
+        assert!(hit.turn.is_none());
+        assert!(answer.omitted.join(" ").contains("conversation_id"));
     }
 
     #[tokio::test]
@@ -4781,7 +4854,7 @@ fn mixed_recency_full_page_uses_last_emitted_row_instead_of_older_resume_frontie
         after3,
     ));
     assert_eq!(page4.len(), 1);
-    assert_eq!(page4[0].shown().memory.as_u128(), 70);
+    assert_eq!(page4[0].memory.as_u128(), 70);
     assert!(!has_more4);
     assert!(cursor4.is_none());
 }

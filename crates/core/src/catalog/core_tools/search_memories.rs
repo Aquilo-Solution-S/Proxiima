@@ -311,7 +311,7 @@ fn five_digits<S: serde::Serializer>(score: &f32, serializer: S) -> Result<S::Ok
 pub struct SearchMemoryOutput {
     /// The UUID of this version.
     pub memory: uuid::Uuid,
-    /// Full text of this exact version, where the memory resource is available.
+    /// Authorized exact-version read, using a one-item batch when necessary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uri: Option<String>,
     /// The series every version of this memory shares.
@@ -352,8 +352,8 @@ pub struct SearchMemoryOutput {
     /// Absent when the payload has no title.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
-    /// Who said a conversation turn, where, with which tool and when. Absent
-    /// when the memory is no turn.
+    /// Who said a conversation turn, where, with which tool and when. If the
+    /// turn cannot fit, `omitted` directs the caller to the exact version.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn: Option<Turn>,
     /// On a turn a query found: the first line of the turn after it in its

@@ -4,12 +4,26 @@ use super::{
     Hit, Page, SearchMemoriesArgs, SearchMemoriesOutput, SearchMemoryOutput, Statement, ToolCtx,
     ToolError, freeze_plan, merge_copies, pagination,
 };
+use crate::catalog::core_tools::get_memories::memories_uri;
 use crate::catalog::core_tools::get_memory::memory_uri;
 use uuid::Uuid;
 
 /// `Proxiima.Search.unescaped_ascii_fits` leaves room for an ordinary body.
 /// Measure JSON itself for multibyte text, escaping and all other fields.
 const ANSWER_BYTES: usize = crate::ledger!(Proxiima.Search.answerBytesMax);
+
+/// A one-version batch is also an exact read. Only a single-memory resource
+/// accepts a neighbor selector.
+fn full_text_uri(ctx: &ToolCtx, memory: Uuid) -> Option<String> {
+    memory_uri(ctx, memory).or_else(|| memories_uri(ctx, &[crate::MemoryId::new(memory)]))
+}
+
+#[derive(Default)]
+struct Cuts {
+    edges: bool,
+    copies: bool,
+    fields: Vec<&'static str>,
+}
 
 pub(super) enum Plan {
     Existing(Uuid),
@@ -112,14 +126,13 @@ impl Page {
             .iter_mut()
             .flat_map(|list| &mut list.turns);
         for hit in self.memories.iter_mut().map(Hit::shown_mut).chain(turns) {
-            hit.uri = memory_uri(ctx, hit.memory);
+            hit.uri = full_text_uri(ctx, hit.memory);
         }
         let local = self.local.take();
         let store = ctx.engine().store_number();
         let mut prefix = size.prefix(&self.memories)?;
         self.cut_memories(prefix.len() - 1, store);
-        let mut edges_cut = false;
-        let mut shortened = Vec::new();
+        let mut cuts = Cuts::default();
         loop {
             self.retain_edges();
             let emitted = self
@@ -129,7 +142,7 @@ impl Page {
                 .count();
             self.output.next_cursor = local.as_ref().and_then(|page| page.token(emitted));
             self.output.has_more = self.output.next_cursor.is_some();
-            self.describe_omissions(ctx, args, edges_cut, &shortened);
+            self.describe_omissions(ctx, args, &cuts);
             if size.measure(&self.output)? + prefix[self.memories.len()] <= ANSWER_BYTES {
                 break;
             }
@@ -146,14 +159,25 @@ impl Page {
                 self.output
                     .neighbor_edges
                     .truncate(self.output.neighbor_edges.len() / 2);
-                edges_cut = true;
+                cuts.edges = true;
             } else if let Some(hit) = self.first_hit() {
-                if !hit.shorten(&mut size, &mut shortened)? {
-                    return Err(too_wide());
+                if !hit.shorten(&mut size, &mut cuts.fields)? {
+                    if size.measure(&hit.copies)? > 2048 {
+                        hit.copies.clear();
+                        cuts.copies = true;
+                        if let Some(turns) = &mut self.output.conversations {
+                            turns.has_more = true;
+                        }
+                    } else if hit.turn.take().is_some() {
+                        // A partial identifier can name another conversation.
+                        cuts.fields.push("turn (including conversation_id)");
+                    } else {
+                        return Err(too_wide(hit.uri.as_deref()));
+                    }
                 }
                 prefix = size.prefix(&self.memories)?;
             } else {
-                return Err(too_wide());
+                return Err(too_wide(None));
             }
         }
         if local.as_ref().is_some_and(|page| page.merges_copies) {
@@ -161,7 +185,7 @@ impl Page {
         }
         let output = self.finish();
         if size.measure(&output)? > ANSWER_BYTES {
-            return Err(too_wide());
+            return Err(too_wide(None));
         }
         if output.has_more
             && let Some(local) = local
@@ -178,13 +202,7 @@ impl Page {
             .or_else(|| self.output.conversations.as_mut()?.turns.first_mut())
     }
 
-    fn describe_omissions(
-        &mut self,
-        ctx: &ToolCtx,
-        args: &SearchMemoriesArgs,
-        edges_cut: bool,
-        shortened: &[&str],
-    ) {
+    fn describe_omissions(&mut self, ctx: &ToolCtx, args: &SearchMemoriesArgs, cuts: &Cuts) {
         let turns = self
             .output
             .conversations
@@ -209,13 +227,15 @@ impl Page {
             ));
         } else {
             for (&store, &(count, first)) in &self.omitted_remote {
-                let read = memory_uri(ctx, first).map_or_else(String::new, |uri| {
+                let read = full_text_uri(ctx, first).map_or_else(String::new, |uri| {
                     format!(" First omitted version at {uri}.")
                 });
                 omitted.push(format!("{count} hits omitted from stores=[{store}].{read}"));
             }
         }
-        if self
+        if cuts.copies {
+            omitted.push("Turn copies omitted. Repeat the search without cursor, with schema_id=core/utterance-v1 and limit=1. Follow next_cursor to read each copy separately.".into());
+        } else if self
             .output
             .conversations
             .as_ref()
@@ -226,8 +246,12 @@ impl Page {
                     .into(),
             );
         }
-        if edges_cut {
-            let how = if readable {
+        if cuts.edges {
+            let how = if hits
+                .clone()
+                .next()
+                .is_some_and(|hit| memory_uri(ctx, hit.memory).is_some())
+            {
                 format!(
                     "Append ?neighbor_edges={} to each uri.",
                     args.neighbor_edges.as_str()
@@ -237,10 +261,10 @@ impl Page {
             };
             omitted.push(format!("Some neighbor edges omitted. {how}"));
         }
-        if !shortened.is_empty() {
+        if !cuts.fields.is_empty() {
             omitted.push(format!(
                 "Shortened or omitted on the first hit to fit the page: {}.",
-                shortened.join(", ")
+                cuts.fields.join(", ")
             ));
         }
         let mut text = if !args.include_body && hits.clone().next().is_some() {
@@ -250,7 +274,7 @@ impl Page {
         } else {
             String::new()
         };
-        if readable && (!text.is_empty() || !shortened.is_empty()) {
+        if readable && (!text.is_empty() || !cuts.fields.is_empty()) {
             if !text.is_empty() {
                 text.push(' ');
             }
@@ -297,35 +321,23 @@ impl SearchMemoryOutput {
             self.tags.clear();
             changed.push("tags");
         }
-        if size.measure(&self.copies)? > 2048 {
-            self.copies.clear();
-            changed.push("copies");
-        }
-        if let Some(turn) = &mut self.turn {
-            if size.measure(&turn.conversation_id)? > 2048 {
-                // A partial conversation id would point to the wrong conversation.
-                turn.conversation_id.clear();
-                changed.push("turn.conversation_id");
-            }
-            if size.measure(&turn.tool)? > 2048 {
-                turn.tool = None;
-                changed.push("turn.tool");
-            }
+        if let Some(turn) = &mut self.turn
+            && size.measure(&turn.tool)? > 2048
+        {
+            turn.tool = None;
+            changed.push("turn.tool");
         }
         if size.measure(&self.citation)? > 2048 {
             self.citation = None;
             changed.push("citation");
         }
-        if size.measure(&self.schema_id)? > 2048 {
-            self.schema_id.clear();
-            changed.push("schema_id");
-        }
         Ok(!changed.is_empty())
     }
 }
 
-fn too_wide() -> ToolError {
-    ToolError::InvalidInput(
-        "Search metadata or continuation exceeds the answer byte limit. Narrow the spaces or stores and restart without a cursor.".into()
-    )
+fn too_wide(uri: Option<&str>) -> ToolError {
+    let read = uri.map_or_else(String::new, |uri| format!(" Read the first hit at {uri}."));
+    ToolError::InvalidInput(format!(
+        "Search metadata or continuation exceeds the answer byte limit.{read} Narrow the spaces or stores and restart without a cursor."
+    ))
 }

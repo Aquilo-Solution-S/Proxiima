@@ -318,3 +318,138 @@ async fn oversized_bodies_advance_by_exact_version_in_either_order()
     env.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn an_unrepresentable_conversation_id_is_read_in_full_by_its_version()
+-> Result<(), Box<dyn std::error::Error>> {
+    let env = Env::new("proxiima_search_long_turn").await?;
+    let conversation = format!("codex/{}", "🍏".repeat(10000));
+    let turn = env
+        .call(
+            "core_record_utterance",
+            json!({
+                "conversation_id": conversation, "speaker": "user", "text": "needle"
+            }),
+        )
+        .await?;
+    let page = env
+        .call(
+            "core_search_memories",
+            json!({
+                "schema_id": "core/utterance-v1"
+            }),
+        )
+        .await?;
+    assert_page(&page);
+    let hit = &page["memories"][0];
+    assert_eq!(hit["memory"], turn["handle"]);
+    assert_eq!(hit["schema_id"], "core/utterance-v1");
+    assert!(hit.get("turn").is_none());
+    assert!(page["omitted"].to_string().contains("conversation_id"));
+    let full = env.read(hit["uri"].as_str().unwrap()).await?;
+    assert_eq!(full["turn"]["conversation_id"], conversation);
+    env.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_oversized_fork_preview_pages_each_copy_by_schema()
+-> Result<(), Box<dyn std::error::Error>> {
+    let env = Env::new("proxiima_search_fork").await?;
+    let mut ids = HashSet::new();
+    for (key, conversation) in [
+        ("one", "codex/a".to_owned()),
+        ("two", format!("codex/{}", "a".repeat(33000))),
+    ] {
+        let turn = env
+            .call(
+                "core_record_utterance",
+                json!({
+                    "conversation_id": conversation, "speaker": "user", "text": "amethyst harbour",
+                    "observed_at": "2021-03-02T11:00:00Z", "idempotency_key":key
+                }),
+            )
+            .await?;
+        assert!(ids.insert(handle_of(&turn)?));
+    }
+    let mut args = json!({"query":"amethyst", "mode":"lexical"});
+    let preview = env.call("core_search_memories", args.clone()).await?;
+    assert!(serde_json::to_vec(&preview)?.len() <= 32 * 1024);
+    assert_eq!(preview["memories"], json!([]));
+    assert_eq!(
+        preview["conversations"]["turns"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(preview["conversations"]["has_more"], true);
+    let hint = preview["omitted"].to_string();
+    assert!(
+        hint.contains("copies") && hint.contains("core/utterance-v1") && hint.contains("limit=1")
+    );
+    args["schema_id"] = json!("core/utterance-v1");
+    args["limit"] = json!(1);
+    for _ in 0..2 {
+        let page = env.call("core_search_memories", args.clone()).await?;
+        assert_page(&page);
+        let hit = &page["memories"][0];
+        let id = hit["memory"].as_str().unwrap();
+        assert!(ids.remove(id), "each exact version once");
+        let full = env.read(hit["uri"].as_str().unwrap()).await?;
+        assert_eq!(full["memory"], id);
+        assert!(
+            full["turn"]["conversation_id"]
+                .as_str()
+                .unwrap()
+                .starts_with("codex/")
+        );
+        assert_eq!(page["has_more"], !ids.is_empty());
+        args["cursor"] = page["next_cursor"].clone();
+    }
+    assert!(ids.is_empty());
+    env.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_batch_only_reader_recovers_the_whole_search_body()
+-> Result<(), Box<dyn std::error::Error>> {
+    let env = Env::new("proxiima_search_batch_only").await?;
+    let body = "a".repeat(9000);
+    let stored = env
+        .call("core_remember", json!({"title":"Long note", "body":body}))
+        .await?;
+    let id = handle_of(&stored)?;
+    for scopes in [
+        &["core_search_memories", "resource:memories"][..],
+        &["core_search_memories"][..],
+    ] {
+        let authz = super::host_authz(&env.owner, super::palette_of(scopes));
+        let page = env
+            .call_as_member(
+                env.owner,
+                &authz,
+                "core_search_memories",
+                json!({"include_body":true}),
+            )
+            .await?;
+        assert!(serde_json::to_vec(&page)?.len() <= 32 * 1024);
+        let hit = &page["memories"][0];
+        assert_eq!(hit["memory"], id);
+        assert_eq!(hit["body"].as_str().unwrap().len(), 8000);
+        assert_eq!(hit["body_truncated"], true);
+        let wire = page.to_string();
+        assert!(!wire.contains("proxiima://memory/") && !wire.contains("?neighbor_edges="));
+        if scopes.contains(&"resource:memories") {
+            let uri = hit["uri"].as_str().ok_or("missing batch recovery")?;
+            assert_eq!(uri, format!("proxiima://memories?ids={id}"));
+            assert!(page["omitted"].to_string().contains("uri"));
+            let full = env.read_as_member(env.owner, &authz, uri).await?;
+            assert_eq!(full["memories"][0]["memory"], id);
+            assert_eq!(full["memories"][0]["body"], body);
+        } else {
+            assert!(hit.get("uri").is_none());
+            assert!(!wire.contains("proxiima://memories?"));
+        }
+    }
+    env.shutdown().await;
+    Ok(())
+}
