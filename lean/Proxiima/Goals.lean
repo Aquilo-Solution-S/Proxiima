@@ -231,13 +231,15 @@ inductive CarriedCheck where
   | endedWaits
   /-- Each recorded start found its prerequisites Achieved (`startAdmitted`). -/
   | starts
+  /-- Every forgotten series is closed at its head, and no open head waits on one (`ForgetRestore.goalForgetAdmission`). -/
+  | forgotten
   /-- No open head stands under an Achieved or Abandoned parent head (`Causa.GoalForestInv.noOpenUnderClosed`), read from the heads alone. -/
   | forest
   deriving DecidableEq
 
 /-- An owner import judges the owner it imports, and a schema evolution each owner it touches, by these checks in this order, the first refusal refusing the whole: the heads exactly, and the history the rows carry by checks necessary for some order of commits to have left them, the ended waits judged only once the heads passed; a refusal proves no order of commits leaves the rows, and a pass certifies neither an order nor that a store wrote them. An evolution first checks every Goal's parent and lifecycle, and that no open head stands under a closed one, over the whole store, a precondition beside these per-owner checks. -/
 def carriedHistory : List CarriedCheck :=
-  [.heads, .revisions, .lineage, .beforeFacts, .endedWaits, .starts, .forest]
+  [.heads, .revisions, .lineage, .beforeFacts, .endedWaits, .starts, .forgotten, .forest]
 
 /-- The largest trimmed note on an achieve or an abandon in characters. -/
 def changeNoteMax : Nat := 1000

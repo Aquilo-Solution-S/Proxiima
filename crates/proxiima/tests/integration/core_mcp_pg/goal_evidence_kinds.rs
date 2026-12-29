@@ -35,8 +35,21 @@ impl Env {
             owner,
             Some(std::sync::Arc::new(EveryDropProven)),
             None,
+            false,
         )
         .await
+    }
+
+    /// An env at `owner` that embeds through `client` and whose Goal writes
+    /// each leave a `core/goal-change-v1` Fact, as with an outbox consumer.
+    pub(super) async fn telling(
+        prefix: &str,
+        owner: OwnerId,
+        subject: OwnerId,
+        client: std::sync::Arc<dyn proxiima_core::embedding::EmbeddingClient>,
+    ) -> TestResult<Self> {
+        let proof = std::sync::Arc::new(EveryDropProven);
+        Self::built(prefix, owner, subject, Some(proof), Some(client), true).await
     }
 
     /// An env that embeds through `client`.
@@ -45,7 +58,7 @@ impl Env {
         client: std::sync::Arc<dyn proxiima_core::embedding::EmbeddingClient>,
     ) -> TestResult<Self> {
         let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
-        Self::built(prefix, owner, owner, None, Some(client)).await
+        Self::built(prefix, owner, owner, None, Some(client), false).await
     }
 
     /// Stop the env's embedding worker, so queued jobs stay queued.
@@ -63,7 +76,7 @@ impl Env {
         owner: OwnerId,
         subject: OwnerId,
     ) -> TestResult<Self> {
-        Self::built(prefix, owner, subject, None, None).await
+        Self::built(prefix, owner, subject, None, None, false).await
     }
 
     async fn built(
@@ -72,7 +85,10 @@ impl Env {
         subject: OwnerId,
         drop_proof: Option<std::sync::Arc<dyn proxiima::OwnerDropProofPort>>,
         embed_client: Option<std::sync::Arc<dyn proxiima_core::embedding::EmbeddingClient>>,
+        tells_goal_changes: bool,
     ) -> TestResult<Self> {
+        use proxiima_core::publication::{PublicationConfig, PublicationSource};
+        let source = PublicationSource::new("urn:proxiima:goal-test")?;
         let split_db = clone_split_core_db(prefix).await?;
         let built = Proxiima::<AgentMemoryApp>::app()
             .configure(|b| {
@@ -85,6 +101,12 @@ impl Env {
                 let b = match drop_proof {
                     Some(proof) => b.owner_drop_proof(proof),
                     None => b,
+                };
+                let b = if tells_goal_changes {
+                    b.publication(PublicationConfig::new(source))
+                        .outbox_intake(std::sync::Arc::new(AbsentIntake))
+                } else {
+                    b
                 };
                 match embed_client {
                     Some(client) => b.embed_client(client),
@@ -447,6 +469,27 @@ impl Env {
         Ok(())
     }
 
+    pub(super) fn registry(&self) -> &proxiima_core::SpiiceRegistryFrozen {
+        self.built.host().registry()
+    }
+
+    /// Embed until no job is queued.
+    pub(super) async fn embed_queued(&self) -> TestResult<()> {
+        let admin = self.admin().await?;
+        for _ in 0..200 {
+            self.engine().drain_embedding_jobs(100).await?;
+            let left: i64 = sqlx::query_scalar("SELECT count(*) FROM proxiima_core.embedding_jobs")
+                .fetch_one(&admin)
+                .await?;
+            if left == 0 {
+                admin.close().await;
+                return Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        Err("jobs are left".into())
+    }
+
     pub(super) fn authz(&self) -> &ResolvedAuthz {
         &self.authz
     }
@@ -457,6 +500,20 @@ impl Env {
 
     pub(super) async fn shutdown(self) {
         self.built.shutdown().await;
+    }
+}
+
+/// An outbox consumer that is away, so every publication stays undelivered.
+#[derive(Debug)]
+struct AbsentIntake;
+
+#[async_trait::async_trait]
+impl proxiima::DurableIntake for AbsentIntake {
+    async fn accept(
+        &self,
+        _event: &proxiima::ReceivedEvent,
+    ) -> Result<proxiima::Intake, proxiima::IntakeError> {
+        Err(proxiima::IntakeError::new("away"))
     }
 }
 

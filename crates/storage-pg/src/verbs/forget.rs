@@ -868,15 +868,17 @@ async fn delete_memory_dependents(
     }
     legs.extend(surfaces.generated_forget_legs());
     legs.extend(erase_kept_version_legs(surfaces));
-    run_forget_legs(tx, legs, t).await
+    run_forget_legs(tx, legs, &[t]).await
 }
 
+/// Delete what a restore builds again for the versions `ts`, of memories or
+/// Goals.
 // `Proxiima.ForgetRestore.derivedDeleteOrder`.
-async fn delete_derived_dependents(
+pub(super) async fn delete_derived_dependents(
     tx: &mut PgConnection,
     sidecars: &PgSidecarRegistryFrozen,
     surfaces: &OwnerSurfaces,
-    t: Uuid,
+    ts: &[Uuid],
 ) -> Result<(), StorageError> {
     let projections = sidecars.projection_tables();
     let mut legs: Vec<(&str, &str)> = projections
@@ -889,18 +891,18 @@ async fn delete_derived_dependents(
         })
         .collect();
     legs.extend(surfaces.generated_forget_legs());
-    run_forget_legs(tx, legs, t).await
+    run_forget_legs(tx, legs, ts).await
 }
 
 async fn run_forget_legs(
     tx: &mut PgConnection,
     legs: Vec<(&str, &str)>,
-    t: Uuid,
+    ts: &[Uuid],
 ) -> Result<(), StorageError> {
     for (table, key_column) in legs {
         let sql = forget_leg_sql(table, key_column)?;
         sqlx::query(sql)
-            .bind(t)
+            .bind(ts)
             .execute(&mut *tx)
             .await
             .map_err(map_err)?;
@@ -909,7 +911,7 @@ async fn run_forget_legs(
 }
 
 /// The kept surfaces [`erase_memory`] deletes with a hand-written statement,
-/// placed or scoped as the generated `DELETE ... WHERE <key> = $1` cannot be.
+/// placed or scoped as the generated `DELETE ... WHERE <key> = ANY($1)` cannot be.
 const ERASE_MEMORY_EXPLICIT: &[&str] = &[
     "proxiima_core.ingest_keys",
     "proxiima_core.publication_outbox",
@@ -925,7 +927,7 @@ fn erase_kept_version_legs(surfaces: &OwnerSurfaces) -> Vec<(&'static str, &'sta
     legs
 }
 
-/// The one statement a forget leg runs, over the forgotten `t`.
+/// The one statement a forget leg runs, over the forgotten versions.
 ///
 /// Every identifier here is a `&'static str` from a `const` contract or a
 /// `pg_sidecar!` registration, both freeze-validated, and every contract one
@@ -939,7 +941,7 @@ fn forget_leg_sql(table: &str, key_column: &str) -> Result<SqlText, StorageError
     sql.push_ident(&table)
         .push(" WHERE ")
         .push_ident(&key)
-        .push(" = $1");
+        .push(" = ANY($1)");
     Ok(sql)
 }
 
@@ -1184,8 +1186,8 @@ async fn forget_in_lifecycle(
     .execute(&mut *tx)
     .await
     .map_err(map_err)?;
-    delete_derived_dependents(tx, sidecars, surfaces, t).await?;
-    crate::verbs::publication_outbox::cancel_undelivered_for_forget(tx, t).await?;
+    delete_derived_dependents(tx, sidecars, surfaces, &[t]).await?;
+    crate::verbs::publication_outbox::cancel_undelivered_for_forget(tx, &[t]).await?;
     sync_memory_head(tx, handle).await?;
     Ok(true)
 }
@@ -1257,6 +1259,7 @@ async fn restore_in_lifecycle(
     }
     // `Proxiima.ForgetRestore.restoreAdmission`.
     sidecars.ensure_schema_restorable(&schema_id)?;
+    crate::verbs::goal_forget::admit_change_fact_restore(tx, t, &schema_id).await?;
     // `Proxiima.ForgetRestore.restoreSteps`.
     if forgotten {
         sqlx::query(
@@ -2033,7 +2036,7 @@ mod tests {
             forget_leg_sql("proxiima_core.embeddings", "entity_id")
                 .expect("generates")
                 .as_str(),
-            "DELETE FROM proxiima_core.embeddings WHERE entity_id = $1"
+            "DELETE FROM proxiima_core.embeddings WHERE entity_id = ANY($1)"
         );
         assert!(
             forget_leg_sql("proxiima_core.embeddings", "entity_id; DROP TABLE x").is_err(),

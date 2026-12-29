@@ -54,7 +54,8 @@ when their target is redacted.
 `core_remember`. Pass a key from `core_memory_spaces` and the memory's UUID
 to hide or restore it in that space; omit the key to act in the memory's own
 space when the caller writes it. A memory outside the caller's write reach
-answers as an absent one does. The key grants no write authority.
+answers as an absent one does. The key grants no write authority. Both also take
+the UUID of a [closed Goal](data-and-erasure.md#a-forgotten-goal).
 
 `core_decide` takes no `space`: every row it writes belongs to the caller's
 own space ([`Proxiima.OwnerAuthority.ownSpace`](ledger.md#owner-authority)). A
@@ -173,7 +174,8 @@ rolls back. After a lost reply, retry with the same keys in the same space,
 even if the batches change. Both tools share per-owner utterance keys.
 Reusing a key with changed text, speaker or conversation ID conflicts.
 Changing only the observation time or language leaves the original intact.
-A replay marked `forgotten` leaves the Fact forgotten.
+A replay marked `forgotten` leaves the Fact forgotten; one of a `core_goal` write
+leaves the Goal forgotten.
 
 Embedding work queues with each new Fact, and with each new version of a Goal
 for its title and text, on its configured routes. For the

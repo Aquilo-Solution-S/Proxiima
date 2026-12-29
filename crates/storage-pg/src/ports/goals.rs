@@ -1,14 +1,15 @@
 use proxiima_core::goal_collaboration::GoalEditPermit;
 use proxiima_core::read_models::ActiveGoalSummary;
-use proxiima_core::storage_ports::{GoalReadPort, GoalWritePort, OwnerWritePermit};
+use proxiima_core::storage_ports::{GoalReadPort, GoalWritePort, OwnerWritePermit, StoredGoal};
 use proxiima_core::verbs::goal_write::{
     AchieveGoalAtomicRequest, CreateGoalAtomicRequest, DecomposeGoalAtomicRequest,
     DecomposeGoalOutcome, GoalReplayOutcome, GoalReplayRequest, GoalWriteOutcome,
     ModifyGoalAtomicRequest, TransitionGoalAtomicRequest,
 };
-use proxiima_core::{MemoryId, OwnerId, StorageError, WriteSpaces};
+use proxiima_core::{GoalHandle, GoalId, MemoryId, OwnerId, OwnerScope, StorageError, WriteSpaces};
 
 use super::validate_permit_owner;
+use crate::error::with_bounded_retry;
 use crate::{PgStorage, verbs};
 
 fn validate_edit_permit(permit: &GoalEditPermit<'_>, owner: &OwnerId) -> Result<(), StorageError> {
@@ -124,6 +125,31 @@ impl GoalWritePort for PgStorage {
     ) -> Result<DecomposeGoalOutcome, StorageError> {
         validate_permit_owner(permit, &req.owner)?;
         verbs::goal_write::decompose_goal_atomic(self, req, spaces, permit, self.store_number).await
+    }
+
+    async fn goal_in_either_state(
+        &self,
+        owner_scope: Option<&OwnerScope>,
+        named: GoalId,
+    ) -> Result<Option<StoredGoal>, StorageError> {
+        verbs::goal_forget::goal_in_either_state(&self.pool, owner_scope, named).await
+    }
+
+    async fn forget_goal(
+        &self,
+        goal: GoalHandle,
+        permit: &OwnerWritePermit,
+    ) -> Result<(), StorageError> {
+        with_bounded_retry(|| verbs::goal_forget::forget_goal(self, goal, permit)).await
+    }
+
+    async fn restore_goal(
+        &self,
+        goal: GoalHandle,
+        spaces: &WriteSpaces,
+        permit: &OwnerWritePermit,
+    ) -> Result<bool, StorageError> {
+        with_bounded_retry(|| verbs::goal_forget::restore_goal(self, goal, spaces, permit)).await
     }
 }
 

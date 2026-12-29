@@ -63,7 +63,7 @@ const CLAIM_EMBEDDING_JOBS_SQL: &str = "WITH claimed AS (
                  WHERE m.t = claimed.entity_id
                 UNION ALL
                 SELECT NULL
-                  FROM proxiima_core.goal g
+                  FROM proxiima_core.live_goal g
                  WHERE g.t = claimed.entity_id
                 ) AS entity,
                 proxiima_core.owners o
@@ -199,6 +199,7 @@ async fn missing_embeddings<'e>(
                   FROM proxiima_core.goal_head gh
                  WHERE $8::boolean
                    AND gh.owner_id = $1
+                   AND gh.forgotten_at IS NULL
                 ) AS e
           WHERE NOT EXISTS (
                 SELECT 1 FROM proxiima_core.embedding_heads eh

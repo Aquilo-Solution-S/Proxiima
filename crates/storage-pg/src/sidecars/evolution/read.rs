@@ -277,7 +277,7 @@ async fn read_goals(
         "SELECT g.handle,g.t,g.owner_id,g.schema_id,g.\"by\",g.title,g.text,g.state,
                 g.request_id,g.close_fact_t,g.assignment_t,g.dependency_t,g.evidence_t,
                 g.evidence_cleared,g.motivated_by,g.write_act_t,g.parent_handle,g.via,
-                g.prerequisite_handles,g.follows_handle,g.change_kind,g.change_pending,
+                g.prerequisite_handles,g.follows_handle,g.forgotten_at,g.change_kind,g.change_pending,
                 g.change_reason,g.change_note
            FROM proxiima_core.goal g
            JOIN proxiima_core.goal_head h ON h.handle = g.handle
@@ -327,6 +327,7 @@ async fn read_goals(
                 prerequisite_handles: row
                     .try_get("prerequisite_handles")
                     .map_err(crate::error::map_err)?,
+                forgotten_at: row.try_get("forgotten_at").map_err(crate::error::map_err)?,
                 follows_handle: row
                     .try_get("follows_handle")
                     .map_err(crate::error::map_err)?,

@@ -143,7 +143,7 @@ BEGIN
         END IF;
         IF $7 = 'goal' THEN
             candidate_ids := ARRAY(
-                SELECT m.t FROM (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.goal) m
+                SELECT m.t FROM (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.live_goal) m
                  WHERE (tagged IS NULL OR m.t = ANY(tagged))
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
@@ -293,7 +293,7 @@ BEGIN
                             WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle))
                 UNION ALL
                SELECT 1 FROM proxiima_core.embedding_heads head
-                 JOIN (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.goal) m ON m.t = head.entity_id
+                 JOIN (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.live_goal) m ON m.t = head.entity_id
                 WHERE head.entity_id = s.entity_id
                   AND head.model_id = $2
                   AND head.dim = 384
@@ -355,7 +355,7 @@ BEGIN
                             WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle))
                 UNION ALL
                SELECT 1 FROM proxiima_core.embedding_heads head
-                 JOIN (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.goal) m ON m.t = head.entity_id
+                 JOIN (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.live_goal) m ON m.t = head.entity_id
                 WHERE head.entity_id = s.entity_id
                   AND head.model_id = $2
                   AND head.dim = 384
@@ -522,7 +522,7 @@ BEGIN
         END IF;
         IF $7 = 'goal' THEN
             candidate_ids := ARRAY(
-                SELECT m.t FROM (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.goal) m
+                SELECT m.t FROM (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.live_goal) m
                  WHERE (tagged IS NULL OR m.t = ANY(tagged))
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
@@ -672,7 +672,7 @@ BEGIN
                             WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle))
                 UNION ALL
                SELECT 1 FROM proxiima_core.embedding_heads head
-                 JOIN (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.goal) m ON m.t = head.entity_id
+                 JOIN (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.live_goal) m ON m.t = head.entity_id
                 WHERE head.entity_id = s.entity_id
                   AND head.model_id = $2
                   AND head.dim = 768
@@ -734,7 +734,7 @@ BEGIN
                             WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle))
                 UNION ALL
                SELECT 1 FROM proxiima_core.embedding_heads head
-                 JOIN (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.goal) m ON m.t = head.entity_id
+                 JOIN (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.live_goal) m ON m.t = head.entity_id
                 WHERE head.entity_id = s.entity_id
                   AND head.model_id = $2
                   AND head.dim = 768
@@ -901,7 +901,7 @@ BEGIN
         END IF;
         IF $7 = 'goal' THEN
             candidate_ids := ARRAY(
-                SELECT m.t FROM (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.goal) m
+                SELECT m.t FROM (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.live_goal) m
                  WHERE (tagged IS NULL OR m.t = ANY(tagged))
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
@@ -1051,7 +1051,7 @@ BEGIN
                             WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle))
                 UNION ALL
                SELECT 1 FROM proxiima_core.embedding_heads head
-                 JOIN (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.goal) m ON m.t = head.entity_id
+                 JOIN (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.live_goal) m ON m.t = head.entity_id
                 WHERE head.entity_id = s.entity_id
                   AND head.model_id = $2
                   AND head.dim = 1024
@@ -1113,7 +1113,7 @@ BEGIN
                             WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle))
                 UNION ALL
                SELECT 1 FROM proxiima_core.embedding_heads head
-                 JOIN (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.goal) m ON m.t = head.entity_id
+                 JOIN (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.live_goal) m ON m.t = head.entity_id
                 WHERE head.entity_id = s.entity_id
                   AND head.model_id = $2
                   AND head.dim = 1024
@@ -1280,7 +1280,7 @@ BEGIN
         END IF;
         IF $7 = 'goal' THEN
             candidate_ids := ARRAY(
-                SELECT m.t FROM (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.goal) m
+                SELECT m.t FROM (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.live_goal) m
                  WHERE (tagged IS NULL OR m.t = ANY(tagged))
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
@@ -1430,7 +1430,7 @@ BEGIN
                             WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle))
                 UNION ALL
                SELECT 1 FROM proxiima_core.embedding_heads head
-                 JOIN (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.goal) m ON m.t = head.entity_id
+                 JOIN (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.live_goal) m ON m.t = head.entity_id
                 WHERE head.entity_id = s.entity_id
                   AND head.model_id = $2
                   AND head.dim = 1536
@@ -1492,7 +1492,7 @@ BEGIN
                             WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle))
                 UNION ALL
                SELECT 1 FROM proxiima_core.embedding_heads head
-                 JOIN (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.goal) m ON m.t = head.entity_id
+                 JOIN (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.live_goal) m ON m.t = head.entity_id
                 WHERE head.entity_id = s.entity_id
                   AND head.model_id = $2
                   AND head.dim = 1536
@@ -1659,7 +1659,7 @@ BEGIN
         END IF;
         IF $7 = 'goal' THEN
             candidate_ids := ARRAY(
-                SELECT m.t FROM (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.goal) m
+                SELECT m.t FROM (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.live_goal) m
                  WHERE (tagged IS NULL OR m.t = ANY(tagged))
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
@@ -1809,7 +1809,7 @@ BEGIN
                             WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle))
                 UNION ALL
                SELECT 1 FROM proxiima_core.embedding_heads head
-                 JOIN (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.goal) m ON m.t = head.entity_id
+                 JOIN (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.live_goal) m ON m.t = head.entity_id
                 WHERE head.entity_id = s.entity_id
                   AND head.model_id = $2
                   AND head.dim = 2048
@@ -1871,7 +1871,7 @@ BEGIN
                             WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle))
                 UNION ALL
                SELECT 1 FROM proxiima_core.embedding_heads head
-                 JOIN (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.goal) m ON m.t = head.entity_id
+                 JOIN (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.live_goal) m ON m.t = head.entity_id
                 WHERE head.entity_id = s.entity_id
                   AND head.model_id = $2
                   AND head.dim = 2048
@@ -2038,7 +2038,7 @@ BEGIN
         END IF;
         IF $7 = 'goal' THEN
             candidate_ids := ARRAY(
-                SELECT m.t FROM (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.goal) m
+                SELECT m.t FROM (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.live_goal) m
                  WHERE (tagged IS NULL OR m.t = ANY(tagged))
            AND m.owner_id = ANY($1)
            AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
@@ -2188,7 +2188,7 @@ BEGIN
                             WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle))
                 UNION ALL
                SELECT 1 FROM proxiima_core.embedding_heads head
-                 JOIN (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.goal) m ON m.t = head.entity_id
+                 JOIN (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.live_goal) m ON m.t = head.entity_id
                 WHERE head.entity_id = s.entity_id
                   AND head.model_id = $2
                   AND head.dim = 3072
@@ -2250,7 +2250,7 @@ BEGIN
                             WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle))
                 UNION ALL
                SELECT 1 FROM proxiima_core.embedding_heads head
-                 JOIN (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.goal) m ON m.t = head.entity_id
+                 JOIN (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.live_goal) m ON m.t = head.entity_id
                 WHERE head.entity_id = s.entity_id
                   AND head.model_id = $2
                   AND head.dim = 3072

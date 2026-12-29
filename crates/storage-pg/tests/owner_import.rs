@@ -1986,6 +1986,106 @@ async fn goals_waiting_on_an_abandoned_goal_import_as_they_were() -> TestResult 
     Ok(())
 }
 
+/// `Proxiima.ForgetRestore.goalMark`: a forgotten Goal is in the export with
+/// its mark, comes over forgotten and is restored there. A stream whose mark no
+/// forget would leave is refused.
+#[tokio::test]
+async fn a_forgotten_goal_comes_over_forgotten() -> TestResult {
+    use proxiima_core::verbs::goal_write::{GoalAuthorship, GoalTransitionKind, IdempotencyKey};
+    use proxiima_core::{GoalId, GoalTransitionRequest};
+    let source = Store::new("owner_import_forgotten_goal_a").await;
+    let goals = Waiting::write(&source).await?;
+    let (authz, owner) = (reader(goals.user), OwnerId::from(goals.user));
+    let gone = goals.x.into_inner();
+    let marks = async |store: &Store| -> TestResult<Vec<(String, i64)>> {
+        Ok(sqlx::query_as(
+            "SELECT coalesce(forgotten_at::text, 'live'), count(*)
+               FROM (SELECT forgotten_at FROM proxiima_core.goal WHERE handle = $1
+                     UNION ALL
+                     SELECT forgotten_at FROM proxiima_core.goal_head WHERE handle = $1) mark
+              GROUP BY 1",
+        )
+        .bind(gone)
+        .fetch_all(store.pg.pool_for_tests())
+        .await?)
+    };
+    let derived = async |store: &Store| -> TestResult<(i64, i64)> {
+        Ok(sqlx::query_as(
+            "SELECT (SELECT count(*) FROM proxiima_core.goal_projection p WHERE p.memory_id = g.t),
+                    (SELECT count(*) FROM proxiima_core.sketch s WHERE s.t = g.t)
+               FROM proxiima_core.goal_head g WHERE g.handle = $1",
+        )
+        .bind(gone)
+        .fetch_one(store.pg.pool_for_tests())
+        .await?)
+    };
+    let head: Uuid = sqlx::query_scalar("SELECT t FROM proxiima_core.goal_head WHERE handle = $1")
+        .bind(gone)
+        .fetch_one(source.pg.pool_for_tests())
+        .await?;
+    source
+        .engine
+        .transition_goal(
+            &authz,
+            &GoalTransitionRequest {
+                owner,
+                prior_goal_id: GoalId::new(head),
+                transition: GoalTransitionKind::Abandon { note: None },
+                authorship: GoalAuthorship::User,
+                request_id: IdempotencyKey::new("import-x-abandon").expect("key"),
+                author_self_perspective_id: None,
+            },
+        )
+        .await?;
+    let worked = source
+        .engine
+        .worked_goal(&authz, GoalId::new(gone))
+        .await?
+        .ok_or("the person works it")?;
+    source.engine.forget_goal(&authz, &worked).await?;
+
+    let stream = source.export(goals.target()).await?;
+    let receiving = Store::new("owner_import_forgotten_goal_b").await;
+    let of = |series: proxiima_core::GoalHandle| {
+        move |row: &serde_json::Value| row["handle"] == serde_json::json!(series)
+    };
+    let awaited = edited(&stream, "proxiima_core.goal", of(goals.c), |row| {
+        row["prerequisite_handles"] = serde_json::json!([gone]);
+    });
+    let open = edited(&stream, "proxiima_core.goal", of(goals.c), |row| {
+        row["forgotten_at"] = serde_json::json!("2026-01-01T00:00:00+00:00");
+    });
+    for broken in [awaited, open] {
+        assert_eq!(
+            receiving.refused(&broken).await,
+            OwnerImportRefusal::BrokenRule {
+                table: "proxiima_core.goal".to_owned(),
+                rule: "a forgotten Goal is open, or an open Goal waits on a forgotten one"
+                    .to_owned()
+            }
+        );
+    }
+
+    receiving.import(&stream).await?;
+    let [(mark, 3)] = &marks(&source).await?[..] else {
+        panic!("two versions and the head share one mark");
+    };
+    assert_ne!(mark, "live");
+    assert_eq!(marks(&receiving).await?, marks(&source).await?);
+    assert_eq!(derived(&receiving).await?, (0, 0));
+    assert!(goals.readiness(&receiving, goals.x).await.is_err());
+
+    let worked = receiving
+        .engine
+        .worked_goal(&authz, GoalId::new(gone))
+        .await?
+        .ok_or("the person works it there")?;
+    assert!(receiving.engine.restore_goal(&authz, &worked).await?);
+    assert_eq!(derived(&receiving).await?, (1, 1));
+    goals.readiness(&receiving, goals.x).await?;
+    Ok(())
+}
+
 /// A stream whose Goal rows break what a declaration is admitted by is
 /// refused whole: a series named twice by one version, a series the stream
 /// does not carry, a head waiting on its own descendant, directly or through

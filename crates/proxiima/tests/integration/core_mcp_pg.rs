@@ -160,6 +160,12 @@ mod memory_counts;
 #[path = "core_mcp_pg/forget_by_handle.rs"]
 mod forget_by_handle;
 
+#[path = "core_mcp_pg/forgotten_goals.rs"]
+mod forgotten_goals;
+
+#[path = "core_mcp_pg/read_everything.rs"]
+mod read_everything;
+
 #[path = "core_mcp_pg/retracted_grounds.rs"]
 mod retracted_grounds;
 

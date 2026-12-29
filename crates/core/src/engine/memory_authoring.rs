@@ -618,6 +618,9 @@ impl DerivedMemory {
     }
 }
 
+/// What a forget and a restore answer for an id they find nothing at.
+pub(super) const NOT_FOUND: &str = "memory not found";
+
 impl Engine {
     /// Read each unique memory's stored kind after authorizing it, in request order.
     /// Forgotten memories use the same authorized kind stream as live ones.
@@ -746,9 +749,7 @@ impl Engine {
             .memory_authoring
             .forget_memory(write_permit.owner_write_permit(), memory_id)
             .await
-            .map_err(|err| {
-                super::errors::map_write_storage_error(err, "memory", "memory not found")
-            })
+            .map_err(|err| super::errors::map_write_storage_error(err, "memory", NOT_FOUND))
     }
 
     /// Restore one owned forgotten memory `t`: it is searchable, recallable
@@ -807,14 +808,8 @@ impl Engine {
         authz: &crate::AuthzContext,
         memory_id: MemoryId,
     ) -> Result<super::pipeline::WritePermit, ProtocolError> {
-        self.operation_authority(authz)?;
-        // The memory is committed state: a context sealer's context is refused
-        // before its home is looked up. Any other context answers as before.
-        match authz.system_hold(&self.system_authority_binding) {
-            Some(crate::authz::SystemHold::ContextSealer) => self.admit_system_citation(authz)?,
-            Some(crate::authz::SystemHold::Witness) | None => {}
-        }
-        let absent = || ProtocolError::not_found("memory not found");
+        self.admit_committed_lookup(authz)?;
+        let absent = || ProtocolError::not_found(NOT_FOUND);
         let write = authz.writable_owners(MemoryKind::Fact);
         let crate::storage_ports::VisibleEntry { owner, kind, .. } = self
             .storage()
@@ -834,6 +829,20 @@ impl Engine {
             .map_err(|_| absent())
     }
 
+    /// Admit the lookup of the home of a named entry. The entry is committed
+    /// state: a context sealer's context is refused before its home is looked
+    /// up. Any other context answers for itself.
+    pub(super) fn admit_committed_lookup(
+        &self,
+        authz: &crate::AuthzContext,
+    ) -> Result<(), ProtocolError> {
+        self.operation_authority(authz)?;
+        match authz.system_hold(&self.system_authority_binding) {
+            Some(crate::authz::SystemHold::ContextSealer) => self.admit_system_citation(authz),
+            Some(crate::authz::SystemHold::Witness) | None => Ok(()),
+        }
+    }
+
     async fn restore_with(
         &self,
         write_permit: &super::pipeline::WritePermit,
@@ -846,7 +855,7 @@ impl Engine {
             authoring.restore_memory(permit, memory_id, &spaces).await
         })
         .await?
-        .map_err(|err| super::errors::map_write_storage_error(err, "memory", "memory not found"))
+        .map_err(|err| super::errors::map_write_storage_error(err, "memory", NOT_FOUND))
     }
 
     /// Authorized graph-write verb for agent-authored derived memory.

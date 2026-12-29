@@ -1470,7 +1470,8 @@ async fn share_held_by_the_host_writes_nothing() -> TestResult {
 
 /// A decision a Goal rests on is shared like any other and the Goal keeps it.
 /// A private correction in that place is not, because its version would be
-/// gone from under the Goal, and the preview says so.
+/// gone from under the Goal, and the preview says so. It tells nothing of a
+/// forgotten Goal.
 #[tokio::test]
 async fn share_of_a_decision_a_goal_rests_on() -> TestResult {
     let shop = Shop::as_editor("proxiima_share_goal").await?;
@@ -1495,7 +1496,8 @@ async fn share_of_a_decision_a_goal_rests_on() -> TestResult {
         .correct(&decision, "Pickup slots are 20 minutes", "Too tight.")
         .await?;
     let private = handle_of(&ours)?;
-    shop.env
+    let goal = shop
+        .env
         .set_goal(&[&private], &target, "Twenty it is")
         .await?;
     let before = (shop.rows(shop.person).await?, shop.rows(shop.group).await?);
@@ -1513,6 +1515,18 @@ async fn share_of_a_decision_a_goal_rests_on() -> TestResult {
         before,
         (shop.rows(shop.person).await?, shop.rows(shop.group).await?)
     );
+
+    let closed = shop
+        .call(
+            "core_goal",
+            json!({"action": "abandon", "goal": handle_of(&goal)?}),
+        )
+        .await?;
+    shop.call("core_forget", json!({"memory": handle_of(&closed)?}))
+        .await?;
+    let sheet = shop.call(PREVIEW, json!({"decision": private})).await?;
+    assert_eq!(refused(&sheet), Vec::<&str>::new(), "{sheet}");
+    assert_eq!(shop.share(&private, &[]).await?["shared"], true);
     shop.env.shutdown().await;
     Ok(())
 }

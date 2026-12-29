@@ -949,7 +949,7 @@ pub(crate) async fn visible_entries(
                              WHERE other.t = n.t AND other.owner_id <> n.owner_id)
          UNION ALL
          SELECT true, g.t, g.owner_id, 'goal', NULL, false
-           FROM proxiima_core.goal g
+           FROM proxiima_core.live_goal g
           WHERE g.t = ANY($2::uuid[])
             AND (g.owner_id = ANY($3::uuid[]) OR proxiima_core.goal_read_admitted(g.t))",
     )

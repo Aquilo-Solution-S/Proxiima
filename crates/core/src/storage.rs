@@ -102,6 +102,9 @@ pub enum StorageError {
     /// IDs in child series handle order.
     #[error("goal has open children: {}", join_goal_ids(open))]
     GoalChildrenOpen { open: Vec<crate::GoalId> },
+    /// The Goal series cannot be forgotten as it stands. Nothing was written.
+    #[error("{0}")]
+    GoalNotForgettable(GoalForgetRefusal),
     /// A write replayed an admission its request key already names, but
     /// declared something other than what that admission stored. The same
     /// key with a different declaration is an idempotency conflict, and the
@@ -423,6 +426,23 @@ pub enum ReplayDrift {
     /// kind included.
     #[error("derived replay changed declared external edges")]
     DerivedExternalEdges,
+}
+
+/// Why a Goal series is not forgotten, and what to do first
+/// (`Proxiima.ForgetRestore.goalForgetAdmission`).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum GoalForgetRefusal {
+    /// It still takes versions, which would arrive while it is hidden.
+    #[error("the Goal is open: abandon it or mark it achieved, then forget it")]
+    Open,
+    /// An open Goal waits on it. `waiting` carries the current version IDs of
+    /// those Goals in series handle order. Only a Goal of the same owner can
+    /// wait on it, so whoever may forget it reads them all.
+    #[error(
+        "open Goals wait on it: {}; modify what they wait on, then forget it",
+        join_goal_ids(waiting)
+    )]
+    Awaited { waiting: Vec<crate::GoalId> },
 }
 
 fn join_goal_ids(ids: &[crate::GoalId]) -> String {

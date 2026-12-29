@@ -33,13 +33,13 @@ impl Searched {
     }
 
     /// The versions a search can answer with. A Goal has no layer and no time of
-    /// observing, and no verb forgets one.
+    /// observing.
     pub(crate) const fn versions(self) -> &'static str {
         match self {
             Self::Memories => "proxiima_core.live_memory",
             Self::Goals => {
                 "(SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, \
-                 NULL::timestamptz AS occurred_at, \"by\", via FROM proxiima_core.goal)"
+                 NULL::timestamptz AS occurred_at, \"by\", via FROM proxiima_core.live_goal)"
             }
         }
     }

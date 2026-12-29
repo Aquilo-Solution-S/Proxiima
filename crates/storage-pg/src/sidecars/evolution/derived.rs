@@ -92,6 +92,10 @@ pub(super) async fn rebuild(
             .memories
             .iter()
             .any(|m| m.id == target && m.source.row.forgotten_at.is_some())
+            || plan
+                .goals
+                .iter()
+                .any(|g| g.id == target && g.source.forgotten_at.is_some())
         {
             continue;
         }

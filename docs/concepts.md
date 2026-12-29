@@ -118,7 +118,8 @@ Exact pins and their read projections follow [`Proxiima.Edges`](ledger.md#edges)
 
 ## Goals
 
-[`Proxiima.Goals`](ledger.md#goals).
+[`Proxiima.Goals`](ledger.md#goals). A Goal that is over can be
+[forgotten and restored](data-and-erasure.md#a-forgotten-goal).
 
 ## Goal collaboration
 

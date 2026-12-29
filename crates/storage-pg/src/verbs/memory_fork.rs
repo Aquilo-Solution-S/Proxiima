@@ -109,7 +109,7 @@ async fn load_fork_source(
     storage.platform_scope.bind_transaction(tx).await?;
     let route_ids: Vec<_> = routes.iter().map(|(goal, _)| *goal).collect();
     let fork_route: Option<Uuid> = sqlx::query_scalar("SELECT p.goal_handle FROM proxiima_core.goal_memory_publication p
-        JOIN proxiima_core.goal_head gh ON gh.handle=p.goal_handle AND gh.authority_generation=p.controller_generation
+        JOIN proxiima_core.goal_head gh ON gh.handle=p.goal_handle AND gh.authority_generation=p.controller_generation AND gh.forgotten_at IS NULL
         JOIN proxiima_core.live_memory m ON m.t=p.memory_t AND m.owner_id=p.source_owner
         JOIN proxiima_core.memory_head mh ON mh.handle=m.handle AND mh.owner_id=p.source_owner AND mh.authority_generation=p.source_generation
         WHERE p.memory_t=$1 AND p.goal_handle=ANY($2::uuid[]) AND p.permitted_use='fork' ORDER BY p.goal_handle LIMIT 1")
@@ -507,7 +507,7 @@ async fn check_fork_consent(
     // `Causa.goal_publication_fork_admitted`.
     // Only a publication with fork use grants consent to fork.
     let publication = sqlx::query("SELECT gh.authority_generation,p.cited_upload_id FROM proxiima_core.goal_memory_publication p
-        JOIN proxiima_core.goal_head gh ON gh.handle=p.goal_handle AND gh.owner_id=$3 AND gh.authority_generation=p.controller_generation
+        JOIN proxiima_core.goal_head gh ON gh.handle=p.goal_handle AND gh.owner_id=$3 AND gh.authority_generation=p.controller_generation AND gh.forgotten_at IS NULL
         JOIN proxiima_core.live_memory m ON m.t=p.memory_t AND m.owner_id=p.source_owner
         JOIN proxiima_core.memory_head mh ON mh.handle=m.handle AND mh.owner_id=p.source_owner AND mh.authority_generation=p.source_generation
         WHERE p.goal_handle=$1 AND p.memory_t=$2 AND p.source_owner=$4 AND p.permitted_use='fork'")

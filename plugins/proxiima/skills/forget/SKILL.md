@@ -1,6 +1,6 @@
 ---
 name: forget
-description: Forget a subject in Proxiima. Find every version of every memory that holds it and everything made from them, forget each in its own space, then derive replacements from what remains. Use when the user asks you to forget something, or to stop remembering it.
+description: Forget a subject in Proxiima. Find every version of every memory that holds it, everything made from them and every Goal that names it, forget each in its own space, then derive replacements from what remains. Use when the user asks you to forget something, or to stop remembering it.
 ---
 
 # Forget
@@ -22,7 +22,7 @@ adds what to forget and what to report.
    `core_forget`. Why: a walk stops at a forgotten memory, and forgetting a
    head makes the version before it the head again.
 3. **Report the effect.** Tell the user how many Facts, Abstractions and
-   Perspectives you forgot and which conclusions you derived again, and,
-   apart, the matches you could not forget: those in another store or in a
-   space you cannot write, and the Goals that still hold it, whose earlier
-   versions stay. Do not repeat what was forgotten.
+   Perspectives you forgot, which conclusions you derived again and which
+   Goals you forgot, ended or set anew, and, apart, the matches you could not
+   forget: those in another store or in a space you cannot write, and open
+   Goals that still hold it. Do not repeat what was forgotten.

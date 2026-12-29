@@ -131,7 +131,7 @@ async fn load_goal_texts(
     }
     let rows: Vec<(Uuid, Uuid, Option<String>)> = sqlx::query_as(
         "SELECT t, owner_id, embed_text
-           FROM proxiima_core.goal
+           FROM proxiima_core.live_goal
           WHERE t = ANY($1::uuid[])",
     )
     .bind(ids(goals))

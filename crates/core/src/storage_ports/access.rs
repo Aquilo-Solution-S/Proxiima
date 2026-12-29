@@ -19,6 +19,7 @@ pub struct VisibleEntry {
     pub schema: Option<crate::SchemaId>,
     pub route: EntryReadRoute,
     /// A forgotten memory keeps its home; what reads its content refuses it.
+    /// A forgotten Goal has none, as an absent one.
     pub forgotten: bool,
 }
 

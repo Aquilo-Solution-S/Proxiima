@@ -69,6 +69,7 @@ WITH floor AS (
      SELECT gh.t
        FROM proxiima_core.goal_head gh
       WHERE gh.owner_id = $1
+        AND gh.forgotten_at IS NULL
  ),
  owed AS MATERIALIZED (
      SELECT d.entity_id, d.model_id, d.dim

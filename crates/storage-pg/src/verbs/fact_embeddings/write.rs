@@ -73,7 +73,7 @@ pub(crate) async fn lock_embedding_write_fences(
     let goal_ids: Vec<Uuid> = sqlx::query_scalar(
         "SELECT DISTINCT g.t
            FROM unnest($1::uuid[], $2::uuid[]) AS w(entity_id, owner_id)
-           JOIN proxiima_core.goal g
+           JOIN proxiima_core.live_goal g
              ON g.t = w.entity_id AND g.owner_id = w.owner_id
           ORDER BY g.t",
     )
@@ -208,7 +208,7 @@ pub(crate) async fn insert_embeddings(
                          SELECT 1 FROM proxiima_core.live_memory m
                           WHERE m.t = w.entity_id AND m.owner_id = w.owner_id)
                        OR EXISTS (
-                         SELECT 1 FROM proxiima_core.goal g
+                         SELECT 1 FROM proxiima_core.live_goal g
                           WHERE g.t = w.entity_id AND g.owner_id = w.owner_id)
                      THEN (SELECT COALESCE(max(e.embedding_version), 0) + 1
                              FROM proxiima_core.embeddings e
@@ -881,7 +881,7 @@ async fn embedding_entity_head_status(
                  WHERE gh.handle = g.handle
                    AND gh.t = g.t
             ), NULL, NULL, g.schema_id
-              FROM proxiima_core.goal g
+              FROM proxiima_core.live_goal g
              WHERE g.t = $1 AND g.owner_id = $2
         ) eligible
         LIMIT 1",

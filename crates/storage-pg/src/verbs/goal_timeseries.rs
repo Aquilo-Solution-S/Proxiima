@@ -16,6 +16,7 @@ use uuid::Uuid;
 #[cfg(any(test, feature = "testkit"))]
 use crate::access::fences::{OwnerStep, take_write_fences_tx};
 use crate::error::map_err;
+use crate::lifecycle_scope::PgLifecycleScope;
 use crate::pg_enums::{PgMemoryKind, PgSketchKind};
 use crate::sidecars::PgSidecarRegistryFrozen;
 use crate::verbs::memory_timeseries::ingest_unpinned_fact_at;
@@ -756,14 +757,25 @@ async fn validate_goal_targets_live(
         }
     }
     if !command.dependency_t.is_empty() {
-        let every_dependency_exists: bool = sqlx::query_scalar(
-            "SELECT bool_and(EXISTS (SELECT 1 FROM proxiima_core.goal g WHERE g.t = d.t))
+        // A version carries the dependencies of the one before it, a Goal
+        // forgotten since among them. A new one is of a Goal that shows.
+        let lifecycle = PgLifecycleScope::enter(tx.as_mut()).await?;
+        let exist = sqlx::query_scalar(
+            "SELECT bool_and(EXISTS (
+                        SELECT 1 FROM proxiima_core.goal g
+                         WHERE g.t = d.t
+                           AND (g.forgotten_at IS NULL
+                                OR EXISTS (SELECT 1 FROM proxiima_core.goal before
+                                            WHERE before.t = $2
+                                              AND d.t = ANY(before.dependency_t)))))
                FROM unnest($1::uuid[]) AS d(t)",
         )
         .bind(&command.dependency_t)
+        .bind(prepared.replaces)
         .fetch_one(tx.as_mut())
         .await
-        .map_err(map_err)?;
+        .map_err(map_err);
+        let every_dependency_exists: bool = lifecycle.finish(tx.as_mut(), exist).await?;
         if !every_dependency_exists {
             return Err(StorageError::ConstraintViolation(
                 "goal dependency does not exist".into(),

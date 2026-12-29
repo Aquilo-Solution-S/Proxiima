@@ -138,6 +138,7 @@ pub(super) fn test_goal(owner: OwnerId, series: Uuid, id: Uuid) -> MigrationGoal
         parent_handle: None,
         prerequisite_handles: Vec::new(),
         follows_handle: None,
+        forgotten_at: None,
         change: proxiima_core::GoalRevisionChange::Unrecorded,
         sidecar: None,
     }
@@ -208,6 +209,8 @@ pub struct MigrationGoalRow {
     /// The series this version follows up; core carries it along the series
     /// it is moved to (`Proxiima.Goals.followRevision`).
     pub(crate) follows_handle: Option<Uuid>,
+    /// The mark of its series: a rewritten series stays forgotten.
+    pub(crate) forgotten_at: Option<time::OffsetDateTime>,
     /// The change this version recorded (`Proxiima.Goals.changeRecord`): a
     /// rewritten or replacing version keeps it, as it keeps the source's
     /// state and writer.

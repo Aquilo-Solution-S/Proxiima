@@ -17,7 +17,7 @@ selects a source object within one owner, never a global content hash.
 | Operation | Effect |
 |---|---|
 | Supersede | Append a new version on a series and retain prior versions ([`Proxiima.Memory.versionAction`](ledger.md#memory)) |
-| Forget | Mark an admission forgotten; keep its rows, identity and declared pins |
+| Forget | Mark an admission, or [a whole closed Goal](#a-forgotten-goal), forgotten; keep its rows, identity and declared pins |
 | Group move | Transfer every memory of a group into its caller's personal space in one transaction, and count what stays ([`Proxiima.OwnerAuthority.groupMoveOrder`](ledger.md#owner-authority)) |
 | Owner erase | Destroy the selected owner's declared storage |
 | Source-scope erase | Destroy rows attributable to the selected source within one owner |
@@ -65,6 +65,24 @@ are queued for the spaces the owner's route names now, and the memory is the
 head of its series again unless a newer live version is. Restoring a live
 memory with a restorable schema changes nothing. Neither forget nor restore
 touches an object store. See [`Proxiima.ForgetRestore`](ledger.md#forget-and-restore).
+
+### A forgotten Goal
+
+`core_forget` with the UUID of a Goal, its `handle` or any version's, hides the
+whole Goal: every version, its search text, its vectors and its sketch, and to
+its guests the memories they read through it. The `core/goal-change-v1` Facts
+that tell of it go with it, because the one of a pause holds its reason; none of
+them comes back alone. The Fact that closed it holds no word of it and stays.
+What refers to the Goal shows it as a Goal the reader cannot read, and its
+children stay listed. `core_restore` brings back all of it, with the grants as
+they then stand.
+
+Only an Achieved or Abandoned Goal is forgotten, and none that an open Goal
+[waits on](ledger.md#goals): each refusal names the next step
+([`Proxiima.ForgetRestore.goalForgetAdmission`](ledger.md#forget-and-restore)).
+Whoever works the Goals of its space may do both. A guest may do neither and is
+answered as for an absent id. While a Goal is forgotten nobody changes its
+grants or publications.
 
 The kernel states `wipeable` and owner-scope principles in
 [`Compliance.lean`](https://github.com/Aquilo-Solution-S/proxiima/blob/main/lean/Causa/Compliance.lean).

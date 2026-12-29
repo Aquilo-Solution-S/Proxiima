@@ -315,6 +315,46 @@ async fn a_host_index_knows_the_schema_and_the_current_version_of_a_goal() -> Te
     Ok(())
 }
 
+/// A forgotten Goal leaves nothing in a host's index and no job that would put
+/// it back, in no sweep either. A restore queues every version.
+#[tokio::test]
+async fn a_host_index_loses_a_forgotten_goal_and_gets_it_back() -> TestResult {
+    let index = Arc::new(InMemoryVectorIndex::default());
+    let w = World::on(fresh_pg_host_index("goal_embed_forget", index.clone()).await);
+    let indexed = async || -> TestResult<Vec<Uuid>> {
+        let entries = index.entries(None, 8).await?.entries.into_iter();
+        let mut ids: Vec<Uuid> = entries.map(|entry| entry.key.entity_id).collect();
+        ids.sort();
+        Ok(ids)
+    };
+    let first = w.set("set", "Paint the fence").await?;
+    w.engine.drain_embedding_jobs(20).await?;
+    let last = w
+        .step(first, GoalTransitionKind::Abandon { note: None })
+        .await?;
+    assert_eq!(indexed().await?, ids(&[first]));
+    assert_eq!(w.entities(Rows::Jobs).await?, ids(&[last]));
+
+    let worked = w.engine.worked_goal(&w.authz, first).await?;
+    let worked = worked.ok_or("the person works it")?;
+    w.engine.forget_goal(&w.authz, &worked).await?;
+    w.pg.drain_vector_index_debt(20).await?;
+    let everything = EmbeddingReconcileScope::IncludeStale;
+    w.engine.reconcile_embeddings(everything, None).await?;
+    w.pg.sweep_orphan_embedding_rows().await?;
+    w.engine.drain_embedding_jobs(20).await?;
+    assert!(indexed().await?.is_empty());
+    for rows in [Rows::Words, Rows::Jobs, Rows::Heads] {
+        assert!(w.entities(rows).await?.is_empty());
+    }
+
+    assert!(w.engine.restore_goal(&w.authz, &worked).await?);
+    assert_eq!(w.entities(Rows::Words).await?, ids(&[first, last]));
+    w.engine.drain_embedding_jobs(20).await?;
+    assert_eq!(indexed().await?, ids(&[first, last]));
+    Ok(())
+}
+
 /// The rows stand as an earlier release left them: Goals and no job for one.
 /// The Goal without a text is embedded from its title alone, and the one of a
 /// schema this host does not link from its title and text like any other.

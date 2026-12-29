@@ -44,7 +44,7 @@ macro_rules! every_owner_page {
             ")
             UNION ALL
             (SELECT g.t, g.handle, g.owner_id, true AS goal
-               FROM proxiima_core.goal g
+               FROM proxiima_core.live_goal g
               WHERE g.t > ",
             $after,
             "::uuid
@@ -90,7 +90,7 @@ macro_rules! next_of_owner {
              LIMIT 1)
             UNION ALL
             (SELECT g.t, g.handle
-              FROM proxiima_core.goal g
+              FROM proxiima_core.live_goal g
              WHERE ",
             $goal,
             " AND (g.owner_id, g.t) > (",
@@ -118,8 +118,8 @@ macro_rules! next_of_owner {
 /// Their rows are locked apart from that choice, the memories and then the
 /// Goals, each in ascending id order: locked in the missing-first order, two reconciles of one Owner in
 /// two spaces, each missing the head the other covers, would lock the same
-/// two rows in opposite orders. A Goal version is never changed or forgotten,
-/// so its lock keeps out only what the erase of its owner deletes, another
+/// two rows in opposite orders. The lock of a Goal version keeps out the forget
+/// and the restore of its series, what the erase of its owner deletes, another
 /// reconcile and the repair of a host's index. Each candidate
 /// is locked by a probe of its key, one after the other in that order,
 /// whatever the planner expects a page to hold. Each page row probes its head
@@ -285,6 +285,7 @@ WITH RECURSIVE named AS (
               FROM proxiima_core.goal g
              WHERE g.t = c.entity_id
                AND g.owner_id = c.owner_id
+               AND g.forgotten_at IS NULL
              LIMIT 1
                FOR NO KEY UPDATE
       ) locked

@@ -9,6 +9,7 @@ mod erased_conversations;
 pub(crate) mod errors;
 mod given_words;
 mod goal_collaboration;
+mod goal_forget;
 mod goal_write;
 mod ingest;
 mod memory_authoring;
@@ -46,6 +47,7 @@ pub(crate) use decision_share::{
 pub use embeddings::{
     EmbeddingDrainOutcome, reconcile_routed_owners, reconcile_routed_owners_until,
 };
+pub use goal_forget::WorkedGoal;
 pub(crate) use goal_write::GOAL_NOT_FOUND;
 pub use goal_write::{
     GoalCreatePayloadWriteRequest, GoalDecomposeRequest, GoalMarkAchievedRequest,

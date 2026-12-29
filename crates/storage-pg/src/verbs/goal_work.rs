@@ -26,15 +26,14 @@ async fn prepare_goal_work_authority(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
 ) -> Result<GoalWorkAuthority, StorageError> {
     let goal = permit.command().goal();
-    let owner_hint: uuid::Uuid =
-        sqlx::query_scalar("SELECT owner_id FROM proxiima_core.goal_head WHERE handle = $1")
-            .bind(goal.into_inner())
-            .fetch_optional(&mut **tx)
-            .await
-            .map_err(crate::error::map_err)?
-            .ok_or_else(|| {
-                StorageError::ConstraintViolation("Goal work Goal head not found".into())
-            })?;
+    let owner_hint: uuid::Uuid = sqlx::query_scalar(
+        "SELECT owner_id FROM proxiima_core.goal_head WHERE handle = $1 AND forgotten_at IS NULL",
+    )
+    .bind(goal.into_inner())
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(crate::error::map_err)?
+    .ok_or_else(|| StorageError::ConstraintViolation("Goal work Goal head not found".into()))?;
     let hinted_owner = proxiima_core::OwnerId::new(owner_hint);
     let new_origins = verbs::derive_append::new_origins(req.origins, req.retained_pins);
     let new_references = verbs::derive_append::new_references(req.references, req.retained_pins);

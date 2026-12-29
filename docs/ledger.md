@@ -6647,6 +6647,17 @@ stateDiagram-v2
 - externalOrigins
 - citedObjects
 
+**Goal mark holder**: What carries the mark of a forgotten Goal.
+
+- series
+- everyVersion: A version is read without its series, so each one tells by itself.
+- everyChangeFact: A Fact that tells of a change of the Goal: the one of a pause holds its reason.
+
+**Goal forget refusal**: Why a Goal is not forgotten.
+
+- goalIsOpen
+- openGoalWaits
+
 **Restore refusal**: Restore refuses a retired Fact schema.
 
 - retiredSchema
@@ -6696,6 +6707,8 @@ stateDiagram-v2
 
 **retained on forget** = \[admission, stampedSidecars, sketch, requestReceipt, externalOrigins, citedObjects]: Forget leaves the original admission and the data needed to restore or replay it in place.
 
+**goal mark** = \[series, everyVersion, everyChangeFact]: A Goal is forgotten and comes back whole: the series, each version of it and the Facts that tell of its changes share one mark. A change Fact somebody forgot before has a mark of its own and keeps it, and none comes back alone while its Goal is forgotten. The Fact that closes a Goal names no word of it and stays.
+
 **restore steps** = \[clearMark, rebuildStampedProjectionsInStoredLanguage, enqueueRoutedEmbeddings, repairHead]: The mark, projection, embedding and head steps of restoring a forgotten admission.
 
 **footprint order** = \[lockSeries, lockVersion]: The series before the version, the order of every write that names a version. A write that pins the version waits for its lock, and one that appends to the series for the series lock. What was derived from the version keeps its rows, its pins and its grounds, so nothing of it is looked up or locked.
@@ -6709,7 +6722,22 @@ stateDiagram-v2
 | no | yes | no |
 | no | no | yes |
 
-- visible in scope: Whether a Memory is visible in the selected owner scope given its forgotten mark.
+- visible in scope: Whether a Memory or a Goal version is visible in the selected owner scope given its forgotten mark.
+
+| goal state | awaited | goal forget admission |
+| --- | --- | --- |
+| Active | yes | goalIsOpen |
+| Active | no | goalIsOpen |
+| InProgress | yes | goalIsOpen |
+| InProgress | no | goalIsOpen |
+| Paused | yes | goalIsOpen |
+| Paused | no | goalIsOpen |
+| Achieved | yes | openGoalWaits |
+| Achieved | no | — |
+| Abandoned | yes | openGoalWaits |
+| Abandoned | no | — |
+
+- goal forget admission: Whether a Goal in this state is refused a forget, where `awaited` says that the current version of an open Goal waits on it. An open Goal is achieved or abandoned first, and an open Goal that waits is modified first.
 
 | retired | forgotten | restore admission |
 | --- | --- | --- |
@@ -6742,6 +6770,22 @@ stateDiagram-v2
 | delete (no, no) | unreachable |
 
 - classify surface: Retained surfaces require a reachable key or matching Memory cascade. A declared delete with cascade evidence is classified as cascaded, with no generated delete.
+
+✓ **forgotten is hidden outside lifecycle**: A forgotten Memory or Goal version is read in the lifecycle scope alone.
+
+`∀ (lifecycle : Bool), Proxiima.ForgetRestore.visibleInScope lifecycle true = true ↔ lifecycle = true`
+
+✓ **only a closed goal is forgotten**: A forgotten Goal is closed.
+
+`∀ (state : Proxiima.Goals.GoalState) (awaited : Bool), Proxiima.ForgetRestore.goalForgetAdmission state awaited = none → state.isOpen = false`
+
+✓ **no version follows a forget**: No version arrives while a Goal is forgotten.
+
+`∀ (state : Proxiima.Goals.GoalState) (awaited : Bool) (event : Proxiima.Goals.Event), Proxiima.ForgetRestore.goalForgetAdmission state awaited = none → Proxiima.Goals.lifecycle state event = Except.error Proxiima.Goals.LifecycleRefusal.wrongState`
+
+✓ **no open goal waits on a forgotten one**: No open Goal waits on a Goal that is forgotten.
+
+`∀ (state : Proxiima.Goals.GoalState), Proxiima.ForgetRestore.goalForgetAdmission state true ≠ none`
 
 ## Goal collaboration
 
@@ -6947,6 +6991,7 @@ stateDiagram-v2
 - beforeFacts: Some order of commits meets the before-facts: what the rows prove committed before what.
 - endedWaits: While ended waits are held, one of them has predecessors that keep the heads rule, and is discarded (`Causa.Prerequisites.written_history_discards_every_end`).
 - starts: Each recorded start found its prerequisites Achieved (`startAdmitted`).
+- forgotten: Every forgotten series is closed at its head, and no open head waits on one (`ForgetRestore.goalForgetAdmission`).
 - forest: No open head stands under an Achieved or Abandoned parent head (`Causa.GoalForestInv.noOpenUnderClosed`), read from the heads alone.
 
 **Achieve route**: The rule an achievement is admitted by for its writer: administration of the owner, which the write takes whenever the writer holds it, or else the writer's own Goal route.
@@ -7076,7 +7121,7 @@ stateDiagram-v2
 
 **decompose child prefix** = "goal\_decompose": The prefix of each child request key, followed by the root key and zero-based index.
 
-**carried history** = \[heads, revisions, lineage, beforeFacts, endedWaits, starts, forest]: An owner import judges the owner it imports, and a schema evolution each owner it touches, by these checks in this order, the first refusal refusing the whole: the heads exactly, and the history the rows carry by checks necessary for some order of commits to have left them, the ended waits judged only once the heads passed; a refusal proves no order of commits leaves the rows, and a pass certifies neither an order nor that a store wrote them. An evolution first checks every Goal's parent and lifecycle, and that no open head stands under a closed one, over the whole store, a precondition beside these per-owner checks.
+**carried history** = \[heads, revisions, lineage, beforeFacts, endedWaits, starts, forgotten, forest]: An owner import judges the owner it imports, and a schema evolution each owner it touches, by these checks in this order, the first refusal refusing the whole: the heads exactly, and the history the rows carry by checks necessary for some order of commits to have left them, the ended waits judged only once the heads passed; a refusal proves no order of commits leaves the rows, and a pass certifies neither an order nor that a store wrote them. An evolution first checks every Goal's parent and lifecycle, and that no open head stands under a closed one, over the whole store, a precondition beside these per-owner checks.
 
 **change note max** = 1000: The largest trimmed note on an achieve or an abandon in characters.
 

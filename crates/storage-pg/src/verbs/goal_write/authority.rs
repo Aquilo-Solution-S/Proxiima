@@ -43,7 +43,7 @@ impl GoalEditFence<'_> {
         let generation: Option<i64> = sqlx::query_scalar(
             "SELECT h.authority_generation FROM proxiima_core.goal_head h
              JOIN proxiima_core.goal g ON g.handle=h.handle AND g.owner_id=h.owner_id
-             WHERE h.handle=$1 AND h.owner_id=$2 AND g.t=$3",
+             WHERE h.handle=$1 AND h.owner_id=$2 AND g.t=$3 AND h.forgotten_at IS NULL",
         )
         .bind(self.command.goal().into_inner())
         .bind(self.command.controller().into_inner())
@@ -98,6 +98,17 @@ pub(crate) struct GoalWorkSources<'a> {
     pub(crate) goals: Vec<GoalId>,
     pub(crate) evidence: &'a [GoalEvidenceRef],
     pub(crate) memories: Vec<MemoryId>,
+}
+
+impl GoalWorkSources<'_> {
+    /// The sources of a write that names its own Goal alone.
+    pub(crate) const fn none() -> Self {
+        Self {
+            goals: Vec::new(),
+            evidence: &[],
+            memories: Vec::new(),
+        }
+    }
 }
 
 /// Begin one Goal work write on `permit`'s owner (set, modify, transition).

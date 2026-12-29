@@ -104,7 +104,7 @@ macro_rules! sketch_parent_readable {
     () => {
         "(EXISTS (SELECT 1 FROM proxiima_core.live_memory m \
            WHERE m.t = s.t) \
-          OR EXISTS (SELECT 1 FROM proxiima_core.goal g WHERE g.t = s.t))"
+          OR EXISTS (SELECT 1 FROM proxiima_core.live_goal g WHERE g.t = s.t))"
     };
 }
 

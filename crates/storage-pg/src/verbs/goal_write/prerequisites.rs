@@ -12,13 +12,25 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::error::map_err;
+use crate::lifecycle_scope::PgLifecycleScope;
 
 /// The state of the current head of the series named by the SQL expression
 /// `$handle`, when it is a Goal of the owner `$owner` the row policy shows,
 /// else NULL (`Proxiima.Goals.PrerequisiteHead`). Goal reads project it per
 /// prerequisite; the writes below read it the same way.
+///
+/// `live` leaves out a forgotten series, which the row policy alone hides only
+/// in owner scope: a declaration and a start read it as absent. `stored` is
+/// for the judges of a whole history, where a closed Goal may wait on or
+/// follow a series forgotten since.
 macro_rules! prerequisite_head_state {
-    ($owner:literal, $handle:literal) => {
+    (live, $owner:literal, $handle:literal) => {
+        $crate::verbs::goal_write::prerequisites::prerequisite_head_state!(@ $owner, $handle, " AND prerequisite_head.forgotten_at IS NULL)")
+    };
+    (stored, $owner:literal, $handle:literal) => {
+        $crate::verbs::goal_write::prerequisites::prerequisite_head_state!(@ $owner, $handle, ")")
+    };
+    (@ $owner:literal, $handle:literal, $end:literal) => {
         concat!(
             "(SELECT prerequisite.state FROM proxiima_core.goal_head prerequisite_head \
              JOIN proxiima_core.goal prerequisite ON prerequisite.t = prerequisite_head.t \
@@ -26,7 +38,7 @@ macro_rules! prerequisite_head_state {
             $handle,
             " AND prerequisite_head.owner_id = ",
             $owner,
-            ")"
+            $end
         )
     };
 }
@@ -44,7 +56,7 @@ async fn prerequisite_heads(
 ) -> Result<Vec<Option<GoalState>>, StorageError> {
     sqlx::query_scalar(concat!(
         "SELECT ",
-        prerequisite_head_state!("$2", "declared.handle"),
+        prerequisite_head_state!(live, "$2", "declared.handle"),
         " FROM unnest($1::uuid[]) WITH ORDINALITY AS declared(handle, ordinal)
           ORDER BY declared.ordinal"
     ))
@@ -73,7 +85,7 @@ async fn read_prerequisite_heads(
                    AND granted.authority_generation = grant_row.controller_generation
                  WHERE grant_row.goal_handle = declared.handle AND grant_row.reads_goal)
             THEN ",
-        prerequisite_head_state!("$2", "declared.handle"),
+        prerequisite_head_state!(live, "$2", "declared.handle"),
         " END FROM unnest($1::uuid[]) WITH ORDINALITY AS declared(handle, ordinal)
           ORDER BY declared.ordinal"
     ))
@@ -145,9 +157,8 @@ pub(super) enum Waiter {
 /// ([`lock_owner_relations`]) before it reads a head; one that adds an edge
 /// into existing Goals takes it exclusive and walks after it, so two opposing
 /// declarations cannot both commit: the second walks the first's committed
-/// edges (`READ COMMITTED`). The walk reads what the writer's row policy
-/// shows; only the owner's own writers declare prerequisites, and they read
-/// every Goal of the owner.
+/// edges (`READ COMMITTED`). Only the owner's own writers declare
+/// prerequisites, and they read every Goal of the owner.
 pub(super) async fn admit_declared(
     conn: &mut PgConnection,
     owner: &OwnerId,
@@ -241,7 +252,22 @@ pub(crate) async fn lock_owner_relations(
 /// (`Causa.Prerequisites.admitted_prerequisites_depend_on_no_descendant`).
 /// A path that starts with a child edge is not a dependency, so a parent's
 /// children may wait on each other.
+///
+/// It walks in the lifecycle scope: a restore would bring back a cycle that
+/// ran through a forgotten series.
 async fn relation(
+    conn: &mut PgConnection,
+    owner: &OwnerId,
+    handles: &[Uuid],
+    anchor: Uuid,
+    anchor_waits: bool,
+) -> Result<PrerequisiteRelation, StorageError> {
+    let lifecycle = PgLifecycleScope::enter(&mut *conn).await?;
+    let related = stored_relation(&mut *conn, owner, handles, anchor, anchor_waits).await;
+    lifecycle.finish(conn, related).await
+}
+
+async fn stored_relation(
     conn: &mut PgConnection,
     owner: &OwnerId,
     handles: &[Uuid],
@@ -409,7 +435,7 @@ pub(crate) async fn owner_starts_refusal(
 ) -> Result<Option<String>, StorageError> {
     let named: Vec<(Uuid, Option<GoalState>)> = sqlx::query_as(concat!(
         "SELECT g.t, ",
-        prerequisite_head_state!("g.owner_id", "declared.handle"),
+        prerequisite_head_state!(stored, "g.owner_id", "declared.handle"),
         " FROM proxiima_core.goal g
           CROSS JOIN LATERAL unnest(g.prerequisite_handles) AS declared(handle)
           WHERE g.owner_id = ANY($1::uuid[])
@@ -465,8 +491,9 @@ pub(crate) const UNRECORDED_NOT_LEGACY: &str = "a Goal version that records no c
 /// ([`owner_revisions_refusal`]), the lineage each version stands in
 /// ([`owner_relations_refusal`]), the order the writes that left
 /// them committed in ([`super::order::owner_order_refusal`]), every
-/// recorded start ([`owner_starts_refusal`]) and the parent of every open
-/// head ([`owner_forest_refusal`]).
+/// recorded start ([`owner_starts_refusal`]), the mark of every forgotten
+/// series ([`owner_forgotten_refusal`]) and the parent of every open head
+/// ([`owner_forest_refusal`]).
 pub(crate) async fn owner_history_refusal(
     conn: &mut PgConnection,
     owners: &[Uuid],
@@ -486,7 +513,40 @@ pub(crate) async fn owner_history_refusal(
     if let Some(rule) = owner_starts_refusal(conn, owners).await? {
         return Ok(Some(rule));
     }
+    if let Some(rule) = owner_forgotten_refusal(conn, owners).await? {
+        return Ok(Some(rule.to_owned()));
+    }
     owner_forest_refusal(conn, owners).await
+}
+
+/// The refusal of a mark no forget leaves.
+const FORGOTTEN_AND_NEEDED: &str =
+    "a forgotten Goal is open, or an open Goal waits on a forgotten one";
+
+/// Whether a forgotten series of `owners` is open at its head
+/// (`Proxiima.ForgetRestore.only_a_closed_goal_is_forgotten`), or an open head
+/// waits on a forgotten series
+/// (`Proxiima.ForgetRestore.no_open_goal_waits_on_a_forgotten_one`).
+async fn owner_forgotten_refusal(
+    conn: &mut PgConnection,
+    owners: &[Uuid],
+) -> Result<Option<&'static str>, StorageError> {
+    let refused: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM proxiima_core.goal_head h
+               JOIN proxiima_core.goal g ON g.t = h.t
+              WHERE h.owner_id = ANY($1)
+                AND g.state NOT IN ('Achieved', 'Abandoned')
+                AND (h.forgotten_at IS NOT NULL OR EXISTS (
+                     SELECT 1 FROM proxiima_core.goal_head awaited
+                      WHERE awaited.handle = ANY(g.prerequisite_handles)
+                        AND awaited.forgotten_at IS NOT NULL)))",
+    )
+    .bind(owners)
+    .fetch_one(conn)
+    .await
+    .map_err(map_err)?;
+    Ok(refused.then_some(FORGOTTEN_AND_NEEDED))
 }
 
 /// The refusal of current heads that leave an open Goal under a closed one.
@@ -759,7 +819,8 @@ pub(crate) async fn held_goal_readiness(
         });
     }
     let head: Option<Uuid> = sqlx::query_scalar(
-        "SELECT t FROM proxiima_core.goal_head WHERE handle = $1 AND owner_id = $2",
+        "SELECT t FROM proxiima_core.goal_head
+          WHERE handle = $1 AND owner_id = $2 AND forgotten_at IS NULL",
     )
     .bind(goal.into_inner())
     .bind(owner.into_inner())
@@ -774,7 +835,7 @@ pub(crate) async fn held_goal_readiness(
         "SELECT g.t, g.state, g.prerequisite_handles
            FROM proxiima_core.goal_head h
            JOIN proxiima_core.goal g ON g.t = h.t
-          WHERE h.handle = $1 AND h.owner_id = $2",
+          WHERE h.handle = $1 AND h.owner_id = $2 AND h.forgotten_at IS NULL",
     )
     .bind(goal.into_inner())
     .bind(owner.into_inner())

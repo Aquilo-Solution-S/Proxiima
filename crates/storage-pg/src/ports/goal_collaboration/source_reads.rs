@@ -138,7 +138,7 @@ impl SourceReads {
             let goal_read = if owner_read {
                 false
             } else if let Some((goal, controller)) = source.route {
-                let generation: i64 = sqlx::query_scalar("SELECT authority_generation FROM proxiima_core.goal_head WHERE handle=$1 AND owner_id=$2")
+                let generation: i64 = sqlx::query_scalar("SELECT authority_generation FROM proxiima_core.goal_head WHERE handle=$1 AND owner_id=$2 AND forgotten_at IS NULL")
                     .bind(goal.into_inner()).bind(controller.into_inner()).fetch_one(&mut **tx).await.map_err(map_err)?;
                 super::role_for_goal(tx, scope, roles, goal, controller, generation)
                     .await?
@@ -170,7 +170,7 @@ pub(crate) async fn lock_goal_footprint(
     goals.dedup();
     for (goal, expected) in goals {
         let owner: Option<Uuid> = sqlx::query_scalar(
-            "SELECT owner_id FROM proxiima_core.goal_head WHERE handle=$1 FOR UPDATE",
+            "SELECT owner_id FROM proxiima_core.goal_head WHERE handle=$1 AND forgotten_at IS NULL FOR UPDATE",
         )
         .bind(goal.into_inner())
         .fetch_optional(&mut **tx)

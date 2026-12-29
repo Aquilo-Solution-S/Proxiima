@@ -13,8 +13,8 @@ use crate::verbs::goal_write::{
 };
 use crate::verbs::schema::PayloadKind;
 use crate::{
-    GoalNote, GoalPrerequisites, MAX_GOAL_NOTE_CHARS, MAX_GOAL_PAUSE_REASON_CHARS, PauseReason,
-    PendingWork, SchemaId, SchemaVersion,
+    GoalHandle, GoalNote, GoalPrerequisites, MAX_GOAL_NOTE_CHARS, MAX_GOAL_PAUSE_REASON_CHARS,
+    PauseReason, PendingWork, SchemaId, SchemaVersion, storage_ports::StoredGoal,
 };
 use crate::{Tool, ToolCtx, ToolError};
 use schemars::JsonSchema;
@@ -273,11 +273,7 @@ impl GoalPayloadChange {
     /// The whole payload of the next version: what this names, and the rest
     /// from the version it changes. A body is never kept in silence, because a
     /// Goal read does not show it.
-    fn onto(
-        self,
-        ctx: &ToolCtx,
-        version: crate::verbs::query::GoalRow,
-    ) -> Result<GoalPayloadArgs, ToolError> {
+    fn onto(self, ctx: &ToolCtx, version: StoredGoal) -> Result<GoalPayloadArgs, ToolError> {
         let schema_id = self.schema_id.map_or(version.schema_id, SchemaId::new);
         let schema_version = goal_schema_version(ctx.registry(), &schema_id, self.schema_version)?;
         let has_body = ctx
@@ -363,6 +359,9 @@ pub struct GoalWriteOutput {
     /// Index rows the write asserted. Not handles: an edge has no id.
     pub edge_count: usize,
     pub idempotent_replay: bool,
+    /// Present (true) only on a replay of a Goal that has been forgotten.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub forgotten: bool,
 }
 
 #[derive(Debug)]
@@ -960,11 +959,17 @@ pub struct GoalLifecycleArgs {
     pub idempotency_key: Option<String>,
 }
 
+/// The Goal version `prior` an edit names, in `space` when it names one. With
+/// `key`, the edit may repeat one that was admitted before the Goal was
+/// forgotten, so a forgotten Goal of an owner whose Goals the caller works is
+/// named too: the stored request decides the answer, and a new one finds
+/// nothing to edit.
 async fn existing_goal(
     ctx: &ToolCtx,
     prior: crate::GoalId,
     space: Option<&str>,
-) -> Result<crate::verbs::query::GoalRow, ToolError> {
+    key: Option<&str>,
+) -> Result<StoredGoal, ToolError> {
     let selected = space
         .map(|raw| {
             super::memory_spaces::resolve_space_owner(
@@ -980,19 +985,28 @@ async fn existing_goal(
     request.supersession = crate::verbs::query::SupersessionStatus::IncludeSuperseded;
     request.include_payloads = false;
     request.limit = 1;
-    let row = ctx
-        .engine()
-        .query(ctx.authz(), &request)
-        .await?
-        .goals
-        .into_iter()
-        .next()
-        .ok_or_else(|| ToolError::NotFound(crate::engine::GOAL_NOT_FOUND.into()))?;
+    let engine = ctx.engine();
+    let read = engine.query(ctx.authz(), &request).await?.goals.pop();
+    let goal = match (read, key) {
+        (Some(row), _) => Some(StoredGoal {
+            owner: row.owner,
+            series: GoalHandle::new(row.handle),
+            version: prior,
+            schema_id: row.schema_id,
+            title: row.title,
+            text: row.text,
+        }),
+        (None, Some(_)) => engine
+            .worked_goal(ctx.authz(), prior)
+            .await?
+            .map(crate::engine::WorkedGoal::into_stored)
+            // An edit names a version, never the series.
+            .filter(|goal| goal.version == prior),
+        (None, None) => None,
+    };
     // `Proxiima.Goals.editSpaceMatches`.
-    if selected.is_some_and(|space| space.owner != row.owner) {
-        return Err(ToolError::NotFound(crate::engine::GOAL_NOT_FOUND.into()));
-    }
-    Ok(row)
+    goal.filter(|goal| selected.is_none_or(|space| space.owner == goal.owner))
+        .ok_or_else(|| ToolError::NotFound(crate::engine::GOAL_NOT_FOUND.into()))
 }
 
 async fn goal_transition(
@@ -1003,7 +1017,9 @@ async fn goal_transition(
     idempotency_key: Option<String>,
 ) -> Result<GoalWriteOutput, ToolError> {
     let prior = ctx.resolve_goal(goal)?;
-    let owner = existing_goal(&ctx, prior, space).await?.owner;
+    let owner = existing_goal(&ctx, prior, space, idempotency_key.as_deref())
+        .await?
+        .owner;
     let request_id = IdempotencyKey::optional_or_generated("goal_transition", idempotency_key)
         .map_err(ToolError::InvalidInput)?;
     let engine = ctx.engine();
@@ -1050,9 +1066,8 @@ async fn goal_mark_achieved(
     args: GoalMarkAchievedArgs,
 ) -> Result<GoalWriteOutput, ToolError> {
     let prior = ctx.resolve_goal(&args.goal)?;
-    let owner = existing_goal(&ctx, prior, args.space.as_deref())
-        .await?
-        .owner;
+    let (space, key) = (args.space.as_deref(), args.idempotency_key.as_deref());
+    let owner = existing_goal(&ctx, prior, space, key).await?.owner;
     let (evidence, names_another_store) = local_evidence(&ctx, &args.evidence)?;
     let request_id =
         IdempotencyKey::optional_or_generated("goal_mark_achieved", args.idempotency_key)
@@ -1117,7 +1132,8 @@ async fn goal_modify(ctx: ToolCtx, args: GoalModifyArgs) -> Result<GoalWriteOutp
         ));
     }
     let prior = ctx.resolve_goal(&args.goal)?;
-    let version = existing_goal(&ctx, prior, args.space.as_deref()).await?;
+    let (space, key) = (args.space.as_deref(), args.idempotency_key.as_deref());
+    let version = existing_goal(&ctx, prior, space, key).await?;
     let owner = version.owner;
     let payload = encode_goal_payload(&ctx, args.payload.onto(&ctx, version)?)?;
     let named = match args.evidence.as_ref() {
@@ -1234,7 +1250,7 @@ async fn goal_decompose(
     ChildGoalDrafts::admit_count(args.children.len()).map_err(ToolError::InvalidInput)?;
     let parent = ctx.resolve_goal(&args.goal)?;
     // The children join the parent's own owner, as every other edit of a Goal does.
-    let owner = existing_goal(&ctx, parent, args.space.as_deref())
+    let owner = existing_goal(&ctx, parent, args.space.as_deref(), Some(root_key.as_str()))
         .await?
         .owner;
     let motivated_by = resolve_goal_motivations(&ctx, &args.motivated_by)?;
@@ -1428,6 +1444,7 @@ fn format_goal_write_output(owner: crate::OwnerId, outcome: &GoalWriteOutcome) -
         owner: owner.into_inner(),
         edge_count: outcome.edge_count,
         idempotent_replay: outcome.idempotent_replay,
+        forgotten: outcome.forgotten,
     }
 }
 

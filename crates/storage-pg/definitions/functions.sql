@@ -534,7 +534,20 @@ $function$;
 CREATE OR REPLACE FUNCTION proxiima_core.schema_evolution_goal_guard()
  RETURNS trigger LANGUAGE plpgsql
 AS $function$
+DECLARE
+    marked proxiima_core.goal := OLD;
 BEGIN
+    -- `Proxiima.ForgetRestore.goalMark`: a version takes its series' mark and
+    -- nothing else with it.
+    marked.forgotten_at := NEW.forgotten_at;
+    marked.embed_text := NEW.embed_text;
+    IF NEW IS NOT DISTINCT FROM marked AND EXISTS (
+        SELECT 1 FROM proxiima_core.goal_head head
+         WHERE head.handle = NEW.handle
+           AND head.forgotten_at IS NOT DISTINCT FROM NEW.forgotten_at
+    ) THEN
+        RETURN NEW;
+    END IF;
     IF NOT proxiima_core.schema_evolution_mapping_matches(
         'goal', OLD.t, NEW.t,
         OLD.schema_id, NEW.schema_id,
@@ -557,8 +570,9 @@ CREATE OR REPLACE FUNCTION proxiima_core.goal_stamp_schema()
 AS $function$
 DECLARE
     head_schema text;
+    head_forgotten_at timestamptz;
 BEGIN
-    SELECT schema_id INTO head_schema
+    SELECT schema_id, forgotten_at INTO head_schema, head_forgotten_at
       FROM proxiima_core.goal_head
      WHERE handle = NEW.handle AND owner_id = NEW.owner_id;
     IF head_schema IS NULL THEN
@@ -570,6 +584,14 @@ BEGIN
         NEW.schema_id := head_schema;
     ELSIF NEW.schema_id IS DISTINCT FROM head_schema THEN
         RAISE EXCEPTION 'goal schema must equal goal_head.schema_id'
+            USING ERRCODE = 'PX001', CONSTRAINT = 'series_identity_fixed';
+    END IF;
+    -- `Proxiima.ForgetRestore.goalMark`: an imported version that carries
+    -- another mark than its series is refused.
+    IF NEW.forgotten_at IS NULL THEN
+        NEW.forgotten_at := head_forgotten_at;
+    ELSIF NEW.forgotten_at IS DISTINCT FROM head_forgotten_at THEN
+        RAISE EXCEPTION 'every version of a goal series carries the mark of its series'
             USING ERRCODE = 'PX001', CONSTRAINT = 'series_identity_fixed';
     END IF;
     RETURN NEW;
@@ -1225,10 +1247,31 @@ BEGIN
        OR NEW.schema_id IS DISTINCT FROM OLD.schema_id
        OR NEW.owner_id IS DISTINCT FROM OLD.owner_id
        OR NEW.authority_generation IS DISTINCT FROM OLD.authority_generation THEN
-        RAISE EXCEPTION 'goal_head is frozen except t'
+        RAISE EXCEPTION 'goal_head is frozen except t and forgotten_at'
+            USING ERRCODE = 'PX002';
+    END IF;
+    -- Only a closed series, so no version arrives while it is hidden:
+    -- `Proxiima.ForgetRestore.no_version_follows_a_forget`.
+    IF NEW.forgotten_at IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM proxiima_core.goal g
+         WHERE g.t = NEW.t AND g.state IN ('Achieved', 'Abandoned')
+    ) THEN
+        RAISE EXCEPTION 'only a closed goal is forgotten'
             USING ERRCODE = 'PX002';
     END IF;
     RETURN NEW;
+END;
+$function$;
+
+-- A forget and a restore of a series mark each of its versions.
+CREATE OR REPLACE FUNCTION proxiima_core.goal_head_forgotten()
+ RETURNS trigger
+ LANGUAGE plpgsql
+AS $function$
+BEGIN
+    UPDATE proxiima_core.goal SET forgotten_at = NEW.forgotten_at
+     WHERE handle = NEW.handle;
+    RETURN NULL;
 END;
 $function$;
 
@@ -5042,7 +5085,8 @@ $function$;
 REVOKE ALL ON FUNCTION proxiima_core.sync_goal_motivation_index() FROM PUBLIC;
 
 -- The search row of a Goal version: its title and text under the database's own
--- configuration, joined as `projection.rs` joins a memory's fields.
+-- configuration, joined as `projection.rs` joins a memory's fields. A forgotten
+-- version has none, and a restore writes it again.
 CREATE OR REPLACE FUNCTION proxiima_core.sync_goal_projection()
  RETURNS trigger
  LANGUAGE plpgsql
@@ -5053,13 +5097,17 @@ DECLARE
     previous_scope text := current_setting('app.proxiima_scope', true);
 BEGIN
     PERFORM set_config('app.proxiima_scope', 'platform', true);
-    INSERT INTO proxiima_core.goal_projection (memory_id, schema_id, owner_id, search_tsv)
-    VALUES (NEW.t, NEW.schema_id, NEW.owner_id,
-            proxiima_core.lexical_tsv(proxiima_core.lexical_config(),
-                proxiima_core.lexical_join(VARIADIC ARRAY[NULLIF(NEW.title, ''), NULLIF(NEW.text, '')])))
-    ON CONFLICT (memory_id) DO UPDATE
-       SET schema_id = EXCLUDED.schema_id, search_tsv = EXCLUDED.search_tsv,
-           lexical_language = EXCLUDED.lexical_language;
+    IF NEW.forgotten_at IS NOT NULL THEN
+        DELETE FROM proxiima_core.goal_projection WHERE memory_id = NEW.t;
+    ELSE
+        INSERT INTO proxiima_core.goal_projection (memory_id, schema_id, owner_id, search_tsv)
+        VALUES (NEW.t, NEW.schema_id, NEW.owner_id,
+                proxiima_core.lexical_tsv(proxiima_core.lexical_config(),
+                    proxiima_core.lexical_join(VARIADIC ARRAY[NULLIF(NEW.title, ''), NULLIF(NEW.text, '')])))
+        ON CONFLICT (memory_id) DO UPDATE
+           SET schema_id = EXCLUDED.schema_id, search_tsv = EXCLUDED.search_tsv,
+               lexical_language = EXCLUDED.lexical_language;
+    END IF;
     PERFORM set_config('app.proxiima_scope', COALESCE(previous_scope, ''), true);
     RETURN NEW;
 END
@@ -5171,6 +5219,7 @@ REVOKE ALL ON FUNCTION proxiima_core.goal_grants_held() FROM PUBLIC;
 -- `Causa.goal_publication_read_admitted` and `Causa.goal_work_read_admitted`.
 -- The projection starts with the subject index.
 -- The result contains no unpublished current-head identity or ancestor payload.
+-- A forgotten Goal opens no route, in no scope, as a forgotten memory has none.
 CREATE OR REPLACE FUNCTION proxiima_core.goal_memory_read_routes()
 RETURNS TABLE(memory_t uuid, memory_handle uuid, owner_id uuid, goal_handle uuid, controller_owner uuid)
 LANGUAGE sql STABLE SECURITY DEFINER
@@ -5182,6 +5231,7 @@ AS $function$
           JOIN proxiima_core.goal_head h ON h.handle = a.goal_handle
            AND h.authority_generation = a.controller_generation
          WHERE current_setting('app.proxiima_scope', true) = 'owner'
+           AND h.forgotten_at IS NULL
         UNION ALL
         SELECT h.handle,
                CASE
@@ -5192,6 +5242,7 @@ AS $function$
                h.owner_id, h.authority_generation
           FROM proxiima_core.goal_head h
          WHERE current_setting('app.proxiima_scope', true) = 'owner'
+           AND h.forgotten_at IS NULL
            AND NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL
            AND h.owner_id = ANY(COALESCE(NULLIF(current_setting('app.owner', true), '')::uuid[], '{}'))
     ), audience AS (
@@ -5284,6 +5335,7 @@ AS $function$
           JOIN proxiima_core.goal_grant_subjects() s ON s.subject_id = a.subject_id
          WHERE current_setting('app.proxiima_scope', true) = 'owner'
            AND g.t = candidate_t
+           AND g.forgotten_at IS NULL
            AND s.reads_goal
            AND (a.expires_at IS NULL OR a.expires_at > statement_timestamp())
     )
@@ -5306,6 +5358,7 @@ AS $function$
           JOIN proxiima_core.goal c ON c.parent_handle = p.handle AND c.owner_id = p.owner_id
           JOIN proxiima_core.goal_head ch ON ch.handle = c.handle AND ch.t = c.t
          WHERE p.handle = parent
+           AND p.forgotten_at IS NULL
            AND c.state = ANY (ARRAY['Active', 'InProgress', 'Paused']::proxiima_core.goal_state[])
            AND (p.owner_id = ANY (COALESCE(NULLIF(current_setting('app.read_goal', true), '')::uuid[], '{}'::uuid[]))
                 OR proxiima_core.goal_read_admitted(p.t))
@@ -6514,11 +6567,11 @@ IF do_recency AND do_rescue THEN
                  OR proxiima_core.memory_created_at(p.memory_id) <= $5)
             AND ($6::uuid IS NULL OR p.memory_id < $6)
             AND (num_nonnulls($13::timestamptz, $14::timestamptz) = 0
-                 OR EXISTS (SELECT 1 FROM (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.goal) m WHERE m.t = p.memory_id AND (($13 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $13)
+                 OR EXISTS (SELECT 1 FROM (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.live_goal) m WHERE m.t = p.memory_id AND (($13 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $13)
                     AND ($14 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) <= $14) AND (m.schema_id <> ''core/utterance-v1'' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))) ORDER BY p.owner_id, p.schema_id, p.memory_id DESC LIMIT LEAST($2::bigint * 4, 4000)) page ORDER BY page.t DESC LIMIT LEAST($2::bigint * 4, 4000))
          SELECT tp.t, tp.schema_id, tp.lexical_score, (admitted.ok IS NOT NULL) AS admitted
            FROM top_proj tp
-           LEFT JOIN LATERAL (SELECT 1 AS ok FROM (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.goal) authorized_memory WHERE authorized_memory.t = tp.t AND (authorized_memory.schema_id <> ''core/decision-v1'' OR authorized_memory.owner_id = ANY((SELECT proxiima_core.search_owner_ids())::uuid[])) AND (authorized_memory.owner_id = ANY($7::uuid[]) OR (NULLIF(current_setting(''app.goal_subject'', true), '''') IS NOT NULL AND authorized_memory.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_ids() WHERE owner_id=ANY($7::uuid[])))) AND ($11::text IS NULL OR authorized_memory.kind::text = $11) AND (NOT $10::boolean OR (NULLIF(current_setting(''app.goal_subject'', true), '''') IS NOT NULL AND authorized_memory.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads())) OR EXISTS (SELECT 1 FROM proxiima_core.goal_head authorized_head WHERE authorized_head.owner_id = authorized_memory.owner_id AND authorized_head.t = authorized_memory.t AND authorized_head.handle = authorized_memory.handle)) LIMIT 1) admitted ON true
+           LEFT JOIN LATERAL (SELECT 1 AS ok FROM (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.live_goal) authorized_memory WHERE authorized_memory.t = tp.t AND (authorized_memory.schema_id <> ''core/decision-v1'' OR authorized_memory.owner_id = ANY((SELECT proxiima_core.search_owner_ids())::uuid[])) AND (authorized_memory.owner_id = ANY($7::uuid[]) OR (NULLIF(current_setting(''app.goal_subject'', true), '''') IS NOT NULL AND authorized_memory.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_ids() WHERE owner_id=ANY($7::uuid[])))) AND ($11::text IS NULL OR authorized_memory.kind::text = $11) AND (NOT $10::boolean OR (NULLIF(current_setting(''app.goal_subject'', true), '''') IS NOT NULL AND authorized_memory.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads())) OR EXISTS (SELECT 1 FROM proxiima_core.goal_head authorized_head WHERE authorized_head.owner_id = authorized_memory.owner_id AND authorized_head.t = authorized_memory.t AND authorized_head.handle = authorized_memory.handle)) LIMIT 1) admitted ON true
           ORDER BY tp.t DESC' USING analyzed, stage_limit, requested_tags, since_time, until_time, before_id, requested_owners, requested_schemas, rescue, heads_only, requested_kind, tag_all, observed_since, observed_until, exact_tsq, rescue_tsq, word_tsqs LOOP
         stage_seen := stage_seen + 1;
         IF rec.admitted THEN
@@ -6563,8 +6616,8 @@ IF do_recency AND do_rescue THEN
                  OR proxiima_core.memory_created_at(p.memory_id) <= $5)
             AND ($6::uuid IS NULL OR p.memory_id < $6)
             AND (num_nonnulls($13::timestamptz, $14::timestamptz) = 0
-                 OR EXISTS (SELECT 1 FROM (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.goal) m WHERE m.t = p.memory_id AND (($13 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $13)
-                    AND ($14 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) <= $14) AND (m.schema_id <> ''core/utterance-v1'' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))) AND EXISTS (SELECT 1 FROM (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.goal) authorized_memory WHERE authorized_memory.t = p.memory_id AND (authorized_memory.schema_id <> ''core/decision-v1'' OR authorized_memory.owner_id = ANY((SELECT proxiima_core.search_owner_ids())::uuid[])) AND (authorized_memory.owner_id = ANY($7::uuid[]) OR (NULLIF(current_setting(''app.goal_subject'', true), '''') IS NOT NULL AND authorized_memory.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_ids() WHERE owner_id=ANY($7::uuid[])))) AND ($11::text IS NULL OR authorized_memory.kind::text = $11) AND (NOT $10::boolean OR (NULLIF(current_setting(''app.goal_subject'', true), '''') IS NOT NULL AND authorized_memory.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads())) OR EXISTS (SELECT 1 FROM proxiima_core.goal_head authorized_head WHERE authorized_head.owner_id = authorized_memory.owner_id AND authorized_head.t = authorized_memory.t AND authorized_head.handle = authorized_memory.handle))) ORDER BY p.owner_id, p.schema_id, p.memory_id DESC LIMIT $2::bigint) page ORDER BY page.t DESC LIMIT $2::bigint' USING analyzed, stage_limit, requested_tags, since_time, until_time, before_id, requested_owners, requested_schemas, rescue, heads_only, requested_kind, tag_all, observed_since, observed_until, exact_tsq, rescue_tsq, word_tsqs;
+                 OR EXISTS (SELECT 1 FROM (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.live_goal) m WHERE m.t = p.memory_id AND (($13 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $13)
+                    AND ($14 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) <= $14) AND (m.schema_id <> ''core/utterance-v1'' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))) AND EXISTS (SELECT 1 FROM (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.live_goal) authorized_memory WHERE authorized_memory.t = p.memory_id AND (authorized_memory.schema_id <> ''core/decision-v1'' OR authorized_memory.owner_id = ANY((SELECT proxiima_core.search_owner_ids())::uuid[])) AND (authorized_memory.owner_id = ANY($7::uuid[]) OR (NULLIF(current_setting(''app.goal_subject'', true), '''') IS NOT NULL AND authorized_memory.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_ids() WHERE owner_id=ANY($7::uuid[])))) AND ($11::text IS NULL OR authorized_memory.kind::text = $11) AND (NOT $10::boolean OR (NULLIF(current_setting(''app.goal_subject'', true), '''') IS NOT NULL AND authorized_memory.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads())) OR EXISTS (SELECT 1 FROM proxiima_core.goal_head authorized_head WHERE authorized_head.owner_id = authorized_memory.owner_id AND authorized_head.t = authorized_memory.t AND authorized_head.handle = authorized_memory.handle))) ORDER BY p.owner_id, p.schema_id, p.memory_id DESC LIMIT $2::bigint) page ORDER BY page.t DESC LIMIT $2::bigint' USING analyzed, stage_limit, requested_tags, since_time, until_time, before_id, requested_owners, requested_schemas, rescue, heads_only, requested_kind, tag_all, observed_since, observed_until, exact_tsq, rescue_tsq, word_tsqs;
         GET DIAGNOSTICS stage_count = ROW_COUNT;
     END IF;
         RETURN;
@@ -6601,11 +6654,11 @@ IF exact_tsq IS NOT NULL AND exact_tsq <> ''::tsquery THEN
                  OR proxiima_core.memory_created_at(p.memory_id) <= $5)
             AND ($6::uuid IS NULL OR p.memory_id < $6)
             AND (num_nonnulls($13::timestamptz, $14::timestamptz) = 0
-                 OR EXISTS (SELECT 1 FROM (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.goal) m WHERE m.t = p.memory_id AND (($13 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $13)
+                 OR EXISTS (SELECT 1 FROM (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.live_goal) m WHERE m.t = p.memory_id AND (($13 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $13)
                     AND ($14 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) <= $14) AND (m.schema_id <> ''core/utterance-v1'' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))) ORDER BY p.owner_id, p.schema_id, p.memory_id DESC LIMIT LEAST($2::bigint * 4, 4000)) page ORDER BY page.t DESC LIMIT LEAST($2::bigint * 4, 4000))
          SELECT tp.t, tp.schema_id, tp.lexical_score, (admitted.ok IS NOT NULL) AS admitted
            FROM top_proj tp
-           LEFT JOIN LATERAL (SELECT 1 AS ok FROM (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.goal) authorized_memory WHERE authorized_memory.t = tp.t AND (authorized_memory.schema_id <> ''core/decision-v1'' OR authorized_memory.owner_id = ANY((SELECT proxiima_core.search_owner_ids())::uuid[])) AND (authorized_memory.owner_id = ANY($7::uuid[]) OR (NULLIF(current_setting(''app.goal_subject'', true), '''') IS NOT NULL AND authorized_memory.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_ids() WHERE owner_id=ANY($7::uuid[])))) AND ($11::text IS NULL OR authorized_memory.kind::text = $11) AND (NOT $10::boolean OR (NULLIF(current_setting(''app.goal_subject'', true), '''') IS NOT NULL AND authorized_memory.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads())) OR EXISTS (SELECT 1 FROM proxiima_core.goal_head authorized_head WHERE authorized_head.owner_id = authorized_memory.owner_id AND authorized_head.t = authorized_memory.t AND authorized_head.handle = authorized_memory.handle)) LIMIT 1) admitted ON true
+           LEFT JOIN LATERAL (SELECT 1 AS ok FROM (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.live_goal) authorized_memory WHERE authorized_memory.t = tp.t AND (authorized_memory.schema_id <> ''core/decision-v1'' OR authorized_memory.owner_id = ANY((SELECT proxiima_core.search_owner_ids())::uuid[])) AND (authorized_memory.owner_id = ANY($7::uuid[]) OR (NULLIF(current_setting(''app.goal_subject'', true), '''') IS NOT NULL AND authorized_memory.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_ids() WHERE owner_id=ANY($7::uuid[])))) AND ($11::text IS NULL OR authorized_memory.kind::text = $11) AND (NOT $10::boolean OR (NULLIF(current_setting(''app.goal_subject'', true), '''') IS NOT NULL AND authorized_memory.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads())) OR EXISTS (SELECT 1 FROM proxiima_core.goal_head authorized_head WHERE authorized_head.owner_id = authorized_memory.owner_id AND authorized_head.t = authorized_memory.t AND authorized_head.handle = authorized_memory.handle)) LIMIT 1) admitted ON true
           ORDER BY tp.t DESC' ELSE 'WITH lang_tsq AS MATERIALIZED (
              SELECT l.config, websearch_to_tsquery(l.config, $1) AS tsq
                FROM proxiima_core.lexical_languages l
@@ -6628,11 +6681,11 @@ IF exact_tsq IS NOT NULL AND exact_tsq <> ''::tsquery THEN
                  OR proxiima_core.memory_created_at(p.memory_id) <= $5)
             AND ($6::uuid IS NULL OR p.memory_id < $6)
             AND (num_nonnulls($13::timestamptz, $14::timestamptz) = 0
-                 OR EXISTS (SELECT 1 FROM (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.goal) m WHERE m.t = p.memory_id AND (($13 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $13)
+                 OR EXISTS (SELECT 1 FROM (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.live_goal) m WHERE m.t = p.memory_id AND (($13 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $13)
                     AND ($14 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) <= $14) AND (m.schema_id <> ''core/utterance-v1'' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))) ORDER BY lexical_score DESC, p.memory_id DESC LIMIT LEAST($2::bigint * 4, 4000))
          SELECT tp.t, tp.schema_id, tp.lexical_score, (admitted.ok IS NOT NULL) AS admitted
            FROM top_proj tp
-           LEFT JOIN LATERAL (SELECT 1 AS ok FROM (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.goal) authorized_memory WHERE authorized_memory.t = tp.t AND (authorized_memory.schema_id <> ''core/decision-v1'' OR authorized_memory.owner_id = ANY((SELECT proxiima_core.search_owner_ids())::uuid[])) AND (authorized_memory.owner_id = ANY($7::uuid[]) OR (NULLIF(current_setting(''app.goal_subject'', true), '''') IS NOT NULL AND authorized_memory.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_ids() WHERE owner_id=ANY($7::uuid[])))) AND ($11::text IS NULL OR authorized_memory.kind::text = $11) AND (NOT $10::boolean OR (NULLIF(current_setting(''app.goal_subject'', true), '''') IS NOT NULL AND authorized_memory.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads())) OR EXISTS (SELECT 1 FROM proxiima_core.goal_head authorized_head WHERE authorized_head.owner_id = authorized_memory.owner_id AND authorized_head.t = authorized_memory.t AND authorized_head.handle = authorized_memory.handle)) LIMIT 1) admitted ON true
+           LEFT JOIN LATERAL (SELECT 1 AS ok FROM (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.live_goal) authorized_memory WHERE authorized_memory.t = tp.t AND (authorized_memory.schema_id <> ''core/decision-v1'' OR authorized_memory.owner_id = ANY((SELECT proxiima_core.search_owner_ids())::uuid[])) AND (authorized_memory.owner_id = ANY($7::uuid[]) OR (NULLIF(current_setting(''app.goal_subject'', true), '''') IS NOT NULL AND authorized_memory.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_ids() WHERE owner_id=ANY($7::uuid[])))) AND ($11::text IS NULL OR authorized_memory.kind::text = $11) AND (NOT $10::boolean OR (NULLIF(current_setting(''app.goal_subject'', true), '''') IS NOT NULL AND authorized_memory.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads())) OR EXISTS (SELECT 1 FROM proxiima_core.goal_head authorized_head WHERE authorized_head.owner_id = authorized_memory.owner_id AND authorized_head.t = authorized_memory.t AND authorized_head.handle = authorized_memory.handle)) LIMIT 1) admitted ON true
           ORDER BY tp.lexical_score DESC, tp.t DESC' END USING analyzed, stage_limit, requested_tags, since_time, until_time, before_id, requested_owners, requested_schemas, rescue, heads_only, requested_kind, tag_all, observed_since, observed_until, exact_tsq, rescue_tsq, word_tsqs LOOP
         stage_seen := stage_seen + 1;
         IF rec.admitted THEN
@@ -6673,8 +6726,8 @@ IF exact_tsq IS NOT NULL AND exact_tsq <> ''::tsquery THEN
                  OR proxiima_core.memory_created_at(p.memory_id) <= $5)
             AND ($6::uuid IS NULL OR p.memory_id < $6)
             AND (num_nonnulls($13::timestamptz, $14::timestamptz) = 0
-                 OR EXISTS (SELECT 1 FROM (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.goal) m WHERE m.t = p.memory_id AND (($13 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $13)
-                    AND ($14 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) <= $14) AND (m.schema_id <> ''core/utterance-v1'' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))) AND EXISTS (SELECT 1 FROM (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.goal) authorized_memory WHERE authorized_memory.t = p.memory_id AND (authorized_memory.schema_id <> ''core/decision-v1'' OR authorized_memory.owner_id = ANY((SELECT proxiima_core.search_owner_ids())::uuid[])) AND (authorized_memory.owner_id = ANY($7::uuid[]) OR (NULLIF(current_setting(''app.goal_subject'', true), '''') IS NOT NULL AND authorized_memory.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_ids() WHERE owner_id=ANY($7::uuid[])))) AND ($11::text IS NULL OR authorized_memory.kind::text = $11) AND (NOT $10::boolean OR (NULLIF(current_setting(''app.goal_subject'', true), '''') IS NOT NULL AND authorized_memory.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads())) OR EXISTS (SELECT 1 FROM proxiima_core.goal_head authorized_head WHERE authorized_head.owner_id = authorized_memory.owner_id AND authorized_head.t = authorized_memory.t AND authorized_head.handle = authorized_memory.handle))) ORDER BY p.owner_id, p.schema_id, p.memory_id DESC LIMIT $2::bigint) page ORDER BY page.t DESC LIMIT $2::bigint' ELSE 'WITH lang_tsq AS MATERIALIZED (
+                 OR EXISTS (SELECT 1 FROM (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.live_goal) m WHERE m.t = p.memory_id AND (($13 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $13)
+                    AND ($14 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) <= $14) AND (m.schema_id <> ''core/utterance-v1'' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))) AND EXISTS (SELECT 1 FROM (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.live_goal) authorized_memory WHERE authorized_memory.t = p.memory_id AND (authorized_memory.schema_id <> ''core/decision-v1'' OR authorized_memory.owner_id = ANY((SELECT proxiima_core.search_owner_ids())::uuid[])) AND (authorized_memory.owner_id = ANY($7::uuid[]) OR (NULLIF(current_setting(''app.goal_subject'', true), '''') IS NOT NULL AND authorized_memory.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_ids() WHERE owner_id=ANY($7::uuid[])))) AND ($11::text IS NULL OR authorized_memory.kind::text = $11) AND (NOT $10::boolean OR (NULLIF(current_setting(''app.goal_subject'', true), '''') IS NOT NULL AND authorized_memory.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads())) OR EXISTS (SELECT 1 FROM proxiima_core.goal_head authorized_head WHERE authorized_head.owner_id = authorized_memory.owner_id AND authorized_head.t = authorized_memory.t AND authorized_head.handle = authorized_memory.handle))) ORDER BY p.owner_id, p.schema_id, p.memory_id DESC LIMIT $2::bigint) page ORDER BY page.t DESC LIMIT $2::bigint' ELSE 'WITH lang_tsq AS MATERIALIZED (
              SELECT l.config, websearch_to_tsquery(l.config, $1) AS tsq
                FROM proxiima_core.lexical_languages l
          )
@@ -6696,8 +6749,8 @@ IF exact_tsq IS NOT NULL AND exact_tsq <> ''::tsquery THEN
                  OR proxiima_core.memory_created_at(p.memory_id) <= $5)
             AND ($6::uuid IS NULL OR p.memory_id < $6)
             AND (num_nonnulls($13::timestamptz, $14::timestamptz) = 0
-                 OR EXISTS (SELECT 1 FROM (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.goal) m WHERE m.t = p.memory_id AND (($13 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $13)
-                    AND ($14 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) <= $14) AND (m.schema_id <> ''core/utterance-v1'' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))) AND EXISTS (SELECT 1 FROM (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.goal) authorized_memory WHERE authorized_memory.t = p.memory_id AND (authorized_memory.schema_id <> ''core/decision-v1'' OR authorized_memory.owner_id = ANY((SELECT proxiima_core.search_owner_ids())::uuid[])) AND (authorized_memory.owner_id = ANY($7::uuid[]) OR (NULLIF(current_setting(''app.goal_subject'', true), '''') IS NOT NULL AND authorized_memory.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_ids() WHERE owner_id=ANY($7::uuid[])))) AND ($11::text IS NULL OR authorized_memory.kind::text = $11) AND (NOT $10::boolean OR (NULLIF(current_setting(''app.goal_subject'', true), '''') IS NOT NULL AND authorized_memory.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads())) OR EXISTS (SELECT 1 FROM proxiima_core.goal_head authorized_head WHERE authorized_head.owner_id = authorized_memory.owner_id AND authorized_head.t = authorized_memory.t AND authorized_head.handle = authorized_memory.handle)))
+                 OR EXISTS (SELECT 1 FROM (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.live_goal) m WHERE m.t = p.memory_id AND (($13 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $13)
+                    AND ($14 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) <= $14) AND (m.schema_id <> ''core/utterance-v1'' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))) AND EXISTS (SELECT 1 FROM (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.live_goal) authorized_memory WHERE authorized_memory.t = p.memory_id AND (authorized_memory.schema_id <> ''core/decision-v1'' OR authorized_memory.owner_id = ANY((SELECT proxiima_core.search_owner_ids())::uuid[])) AND (authorized_memory.owner_id = ANY($7::uuid[]) OR (NULLIF(current_setting(''app.goal_subject'', true), '''') IS NOT NULL AND authorized_memory.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_ids() WHERE owner_id=ANY($7::uuid[])))) AND ($11::text IS NULL OR authorized_memory.kind::text = $11) AND (NOT $10::boolean OR (NULLIF(current_setting(''app.goal_subject'', true), '''') IS NOT NULL AND authorized_memory.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads())) OR EXISTS (SELECT 1 FROM proxiima_core.goal_head authorized_head WHERE authorized_head.owner_id = authorized_memory.owner_id AND authorized_head.t = authorized_memory.t AND authorized_head.handle = authorized_memory.handle)))
           ORDER BY lexical_score DESC, p.memory_id DESC
           LIMIT $2' END USING analyzed, stage_limit, requested_tags, since_time, until_time, before_id, requested_owners, requested_schemas, rescue, heads_only, requested_kind, tag_all, observed_since, observed_until, exact_tsq, rescue_tsq, word_tsqs;
         GET DIAGNOSTICS stage_count = ROW_COUNT;
@@ -6746,7 +6799,7 @@ stage_limit := candidate_limit - exact_count;
                  OR proxiima_core.memory_created_at(p.memory_id) <= $5)
             AND ($6::uuid IS NULL OR p.memory_id < $6)
             AND (num_nonnulls($13::timestamptz, $14::timestamptz) = 0
-                 OR EXISTS (SELECT 1 FROM (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.goal) m WHERE m.t = p.memory_id AND (($13 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $13)
+                 OR EXISTS (SELECT 1 FROM (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.live_goal) m WHERE m.t = p.memory_id AND (($13 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $13)
                     AND ($14 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) <= $14) AND (m.schema_id <> ''core/utterance-v1'' OR m.occurred_at <> proxiima_core.memory_created_at(m.t)))))), word_sets AS MATERIALIZED (
              SELECT words, count(*) FILTER (WHERE counted AND exact_score IS NULL) AS rows
                FROM matched GROUP BY words
@@ -6776,7 +6829,7 @@ stage_limit := candidate_limit - exact_count;
           WHERE true ORDER BY lexical_score DESC, p.memory_id DESC LIMIT LEAST($2::bigint * 4, 4000))
          SELECT tp.t, tp.schema_id, tp.lexical_score, (admitted.ok IS NOT NULL) AS admitted
            FROM top_proj tp
-           LEFT JOIN LATERAL (SELECT 1 AS ok FROM (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.goal) authorized_memory WHERE authorized_memory.t = tp.t AND (authorized_memory.schema_id <> ''core/decision-v1'' OR authorized_memory.owner_id = ANY((SELECT proxiima_core.search_owner_ids())::uuid[])) AND (authorized_memory.owner_id = ANY($7::uuid[]) OR (NULLIF(current_setting(''app.goal_subject'', true), '''') IS NOT NULL AND authorized_memory.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_ids() WHERE owner_id=ANY($7::uuid[])))) AND ($11::text IS NULL OR authorized_memory.kind::text = $11) AND (NOT $10::boolean OR (NULLIF(current_setting(''app.goal_subject'', true), '''') IS NOT NULL AND authorized_memory.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads())) OR EXISTS (SELECT 1 FROM proxiima_core.goal_head authorized_head WHERE authorized_head.owner_id = authorized_memory.owner_id AND authorized_head.t = authorized_memory.t AND authorized_head.handle = authorized_memory.handle)) LIMIT 1) admitted ON true
+           LEFT JOIN LATERAL (SELECT 1 AS ok FROM (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.live_goal) authorized_memory WHERE authorized_memory.t = tp.t AND (authorized_memory.schema_id <> ''core/decision-v1'' OR authorized_memory.owner_id = ANY((SELECT proxiima_core.search_owner_ids())::uuid[])) AND (authorized_memory.owner_id = ANY($7::uuid[]) OR (NULLIF(current_setting(''app.goal_subject'', true), '''') IS NOT NULL AND authorized_memory.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_ids() WHERE owner_id=ANY($7::uuid[])))) AND ($11::text IS NULL OR authorized_memory.kind::text = $11) AND (NOT $10::boolean OR (NULLIF(current_setting(''app.goal_subject'', true), '''') IS NOT NULL AND authorized_memory.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads())) OR EXISTS (SELECT 1 FROM proxiima_core.goal_head authorized_head WHERE authorized_head.owner_id = authorized_memory.owner_id AND authorized_head.t = authorized_memory.t AND authorized_head.handle = authorized_memory.handle)) LIMIT 1) admitted ON true
           ORDER BY tp.lexical_score DESC, tp.t DESC' USING analyzed, stage_limit, requested_tags, since_time, until_time, before_id, requested_owners, requested_schemas, rescue, heads_only, requested_kind, tag_all, observed_since, observed_until, exact_tsq, rescue_tsq, word_tsqs LOOP
         stage_seen := stage_seen + 1;
         IF rec.admitted THEN
@@ -6806,7 +6859,7 @@ stage_limit := candidate_limit - exact_count;
                  OR proxiima_core.memory_created_at(p.memory_id) <= $5)
             AND ($6::uuid IS NULL OR p.memory_id < $6)
             AND (num_nonnulls($13::timestamptz, $14::timestamptz) = 0
-                 OR EXISTS (SELECT 1 FROM (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.goal) m WHERE m.t = p.memory_id AND (($13 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $13)
+                 OR EXISTS (SELECT 1 FROM (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.live_goal) m WHERE m.t = p.memory_id AND (($13 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $13)
                     AND ($14 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) <= $14) AND (m.schema_id <> ''core/utterance-v1'' OR m.occurred_at <> proxiima_core.memory_created_at(m.t)))))), word_sets AS MATERIALIZED (
              SELECT words, count(*) FILTER (WHERE counted AND exact_score IS NULL) AS rows
                FROM matched GROUP BY words
@@ -6833,7 +6886,7 @@ stage_limit := candidate_limit - exact_count;
                 )::real AS lexical_score
            FROM matched p
            LEFT JOIN word_shares s ON s.words = p.words
-          WHERE true AND EXISTS (SELECT 1 FROM (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.goal) authorized_memory WHERE authorized_memory.t = p.memory_id AND (authorized_memory.schema_id <> ''core/decision-v1'' OR authorized_memory.owner_id = ANY((SELECT proxiima_core.search_owner_ids())::uuid[])) AND (authorized_memory.owner_id = ANY($7::uuid[]) OR (NULLIF(current_setting(''app.goal_subject'', true), '''') IS NOT NULL AND authorized_memory.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_ids() WHERE owner_id=ANY($7::uuid[])))) AND ($11::text IS NULL OR authorized_memory.kind::text = $11) AND (NOT $10::boolean OR (NULLIF(current_setting(''app.goal_subject'', true), '''') IS NOT NULL AND authorized_memory.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads())) OR EXISTS (SELECT 1 FROM proxiima_core.goal_head authorized_head WHERE authorized_head.owner_id = authorized_memory.owner_id AND authorized_head.t = authorized_memory.t AND authorized_head.handle = authorized_memory.handle)))
+          WHERE true AND EXISTS (SELECT 1 FROM (SELECT t, handle, NULL::proxiima_core.memory_kind AS kind, owner_id, schema_id, NULL::timestamptz AS occurred_at, "by", via FROM proxiima_core.live_goal) authorized_memory WHERE authorized_memory.t = p.memory_id AND (authorized_memory.schema_id <> ''core/decision-v1'' OR authorized_memory.owner_id = ANY((SELECT proxiima_core.search_owner_ids())::uuid[])) AND (authorized_memory.owner_id = ANY($7::uuid[]) OR (NULLIF(current_setting(''app.goal_subject'', true), '''') IS NOT NULL AND authorized_memory.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_ids() WHERE owner_id=ANY($7::uuid[])))) AND ($11::text IS NULL OR authorized_memory.kind::text = $11) AND (NOT $10::boolean OR (NULLIF(current_setting(''app.goal_subject'', true), '''') IS NOT NULL AND authorized_memory.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads())) OR EXISTS (SELECT 1 FROM proxiima_core.goal_head authorized_head WHERE authorized_head.owner_id = authorized_memory.owner_id AND authorized_head.t = authorized_memory.t AND authorized_head.handle = authorized_memory.handle)))
           ORDER BY lexical_score DESC, p.memory_id DESC
           LIMIT $2' USING analyzed, stage_limit, requested_tags, since_time, until_time, before_id, requested_owners, requested_schemas, rescue, heads_only, requested_kind, tag_all, observed_since, observed_until, exact_tsq, rescue_tsq, word_tsqs;
         GET DIAGNOSTICS stage_count = ROW_COUNT;

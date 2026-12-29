@@ -17,10 +17,23 @@ CREATE OR REPLACE VIEW proxiima_core.live_memory WITH (security_invoker = true) 
 SELECT * FROM proxiima_core.memory_including_forgotten WHERE forgotten_at IS NULL;
 COMMENT ON VIEW proxiima_core.live_memory IS 'Core''s read of the memories that are not forgotten, under the caller''s row security. Not part of the SQL contract for spiices and hosts.';
 
--- The definer roles of search and Goal visibility read memory through the
--- views; they hold SELECT on the table already.
+-- What `live_memory` is for memories. The row policy of `goal` hides a forgotten
+-- Goal in owner scope; a statement of the platform scope or of a definer role
+-- reads this view.
+CREATE OR REPLACE VIEW proxiima_core.live_goal WITH (security_invoker = true) AS
+SELECT handle, t, owner_id, schema_id, title, text, state, edit_request, request_id,
+       close_fact_t, assignment_t, write_act_t, dependency_t, evidence_t, evidence_cleared,
+       motivated_by, "by", via, parent_handle, follows_handle, prerequisite_handles,
+       change_kind, change_pending, change_reason, change_note, embed_text
+  FROM proxiima_core.goal
+ WHERE forgotten_at IS NULL;
+COMMENT ON VIEW proxiima_core.live_goal IS 'Core''s read of the Goal versions that are not forgotten, under the caller''s row security. Not part of the SQL contract for spiices and hosts.';
+
+-- The definer roles of search and Goal visibility read through the views; they
+-- hold SELECT on the tables already.
 GRANT SELECT ON proxiima_core.live_memory, proxiima_core.memory_including_forgotten
     TO proxiima_search, proxiima_goal_reader;
+GRANT SELECT ON proxiima_core.live_goal TO proxiima_search;
 
 -- Read-only views for SQL a spiice or host owns: its views and trigger
 -- functions. Their columns are the contract; core's tables are not.

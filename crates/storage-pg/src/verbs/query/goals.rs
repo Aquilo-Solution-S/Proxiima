@@ -149,6 +149,7 @@ const EVIDENCE_IN_FORCE: &str = " CROSS JOIN LATERAL (SELECT \
 const PREREQUISITE_STATES: &str = concat!(
     "ARRAY(SELECT ",
     crate::verbs::goal_write::prerequisites::prerequisite_head_state!(
+        live,
         "g.owner_id",
         "declared.handle"
     ),
@@ -161,6 +162,7 @@ const PREREQUISITE_STATES: &str = concat!(
 const FOLLOWS_SHOWN: &str = concat!(
     "CASE WHEN ",
     crate::verbs::goal_write::prerequisites::prerequisite_head_state!(
+        live,
         "g.owner_id",
         "g.follows_handle"
     ),

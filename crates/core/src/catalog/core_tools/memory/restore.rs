@@ -1,17 +1,15 @@
 use crate::catalog::{OmittedSpace, Replay, ToolEffect};
 use crate::protocol::tool as protocol_tool;
-use crate::{Tool, ToolCtx, ToolError};
+use crate::{GoalId, Tool, ToolCtx, ToolError};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct RestoreArgs {
-    #[schemars(description = "Memory UUID.")]
+    #[schemars(description = "Memory or Goal UUID.")]
     pub memory: String,
     #[serde(default)]
-    #[schemars(
-        description = "Memory space key from core_memory_spaces. Omit for the memory's own space."
-    )]
+    #[schemars(description = "Space key from core_memory_spaces. Omit for its own.")]
     pub space: Option<String>,
 }
 
@@ -32,8 +30,8 @@ pub struct RestoreTool;
 impl Tool for RestoreTool {
     const OPEN_WORLD: bool = false;
     const NAME: &'static str = protocol_tool::CORE_RESTORE;
-    const TITLE: &'static str = "Restore a memory";
-    const DESCRIPTION: &'static str = "Bring back a forgotten memory; a live one is unchanged.";
+    const TITLE: &'static str = "Restore a memory or Goal";
+    const DESCRIPTION: &'static str = "Bring back what core_forget hid; a live one stays.";
     const EFFECT: Option<ToolEffect> = Some(ToolEffect::Additive(Replay::Idempotent));
     const OMITTED_SPACE: OmittedSpace = OmittedSpace::Memory;
     type Args = RestoreArgs;
@@ -44,21 +42,23 @@ impl Tool for RestoreTool {
         args: RestoreArgs,
     ) -> futures::future::BoxFuture<'static, Result<RestoreOutput, ToolError>> {
         Box::pin(async move {
-            let memory_id = ctx.resolve_memory(&args.memory)?;
+            let named = ctx.resolve_memory(&args.memory)?;
+            let space = args
+                .space
+                .as_deref()
+                .map(|raw| super::super::memory_spaces::resolve_space_for_write(&ctx, Some(raw)))
+                .transpose()?;
+            let authz = space.as_ref().map_or(ctx.authz(), |(_, authz)| authz);
             let engine = ctx.engine();
-            let restored = match args.space.as_deref() {
-                Some(raw) => {
-                    let (space, authz) =
-                        super::super::memory_spaces::resolve_space_for_write(&ctx, Some(raw))?;
-                    engine
-                        .restore_memory(&authz, space.owner, memory_id)
-                        .await?
+            let goal = engine
+                .worked_goal(authz, GoalId::new(named.into_inner()))
+                .await?;
+            let restored = match (goal, &space) {
+                (Some(goal), _) => engine.restore_goal(authz, &goal).await?,
+                (None, Some((space, authz))) => {
+                    engine.restore_memory(authz, space.owner, named).await?
                 }
-                None => {
-                    engine
-                        .restore_memory_in_its_space(ctx.authz(), memory_id)
-                        .await?
-                }
+                (None, None) => engine.restore_memory_in_its_space(authz, named).await?,
             };
             Ok(RestoreOutput {
                 ok: true,

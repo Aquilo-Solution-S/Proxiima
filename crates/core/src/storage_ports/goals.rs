@@ -1,6 +1,3 @@
-use crate::OwnerId;
-use crate::OwnerScope;
-use crate::WriteSpaces;
 use crate::goal_collaboration::GoalEditPermit;
 use crate::read_models::ActiveGoalSummary;
 use crate::storage::StorageError;
@@ -10,6 +7,20 @@ use crate::verbs::goal_write::{
     DecomposeGoalOutcome, GoalReplayOutcome, GoalReplayRequest, GoalWriteOutcome,
     ModifyGoalAtomicRequest, TransitionGoalAtomicRequest,
 };
+use crate::{GoalHandle, GoalId, OwnerId, OwnerScope, SchemaId, WriteSpaces};
+
+/// What a Goal version, live or forgotten, says of itself, for the worker of
+/// its owner's Goals who forgets it, restores it or repeats a request about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredGoal {
+    pub owner: OwnerId,
+    pub series: GoalHandle,
+    /// The version read: the one named, or the head of the series named.
+    pub version: GoalId,
+    pub schema_id: SchemaId,
+    pub title: String,
+    pub text: Option<String>,
+}
 
 /// The Goal writes. Each queues every version it writes for the
 /// [`WriteSpaces`] of the Goals' owner, in the transaction that writes it, as
@@ -62,6 +73,32 @@ pub trait GoalWritePort: Send + Sync {
         spaces: &WriteSpaces,
         permit: &OwnerWritePermit,
     ) -> Result<DecomposeGoalOutcome, StorageError>;
+
+    /// The Goal version `named`, or the head of the series it names, among
+    /// those `owner_scope` reads. A forgotten one counts only for a scope that
+    /// reads its owner's Goals: a Goal grant shows none.
+    async fn goal_in_either_state(
+        &self,
+        owner_scope: Option<&OwnerScope>,
+        named: GoalId,
+    ) -> Result<Option<StoredGoal>, StorageError>;
+
+    /// Forget every version of a closed series
+    /// (`Proxiima.ForgetRestore.goalForgetAdmission`). A series that is absent
+    /// or forgotten already is not found.
+    async fn forget_goal(
+        &self,
+        goal: GoalHandle,
+        permit: &OwnerWritePermit,
+    ) -> Result<(), StorageError>;
+
+    /// Bring a forgotten series back. Answers whether it was forgotten.
+    async fn restore_goal(
+        &self,
+        goal: GoalHandle,
+        spaces: &WriteSpaces,
+        permit: &OwnerWritePermit,
+    ) -> Result<bool, StorageError>;
 }
 
 #[async_trait::async_trait]

@@ -1094,6 +1094,66 @@ async fn a_goal_moved_whole_keeps_the_evidence_of_every_version() {
     );
 }
 
+/// `Proxiima.ForgetRestore.goalMark`: a forgotten Goal moves whole into a new
+/// series, stays forgotten there with nothing derived, and comes back.
+#[tokio::test]
+async fn a_forgotten_goal_moves_forgotten() {
+    let (store, engine) = old_store("proxiima_goal_moved_forgotten").await;
+    let gone = create(&engine, &store, "gone", Vec::new()).await.goal_id;
+    engine
+        .transition_goal(
+            &store.authz,
+            &proxiima_core::GoalTransitionRequest {
+                transition: GoalTransitionKind::Abandon { note: None },
+                ..owner_pause(store.owner, gone)
+            },
+        )
+        .await
+        .unwrap();
+    let worked = engine.worked_goal(&store.authz, gone).await.unwrap();
+    engine
+        .forget_goal(&store.authz, &worked.expect("the owner works it"))
+        .await
+        .unwrap();
+    // The one series: its handle, versions, marks, search rows, sketches, jobs.
+    let series = async || -> (Uuid, i64, i64, i64, i64, i64) {
+        sqlx::query_as(
+            "SELECT h.handle, count(*),
+                    count(*) FILTER (WHERE g.forgotten_at = h.forgotten_at),
+                    count(p.memory_id), count(s.t),
+                    (SELECT count(*) FROM proxiima_core.embedding_jobs j
+                       JOIN proxiima_core.goal of_job ON of_job.t = j.entity_id
+                      WHERE of_job.handle = h.handle)
+               FROM proxiima_core.goal_head h
+               JOIN proxiima_core.goal g ON g.handle = h.handle
+               LEFT JOIN proxiima_core.goal_projection p ON p.memory_id = g.t
+               LEFT JOIN proxiima_core.sketch s ON s.t = g.t
+              WHERE h.owner_id = $1
+              GROUP BY h.handle",
+        )
+        .bind(store.owner.into_inner())
+        .fetch_one(&store.admin)
+        .await
+        .unwrap()
+    };
+    let before = series().await;
+    assert_eq!(before, (before.0, 2, 2, 0, 0, 0));
+    let engine = cut_over(&store, to_v2(evolve_whole))
+        .await
+        .expect("a whole move is admitted");
+    let after = series().await;
+    let moved = after.0;
+    assert_ne!(moved, before.0);
+    assert_eq!(after, (moved, 2, 2, 0, 0, 0));
+    let worked = engine
+        .worked_goal(&store.authz, GoalId::new(moved))
+        .await
+        .unwrap()
+        .expect("the owner works it");
+    assert!(engine.restore_goal(&store.authz, &worked).await.unwrap());
+    assert_eq!(series().await, (moved, 2, 0, 2, 2, 0));
+}
+
 /// #833: `MigrationPlacement::NEW` for each version parts the Goal: the start
 /// would read no evidence and the set would be a head again. The cutover is
 /// refused whole.

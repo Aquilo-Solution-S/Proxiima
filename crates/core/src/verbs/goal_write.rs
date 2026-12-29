@@ -332,6 +332,10 @@ pub struct GoalWriteOutcome {
     /// True when the same `(owner, request_id)` existed and the
     /// body matched — see docs/protocol.md
     pub idempotent_replay: bool,
+    /// The replay matched a forgotten Goal: nothing was written and it stays
+    /// forgotten.
+    #[serde(default)]
+    pub forgotten: bool,
 }
 
 pub use crate::verbs::idempotency::IdempotencyKey;

@@ -38,7 +38,7 @@ impl PriorVersion {
                     g.state, g.dependency_t, g.motivated_by, g.prerequisite_handles
                FROM proxiima_core.goal g
                JOIN proxiima_core.goal_head h ON h.handle = g.handle
-              WHERE g.t = $1 AND g.owner_id = $2",
+              WHERE g.t = $1 AND g.owner_id = $2 AND g.forgotten_at IS NULL",
         )
         .bind(goal_id.into_inner())
         .bind(owner.into_inner())
@@ -123,7 +123,7 @@ pub(super) async fn active_head_series(
                 EXISTS (SELECT 1 FROM proxiima_core.goal_head h
                          WHERE h.handle = g.handle AND h.t = g.t)
            FROM proxiima_core.goal g
-          WHERE g.t = $1 AND g.owner_id = $2",
+          WHERE g.t = $1 AND g.owner_id = $2 AND g.forgotten_at IS NULL",
     )
     .bind(goal_id.into_inner())
     .bind(owner.into_inner())

@@ -119,7 +119,9 @@ pub(crate) fn map_write_storage_error(
         StorageError::ConstraintViolation(message) | StorageError::Conflict(message) => {
             ProtocolError::invalid_argument(field, message)
         }
-        StorageError::GoalChildrenOpen { .. } | StorageError::BlobTooLarge { .. } => {
+        StorageError::GoalChildrenOpen { .. }
+        | StorageError::GoalNotForgettable(_)
+        | StorageError::BlobTooLarge { .. } => {
             ProtocolError::invalid_argument(field, err.to_string())
         }
         StorageError::Refused {

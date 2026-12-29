@@ -52,7 +52,8 @@ the previous release before landing it.
 A migration that drops, renames or retypes a column of `proxiima_core.memory`
 first drops `proxiima_core.live_memory` and
 `proxiima_core.memory_including_forgotten` (and `memory_version` if it lists the
-column); the definitions pass recreates them. A fresh test database does not
+column), and one of `proxiima_core.goal` first drops `proxiima_core.live_goal`;
+the definitions pass recreates them. A fresh test database does not
 show the omission, because the views do not exist yet when migrations run.
 
 Before retiring a Fact sidecar, run the erase-capable release with its host

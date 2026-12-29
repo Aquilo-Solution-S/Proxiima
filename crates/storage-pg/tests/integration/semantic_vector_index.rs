@@ -4408,9 +4408,8 @@ async fn fresh_namespace_cutover_rebuilds_heads_superseded_and_goal_versions_via
     Ok(())
 }
 
-/// A Goal version is never forgotten, so each one whose vector the index lost
-/// is queued again, as a superseded memory's is. A reconcile finds only the
-/// current one.
+/// Each version of a live Goal whose vector the index lost is queued again, as
+/// a superseded memory's is. A reconcile finds only the current one.
 #[tokio::test]
 async fn every_version_of_a_goal_whose_vector_the_index_lost_is_queued_again() -> TestResult {
     let index = Arc::new(InMemoryVectorIndex::default());

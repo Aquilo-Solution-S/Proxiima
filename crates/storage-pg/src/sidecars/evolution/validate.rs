@@ -451,6 +451,18 @@ fn validate_retained_state(
                 "Goal target attribution must come from a mapped contributor",
             ));
         }
+        // A target series holds each source series whole, so one version
+        // decides for its series.
+        if input
+            .goals
+            .iter()
+            .filter(|g| sources.contains(&g.id().into_inner()))
+            .any(|g| g.forgotten_at.is_some() != target.source.forgotten_at.is_some())
+        {
+            return Err(refused(
+                "schema migration cannot merge live and forgotten Goals",
+            ));
+        }
         if input
             .goals
             .iter()
@@ -1107,16 +1119,15 @@ mod tests {
         assert_eq!(disagreements(&placements), vec![planted]);
     }
 
-    /// Two one-version Goals merged into one target; the second states the
-    /// first's evidence or none.
-    fn merge(same_evidence: bool) -> Result<(), proxiima_core::StorageError> {
+    /// Two one-version Goals that state the same evidence merged into one
+    /// target, the second changed by `differ`.
+    fn merge(differ: fn(&mut MigrationGoal)) -> Result<(), proxiima_core::StorageError> {
         let owner = OwnerId::new(Uuid::new_v4());
         let mut first = test_goal(owner, Uuid::new_v4(), Uuid::new_v4());
         first.evidence_t = vec![Uuid::new_v4()];
         let mut second = test_goal(owner, Uuid::new_v4(), Uuid::new_v4());
-        if same_evidence {
-            second.evidence_t.clone_from(&first.evidence_t);
-        }
+        second.evidence_t.clone_from(&first.evidence_t);
+        differ(&mut second);
         let mut plan = MigrationPlan::new(owner, 1);
         let target = Uuid::new_v4();
         plan.goals
@@ -1135,10 +1146,17 @@ mod tests {
 
     #[test]
     fn a_merged_goal_keeps_one_statement_of_evidence() {
-        merge(true).expect("contributors that state the same evidence merge");
-        let error =
-            merge(false).expect_err("contributors that state different evidence are refused");
+        merge(|_| {}).expect("contributors that state the same evidence merge");
+        let error = merge(|second| second.evidence_t.clear())
+            .expect_err("contributors that state different evidence are refused");
         assert!(error.to_string().contains("different evidence"), "{error}");
+    }
+
+    #[test]
+    fn a_live_goal_and_a_forgotten_one_do_not_merge() {
+        let error = merge(|second| second.forgotten_at = Some(time::OffsetDateTime::UNIX_EPOCH))
+            .expect_err("one is forgotten");
+        assert!(error.to_string().contains("live and forgotten"), "{error}");
     }
 
     #[test]

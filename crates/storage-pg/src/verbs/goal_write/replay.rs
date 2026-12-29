@@ -5,6 +5,7 @@ use super::{
     ModifyGoalAtomicRequest, OwnerId, PgConnection, Postgres, StorageError, SystemOrigin,
     Transaction, TransitionGoalAtomicRequest, internal, map_err,
 };
+use crate::lifecycle_scope::PgLifecycleScope;
 use crate::verbs::goal_timeseries::goal_request_join;
 use proxiima_core::goal_collaboration::{GoalEditPermit, GoalHandle};
 use proxiima_core::verbs::goal_write::GoalTransitionKind;
@@ -785,6 +786,7 @@ type ReplayProbeRow = (
     i64,
     Option<uuid::Uuid>,
     Option<uuid::Uuid>,
+    bool,
     Option<i32>,
     Option<bool>,
     Option<sqlx::types::Json<StoredDeclarationHead>>,
@@ -883,7 +885,7 @@ async fn resolve_decompose_replay_set(
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| internal(format!("serialize Goal replay declaration: {error}")))?;
     let rows: Vec<ReplayProbeRow> = sqlx::query_as(
-        "SELECT r.ordinality::bigint, g.t, g.handle, d.edge_count,
+        "SELECT r.ordinality::bigint, g.t, g.handle, g.forgotten_at IS NOT NULL, d.edge_count,
                 d.declaration = r.declaration::jsonb,
                 CASE WHEN d.declaration IS NOT NULL THEN
                   jsonb_build_object('version', d.declaration->'version', 'verb', d.declaration->'verb')
@@ -912,7 +914,7 @@ async fn resolve_decompose_replay_set(
     }
     let mut replayed = Vec::with_capacity(rows.len());
     let mut reused: Option<&str> = None;
-    for ((child, declaration), (_, goal_t, goal_handle, edge_count, matches, stored)) in
+    for ((child, declaration), (_, goal_t, goal_handle, forgotten, edge_count, matches, stored)) in
         req.children.iter().zip(declarations).zip(rows)
     {
         let Some(goal_t) = goal_t else {
@@ -926,7 +928,8 @@ async fn resolve_decompose_replay_set(
                 reused.get_or_insert(child.request_id.as_str());
                 let goal_handle =
                     goal_handle.ok_or_else(|| internal("Goal replay row missing stable handle"))?;
-                replayed.push(Some(replay_outcome(t, goal_handle, edge_count)?));
+                let place = (t, goal_handle, forgotten);
+                replayed.push(Some(replay_outcome(place, edge_count)?));
             }
             Ok(KeyVerdict::Fresh) => replayed.push(None),
             Err(conflict) => {
@@ -992,7 +995,19 @@ async fn unread_edit_request_key(
     edit_request_key(permit, prior, series, original)
 }
 
+/// What a repeated request is answered, read in the lifecycle scope: its Goal
+/// may be forgotten since, and the key still names what it wrote.
 pub(crate) async fn resolve_goal_command_replay_on(
+    conn: &mut PgConnection,
+    req: GoalReplayRequest<'_, '_>,
+    permit: &GoalEditPermit<'_>,
+) -> Result<Option<GoalReplayOutcome>, StorageError> {
+    let lifecycle = PgLifecycleScope::enter(&mut *conn).await?;
+    let stored = stored_command_replay(&mut *conn, req, permit).await;
+    lifecycle.finish(conn, stored).await
+}
+
+async fn stored_command_replay(
     conn: &mut PgConnection,
     req: GoalReplayRequest<'_, '_>,
     permit: &GoalEditPermit<'_>,
@@ -1053,6 +1068,7 @@ async fn resolve_goal_replay(
     type Probe = (
         uuid::Uuid,
         uuid::Uuid,
+        bool,
         Option<i32>,
         Option<bool>,
         Option<sqlx::types::Json<StoredDeclarationHead>>,
@@ -1060,7 +1076,8 @@ async fn resolve_goal_replay(
     macro_rules! probe {
         ($space:tt) => {
             concat!(
-                "SELECT g.t, g.handle, d.edge_count, d.declaration = $4::jsonb,
+                "SELECT g.t, g.handle, g.forgotten_at IS NOT NULL, d.edge_count,
+                        d.declaration = $4::jsonb,
                         CASE WHEN d.declaration IS NOT NULL THEN
                           jsonb_build_object('version', d.declaration->'version', 'verb', d.declaration->'verb')
                         END",
@@ -1080,21 +1097,24 @@ async fn resolve_goal_replay(
         .fetch_optional(&mut *conn)
         .await
         .map_err(map_err)?;
-    let Some((goal_t, goal_handle, edge_count, matches, stored)) = row else {
+    let Some((goal_t, goal_handle, forgotten, edge_count, matches, stored)) = row else {
         return Ok(None);
     };
     let caller_key = request_id.caller_key();
     refuse_earlier_release(declaration, stored.as_deref(), caller_key)?;
     match judge(Some((goal_t, matches == Some(true))), caller_key) {
-        Ok(KeyVerdict::Replay(t)) => replay_outcome(t, goal_handle, edge_count).map(Some),
+        Ok(KeyVerdict::Replay(t)) => {
+            replay_outcome((t, goal_handle, forgotten), edge_count).map(Some)
+        }
         Ok(KeyVerdict::Fresh) => Ok(None),
         Err(conflict) => Err(idempotency_conflict(&conflict.key, Some(conflict.existing))),
     }
 }
 
+/// The answer of a repeated request: the version it wrote, that version's
+/// series, and whether the series is forgotten since.
 fn replay_outcome(
-    goal_t: uuid::Uuid,
-    goal_handle: uuid::Uuid,
+    (goal_t, goal_handle, forgotten): (uuid::Uuid, uuid::Uuid, bool),
     edge_count: Option<i32>,
 ) -> Result<GoalWriteOutcome, StorageError> {
     let edge_count = edge_count
@@ -1105,6 +1125,7 @@ fn replay_outcome(
         goal_handle: proxiima_core::goal_collaboration::GoalHandle::new(goal_handle),
         edge_count,
         idempotent_replay: true,
+        forgotten,
     })
 }
 
@@ -1135,16 +1156,16 @@ pub(super) async fn judge_goal_request(
     declaration: ReplayDeclaration,
 ) -> Result<JudgedRequest<GoalWriteOutcome, FreshGoalRequest>, StorageError> {
     lock_goal_requests(tx, owner, &[&key]).await?;
-    Ok(
-        match resolve_goal_replay(tx.as_mut(), owner, &key, &declaration).await? {
-            Some(replay) => JudgedRequest::Replay(replay),
-            None => JudgedRequest::Fresh(FreshGoalRequest {
-                owner: *owner,
-                key,
-                declaration,
-            }),
-        },
-    )
+    let lifecycle = PgLifecycleScope::enter(tx.as_mut()).await?;
+    let stored = resolve_goal_replay(tx.as_mut(), owner, &key, &declaration).await;
+    Ok(match lifecycle.finish(tx.as_mut(), stored).await? {
+        Some(replay) => JudgedRequest::Replay(replay),
+        None => JudgedRequest::Fresh(FreshGoalRequest {
+            owner: *owner,
+            key,
+            declaration,
+        }),
+    })
 }
 
 /// Lock the keys of a decomposition's children, then judge them as one set:
@@ -1160,7 +1181,9 @@ pub(super) async fn judge_goal_requests(
         .map(|child| GoalRequestKey::Caller(child.request_id.clone()))
         .collect();
     lock_goal_requests(tx, &req.owner, &keys.iter().collect::<Vec<_>>()).await?;
-    if let Some(replay) = resolve_decompose_replay_set(tx.as_mut(), req, &declarations).await? {
+    let lifecycle = PgLifecycleScope::enter(tx.as_mut()).await?;
+    let stored = resolve_decompose_replay_set(tx.as_mut(), req, &declarations).await;
+    if let Some(replay) = lifecycle.finish(tx.as_mut(), stored).await? {
         return Ok(JudgedRequest::Replay(replay));
     }
     let fresh = keys.into_iter().zip(declarations);

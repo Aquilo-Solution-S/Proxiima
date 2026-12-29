@@ -171,13 +171,15 @@ pub(super) async fn admit_follows(
         super::prerequisites::RelationHold::Naming,
     )
     .await?;
-    let head: Option<GoalState> =
-        sqlx::query_scalar(concat!("SELECT ", prerequisite_head_state!("$2", "$1")))
-            .bind(followed.into_inner())
-            .bind(owner.into_inner())
-            .fetch_one(&mut **tx)
-            .await
-            .map_err(crate::error::map_err)?;
+    let head: Option<GoalState> = sqlx::query_scalar(concat!(
+        "SELECT ",
+        prerequisite_head_state!(live, "$2", "$1")
+    ))
+    .bind(followed.into_inner())
+    .bind(owner.into_inner())
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(crate::error::map_err)?;
     if proxiima_core::verbs::goal_write::follow_declarable(head) {
         Ok(AdmittedFollow(followed.into_inner()))
     } else {
@@ -190,7 +192,7 @@ pub(super) async fn admit_follows(
 /// Whether every follow-up among the current heads of `owners` still names
 /// an Achieved series of its owner, for a write that stores `follows_handle`
 /// without declaring it: an owner import and a schema evolution. Each head
-/// is read and judged as [`admit_follows`] judges a set's
+/// is read and judged as [`admit_follows`] judges a set's, forgotten or not
 /// (`Proxiima.Goals.followDeclarable`); a series keeps its follow-up on
 /// every version, so its head stands for its history.
 pub(crate) async fn owner_follows_refusal(
@@ -199,7 +201,7 @@ pub(crate) async fn owner_follows_refusal(
 ) -> Result<Option<&'static str>, StorageError> {
     let followed: Vec<Option<GoalState>> = sqlx::query_scalar(concat!(
         "SELECT ",
-        prerequisite_head_state!("g.owner_id", "g.follows_handle"),
+        prerequisite_head_state!(stored, "g.owner_id", "g.follows_handle"),
         " FROM proxiima_core.goal_head h JOIN proxiima_core.goal g ON g.t = h.t \
           WHERE h.owner_id = ANY($1::uuid[]) AND g.follows_handle IS NOT NULL"
     ))
@@ -348,6 +350,7 @@ pub(super) async fn persist_goal_insert(
         goal_handle: GoalHandle::new(locked.handle()),
         edge_count: locked.pin_count(),
         idempotent_replay: false,
+        forgotten: false,
     };
     insert.request.answer(tx, &outcome).await?;
     Ok((outcome, head))

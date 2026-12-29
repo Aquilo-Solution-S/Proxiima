@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use proxiima_core::spiice::PROJECTION_MEMORY_COLUMN;
 use proxiima_core::{MemoryId, PgIdent, SqlText, StorageError};
 use sqlx::{Postgres, Transaction};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::plan::MemoryTarget;
@@ -135,33 +136,24 @@ async fn goal_targets(
                     entry,
                 )
                 .await?;
-            let sketch = crate::verbs::sketch::sketch_line(
-                PgSketchKind::Goal,
-                Some(target.payload.text.as_str()),
-                std::slice::from_ref(payload),
-            );
-            crate::verbs::sketch::upsert_sketch(
-                tx,
-                input.owner.into_inner(),
-                target.id,
-                PgSketchKind::Goal,
-                &sketch,
-            )
-            .await?;
-        } else {
-            crate::verbs::sketch::upsert_sketch(
-                tx,
-                input.owner.into_inner(),
-                target.id,
-                PgSketchKind::Goal,
-                &crate::verbs::sketch::sketch_line(
-                    PgSketchKind::Goal,
-                    Some(target.payload.text.as_str()),
-                    &[],
-                ),
-            )
-            .await?;
         }
+        // A forget deletes a Goal's sketch, and a restore writes it again.
+        if target.source.forgotten_at.is_some() {
+            continue;
+        }
+        let sketch = crate::verbs::sketch::sketch_line(
+            PgSketchKind::Goal,
+            Some(target.payload.text.as_str()),
+            target.payload.sidecar_payload.as_slice(),
+        );
+        crate::verbs::sketch::upsert_sketch(
+            tx,
+            input.owner.into_inner(),
+            target.id,
+            PgSketchKind::Goal,
+            &sketch,
+        )
+        .await?;
     }
 
     Ok(())
@@ -254,7 +246,7 @@ async fn materialize_goal_heads(
     input: &MigrationInput,
     plan: &MigrationPlan,
 ) -> Result<(), StorageError> {
-    let mut groups: HashMap<Uuid, (String, i64)> = HashMap::new();
+    let mut groups: HashMap<Uuid, (String, i64, Option<OffsetDateTime>)> = HashMap::new();
     let mut targets: Vec<_> = plan.goals.iter().collect();
     targets.sort_by_key(|target| target.id);
     for target in targets {
@@ -287,7 +279,9 @@ async fn materialize_goal_heads(
                 ));
             }
         }
-        let entry = groups.entry(target.series).or_insert((schema.clone(), 0));
+        let entry = groups
+            .entry(target.series)
+            .or_insert((schema.clone(), 0, None));
         if entry.0 != schema {
             return Err(refused("one target Goal series has mixed schemas"));
         }
@@ -295,23 +289,28 @@ async fn materialize_goal_heads(
             .1
             .max(source_generation.unwrap_or(0))
             .max(target_head.map_or(0, |head| head.0));
+        // Series that merge were all forgotten or none was (`validate`).
+        entry.2 = entry.2.max(target.source.forgotten_at);
     }
     let series: Vec<Uuid> = groups.keys().copied().collect();
     heads.note_evolution_priors(tx, &series).await?;
-    for (handle, (schema, generation)) in groups {
+    for (handle, (schema, generation, forgotten_at)) in groups {
         sqlx::query(
-            "INSERT INTO proxiima_core.goal_head (handle, schema_id, owner_id, t, authority_generation)
-             VALUES ($1,$2,$3,$4,$5)
+            "INSERT INTO proxiima_core.goal_head
+                (handle, schema_id, owner_id, t, authority_generation, forgotten_at)
+             VALUES ($1,$2,$3,$4,$5,$6)
              ON CONFLICT (handle) DO UPDATE SET
                 schema_id=EXCLUDED.schema_id, owner_id=EXCLUDED.owner_id,
                 t=GREATEST(proxiima_core.goal_head.t, EXCLUDED.t),
-                authority_generation=GREATEST(proxiima_core.goal_head.authority_generation, EXCLUDED.authority_generation)",
+                authority_generation=GREATEST(proxiima_core.goal_head.authority_generation, EXCLUDED.authority_generation),
+                forgotten_at=EXCLUDED.forgotten_at",
         )
         .bind(handle)
         .bind(schema)
         .bind(input.owner.into_inner())
         .bind(goal_head_t(plan, handle)?)
         .bind(generation)
+        .bind(forgotten_at)
         .execute(&mut **tx)
         .await
         .map_err(map_err)?;

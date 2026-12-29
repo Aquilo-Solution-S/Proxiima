@@ -79,8 +79,9 @@ struct Surface {
     goal_set: bool,
     goal_decompose: bool,
     goal_mark_achieved: bool,
-    /// The actions that take words out of a Goal that is not over.
-    goal_rewrite: bool,
+    /// The actions that put a Goal without the words in the place of one that
+    /// is not over, so that the old one can be forgotten.
+    goal_replace: bool,
     episode_commit: bool,
     upload: bool,
     schemas: bool,
@@ -128,10 +129,10 @@ impl Surface {
             goal_set: has_goal_action(protocol_action::CORE_GOAL_SET),
             goal_decompose: has_goal_action(protocol_action::CORE_GOAL_DECOMPOSE),
             goal_mark_achieved: has_goal_action(protocol_action::CORE_GOAL_MARK_ACHIEVED),
-            goal_rewrite: [
+            goal_replace: [
+                protocol_action::CORE_GOAL_SET,
                 protocol_action::CORE_GOAL_MODIFY,
-                protocol_action::CORE_GOAL_RESUME,
-                protocol_action::CORE_GOAL_PAUSE,
+                protocol_action::CORE_GOAL_ABANDON,
             ]
             .into_iter()
             .all(has_goal_action),
@@ -1449,27 +1450,32 @@ fn push_forget_goals(out: &mut String, s: Surface) {
         return;
     }
     out.push_str(
-        "\n**Goals can hold the subject too**, and `core_forget` reaches none. Read every page of \
-         `proxiima://goals` and look for it in each title, text and the `reason` or `note` of \
-         `change`.",
+        "\n**Goals can hold the subject too.** Read every page of `proxiima://goals` and look for \
+         it in each title, text and the `reason` or `note` of `change`.",
     );
-    if s.goal_rewrite {
+    if s.goal_versions {
         out.push_str(
-            " In the requested spaces take it out of each Active or InProgress Goal: `core_goal` \
-             `modify` with a title and a text without the subject. Do not abandon the Goal \
-             instead: an Achieved or Abandoned Goal can no longer be changed and holds the \
-             subject for good. A Paused Goal has to be resumed before `modify`: where its \
-             `change` says `pending: discard`, do that and `pause` it again, with a `reason` \
-             without the subject; otherwise the resume may let held work run with the old \
-             text, so ask the user first.",
+            " The list shows the current version alone: where an earlier one may hold the \
+             subject, read `proxiima://goal/{id}/versions`.",
         );
     }
     out.push_str(
-        " A Goal that is over stays as it is, and so does every earlier version, which the list \
-         does not show. Name to the user the Goals that still hold the subject, now or in an \
-         earlier version, and say that you did not look through the earlier versions of the \
-         others.\n",
+        " `core_forget` with a Goal's `handle` hides an Achieved or Abandoned Goal whole: every \
+         version of it, and to its guests the memories they read through it.",
     );
+    if s.goal_replace {
+        out.push_str(
+            " A Goal that is still open has to end first, because its earlier versions keep the \
+             subject whatever `modify` writes. Where the user still wants what it asks for, \
+             `core_goal` `set` a new one without the subject; then `abandon` the old one, its \
+             open children before it, and forget it. Ask the user before you end a Goal they did \
+             not name. Where the refusal of `core_forget` names open Goals that wait on it, \
+             `modify` their `prerequisites` and forget it then.",
+        );
+    } else {
+        out.push_str(" A Goal that is still open cannot be forgotten: name it to the user.");
+    }
+    out.push('\n');
 }
 
 fn push_forget_replacement(out: &mut String, s: Surface) {
@@ -1873,23 +1879,26 @@ mod tests {
         assert!(!neither.contains("Replace what still holds"));
         assert!(!neither.contains("replacements"));
 
-        // A Goal is looked at where the list is advertised, and changed where its
+        // A Goal is looked at where the list is advertised, and replaced where its
         // tool is.
-        let take_out = "`modify` with a title and a text without the subject";
-        assert!(whole.contains("**Goals can hold the subject too**"));
-        assert!(whole.contains(take_out));
+        let replace = "`set` a new one without the subject";
+        assert!(whole.contains("**Goals can hold the subject too.**"));
+        assert!(whole.contains(replace));
         for hidden in [
             CoreGoalTool::NAME,
             protocol_action::CORE_GOAL_MODIFY,
-            protocol_action::CORE_GOAL_RESUME,
-            protocol_action::CORE_GOAL_PAUSE,
+            protocol_action::CORE_GOAL_SET,
+            protocol_action::CORE_GOAL_ABANDON,
         ] {
             let mut tools = whole_surface();
             assert!(tools.remove(hidden), "{hidden}");
             let read_only = texts(&tools, &full_resource_set());
-            assert!(read_only.contains("**Goals can hold the subject too**"));
-            assert!(!read_only.contains(take_out), "{hidden}");
+            assert!(read_only.contains("**Goals can hold the subject too.**"));
+            assert!(!read_only.contains(replace), "{hidden}");
         }
+        let mut no_versions = full_resource_set();
+        no_versions.remove(protocol_resource::GOAL_VERSIONS);
+        assert!(!texts(&whole_surface(), &no_versions).contains("proxiima://goal/{id}/versions"));
         let mut no_goal_list = full_resource_set();
         no_goal_list.remove(protocol_resource::GOALS);
         assert!(!texts(&whole_surface(), &no_goal_list).contains("Goals can hold"));

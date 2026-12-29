@@ -598,65 +598,61 @@ impl PublicationOutboxPort for PgStorage {
     }
 }
 
-/// Cancel what a forget of `t` must not deliver: every undelivered lane of
-/// its record goes, and the record itself goes when no lane is left;
+/// Cancel what a forget of `ts` must not deliver: every undelivered lane of
+/// their records goes, and a record itself goes when no lane is left;
 /// otherwise every lane left is delivered and the record is settled.
 /// `publication_origin` stays for erase. Restore does not re-enqueue.
 ///
-/// Lanes are locked before the record, the order a publisher's mark takes
+/// Lanes are locked before the records, the order a publisher's mark takes
 /// them (lane, then `settle_records`), so the two cannot deadlock. A lane a
 /// publisher had claimed is simply gone: its mark finds no claim and answers
 /// `StaleClaim`.
 pub(crate) async fn cancel_undelivered_for_forget(
     tx: &mut PgConnection,
-    t: Uuid,
+    ts: &[Uuid],
 ) -> Result<(), StorageError> {
     sqlx::query(
         "SELECT 1 FROM proxiima_core.publication_delivery
-          WHERE t = $1
-          ORDER BY consumer
+          WHERE t = ANY($1)
+          ORDER BY t, consumer
             FOR UPDATE",
     )
-    .bind(t)
+    .bind(ts)
     .execute(&mut *tx)
     .await
     .map_err(map_err)?;
-    let record = sqlx::query_scalar::<_, Uuid>(
-        "SELECT t FROM proxiima_core.publication_outbox WHERE t = $1 FOR UPDATE",
+    let records: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT t FROM proxiima_core.publication_outbox WHERE t = ANY($1) ORDER BY t FOR UPDATE",
     )
-    .bind(t)
-    .fetch_optional(&mut *tx)
+    .bind(ts)
+    .fetch_all(&mut *tx)
     .await
     .map_err(map_err)?;
-    if record.is_none() {
+    if records.is_empty() {
         return Ok(());
     }
     sqlx::query(
         "DELETE FROM proxiima_core.publication_delivery
-          WHERE t = $1 AND state <> 'published'",
+          WHERE t = ANY($1) AND state <> 'published'",
     )
-    .bind(t)
+    .bind(&records)
     .execute(&mut *tx)
     .await
     .map_err(map_err)?;
     // `Proxiima.Publication.laneLifecycle`.
-    let removed = sqlx::query(
+    sqlx::query(
         "DELETE FROM proxiima_core.publication_outbox record
-          WHERE record.t = $1
+          WHERE record.t = ANY($1)
             AND NOT EXISTS (
                 SELECT 1 FROM proxiima_core.publication_delivery lane
                  WHERE lane.t = record.t
             )",
     )
-    .bind(t)
+    .bind(&records)
     .execute(&mut *tx)
     .await
-    .map_err(map_err)?
-    .rows_affected();
-    if removed == 0 {
-        settle_records(tx, &[t]).await?;
-    }
-    Ok(())
+    .map_err(map_err)?;
+    settle_records(tx, &records).await
 }
 
 /// `Proxiima.Publication.aggregateSettled`.

@@ -399,11 +399,14 @@ SELECT proxiima_core.install_core_policy('spiice_surface', 'ownerless',
     read_expr => $expr$(((current_setting('app.proxiima_scope'::text, true) = 'owner'::text) AND (cardinality(COALESCE((NULLIF(current_setting('app.owner'::text, true), ''::text))::uuid[], '{}'::uuid[])) > 0)))$expr$);
 
 -- goal
+-- `Proxiima.ForgetRestore.forgotten_is_hidden_outside_lifecycle`. Both USING
+-- clauses admit SELECT, so both say it.
 SELECT proxiima_core.install_core_policy('goal', 'owner_id',
     read_expr => $expr$(
     owner_id = ANY ((SELECT COALESCE((NULLIF(current_setting('app.read_goal'::text, true), ''::text))::uuid[], '{}'::uuid[]) AS "coalesce")::uuid[])
+    AND ((forgotten_at IS NULL) OR (current_setting('app.proxiima_lifecycle'::text, true) = 'on'::text))
 )$expr$,
-    write_expr => $expr$((owner_id = ANY (( SELECT COALESCE((NULLIF(current_setting('app.work_goal'::text, true), ''::text))::uuid[], '{}'::uuid[]) AS "coalesce")::uuid[])))$expr$);
+    write_expr => $expr$((owner_id = ANY (( SELECT COALESCE((NULLIF(current_setting('app.work_goal'::text, true), ''::text))::uuid[], '{}'::uuid[]) AS "coalesce")::uuid[]) AND ((forgotten_at IS NULL) OR (current_setting('app.proxiima_lifecycle'::text, true) = 'on'::text))))$expr$);
 
 -- goal_motivation_index is a derived projection. Goal owners may read rows
 -- through their Goal scope; only the trigger/platform path may write them.
@@ -421,10 +424,10 @@ SELECT proxiima_core.install_core_policy('goal_projection', 'ownerless',
 -- goal_change_v1
 SELECT proxiima_core.install_core_policy('goal_change_v1', 'fk_parent');
 
--- goal_head
+-- goal_head: hidden with its versions.
 SELECT proxiima_core.install_core_policy('goal_head', 'owner_id',
-    read_expr => $expr$((owner_id = ANY (( SELECT COALESCE((NULLIF(current_setting('app.read_goal'::text, true), ''::text))::uuid[], '{}'::uuid[]) AS "coalesce")::uuid[])))$expr$,
-    write_expr => $expr$((owner_id = ANY (( SELECT COALESCE((NULLIF(current_setting('app.work_goal'::text, true), ''::text))::uuid[], '{}'::uuid[]) AS "coalesce")::uuid[])))$expr$);
+    read_expr => $expr$((owner_id = ANY (( SELECT COALESCE((NULLIF(current_setting('app.read_goal'::text, true), ''::text))::uuid[], '{}'::uuid[]) AS "coalesce")::uuid[]) AND ((forgotten_at IS NULL) OR (current_setting('app.proxiima_lifecycle'::text, true) = 'on'::text))))$expr$,
+    write_expr => $expr$((owner_id = ANY (( SELECT COALESCE((NULLIF(current_setting('app.work_goal'::text, true), ''::text))::uuid[], '{}'::uuid[]) AS "coalesce")::uuid[]) AND ((forgotten_at IS NULL) OR (current_setting('app.proxiima_lifecycle'::text, true) = 'on'::text))))$expr$);
 
 -- Goal collaboration routes. These are additive to owner RLS and never add a
 -- subject to app.owner/app.read_* arrays. The trusted host binds app.goal_subject

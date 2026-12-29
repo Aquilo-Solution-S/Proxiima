@@ -760,6 +760,9 @@ pub async fn dump_database(
                 // the corpus declares none, and `goal_prerequisites.rs`
                 // pins the column.
                 object.remove("prerequisite_handles");
+                // 0113 marks a forgotten Goal; the corpus forgets none, and
+                // `forgotten_goals.rs` pins the mark.
+                object.remove("forgotten_at");
                 // 0097 records the change that wrote each version and the
                 // series a set follows up. The corpus writes its Goal in
                 // SQL, as a version written before changes were recorded:
@@ -793,6 +796,11 @@ pub async fn dump_database(
                 && let Some(object) = row.as_object_mut()
             {
                 object.remove("authority_generation");
+            }
+            if table == "goal_head"
+                && let Some(object) = row.as_object_mut()
+            {
+                object.remove("forgotten_at");
             }
             if table == "delegated_authority_grants"
                 && let Some(object) = row.as_object_mut()

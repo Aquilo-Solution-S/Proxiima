@@ -120,7 +120,7 @@ async fn embedding_ann_observability_on_connection(
         "WITH source_entities AS MATERIALIZED (
              SELECT 'goal'::text AS entity_kind,
                     t AS entity_id
-               FROM proxiima_core.goal
+               FROM proxiima_core.live_goal
              UNION ALL
              SELECT kind::text AS entity_kind,
                     t AS entity_id
@@ -497,7 +497,7 @@ pub(crate) async fn sweep_orphan_embedding_rows_with_lease(
     // Owner first orphaned after this read are the next sweep's.
     let owners: Vec<uuid::Uuid> = sqlx::query_scalar(
         "WITH source_entities AS MATERIALIZED (
-             SELECT t AS entity_id FROM proxiima_core.goal
+             SELECT t AS entity_id FROM proxiima_core.live_goal
              UNION ALL
              SELECT t AS entity_id FROM proxiima_core.live_memory
          ),
@@ -526,7 +526,7 @@ pub(crate) async fn sweep_orphan_embedding_rows_with_lease(
         "WITH source_entities AS MATERIALIZED (
              SELECT 'goal'::text AS entity_kind,
                     t AS entity_id
-               FROM proxiima_core.goal
+               FROM proxiima_core.live_goal
              UNION ALL
              SELECT kind::text AS entity_kind,
                     t AS entity_id

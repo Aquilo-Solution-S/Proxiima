@@ -821,6 +821,35 @@ impl GoalWritePort for RejectingStorage {
             "RejectingStorage rejects writes".into(),
         ))
     }
+
+    async fn goal_in_either_state(
+        &self,
+        _owner_scope: Option<&crate::OwnerScope>,
+        _named: crate::GoalId,
+    ) -> Result<Option<super::StoredGoal>, StorageError> {
+        Ok(None)
+    }
+
+    async fn forget_goal(
+        &self,
+        _goal: crate::GoalHandle,
+        _permit: &OwnerWritePermit,
+    ) -> Result<(), StorageError> {
+        Err(StorageError::Internal(
+            "RejectingStorage rejects writes".into(),
+        ))
+    }
+
+    async fn restore_goal(
+        &self,
+        _goal: crate::GoalHandle,
+        _spaces: &crate::WriteSpaces,
+        _permit: &OwnerWritePermit,
+    ) -> Result<bool, StorageError> {
+        Err(StorageError::Internal(
+            "RejectingStorage rejects writes".into(),
+        ))
+    }
 }
 
 #[async_trait::async_trait]

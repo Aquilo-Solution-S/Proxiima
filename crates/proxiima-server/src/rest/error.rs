@@ -164,6 +164,7 @@ fn storage_status(err: &StorageError) -> (Status, &'static str, &'static str) {
         StorageError::ConstraintViolation(_)
         | StorageError::BlobTooLarge { .. }
         | StorageError::GoalChildrenOpen { .. }
+        | StorageError::GoalNotForgettable(_)
         | StorageError::ReplayStoredByEarlierRelease { .. } => {
             (Status::BAD_REQUEST, "invalid-input", "Invalid input")
         }

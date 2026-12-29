@@ -930,7 +930,7 @@ pub(crate) async fn share_facts(
 }
 
 /// Whether a Goal as it stands has a version of the series of `decision` in
-/// its evidence.
+/// its evidence. A forgotten Goal is not told of, and comes back without it.
 async fn goal_rests_on(
     connection: &mut PgConnection,
     decision: MemoryId,
@@ -947,7 +947,8 @@ async fn goal_rests_on(
                FROM versions
                JOIN LATERAL (SELECT DISTINCT g.handle FROM proxiima_core.goal g
                               WHERE g.evidence_t && versions.ts) named ON true
-               JOIN proxiima_core.goal_head h ON h.handle = named.handle
+               JOIN proxiima_core.goal_head h
+                 ON h.handle = named.handle AND h.forgotten_at IS NULL
                JOIN LATERAL proxiima_core.goal_evidence_in_force(h.handle, h.t) e
                  ON e.memory_t = ANY(versions.ts))",
     )

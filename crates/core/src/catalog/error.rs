@@ -80,6 +80,7 @@ impl ToolError {
                 crate::StorageError::ConstraintViolation(_)
                 | crate::StorageError::BlobTooLarge { .. }
                 | crate::StorageError::GoalChildrenOpen { .. }
+                | crate::StorageError::GoalNotForgettable(_)
                 | crate::StorageError::ReplayStoredByEarlierRelease { .. } => {
                     ToolErrorKind::InvalidInput
                 }

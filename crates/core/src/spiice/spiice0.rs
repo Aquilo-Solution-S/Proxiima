@@ -585,8 +585,8 @@ const TASK_GOAL_V1: SchemaContract = SchemaContract {
         export: ExportRule::Rows,
         import: ImportRule::Taken,
         forget: ForgetRule::Keep {
-            why: "no goal-forget verb exists: Abandoned is an append, not a delete. \
-                  Only owner erase ever removes a goal",
+            why: "a forgotten Goal keeps its rows: the row policy of `goal` hides them \
+                  with it. Only owner erase ever removes a goal",
         },
         lexical_language_column: None,
         counter: CounterRule::Counted("sidecar_rows"),
@@ -640,7 +640,8 @@ const STATE_SURFACES: &[Surface] = &[
         export: ExportRule::Rows,
         import: ImportRule::Taken,
         forget: ForgetRule::Keep {
-            why: "no goal-forget verb exists; Abandoned is an append, not a delete",
+            why: "a forget marks every version of the series and keeps the rows, \
+                  so a restore finds them",
         },
         lexical_language_column: None,
         counter: CounterRule::Counted("goals"),
@@ -665,7 +666,8 @@ const STATE_SURFACES: &[Surface] = &[
                   here answers a conflict",
         },
         forget: ForgetRule::Keep {
-            why: "Goal replay remains exact after a referenced Memory is forgotten",
+            why: "a repeated request answers what it wrote, also when a Memory it \
+                  names or the Goal itself is forgotten",
         },
         lexical_language_column: None,
         counter: CounterRule::Uncounted {
@@ -685,7 +687,7 @@ const STATE_SURFACES: &[Surface] = &[
         },
         import: ImportRule::Rebuilt(Rebuild::SeriesHead),
         forget: ForgetRule::Keep {
-            why: "see proxiima_core.goal",
+            why: "the head carries the mark of the series and is hidden with it",
         },
         lexical_language_column: None,
         counter: CounterRule::Uncounted {
@@ -713,7 +715,8 @@ const STATE_SURFACES: &[Surface] = &[
             why: "who may act on or read the owner's goals and memories is the receiving store's decision, so an import never grants it",
         },
         forget: ForgetRule::Keep {
-            why: "Goal authority is independent of memory forgetting",
+            why: "a grant opens nothing while its Goal is forgotten, and a restore \
+                  brings it back as it then stands",
         },
         lexical_language_column: None,
         counter: CounterRule::Uncounted {
@@ -810,7 +813,7 @@ const KERNEL_SURFACES: &[Surface] = &[
             why: "the goal insert trigger indexes every motivation the goal carries",
         },
         forget: ForgetRule::Keep {
-            why: "the scalar lookup follows the Goal series, which has no forget verb",
+            why: "the lookup names ids alone and stays with the hidden Goal version",
         },
         lexical_language_column: None,
         counter: CounterRule::Uncounted {
@@ -839,7 +842,8 @@ const KERNEL_SURFACES: &[Surface] = &[
             why: "the goal insert trigger writes the search row of every version",
         },
         forget: ForgetRule::Keep {
-            why: "the search row follows its Goal version, which has no forget verb",
+            why: "the Goal's own trigger removes the search row when its version is \
+                  forgotten and writes it again when it is restored",
         },
         lexical_language_column: Some("lexical_language"),
         counter: CounterRule::Uncounted {
@@ -959,8 +963,9 @@ const KERNEL_SURFACES: &[Surface] = &[
         import: ImportRule::Taken,
         forget: ForgetRule::Keep {
             why: "the sketch is the only copy of a memory's rendered text, which a \
-                  restore needs back; every sketch read joins a live memory or a goal \
-                  with the same t, so a forgotten memory's sketch is not returned",
+                  restore needs back; every sketch read joins a live memory or Goal \
+                  with the same t, so a forgotten one's is not returned. A Goal \
+                  keeps its title itself, so its forget deletes the sketch",
         },
         // The sketch has no reader: the search verb scans exactly the four
         // declared sidecars, and export strips the column.

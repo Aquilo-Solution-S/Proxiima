@@ -800,6 +800,10 @@ pub const UNPAIRED_COLUMNS: &[(&str, &str)] = &[
     // 0112 names the version embedded passage by passage; the reconciliation
     // and migration tests pin it.
     ("embedding_heads", "passages_version"),
+    // 0113 marks a forgotten Goal; `forgotten_goals.rs` and `owner_import.rs`
+    // pin the mark through a forget, an export and an erase.
+    ("goal", "forgotten_at"),
+    ("goal_head", "forgotten_at"),
 ];
 
 /// 0097 records the change that wrote each Goal version and the series a

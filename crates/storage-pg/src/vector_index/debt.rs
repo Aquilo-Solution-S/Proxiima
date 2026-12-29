@@ -2221,7 +2221,7 @@ async fn fetch_lost_head_candidates(
                 lost.row_xmin,
                 EXISTS (SELECT 1 FROM proxiima_core.live_memory m
                          WHERE m.t = h.entity_id AND m.owner_id = h.owner_id)
-                OR EXISTS (SELECT 1 FROM proxiima_core.goal g
+                OR EXISTS (SELECT 1 FROM proxiima_core.live_goal g
                             WHERE g.t = h.entity_id AND g.owner_id = h.owner_id)
                 AS is_live
            FROM unnest($1::uuid[], $2::text[], $3::smallint[], $4::int[], $5::text[])
@@ -2266,6 +2266,7 @@ async fn lock_unlocked_live_versions(
              SELECT g.t
                FROM proxiima_core.goal g
               WHERE g.t = ANY($1::uuid[])
+                AND g.forgotten_at IS NULL
               ORDER BY g.t
                 FOR SHARE OF g SKIP LOCKED
          )

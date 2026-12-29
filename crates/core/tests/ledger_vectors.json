@@ -2284,6 +2284,17 @@
   {"out": "newestLive", "in": [true, false]},
   {"out": "newestForgotten", "in": [false, true]},
   {"out": null, "in": [false, false]}],
+ "Proxiima.ForgetRestore.goalForgetAdmission":
+ [{"out": "goalIsOpen", "in": ["Active", true]},
+  {"out": "goalIsOpen", "in": ["Active", false]},
+  {"out": "goalIsOpen", "in": ["InProgress", true]},
+  {"out": "goalIsOpen", "in": ["InProgress", false]},
+  {"out": "goalIsOpen", "in": ["Paused", true]},
+  {"out": "goalIsOpen", "in": ["Paused", false]},
+  {"out": "openGoalWaits", "in": ["Achieved", true]},
+  {"out": null, "in": ["Achieved", false]},
+  {"out": "openGoalWaits", "in": ["Abandoned", true]},
+  {"out": null, "in": ["Abandoned", false]}],
  "Proxiima.ForgetRestore.classifySurface":
  [{"out": "kept", "in": ["keep"]},
   {"out": "marked", "in": [{"retain": [true]}]},

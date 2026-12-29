@@ -1,3 +1,5 @@
+import Proxiima.Goals
+
 /-! # Forget and restore -/
 
 namespace Proxiima.ForgetRestore
@@ -16,10 +18,59 @@ inductive RetainedPart where
 def retainedOnForget : List RetainedPart :=
   [.admission, .stampedSidecars, .sketch, .requestReceipt, .externalOrigins, .citedObjects]
 
-/-- Whether a Memory is visible in the selected owner scope given its forgotten mark. -/
+/-- Whether a Memory or a Goal version is visible in the selected owner scope given its forgotten mark. -/
 def visibleInScope : (lifecycle forgotten : Bool) → Bool
   | true, true | true, false | false, false => true
   | false, true => false
+
+/-- A forgotten Memory or Goal version is read in the lifecycle scope alone. -/
+theorem forgotten_is_hidden_outside_lifecycle (lifecycle : Bool) :
+    visibleInScope lifecycle true = true ↔ lifecycle = true := by
+  cases lifecycle <;> decide
+
+/-- What carries the mark of a forgotten Goal. -/
+inductive GoalMarkHolder where
+  | series
+  /-- A version is read without its series, so each one tells by itself. -/
+  | everyVersion
+  /-- A Fact that tells of a change of the Goal: the one of a pause holds its reason. -/
+  | everyChangeFact
+  deriving DecidableEq
+
+/-- A Goal is forgotten and comes back whole: the series, each version of it and the Facts that tell of its changes share one mark. A change Fact somebody forgot before has a mark of its own and keeps it, and none comes back alone while its Goal is forgotten. The Fact that closes a Goal names no word of it and stays. -/
+def goalMark : List GoalMarkHolder := [.series, .everyVersion, .everyChangeFact]
+
+/-- Why a Goal is not forgotten. -/
+inductive GoalForgetRefusal where
+  | goalIsOpen
+  | openGoalWaits
+  deriving DecidableEq
+
+/-- Whether a Goal in this state is refused a forget, where `awaited` says that the current version of an open Goal waits on it. An open Goal is achieved or abandoned first, and an open Goal that waits is modified first. -/
+def goalForgetAdmission : Goals.GoalState → (awaited : Bool) → Option GoalForgetRefusal
+  | .Active, true | .Active, false
+  | .InProgress, true | .InProgress, false
+  | .Paused, true | .Paused, false => some .goalIsOpen
+  | .Achieved, true | .Abandoned, true => some .openGoalWaits
+  | .Achieved, false | .Abandoned, false => none
+
+/-- A forgotten Goal is closed. -/
+theorem only_a_closed_goal_is_forgotten (state : Goals.GoalState) (awaited : Bool)
+    (admitted : goalForgetAdmission state awaited = none) : state.isOpen = false := by
+  cases state <;> cases awaited <;> first | rfl | cases admitted
+
+/-- No version arrives while a Goal is forgotten. -/
+theorem no_version_follows_a_forget (state : Goals.GoalState) (awaited : Bool) (event : Goals.Event)
+    (admitted : goalForgetAdmission state awaited = none) :
+    Goals.lifecycle state event = .error .wrongState := by
+  cases state <;> cases awaited <;> first
+    | (cases event <;> first | rfl | (rename_i pending; cases pending <;> rfl))
+    | cases admitted
+
+/-- No open Goal waits on a Goal that is forgotten. -/
+theorem no_open_goal_waits_on_a_forgotten_one (state : Goals.GoalState) :
+    goalForgetAdmission state true ≠ none := by
+  cases state <;> decide
 
 /-- Restore refuses a retired Fact schema. -/
 inductive RestoreRefusal where

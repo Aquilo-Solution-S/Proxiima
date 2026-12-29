@@ -100,7 +100,7 @@ async fn lock_goal_manager(
     permit: &GoalCommandPermit,
     roles: &proxiima_core::OwnerRoles,
 ) -> Result<Option<proxiima_core::Role>, StorageError> {
-    let row = sqlx::query("SELECT owner_id, authority_generation FROM proxiima_core.goal_head WHERE handle=$1 FOR UPDATE")
+    let row = sqlx::query("SELECT owner_id, authority_generation FROM proxiima_core.goal_head WHERE handle=$1 AND forgotten_at IS NULL FOR UPDATE")
         .bind(permit.goal().into_inner()).fetch_optional(&mut **tx).await.map_err(map_err)?
         .ok_or(StorageError::NotFound)?;
     let owner = OwnerId::new(row.get("owner_id"));
@@ -380,7 +380,7 @@ impl GoalCollaborationPort for PgStorage {
                                 WHERE b.goal_handle = h.handle
                                   AND b.source_owner = ANY($3::uuid[]))
                FROM proxiima_core.goal_head h
-              WHERE h.handle = $1",
+              WHERE h.handle = $1 AND h.forgotten_at IS NULL",
         )
         .bind(goal.into_inner())
         .bind(scope.subject().into_inner())

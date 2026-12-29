@@ -191,7 +191,8 @@ pub(super) async fn goal(
             "UPDATE proxiima_core.goal
                 SET schema_id=$1,title=$2,text=$3,close_fact_t=$4,assignment_t=$5,dependency_t=$6,
                     evidence_t=$7,motivated_by=$8,write_act_t=$9,parent_handle=$10,handle=$13,
-                    evidence_cleared=$14,prerequisite_handles=$15,follows_handle=$16
+                    evidence_cleared=$14,prerequisite_handles=$15,follows_handle=$16,
+                    forgotten_at=(SELECT forgotten_at FROM proxiima_core.goal_head WHERE handle=$13)
               WHERE t=$11 AND owner_id=$12",
         )
         .bind(target.payload.schema_id.as_str())
