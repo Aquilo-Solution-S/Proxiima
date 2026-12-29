@@ -1,7 +1,7 @@
 use super::{
-    LaneArm, MemoryKind, MergeKind, OwnerLane, PageCursor, ResumePoint, SearchMemoriesArgs, SearchMemoriesMode,
-    SearchMemoriesSupersession, cursor_positions, decode_cursor, encode_cursor, statements,
-    truncate_body, validate_body_max_chars, validate_list_caps, validate_listing_args,
+    LaneArm, MemoryKind, MergeKind, OwnerLane, PageCursor, ResumePoint, SearchMemoriesArgs,
+    SearchMemoriesMode, SearchMemoriesSupersession, cursor_positions, decode_cursor, encode_cursor,
+    statements, truncate_body, validate_body_max_chars, validate_list_caps, validate_listing_args,
     validate_score_args,
 };
 use crate::ToolError;
@@ -464,7 +464,11 @@ fn cursor_round_trips_and_rejects_foreign_or_garbled_tokens() {
         seen: 42,
     };
     let token = encode_cursor(&PageCursor::Plain(ResumePoint::Keyset(cursor)), "fp-aaaa");
-    assert_eq!(token, super::SEARCH_CURSOR.encode("fp-aaaa", &cursor), "retain the plain keyset wire shape");
+    assert_eq!(
+        token,
+        super::SEARCH_CURSOR.encode("fp-aaaa", &cursor),
+        "retain the plain keyset wire shape"
+    );
     let empty = super::SEARCH_CURSOR.encode("fp-aaaa", &serde_json::Value::Null);
     assert!(decode_cursor(&empty, "fp-aaaa").is_err());
     assert_eq!(
@@ -1716,8 +1720,12 @@ fn ranked_row(owner: u128, id: u128, score: f32) -> super::RankedMemoryOutput {
 }
 
 /// The cursor for a count-limited page whose rows all fit the answer.
-fn whole_window(window: super::pagination::Window) -> (Vec<super::SearchMemoryOutput>, bool, Option<String>) {
-    let next = window.positions.token(window.hits.len(), window.more, "fp", None);
+fn whole_window(
+    window: super::pagination::Window,
+) -> (Vec<super::SearchMemoryOutput>, bool, Option<String>) {
+    let next = window
+        .positions
+        .token(window.hits.len(), window.more, "fp", None);
     (super::shown_hits(window.hits), window.more, next)
 }
 
@@ -1754,7 +1762,12 @@ fn a_ranked_cursor_resumes_each_statement_from_its_own_list() {
             vec![ranked_row(3, 20, 0.2), ranked_row(3, 21, 0.1)],
         ),
     ];
-    let (page, has_more, cursor) = whole_window(super::pagination::ranked(first, super::SearchTimeBasis::Created, 2, false));
+    let (page, has_more, cursor) = whole_window(super::pagination::ranked(
+        first,
+        super::SearchTimeBasis::Created,
+        2,
+        false,
+    ));
     assert_eq!(
         ids(&page),
         [20, 10],
@@ -1783,7 +1796,12 @@ fn a_ranked_cursor_resumes_each_statement_from_its_own_list() {
         ),
         list(&split[1], positions[1], vec![ranked_row(3, 21, 0.1)]),
     ];
-    let (page, _, _) = whole_window(super::pagination::ranked(second, super::SearchTimeBasis::Created, 2, false));
+    let (page, _, _) = whole_window(super::pagination::ranked(
+        second,
+        super::SearchTimeBasis::Created,
+        2,
+        false,
+    ));
     assert_eq!(ids(&page), [21, 11], "rank 2 of each list");
 }
 
@@ -1799,8 +1817,15 @@ fn one_statement_pages_across_owners_by_score() {
             ranked_row(1, 11, 0.6),
         ]
     };
-    let (page, has_more, cursor) =
-        whole_window(super::pagination::keyset(rows(), SearchOrder::Relevance, super::SearchTimeBasis::Created, 2, false, None, None));
+    let (page, has_more, cursor) = whole_window(super::pagination::keyset(
+        rows(),
+        SearchOrder::Relevance,
+        super::SearchTimeBasis::Created,
+        2,
+        false,
+        None,
+        None,
+    ));
     let owners = |page: &[super::SearchMemoryOutput]| -> Vec<u128> {
         page.iter().map(|hit| hit.owner.as_u128()).collect()
     };
@@ -1813,8 +1838,15 @@ fn one_statement_pages_across_owners_by_score() {
         .into_iter()
         .filter(|row| row.output.score < f32::from_bits(after_score(after)))
         .collect();
-    let (page, has_more, _) =
-        whole_window(super::pagination::keyset(rest, SearchOrder::Relevance, super::SearchTimeBasis::Created, 2, false, None, Some(after)));
+    let (page, has_more, _) = whole_window(super::pagination::keyset(
+        rest,
+        SearchOrder::Relevance,
+        super::SearchTimeBasis::Created,
+        2,
+        false,
+        None,
+        Some(after),
+    ));
     assert_eq!(owners(&page), [2, 1]);
     assert!(!has_more);
 }
@@ -1829,12 +1861,14 @@ fn after_score(cursor: SearchCursor) -> u32 {
 #[test]
 fn a_cursor_of_the_other_merge_kind_is_rejected() {
     let lanes = statements(vec![lane(1, Some("m"))]);
-    let keyset = PageCursor::Plain(ResumePoint::Keyset(crate::verbs::query::SearchCursor::Relevance {
-        time_basis: crate::verbs::query::SearchTimeBasis::Created,
-        score_bits: 0.5_f32.to_bits(),
-        memory_id: MemoryId::new(uuid::Uuid::from_u128(1)),
-        seen: 1,
-    }));
+    let keyset = PageCursor::Plain(ResumePoint::Keyset(
+        crate::verbs::query::SearchCursor::Relevance {
+            time_basis: crate::verbs::query::SearchTimeBasis::Created,
+            score_bits: 0.5_f32.to_bits(),
+            memory_id: MemoryId::new(uuid::Uuid::from_u128(1)),
+            seen: 1,
+        },
+    ));
     assert!(matches!(
         cursor_positions(Some(&keyset), MergeKind::Rank, &lanes),
         Err(ToolError::InvalidInput(message)) if message.contains("malformed cursor")
@@ -2072,20 +2106,34 @@ fn twenty_spaces_with_snippet(
 #[tokio::test]
 async fn a_byte_cut_freezes_the_plan_and_never_limits_recalls_inner_search() {
     use super::recall_question::{NamedGoals, RecallQuestion};
-    let (ctx, owners, _) = twenty_spaces_with_snippet(crate::SpiiceRegistry::new(), &"🪸".repeat(900));
+    let (ctx, owners, _) =
+        twenty_spaces_with_snippet(crate::SpiiceRegistry::new(), &"🪸".repeat(900));
     let mut request = args(SearchMemoriesMode::Hybrid);
     request.all_spaces = true;
     request.limit = 20;
     request.kind = Some(MemoryKind::Abstraction);
-    let search = super::SearchMemoriesTool::call(ctx.clone(), request).await.unwrap();
+    let search = super::SearchMemoriesTool::call(ctx.clone(), request)
+        .await
+        .unwrap();
     assert!(!search.memories.is_empty() && search.memories.len() < owners.len());
-    let token = search.next_cursor.expect("byte-limited search has a continuation");
+    let token = search
+        .next_cursor
+        .expect("byte-limited search has a continuation");
     let Some(PageCursor::Routed(routed)) = super::SEARCH_CURSOR.peek::<PageCursor>(&token) else {
         panic!("routed continuation");
     };
-    let ResumePoint::Keyset(key) = routed.resume else {panic!("one shared score scale")};
+    let ResumePoint::Keyset(key) = routed.resume else {
+        panic!("one shared score scale")
+    };
     assert_eq!(key.seen() as usize, search.memories.len());
-    assert!(ctx.engine().search_continuations().peek_search_continuation(routed.plan).await.unwrap().is_some());
+    assert!(
+        ctx.engine()
+            .search_continuations()
+            .peek_search_continuation(routed.plan)
+            .await
+            .unwrap()
+            .is_some()
+    );
     let recall = RecallQuestion {
         query: "needle",
         other_words: None,
@@ -2095,7 +2143,10 @@ async fn a_byte_cut_freezes_the_plan_and_never_limits_recalls_inner_search() {
         goals: NamedGoals::None,
         goals_read: 0,
         space: None,
-    }.ask(&ctx).await.unwrap();
+    }
+    .ask(&ctx)
+    .await
+    .unwrap();
     assert_eq!(recall.memories.len(), owners.len());
 }
 
@@ -3098,9 +3149,13 @@ mod other_stores {
                 assert_eq!(answer.memories[0].uri, Some(uri(ids[0])));
                 assert!(advice.contains(&uri(ids[1])));
                 let read = crate::catalog::core_tools::get_memory::remote_memory_output(
-                    &ctx, ids[1], crate::catalog::core_tools::get_memory::VersionSelector::Exact,
+                    &ctx,
+                    ids[1],
+                    crate::catalog::core_tools::get_memory::VersionSelector::Exact,
                     crate::NeighborEdges::None,
-                ).await.unwrap();
+                )
+                .await
+                .unwrap();
                 assert_eq!(read.uri, Some(uri(ids[1])));
                 assert_eq!(read.body, Some("🪸".repeat(7800)));
             } else {
@@ -3170,7 +3225,10 @@ mod other_stores {
                     matches!(next.keyset(), Some(super::SearchCursor::Recency {memory_id, seen:1, ..}) if memory_id.into_inner().as_u128()==11)
                 );
             } else {
-                assert_eq!(next, super::PageCursor::Plain(super::ResumePoint::LocalStart));
+                assert_eq!(
+                    next,
+                    super::PageCursor::Plain(super::ResumePoint::LocalStart)
+                );
                 let statements = super::statements(vec![super::lane(1, None)]);
                 let positions =
                     super::cursor_positions(Some(&next), super::MergeKind::Keyset, &statements)
@@ -3200,7 +3258,6 @@ mod other_stores {
             50,
             false,
         ));
-        let store = ctx.engine().store_number();
         let mut far = remote_hit(1);
         far.snippet = "猫".repeat(7000);
         let far_id = far.handle;
@@ -3215,7 +3272,7 @@ mod other_stores {
                 },
             )],
             &remote_request(50, SearchOrder::Relevance),
-            store,
+            ctx.engine().store_number(),
         );
         let answer = page.answer(&ctx, &args).await.unwrap();
         assert_bounded(&answer);

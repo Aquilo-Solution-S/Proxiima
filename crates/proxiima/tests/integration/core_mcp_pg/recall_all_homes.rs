@@ -255,10 +255,7 @@ async fn a_recall_asks_every_home_by_its_own_recall() -> TestResult {
         let goal = json!({"action": "set", "schema_id": "core/simple-text-v1", "title": title,
             "text": "Before winter"});
         let set = home.call("core_goal", goal).await?;
-        let series = set["goal_handle"]
-            .as_str()
-            .ok_or("goal_handle")?
-            .to_owned();
+        let series = set["goal_handle"].as_str().ok_or("goal_handle")?.to_owned();
         if Arc::ptr_eq(home, here) {
             local_goal_series = series;
         } else {

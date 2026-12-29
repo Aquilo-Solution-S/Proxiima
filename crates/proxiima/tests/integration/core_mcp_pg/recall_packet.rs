@@ -468,7 +468,9 @@ async fn recall_projects_usable_uris_for_goals_memories_and_turns_within_scope()
         let fact_uri = fact_row["uri"].as_str().ok_or("fact uri")?;
         assert_eq!(fact_uri, format!("proxiima://memory/{fact}"));
         assert!(
-            fact_row["text"].as_str().is_some_and(|t| t.ends_with('…') && t.chars().count() <= 241),
+            fact_row["text"]
+                .as_str()
+                .is_some_and(|t| t.ends_with('…') && t.chars().count() <= 241),
             "recalled memory text stays short: {fact_row}"
         );
         let read_fact = env.read(fact_uri).await?;
@@ -479,7 +481,9 @@ async fn recall_projects_usable_uris_for_goals_memories_and_turns_within_scope()
         let goal_uri = goal_row["uri"].as_str().ok_or("goal uri")?;
         assert_eq!(goal_uri, format!("proxiima://goal/{goal_series}"));
         assert!(
-            goal_row["text"].as_str().is_some_and(|t| t.ends_with('…') && t.chars().count() <= 241),
+            goal_row["text"]
+                .as_str()
+                .is_some_and(|t| t.ends_with('…') && t.chars().count() <= 241),
             "recalled goal text stays short: {goal_row}"
         );
         let read_goal = env.read(goal_uri).await?;
