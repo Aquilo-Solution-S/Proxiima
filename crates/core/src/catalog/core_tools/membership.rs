@@ -131,7 +131,7 @@ impl Tool for CoreListMembersTool {
     const NAME: &'static str = protocol_tool::CORE_LIST_MEMBERS;
     const TITLE: &'static str = "List members";
     const DESCRIPTION: &'static str =
-        "Members of a group, and how each belongs; needs administration of the group.";
+        "Who belongs to a group, with their roles; needs its administration.";
     const EFFECT: Option<ToolEffect> = Some(ToolEffect::ReadOnly);
     /// Who belongs to a group governs who can reach its memory, so this key
     /// belongs to the owner alone, as the membership writes do.

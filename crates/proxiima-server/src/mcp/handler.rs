@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use proxiima_core::catalog::core_tools::RememberTool;
+use proxiima_core::catalog::core_tools::{MemorySpacesTool, RememberTool};
 use proxiima_core::catalog::{
     ResourceLink, ToolAnnotations, ToolContent, ToolDescriptor, ToolDescriptorView, ToolEffect,
     ToolErrorKind, ToolReply, all_core_resources, core_action_meta, mcp_wire_output_schema,
@@ -1138,25 +1138,31 @@ pub(crate) fn project_dispatcher_actions_for_auth(
     })
 }
 
-/// A tool's description as this caller is offered it: `core_remember` points
-/// to `core_decide` only beside it.
+/// A tool's description as this caller is offered it: one that points to
+/// another tool does so only beside it.
 pub(crate) fn description_for_auth(
     registry: &SpiiceRegistryFrozen,
     caller: Caller<'_>,
     descriptor: &ToolDescriptor,
 ) -> Cow<'static, str> {
-    let points = descriptor.name == proxiima_core::protocol::tool::CORE_REMEMBER
-        && registry
-            .mcp_tool(proxiima_core::protocol::tool::CORE_DECIDE)
-            .is_some_and(|decide| tool_allowed_for_auth(caller, decide));
-    if points {
-        Cow::Owned(format!(
-            "{} {}",
-            descriptor.description,
-            RememberTool::BESIDE_DECIDE
-        ))
-    } else {
-        Cow::Borrowed(descriptor.description)
+    use proxiima_core::protocol::tool;
+    let points_to = match descriptor.name {
+        tool::CORE_REMEMBER => Some((tool::CORE_DECIDE, RememberTool::BESIDE_DECIDE)),
+        tool::CORE_MEMORY_SPACES => Some((
+            tool::CORE_LIST_MEMBERS,
+            MemorySpacesTool::BESIDE_LIST_MEMBERS,
+        )),
+        _ => None,
+    };
+    let served = |name| {
+        let other = registry.mcp_tool(name);
+        other.is_some_and(|other| tool_allowed_for_auth(caller, other))
+    };
+    match points_to {
+        Some((other, pointer)) if served(other) => {
+            Cow::Owned(format!("{} {pointer}", descriptor.description))
+        }
+        _ => Cow::Borrowed(descriptor.description),
     }
 }
 

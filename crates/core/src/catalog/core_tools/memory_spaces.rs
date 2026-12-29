@@ -34,6 +34,11 @@ pub struct MemorySpaceAccessOutput {
 #[derive(Debug)]
 pub struct MemorySpacesTool;
 
+impl MemorySpacesTool {
+    /// Served behind the description to whom `core_list_members` is served.
+    pub const BESIDE_LIST_MEMBERS: &'static str = "Members: core_list_members.";
+}
+
 impl Tool for MemorySpacesTool {
     const OPEN_WORLD: bool = false;
     const NAME: &'static str = protocol_tool::CORE_MEMORY_SPACES;

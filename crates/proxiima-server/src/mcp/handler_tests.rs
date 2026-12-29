@@ -971,6 +971,26 @@ fn a_space_tool_is_visible_when_another_effective_owner_allows_it() {
     ));
 }
 
+/// A description names another tool to those alone who are served that one too.
+#[test]
+fn a_tool_points_to_another_only_beside_it() {
+    let registry = proxiima_core::SpiiceRegistry::new().freeze_or_panic_for_tests();
+    for (name, other) in [
+        (protocol_tool::CORE_REMEMBER, protocol_tool::CORE_DECIDE),
+        (
+            protocol_tool::CORE_MEMORY_SPACES,
+            protocol_tool::CORE_LIST_MEMBERS,
+        ),
+    ] {
+        let descriptor = registry.mcp_tool(name).expect("a core tool");
+        for (scope, points) in [(palette(&[name, other]), true), (palette(&[name]), false)] {
+            let auth = full_auth(scope);
+            let served = description_for_auth(&registry, Caller::new(Some(&auth)), descriptor);
+            assert_eq!(served.contains(other), points, "{served}");
+        }
+    }
+}
+
 #[test]
 fn a_bogus_action_scope_never_advertises_a_flat_tool() {
     use proxiima_core::{AuthPath, AuthzContext, OwnerId, UserId};
