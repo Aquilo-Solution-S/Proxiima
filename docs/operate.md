@@ -517,6 +517,10 @@ maintenance pass repairs whatever the index lost.
 
 ### Second ranking of a recall
 
+This is experimental and off by default: Proxiima needs no second model and brings
+none. The settings may change or go in a later release. It takes both of those
+below; with one alone the server does not start.
+
 A search compares the question with each stored text by words and by vectors. A
 reranking model reads the question and a text together, which ranks them better
 and costs too much for every stored text. With `PROXIIMA_RERANK_BASE_URL` and

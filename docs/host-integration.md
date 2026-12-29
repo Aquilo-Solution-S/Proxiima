@@ -1532,7 +1532,7 @@ with a reason. The limits and concurrency contract live in
 ## Second ranking
 
 `RuntimeBuilder::reranker` takes a `RerankClient`: it scores the texts a recall
-found by how well each answers the question ([when to run
+found by how well each answers the question. It is experimental ([when to run
 one](operate.md#second-ranking-of-a-recall)). Its answer is a `RerankScores`:
 one finite score for each of the texts it was asked about. Why it failed is one
 of the reasons of `RerankError`, which has no room for a text. A recall waits
