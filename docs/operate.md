@@ -409,7 +409,10 @@ standard OpenTelemetry variables (`OTEL_EXPORTER_OTLP_*`,
 The export is a push: there is no scrape endpoint.
 
 Accepted memory and Goal writes enqueue embedding work atomically without
-calling the provider. A text is embedded passage by passage, so a long one
+calling the provider. A drain takes the jobs of the newest memory first, so one just
+written waits for the batches already claimed, not for all that an import or a new
+model queued before it. While texts keep arriving faster than the provider embeds
+them, the older ones wait. A text is embedded passage by passage, so a long one
 takes several inputs of a request. Only typed input refusals (413, 422, a local
 input cap, or a 400 the HTTP adapter shows to be the input's) can become
 permanent job failures. After a refused request with several inputs its texts are
@@ -421,7 +424,7 @@ sentinel makes the 400 an input refusal, a sentinel refused with 400, 401, 403
 or 404 a configuration fault, and any other answer a transient failure. A
 search query's 400 is transient and sends no sentinel. Transient failures keep
 jobs pending and wait for backoff and any longer `Retry-After`. The jobs a
-failed call was for move behind every job queued before the failure, and each
+failed call was for move behind all jobs that were not deferred, and each
 is then sent alone, so a job that fails on every attempt cannot hold back the
 rest. Configuration faults (401, 403, 404, or a 400 the sentinel draws too)
 pause the original client shared by its owners. Replace its

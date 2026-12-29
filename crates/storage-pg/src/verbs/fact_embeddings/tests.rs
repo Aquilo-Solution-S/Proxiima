@@ -38,7 +38,7 @@ mod pg_tests {
         claim_pending_embedding_jobs, complete_embedding_job, count_embedding_job_status,
         embedding_ann_observability, fail_embedding_job, fail_embedding_job_permanently,
         insert_embeddings, load_embedding_text, load_embedding_texts, reclaim_stale_embedding_jobs,
-        reconcile_embeddings, release_embedding_jobs, renew_embedding_jobs,
+        reconcile_embeddings, release_embedding_jobs,
     };
     use crate::VectorStorage;
     use crate::test_fixtures::fresh_pg;
@@ -1681,12 +1681,12 @@ mod pg_tests {
         result
     }
 
-    /// The claim answers in queue order, whatever plan the UPDATE runs under
-    /// and wherever the rows sit in the heap: a drain that groups the claims
-    /// by Owner works through the Owners in the order their oldest job was
-    /// queued. The rows are laid out against the queue (the oldest job last
-    /// in the heap) and the join is forced off its nested loop, which makes
-    /// the planner return heap order unless the statement orders its result.
+    /// The claim answers in queue order, whatever plan the UPDATE runs under: the
+    /// newest memory first, also where a new model queues the older ones after it,
+    /// and of one memory the job of the space that was queued first. The rows lie
+    /// against the queue in the heap, and the join is forced off its nested loop,
+    /// which makes the planner return heap order unless the statement orders its
+    /// result.
     #[tokio::test]
     async fn claims_come_back_in_queue_order_whatever_the_plan()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -1695,31 +1695,17 @@ mod pg_tests {
         let result: Result<(), Box<dyn std::error::Error>> = async {
             let owner = owner_fixture();
             let permit = owner_fact_write_permit(&owner).await?;
-            for note in ["queued first", "queued second", "queued third"] {
-                pg.ingest_fact_atomic(&permit, &fact_draft(note), Some("stub-fact-embed"))
+            let mut notes = Vec::new();
+            for note in ["written first", "written second", "written third"] {
+                let written = pg
+                    .ingest_fact_atomic(&permit, &fact_draft(note), Some("current"))
                     .await?;
+                notes.push(written.memory_id.into_inner());
+            }
+            for note in notes.iter().rev() {
+                crate::test_fixtures::enqueue_embedding_job(&pg, owner, *note, "next").await?;
             }
             let pool = pg.pool_for_tests();
-            let queued: Vec<Uuid> = sqlx::query_scalar(
-                "SELECT job_id FROM proxiima_core.embedding_jobs ORDER BY job_id",
-            )
-            .fetch_all(pool)
-            .await?;
-            assert_eq!(queued.len(), 3);
-            // Re-insert the oldest job: same job_id, last in the heap.
-            // Raw INSERT on purpose: the oldest job re-inserted under its own job_id, so it is last in the heap and the claim order must still follow job_id.
-            sqlx::query(
-                "WITH moved AS (
-                     DELETE FROM proxiima_core.embedding_jobs WHERE job_id = $1
-                     RETURNING job_id, entity_id, model_id, owner_id, dim
-                 )
-                 INSERT INTO proxiima_core.embedding_jobs
-                     (job_id, entity_id, model_id, owner_id, dim)
-                 SELECT job_id, entity_id, model_id, owner_id, dim FROM moved",
-            )
-            .bind(queued[0])
-            .execute(pool)
-            .await?;
             sqlx::raw_sql("ANALYZE proxiima_core.embedding_jobs")
                 .execute(pool)
                 .await?;
@@ -1727,12 +1713,15 @@ mod pg_tests {
             sqlx::raw_sql("SET enable_nestloop = off")
                 .execute(&mut *connection)
                 .await?;
-            let claims = claim_pending_embedding_jobs(&mut *connection, 3, &[], &[]).await?;
-            assert_eq!(
-                claims.iter().map(|claim| claim.job_id).collect::<Vec<_>>(),
-                queued,
-                "claims are in job_id order"
-            );
+            // One alone shows which job is chosen, the rest how they are answered.
+            let mut claims = claim_pending_embedding_jobs(&mut *connection, 1, &[], &[]).await?;
+            claims.extend(claim_pending_embedding_jobs(&mut *connection, 5, &[], &[]).await?);
+            let claimed = claims
+                .iter()
+                .map(|claim| (claimed_memory(claim).into_inner(), claim.space.model_id()));
+            let newest_first = notes.iter().rev();
+            let expected = newest_first.flat_map(|note| [(*note, "current"), (*note, "next")]);
+            assert_eq!(claimed.collect::<Vec<_>>(), expected.collect::<Vec<_>>());
             Ok(())
         }
         .await;
@@ -1782,7 +1771,7 @@ mod pg_tests {
             let owner = owner_fixture();
             let permit = owner_fact_write_permit(&owner).await?;
             let mut queued = Vec::new();
-            for note in ["queued first, then forgotten", "queued second"] {
+            for note in ["written first", "written second, then forgotten"] {
                 let written = pg
                     .ingest_fact_atomic(&permit, &fact_draft(note), Some("stub-fact-embed"))
                     .await?;
@@ -1802,17 +1791,17 @@ mod pg_tests {
                 &proxiima_core::owner_inverse::OwnerSurfaces::for_registry(
                     &proxiima_core::SpiiceRegistry::new().freeze_or_panic_for_tests(),
                 ),
-                queued[0].into_inner(),
+                queued[1].into_inner(),
                 owner.into_inner(),
             )
             .await?;
-            assert_eq!(jobs_of(queued[0]).fetch_one(forget_tx.as_mut()).await?, 0);
+            assert_eq!(jobs_of(queued[1]).fetch_one(forget_tx.as_mut()).await?, 0);
             forget_tx.commit().await?;
 
             let claims = claim_pending_embedding_jobs(pool, 1, &[], &[]).await?;
             assert_eq!(
                 claims.iter().map(claimed_memory).collect::<Vec<_>>(),
-                [queued[1]]
+                [queued[0]]
             );
             Ok(())
         }
@@ -2049,6 +2038,12 @@ mod pg_tests {
             Some("stub-fact-embed"),
         )
         .await?;
+        let pool = pg.pool_for_tests();
+        let platform = pg.platform_scope_for_host();
+        let claims = claim_pending_embedding_jobs(pool, 1, &[], &[]).await?;
+        if claims.len() != 1 || claimed_memory(&claims[0]) != earlier {
+            return Err("the real claim must target only the earlier Fact".into());
+        }
         let later = backfill_note(
             pg,
             &owner,
@@ -2062,12 +2057,6 @@ mod pg_tests {
             return Err(
                 "backfill fixture Facts must be ordered by their real admission IDs".into(),
             );
-        }
-        let pool = pg.pool_for_tests();
-        let platform = pg.platform_scope_for_host();
-        let claims = claim_pending_embedding_jobs(pool, 1, &[], &[]).await?;
-        if claims.len() != 1 || claimed_memory(&claims[0]) != earlier {
-            return Err("the real claim must target only the earlier Fact".into());
         }
         fail_embedding_job_permanently(
             pool,
@@ -2269,7 +2258,7 @@ mod pg_tests {
             .execute(pool)
             .await?;
 
-            assert_eq!(renew_embedding_jobs(pool, &claims).await?, 1);
+            assert_eq!(pg.renew_embedding_jobs(&claims).await?, 1);
             assert_eq!(
                 job_claim_token(pool, written.memory_id.into_inner()).await?,
                 Some(claim.claim_token),
@@ -2349,7 +2338,8 @@ mod pg_tests {
             assert_eq!(count_fact_embeddings(pool, outcome.memory_id).await?, 0);
 
             assert_eq!(
-                renew_embedding_jobs(pool, std::slice::from_ref(&old_claim)).await?,
+                pg.renew_embedding_jobs(std::slice::from_ref(&old_claim))
+                    .await?,
                 0
             );
             for stale in [
@@ -2422,6 +2412,69 @@ mod pg_tests {
                 "a former claim cannot change the job or publish a vector: {transition:?}"
             );
         }
+        Ok(())
+    }
+
+    /// The completion of a batch locks its oldest memory's job first. The claims come
+    /// newest first: a hand-back that locked in that order would wait for the
+    /// completion while that waits for it. A renewal waits for nobody, nor does the
+    /// recovery of old claims.
+    #[tokio::test]
+    async fn a_claimed_batch_is_locked_oldest_first() -> Result<(), Box<dyn std::error::Error>> {
+        let (pg, _database) = fresh_pg("proxiima_spg_embed").await;
+        let owner = owner_fixture();
+        for text in ["older", "newer"] {
+            queued_note(&pg, owner, text).await?;
+        }
+        let claims = pg.claim_pending_embedding_jobs(2, &[], &[]).await?;
+        let [newer, older] = claims.as_slice() else {
+            return Err("expected both notes".into());
+        };
+        let pool = pg.pool_for_tests();
+        let lock = "SELECT 1 FROM proxiima_core.embedding_jobs WHERE job_id = $1 FOR UPDATE NOWAIT";
+        let mut holder = pool.begin().await?;
+        sqlx::query(lock)
+            .bind(older.job_id)
+            .execute(&mut *holder)
+            .await?;
+        assert_eq!(pg.renew_embedding_jobs(&claims).await?, 1, "the newer one");
+
+        let takes_both = async {
+            crate::test_fixtures::wait_for_lock_waiters(pool, 1).await;
+            sqlx::query(lock)
+                .bind(newer.job_id)
+                .execute(&mut *holder)
+                .await?;
+            holder.commit().await
+        };
+        let handed_back = pg.defer_embedding_jobs(&claims, "bad gateway");
+        let (handed_back, took_both) = tokio::join!(handed_back, takes_both);
+        took_both?;
+        handed_back?;
+
+        let claims = pg.claim_pending_embedding_jobs(2, &[], &[]).await?;
+        assert_eq!(claims.len(), 2);
+        sqlx::query(
+            "UPDATE proxiima_core.embedding_jobs SET claimed_at = now() - interval '1 hour'",
+        )
+        .execute(pool)
+        .await?;
+        let mut settles = pool.begin().await?;
+        sqlx::query(lock)
+            .bind(older.job_id)
+            .execute(&mut *settles)
+            .await?;
+        assert_eq!(
+            pg.reclaim_stale_embedding_jobs(60).await?,
+            1,
+            "the newer one"
+        );
+        settles.rollback().await?;
+        assert_eq!(
+            pg.reclaim_stale_embedding_jobs(60).await?,
+            1,
+            "the older one"
+        );
         Ok(())
     }
 
@@ -2547,16 +2600,17 @@ mod pg_tests {
 
         let mut moving = platform.begin_group_move(&movement).await?;
         assert_eq!(moving.move_whole_group().await?, 4);
-        // A heartbeat that saw the source claim must recheck it once the
-        // move releases the job row.
-        let heartbeat = pg.renew_embedding_jobs(&claims);
-        tokio::pin!(heartbeat);
-        tokio::select! {
-            result = &mut heartbeat => panic!("renewed past the uncommitted move: {result:?}"),
-            () = crate::test_fixtures::wait_for_lock_waiters(pool, 1) => {}
-        }
+        assert_eq!(
+            pg.renew_embedding_jobs(&claims).await?,
+            0,
+            "the move holds the job"
+        );
         moving.commit_with_holder_caps().await?;
-        assert_eq!(heartbeat.await?, 0);
+        assert_eq!(
+            pg.renew_embedding_jobs(&claims).await?,
+            0,
+            "the move ended the claim"
+        );
         for (id, before) in unchanged {
             assert_eq!(
                 job_snapshot(pool, id, STUB_SPACE.model_id()).await?,
@@ -2569,6 +2623,12 @@ mod pg_tests {
         let moved = job_snapshot(pool, claimed_memory(stale), STUB_SPACE.model_id()).await?;
         assert_eq!(moved.retry_position, retried.retry_position);
         assert_eq!(moved.last_error, retried.last_error);
+        // The job that never failed goes first, though it was queued later.
+        let first = pg.claim_pending_embedding_jobs(1, &[], &[]).await?;
+        assert_eq!(
+            first.iter().map(claimed_memory).collect::<Vec<_>>(),
+            [pending]
+        );
         assert_destination_can_claim_immediately(&pg, stale, destination).await
     }
 
@@ -3178,7 +3238,7 @@ mod pg_tests {
         .await
     }
 
-    /// The oldest job fails on every attempt while three Owners share its
+    /// The job claimed first fails on every attempt while three Owners share its
     /// client. Claims withheld during backoff keep their place. Every healthy
     /// job still drains while the failing job moves to the back.
     #[tokio::test]
@@ -3194,16 +3254,18 @@ mod pg_tests {
         for owner in [x, y, z] {
             crate::test_fixtures::create_user(pool, owner.as_user()).await?;
         }
-        let poison = queued_note(&pg, x, "POISON fails on every attempt").await?;
-        let partner = queued_note(&pg, x, "shares the poison's first call").await?;
-        let withheld = [
-            queued_note(&pg, y, "first job behind the failing pair").await?,
-            queued_note(&pg, y, "second job behind the failing pair").await?,
-        ];
-        let mut fresh = withheld.to_vec();
+        let mut fresh = Vec::new();
         for (index, owner) in [z, x, y, z, x, y, z, x].into_iter().enumerate() {
-            fresh.push(queued_note(&pg, owner, &format!("later note {index}")).await?);
+            fresh.push(queued_note(&pg, owner, &format!("earlier note {index}")).await?);
         }
+        let withheld = [
+            queued_note(&pg, y, "second job behind the failing pair").await?,
+            queued_note(&pg, y, "first job behind the failing pair").await?,
+        ];
+        fresh.extend(withheld);
+        // The newest is claimed first.
+        let partner = queued_note(&pg, x, "shares the poison's first call").await?;
+        let poison = queued_note(&pg, x, "POISON fails on every attempt").await?;
 
         // Wait for the failing pair to publish backoff and settle before the
         // next Owner's jobs can reach provider admission.
@@ -3316,9 +3378,10 @@ mod pg_tests {
         let pool = pg.pool_for_tests();
         let owner = owner_fixture();
         let provider = Arc::new(SequentialProviderStub::default());
-        let first = queued_note(&pg, owner, "first healthy note").await?;
-        let failing = queued_note(&pg, owner, "FAIL mid-batch note").await?;
+        // The newest is claimed first.
         let untouched = queued_note(&pg, owner, "untouched tail note").await?;
+        let failing = queued_note(&pg, owner, "FAIL mid-batch note").await?;
+        let first = queued_note(&pg, owner, "first healthy note").await?;
 
         let build_engine = || -> Result<Engine, Box<dyn std::error::Error>> {
             let defaults = EmbeddingRuntimePolicy::default();
