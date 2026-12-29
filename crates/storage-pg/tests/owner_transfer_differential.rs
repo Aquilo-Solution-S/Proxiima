@@ -818,6 +818,9 @@ pub async fn dump_database(
                 // 0074 adds monotonic vector publication generations for host
                 // vector indexes; `semantic_vector_index` pins the column.
                 object.remove("vector_generation");
+                // 0112 names the version embedded passage by passage; the
+                // reconciliation and migration tests pin it.
+                object.remove("passages_version");
             }
             if table == "blob_uploads"
                 && let Some(object) = row.as_object_mut()

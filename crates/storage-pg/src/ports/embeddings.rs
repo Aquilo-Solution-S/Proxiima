@@ -1,3 +1,4 @@
+use proxiima_core::embedding::{AskedVector, NearestPassage};
 use proxiima_core::storage_ports::{
     EmbeddingJobPort, EmbeddingJobStatusCounts, EmbeddingMaintenancePort, EmbeddingTextPort,
     EmbeddingWritePort, OperatorMaintenanceProof, OwnerWritePermit,
@@ -56,6 +57,25 @@ impl EmbeddingTextPort for PgStorage {
             &mut read,
             items,
             non_embeddable_schemas,
+            &self.embed_units,
+        )
+        .await
+    }
+
+    async fn nearest_passages(
+        &self,
+        owner_scope: Option<&proxiima_core::OwnerScope>,
+        items: &[(OwnerId, EmbeddableEntityRef)],
+        asked: &[AskedVector],
+    ) -> Result<Vec<NearestPassage>, StorageError> {
+        if !matches!(self.vectors, crate::vector_index::StoreVectors::Local) {
+            return Ok(Vec::new());
+        }
+        let mut read = crate::owner_scope::begin_owner_read(&self.pool, owner_scope).await?;
+        verbs::fact_embeddings::nearest_passages_on_connection(
+            &mut read,
+            items,
+            asked,
             &self.embed_units,
         )
         .await

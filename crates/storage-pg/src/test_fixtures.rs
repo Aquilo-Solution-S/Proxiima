@@ -204,7 +204,8 @@ pub async fn stage_previous_head(
     .await?;
     sqlx::query(
         "ALTER TABLE proxiima_core.embedding_heads
-             DROP COLUMN vector_generation",
+             DROP COLUMN vector_generation,
+             DROP COLUMN passages_version",
     )
     .execute(&mut *transaction)
     .await?;

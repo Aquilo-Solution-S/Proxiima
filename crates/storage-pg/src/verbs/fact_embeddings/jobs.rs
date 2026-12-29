@@ -137,8 +137,8 @@ impl TryFrom<EmbeddingJobClaimRow> for EmbeddingJobClaim {
 }
 
 /// The memory heads and, with `goals`, the current Goal versions of `owner`
-/// with missing coverage in `space`, in id order, as the caller's row security
-/// shows them. It shows the vector of a Goal only to who reads every Goal of
+/// with missing coverage in `space`, or only vectors of an earlier server, in id
+/// order, as the caller's row security shows them. It shows the vector of a Goal only to who reads every Goal of
 /// `owner`, so `goals` is for them alone.
 /// `Proxiima.Embeddings.candidateMetadata`.
 ///
@@ -203,6 +203,7 @@ async fn missing_embeddings<'e>(
           WHERE NOT EXISTS (
                 SELECT 1 FROM proxiima_core.embedding_heads eh
                  WHERE eh.entity_id = e.t AND eh.model_id = $2 AND eh.dim = $6
+                   AND eh.passages_version = eh.embedding_version
             )
             AND (NOT $5::boolean OR NOT EXISTS (
                 SELECT 1 FROM proxiima_core.embedding_jobs j

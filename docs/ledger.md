@@ -4907,7 +4907,7 @@ stateDiagram-v2
 **Drain action**: Actions following a provider result at the drain, for the claims its call was for.
 
 - publish
-- rescue
+- isolate
 - defer
 - release
 
@@ -4977,6 +4977,7 @@ stateDiagram-v2
 - lockHead
 - appendOrderedChunks
 - advanceHead
+- deleteEarlierVersions
 
 **Host write**: The order of host-index publication for an embedding key.
 
@@ -5142,7 +5143,9 @@ stateDiagram-v2
 
 **blocked route refresh seconds** = 2: Wall-clock ceiling in seconds for refreshing blocked owner routes in one drain pass.
 
-**input cap min** = 4095: Minimum client character cap for chunk rescue.
+**passage chars** = 300: Characters of one passage. A text is embedded passage by passage, so that one matter of a long text is found like a text of its own.
+
+**input cap min** = 4095: Minimum client character cap: room for a query with its instruction, which is longer than any passage.
 
 **input cap default** = 16384: Character cap for the canonical host when the input ceiling is unset.
 
@@ -5188,7 +5191,7 @@ stateDiagram-v2
 
 **candidate metadata** = \[liveHead, allowedSchema, requestedSpace]: Metadata used to select candidate heads. A Goal version is a candidate as a Memory version is: the current version of each series.
 
-**publish chunks** = \[settleFencedClaim, lockHead, appendOrderedChunks, advanceHead]: Publish ordered chunks and advance the head in the same transaction as fenced completion.
+**publish chunks** = \[settleFencedClaim, lockHead, appendOrderedChunks, advanceHead, deleteEarlierVersions]: Publish ordered chunks, advance the head and delete the vectors it moved past in the same transaction as fenced completion.
 
 **host publication** = \[writeIntent, pushVersion, commitHead]: Durable delete intent with a monotonic generation commits before pushing to the host index, and the head commits only if that intent still owns the key.
 
@@ -5300,12 +5303,12 @@ stateDiagram-v2
 | provider result | drain action |
 | --- | --- |
 | success | publish |
-| inputRefused | rescue |
+| inputRefused | isolate |
 | transient | defer |
 | configuration | release |
 | withheld | release |
 
-- drain action: Publish vectors, rescue input refusals, defer what the provider failed, and release what it never saw or cannot serve.
+- drain action: Publish vectors, send the texts of a refused request one by one, defer what the provider failed, and release what it never saw or cannot serve.
 
 | width matches | finite | validate vector |
 | --- | --- | --- |
@@ -11144,9 +11147,9 @@ stateDiagram-v2
 
 **max recall subjects** = 16: Maximum number of subjects in a recall cue.
 
-**sketch chars** = 160: Maximum characters in a local recall sketch.
+**sketch chars** = 160: Characters of a recall sketch cut from the start of a text. A turn's sketch is the passage nearest to the question where that reaches further, at most `Proxiima.Embeddings.passageChars`.
 
-**recall text chars** = 240: Maximum characters of a memory's own text beside its sketch in a recall.
+**recall text chars** = 240: Characters of a memory's own text beside its sketch in a recall. Of a longer text the passage nearest to the question is shown where it is known and this start does not hold it, at most `Proxiima.Embeddings.passageChars`.
 
 **earlier versions max** = 4: The most earlier versions a memory read names beside the version it reads, the newest ones.
 

@@ -2,6 +2,7 @@ use proxiima_core::{EmbeddableEntityRef, GoalId, MemoryId, StorageError};
 
 mod jobs;
 mod ops;
+mod passages;
 mod reconcile;
 pub(crate) use reconcile::{
     embedding_owner_page, embedding_owner_page_until, embedding_route_min_revisions_until,
@@ -45,6 +46,7 @@ pub(crate) use ops::{
     embedding_ann_observability, embedding_job_backlog, sweep_orphan_embedding_rows,
     sweep_orphan_embedding_rows_with_lease,
 };
+pub(crate) use passages::nearest_passages_on_connection;
 #[cfg(test)]
 use reconcile::reconcile_embeddings;
 #[cfg(any(test, feature = "testkit"))]

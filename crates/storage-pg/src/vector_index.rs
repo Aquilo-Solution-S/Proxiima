@@ -286,8 +286,8 @@ fn exact_budget_sql(lane: Lane, width: &SqlText) -> SqlText {
 /// owners', visits about `target·N/n` tuples; a scan reads all `n`. So the
 /// owners' chunks are scanned when `n² ≤ R·target·N` and
 /// `n ≤ EXACT_SCAN_BUDGET_CAP`, with `N` the row estimate of the lane's own
-/// index, so another width's rows do not count; and when the walk's chunk
-/// window cannot fill `target` memories.
+/// index, so another width's rows do not count; and when the walk cannot fill
+/// `target` memories.
 ///
 /// A schema list, a kind, a time window or tags can leave a large owner few
 /// memories, and the walk then visits most of the graph to find them, or ends
@@ -331,10 +331,8 @@ DECLARE
     sql.push_text(&cap)
         .push(
             ");
-    chunk_window bigint := GREATEST(target, 1);
     candidate_ids uuid[] := '{}'::uuid[];
-    scanned_ids uuid[];
-    fetched bigint;
+    walked uuid;
     exact_budget bigint;
     owned bigint;
     walks boolean;
@@ -433,36 +431,23 @@ END;
     sql
 }
 
-/// Walk the lane's graph: ask for twice the chunks until `target` memories are
-/// found, the graph has no more, or the window reaches `cap`.
+/// Walk the lane's graph from the nearest chunk on until `target` memories are
+/// found, `cap` chunks are read or the graph has no more. It is one walk that
+/// ends early: a long text has a chunk for each of its passages, and a window
+/// widened for those would start again.
 fn graph_walk_sql(lane: Lane, cap: &SqlText) -> SqlText {
     let mut sql = SqlText::new(
-        "        LOOP
-            WITH scanned AS MATERIALIZED (
+        "        FOR walked IN
 ",
     );
-    sql.push_text(&candidate_scan_sql(lane, "chunk_window"))
-        .push(
-            "
-            )
-            SELECT COALESCE(array_agg(DISTINCT s.entity_id), '{}'::uuid[]), count(*)
-              INTO scanned_ids, fetched FROM scanned s;
-            SELECT ARRAY(SELECT DISTINCT id FROM unnest(candidate_ids || scanned_ids) id)
-              INTO candidate_ids;
-            EXIT WHEN fetched < chunk_window
-                   OR cardinality(candidate_ids) >= target
-                   OR chunk_window >= ",
-        )
-        .push_text(cap)
-        .push(
-            ";
-            chunk_window := LEAST(chunk_window * 2, ",
-        )
-        .push_text(cap)
-        .push(
-            ");
+    sql.push_text(&candidate_scan_sql(lane, cap)).push(
+        "
+        LOOP
+            CONTINUE WHEN walked = ANY(candidate_ids);
+            candidate_ids := candidate_ids || walked;
+            EXIT WHEN cardinality(candidate_ids) >= target;
         END LOOP;",
-        );
+    );
     sql
 }
 
@@ -853,7 +838,7 @@ fn ranked_scan_sql(lane: Lane) -> SqlText {
     sql
 }
 
-fn candidate_scan_sql(lane: Lane, limit: &'static str) -> SqlText {
+fn candidate_scan_sql(lane: Lane, limit: &SqlText) -> SqlText {
     let public = SqlText::new("::public.");
     let vec = SqlText::fill(lane.vec, &[("::", &public)]);
     let cast = SqlText::fill(lane.cast, &[("::", &public)]);
@@ -893,17 +878,17 @@ fn candidate_scan_sql(lane: Lane, limit: &'static str) -> SqlText {
             "
              LIMIT ",
         )
-        .push(limit);
+        .push_text(limit);
     sql
 }
 
-/// Bind the chunk budget at four and what narrows from five on as the function
-/// does.
+/// Bind the most chunks to read at four, the scan cap in the function, and what
+/// narrows from five on as it does.
 #[cfg(any(test, feature = "testkit"))]
 #[doc(hidden)]
 #[must_use]
 pub fn candidate_scan_sql_for_tests(dim: EmbeddingDim) -> SqlText {
-    candidate_scan_sql(Lane::of(dim), "$4")
+    candidate_scan_sql(Lane::of(dim), &SqlText::new("$4"))
 }
 
 /// `EXACT_SCAN_RATIO`, for a test that seeds an owner large enough to walk.

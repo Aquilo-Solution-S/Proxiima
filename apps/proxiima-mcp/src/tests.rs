@@ -1342,12 +1342,12 @@ fn embedding_input_cap_defaults_and_allows_override() {
     );
 }
 
-/// A cap the chunked rescue cannot satisfy must stop the process, not be
+/// A cap below the floor must stop the process, not be
 /// clamped to something workable: the operator picked that number from
 /// their model's context, and silently substituting another means the
 /// running config is not the one they wrote.
 #[test]
-fn an_input_cap_below_the_rescue_floor_refuses_to_boot() {
+fn an_input_cap_below_the_floor_refuses_to_boot() {
     let too_low = proxiima_core::embedding::MIN_EMBED_INPUT_CAP_CHARS - 1;
     let err = embedding_client_from_env(
         &|key: &str| match key {
@@ -1359,7 +1359,11 @@ fn an_input_cap_below_the_rescue_floor_refuses_to_boot() {
         EmbeddingRuntimePolicy::default(),
     )
     .expect_err("a cap under the floor must not build");
-    assert!(err.to_string().contains("terminal"), "{err}");
+    assert!(
+        err.to_string()
+            .contains("a query with its instruction needs"),
+        "{err}"
+    );
 }
 
 /// Zero is the interesting rejection: as a number it parses, and as a cap

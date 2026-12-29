@@ -7,8 +7,8 @@ use tracing::Instrument as _;
 use super::Engine;
 use crate::authz::AuthzContext;
 use crate::embedding::{
-    BoundEmbeddingClient, ChunkedEmbedding, EmbeddingConfigurationFault, EmbeddingInputRefusal,
-    EmbeddingRoute, EmbeddingRouteError, EmbeddingRouter, EmbeddingSpace, LlmError,
+    BoundEmbeddingClient, EmbeddingConfigurationFault, EmbeddingInputRefusal, EmbeddingRoute,
+    EmbeddingRouteError, EmbeddingRouter, EmbeddingSpace, LlmError,
 };
 use crate::error::ProtocolError;
 use crate::storage::{EmbeddingJobClaim, StorageError};
@@ -37,7 +37,7 @@ enum EmbedStep {
 
 enum DrainAction {
     Publish(Vec<Vec<f32>>),
-    Rescue(EmbeddingInputRefusal),
+    Isolate(EmbeddingInputRefusal),
     Stop(Stop),
 }
 
@@ -45,7 +45,7 @@ enum DrainAction {
 fn drain_action(result: Result<Vec<Vec<f32>>, LlmError>) -> DrainAction {
     match result {
         Ok(vectors) => DrainAction::Publish(vectors),
-        Err(LlmError::InputRefused(refusal)) => DrainAction::Rescue(refusal),
+        Err(LlmError::InputRefused(refusal)) => DrainAction::Isolate(refusal),
         Err(err) => DrainAction::Stop(Stop::of(err)),
     }
 }
@@ -61,9 +61,9 @@ enum Stop {
 }
 
 impl Stop {
-    // `Proxiima.Embeddings.drainAction`, past publication and rescue. Rescue
-    // settles every input refusal as coverage or a terminal failure first,
-    // so one that arrives here keeps its claims in place.
+    // `Proxiima.Embeddings.drainAction`, past publication and isolation, which
+    // settles every input refusal as a terminal failure of its claim first, so
+    // one that arrives here keeps its claims in place.
     fn of(error: LlmError) -> Self {
         match error {
             LlmError::Retryable { .. } | LlmError::Internal(_) => Self::Defer(error),
@@ -84,7 +84,7 @@ struct Stopped {
 }
 
 /// The route a drain batch or an inline embedding embeds under: every
-/// provider call of the batch, isolation and chunked rescue included, every
+/// provider call of the batch, isolation included, every
 /// inline call, and every permanent failure a batch settles first reads
 /// `owner`'s durable minimum revision and stops with
 /// [`StorageError::RouteRevisionStale`] once that minimum passed
@@ -99,35 +99,61 @@ struct DrainFence {
 
 /// Why a fenced provider call of a drain did not answer.
 enum DrainCallError {
-    /// The provider failed the call.
-    Llm(LlmError),
+    /// The provider failed the call, which had `texts` texts.
+    Llm { error: LlmError, texts: usize },
     /// The call was not sent: the store refused it, or the Owner's minimum
     /// revision passed the batch's route ([`DrainFence`]).
     Store(StorageError),
 }
 
-impl crate::embedding::RescueFailure for DrainCallError {
-    fn into_input_refusal(self) -> Result<EmbeddingInputRefusal, Self> {
-        match self {
-            Self::Llm(LlmError::InputRefused(refusal)) => Ok(refusal),
-            other => Err(other),
+/// A claim and the passages its text is embedded as.
+struct ClaimedText {
+    claim: EmbeddingJobClaim,
+    passages: Vec<String>,
+}
+
+impl ClaimedText {
+    fn of((claim, text): (EmbeddingJobClaim, String)) -> Self {
+        let passages = passages_of(&text);
+        Self { claim, passages }
+    }
+}
+
+fn passages_of(text: &str) -> Vec<String> {
+    let passages = crate::embedding::passages(text).into_iter();
+    passages.map(|at| text[at].to_owned()).collect()
+}
+
+/// `run` in groups, each at most `most` passages or one claim that has more.
+fn grouped(run: Vec<ClaimedText>, most: usize) -> Vec<Vec<ClaimedText>> {
+    let mut groups: Vec<Vec<ClaimedText>> = Vec::new();
+    let mut held = 0;
+    for item in run {
+        held += item.passages.len();
+        match groups.last_mut() {
+            Some(group) if held <= most => group.push(item),
+            _ => {
+                held = item.passages.len();
+                groups.push(vec![item]);
+            }
         }
     }
+    groups
 }
 
 /// Claims in queue order as the drain sends them: consecutive fresh claims
 /// in one call, a deferred claim alone, so a job the provider failed before
 /// cannot fail other jobs' call again.
 enum ClaimRun {
-    Fresh(Vec<(EmbeddingJobClaim, String)>),
-    Deferred((EmbeddingJobClaim, String)),
+    Fresh(Vec<ClaimedText>),
+    Deferred(ClaimedText),
 }
 
 impl ClaimRun {
     fn split(batch: Vec<(EmbeddingJobClaim, String)>) -> Vec<Self> {
         let mut runs: Vec<Self> = Vec::new();
-        for item in batch {
-            if item.0.deferred {
+        for item in batch.into_iter().map(ClaimedText::of) {
+            if item.claim.deferred {
                 runs.push(Self::Deferred(item));
             } else if let Some(Self::Fresh(fresh)) = runs.last_mut() {
                 fresh.push(item);
@@ -140,8 +166,8 @@ impl ClaimRun {
 
     fn into_claims(self) -> Vec<EmbeddingJobClaim> {
         match self {
-            Self::Fresh(items) => items.into_iter().map(|(claim, _)| claim).collect(),
-            Self::Deferred((claim, _)) => vec![claim],
+            Self::Fresh(items) => items.into_iter().map(|item| item.claim).collect(),
+            Self::Deferred(item) => vec![item.claim],
         }
     }
 }
@@ -1326,28 +1352,33 @@ impl Engine {
             return Ok(EmbedStep::NothingToEmbed);
         };
         // The route was read before the text: a move may have raised the
-        // Owner's minimum while the text loaded. Read it again right before
-        // the text leaves, so none reaches a model the move retired.
-        self.check_drain_fence(DrainFence {
+        // Owner's minimum while the text loaded. It is read again right before
+        // a text leaves, so none reaches a model the move retired.
+        let fence = DrainFence {
             owner: *owner,
             route_revision,
-        })
-        .await?;
-        let embedding = client
-            .embed(&text)
+        };
+        let most = self.texts_of_a_request(client);
+        let vectors = self
+            .fenced_embed(client, fence, &passages_of(&text), most)
             .instrument(
                 tracing::debug_span!(target: "proxiima::stage_timing", "embedding_index",
                 work = "index"),
             )
             .await
-            .map_err(|e| StorageError::Internal(format!("embed text: {e}")))?;
+            .map_err(|failure| match failure {
+                DrainCallError::Llm { error, .. } => {
+                    StorageError::Internal(format!("embed text: {error}"))
+                }
+                DrainCallError::Store(err) => err,
+            })?;
         self.storage
             .ingest
             .embedding_write
             .insert_embedding(
                 owner,
                 entity,
-                &[super::memory_authoring::space_vector(client, embedding)?],
+                &super::memory_authoring::space_vectors(client, vectors)?,
                 route_revision,
                 crate::storage_ports::EmbeddingWriteProof::new(),
             )
@@ -1405,10 +1436,10 @@ impl Engine {
     /// Up to the policy's `drain_concurrency` batches are in flight at once.
     ///
     /// Blocked clients release unsettled work and do not block other spaces.
-    /// Only typed input refusals enter isolation and complete-coverage chunk
-    /// rescue. Their final minimum-size refusal goes terminal. A retryable
-    /// failure defers the jobs its call was for behind the queue; a
-    /// configuration fault releases them in place. Both keep pending work.
+    /// Only typed input refusals enter isolation, where a text with a refused
+    /// passage goes terminal. A retryable failure defers the jobs its call was
+    /// for behind the queue; a configuration fault releases them in place. Both
+    /// keep pending work.
     ///
     /// # Errors
     ///
@@ -2072,7 +2103,7 @@ impl Engine {
                     self.embed_fresh_run(client, fence, items, outcome).await?
                 }
                 ClaimRun::Deferred(item) => {
-                    self.embed_claims_individually(client, fence, vec![item], None, outcome)
+                    self.embed_claims_individually(client, fence, vec![item], outcome)
                         .await?
                 }
             };
@@ -2084,30 +2115,59 @@ impl Engine {
         Ok(())
     }
 
-    /// One provider call for consecutive fresh claims when the client submits
-    /// a batch in one request; otherwise settles each job individually so an
-    /// error mid-run never defers untouched jobs after it. A one-claim run
-    /// reuses its refusal without submitting the full input again.
+    /// Embed consecutive fresh claims together where the client submits a batch
+    /// in one request, as many passages in one as the policy allows; otherwise
+    /// settle each job individually, so an error mid-run never defers untouched
+    /// jobs after it.
     async fn embed_fresh_run(
         &self,
         client: &BoundEmbeddingClient,
         fence: DrainFence,
-        run: Vec<(EmbeddingJobClaim, String)>,
+        run: Vec<ClaimedText>,
         outcome: &mut EmbeddingDrainOutcome,
     ) -> Result<Option<Stopped>, StorageError> {
         if !client.batches_requests() {
             return self
-                .embed_claims_individually(client, fence, run, None, outcome)
+                .embed_claims_individually(client, fence, run, outcome)
                 .await;
         }
-        let texts: Vec<String> = run.iter().map(|(_, text)| text.clone()).collect();
-        self.check_drain_fence(fence).await?;
-        match drain_action(client.embed_many(&texts).await) {
+        let most = self.texts_of_a_request(client);
+        let mut groups = grouped(run, most).into_iter();
+        while let Some(group) = groups.next() {
+            let stopped = self.embed_together(client, fence, group, outcome).await?;
+            if let Some(mut stopped) = stopped {
+                let unsent = groups.flatten().map(|item| item.claim);
+                stopped.unsent.extend(unsent);
+                return Ok(Some(stopped));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn embed_together(
+        &self,
+        client: &BoundEmbeddingClient,
+        fence: DrainFence,
+        group: Vec<ClaimedText>,
+        outcome: &mut EmbeddingDrainOutcome,
+    ) -> Result<Option<Stopped>, StorageError> {
+        let texts = group.iter().flat_map(|item| item.passages.clone());
+        let texts: Vec<String> = texts.collect();
+        let most = self.texts_of_a_request(client);
+        let (vectors, asked) = match self.fenced_embed(client, fence, &texts, most).await {
+            Ok(vectors) => (Ok(vectors), texts.len()),
+            Err(DrainCallError::Llm { error, texts }) => (Err(error), texts),
+            Err(DrainCallError::Store(err)) => return Err(err),
+        };
+        match drain_action(vectors) {
             DrainAction::Publish(vectors) => {
-                let stored: Vec<_> = run
+                let mut vectors = vectors.into_iter();
+                let stored: Vec<_> = group
                     .iter()
-                    .zip(vectors)
-                    .map(|((claim, _), vector)| (claim, vec![vector]))
+                    .map(|item| {
+                        let passages = vectors.by_ref().take(item.passages.len());
+                        (&item.claim, passages.collect())
+                    })
                     .collect();
                 let count = stored.len();
                 self.store_claim_embeddings(client, fence.route_revision, stored)
@@ -2115,13 +2175,21 @@ impl Engine {
                 outcome.processed += count;
                 Ok(None)
             }
-            DrainAction::Rescue(refusal) => {
-                let known_refusal = (run.len() == 1).then_some(refusal);
-                self.embed_claims_individually(client, fence, run, known_refusal, outcome)
+            // A passage alone in its request would only be refused again. A group
+            // that takes several requests is one claim.
+            DrainAction::Isolate(refusal) if asked == 1 => {
+                for item in &group {
+                    self.fail_refused(fence, &item.claim, refusal, outcome)
+                        .await?;
+                }
+                Ok(None)
+            }
+            DrainAction::Isolate(_) => {
+                self.embed_claims_individually(client, fence, group, outcome)
                     .await
             }
             DrainAction::Stop(stop) => Ok(Some(Stopped {
-                sent: run.into_iter().map(|(claim, _)| claim).collect(),
+                sent: group.into_iter().map(|item| item.claim).collect(),
                 stop,
                 unsent: Vec::new(),
             })),
@@ -2228,86 +2296,103 @@ impl Engine {
         )))
     }
 
-    /// One provider call of a drain, sent only while `fence` holds.
+    /// The most texts `client` sends in one request.
+    fn texts_of_a_request(&self, client: &BoundEmbeddingClient) -> usize {
+        if client.batches_requests() {
+            self.embedding_runtime_policy().batch_size()
+        } else {
+            1
+        }
+    }
+
+    /// The vectors of `texts`, `most` of them in one provider call, each call
+    /// sent only while `fence` holds.
     async fn fenced_embed(
         &self,
         client: &BoundEmbeddingClient,
         fence: DrainFence,
-        text: &str,
-    ) -> Result<Vec<f32>, DrainCallError> {
-        self.check_drain_fence(fence)
-            .await
-            .map_err(DrainCallError::Store)?;
-        client.embed(text).await.map_err(DrainCallError::Llm)
+        texts: &[String],
+        most: usize,
+    ) -> Result<Vec<Vec<f32>>, DrainCallError> {
+        let mut vectors = Vec::with_capacity(texts.len());
+        for texts in texts.chunks(most) {
+            self.check_drain_fence(fence)
+                .await
+                .map_err(DrainCallError::Store)?;
+            let answered = match texts {
+                [text] if most == 1 => client.embed(text).await.map(|vector| vec![vector]),
+                texts => client.embed_many(texts).await,
+            };
+            vectors.extend(answered.map_err(|error| DrainCallError::Llm {
+                error,
+                texts: texts.len(),
+            })?);
+        }
+        Ok(vectors)
     }
 
-    /// Isolate an input-refused batch, or send a deferred claim alone. A
-    /// later non-input failure stops at the current job, preserving complete
-    /// coverage; the jobs after it were not sent. Every call and every
+    /// Isolate an input-refused group, or send a deferred claim alone, one
+    /// passage in each call. A refused passage fails its claim for good: a
+    /// memory is covered whole or not at all. Another failure stops at the
+    /// current job; the jobs after it were not sent. Every call and every
     /// permanent failure goes through `fence`.
     async fn embed_claims_individually(
         &self,
         client: &BoundEmbeddingClient,
         fence: DrainFence,
-        batch: Vec<(EmbeddingJobClaim, String)>,
-        mut known_refusal: Option<EmbeddingInputRefusal>,
+        batch: Vec<ClaimedText>,
         outcome: &mut EmbeddingDrainOutcome,
     ) -> Result<Option<Stopped>, StorageError> {
-        use crate::embedding::RescueFailure as _;
         let mut pending = batch.into_iter();
-        while let Some((claim, text)) = pending.next() {
-            let attempt = match known_refusal.take() {
-                Some(refusal) => Err(DrainCallError::Llm(LlmError::InputRefused(refusal))),
-                None => self.fenced_embed(client, fence, &text).await,
-            };
-            let coverage = match attempt.map_err(DrainCallError::into_input_refusal) {
-                Ok(vector) => Ok(ChunkedEmbedding::Embedded(vec![vector])),
-                Err(Ok(refusal)) => {
-                    crate::embedding::rescue_in_chunks(&text, Some(refusal), |segment| {
-                        self.fenced_embed(client, fence, segment)
-                    })
-                    .await
-                }
-                Err(Err(failure)) => Err(failure),
-            };
-            match coverage {
-                Ok(ChunkedEmbedding::Embedded(vectors)) => {
-                    self.store_claim_embeddings(
-                        client,
-                        fence.route_revision,
-                        vec![(&claim, vectors)],
-                    )
-                    .await?;
-                    outcome.processed += 1;
-                }
-                Ok(ChunkedEmbedding::InputRefused(refusal)) => {
-                    // The read ends the batch early on any store; the store
-                    // checks the revision again with the update, so a purge
-                    // that raises the minimum in between still fails nothing.
-                    self.check_drain_fence(fence).await?;
-                    self.storage
-                        .ingest
-                        .embedding_job
-                        .fail_embedding_job_permanently(
-                            &claim,
-                            fence.route_revision,
-                            &format!("embed text: {refusal}"),
-                        )
+        while let Some(ClaimedText { claim, passages }) = pending.next() {
+            match self.fenced_embed(client, fence, &passages, 1).await {
+                Ok(vectors) => {
+                    let stored = vec![(&claim, vectors)];
+                    self.store_claim_embeddings(client, fence.route_revision, stored)
                         .await?;
                     outcome.processed += 1;
-                    outcome.failed += 1;
                 }
-                Err(DrainCallError::Llm(err)) => {
+                Err(DrainCallError::Llm {
+                    error: LlmError::InputRefused(refusal),
+                    ..
+                }) => self.fail_refused(fence, &claim, refusal, outcome).await?,
+                Err(DrainCallError::Llm { error, .. }) => {
                     return Ok(Some(Stopped {
                         sent: vec![claim],
-                        stop: Stop::of(err),
-                        unsent: pending.map(|(claim, _)| claim).collect(),
+                        stop: Stop::of(error),
+                        unsent: pending.map(|item| item.claim).collect(),
                     }));
                 }
                 Err(DrainCallError::Store(err)) => return Err(err),
             }
         }
         Ok(None)
+    }
+
+    /// Fail the claim of a text the provider refused.
+    async fn fail_refused(
+        &self,
+        fence: DrainFence,
+        claim: &EmbeddingJobClaim,
+        refusal: EmbeddingInputRefusal,
+        outcome: &mut EmbeddingDrainOutcome,
+    ) -> Result<(), StorageError> {
+        // The read ends the batch early on any store; the store checks the
+        // revision again with the update, so a purge that raises the minimum in
+        // between still fails nothing.
+        self.check_drain_fence(fence).await?;
+        self.storage
+            .ingest
+            .embedding_job
+            .fail_embedding_job_permanently(
+                claim,
+                fence.route_revision,
+                &format!("embed text: {refusal}"),
+            )
+            .await?;
+        outcome.processed += 1;
+        outcome.failed += 1;
+        Ok(())
     }
 
     /// Host-invoked reconciliation: enqueue durable embedding jobs for

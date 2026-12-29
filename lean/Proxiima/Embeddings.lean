@@ -42,7 +42,9 @@ def startupReconcileSeconds : Nat := 10
 def blockedRouteRefreshBatch : Nat := 16
 /-- Wall-clock ceiling in seconds for refreshing blocked owner routes in one drain pass. -/
 def blockedRouteRefreshSeconds : Nat := 2
-/-- Minimum client character cap for chunk rescue. -/
+/-- Characters of one passage. A text is embedded passage by passage, so that one matter of a long text is found like a text of its own. -/
+def passageChars : Nat := 300
+/-- Minimum client character cap: room for a query with its instruction, which is longer than any passage. -/
 def inputCapMin : Nat := 4095
 /-- Character cap for the canonical host when the input ceiling is unset. -/
 def inputCapDefault : Nat := 16384
@@ -233,15 +235,15 @@ inductive ProviderResult where
 /-- Actions following a provider result at the drain, for the claims its call was for. -/
 inductive DrainAction where
   | publish
-  | rescue
+  | isolate
   | defer
   | release
   deriving DecidableEq
 
-/-- Publish vectors, rescue input refusals, defer what the provider failed, and release what it never saw or cannot serve. -/
+/-- Publish vectors, send the texts of a refused request one by one, defer what the provider failed, and release what it never saw or cannot serve. -/
 def drainAction : ProviderResult → DrainAction
   | .success => .publish
-  | .inputRefused => .rescue
+  | .inputRefused => .isolate
   | .transient => .defer
   | .configuration | .withheld => .release
 
@@ -355,10 +357,11 @@ inductive ChunkWrite where
   | lockHead
   | appendOrderedChunks
   | advanceHead
+  | deleteEarlierVersions
   deriving DecidableEq
 
-/-- Publish ordered chunks and advance the head in the same transaction as fenced completion. -/
-def publishChunks : List ChunkWrite := [.settleFencedClaim, .lockHead, .appendOrderedChunks, .advanceHead]
+/-- Publish ordered chunks, advance the head and delete the vectors it moved past in the same transaction as fenced completion. -/
+def publishChunks : List ChunkWrite := [.settleFencedClaim, .lockHead, .appendOrderedChunks, .advanceHead, .deleteEarlierVersions]
 
 /-- The order of host-index publication for an embedding key. -/
 inductive HostWrite where

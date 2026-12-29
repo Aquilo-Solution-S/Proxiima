@@ -6,6 +6,8 @@ use super::*;
 
 #[path = "later_turns.rs"]
 mod later_turns;
+#[path = "long_texts.rs"]
+mod long_texts;
 
 const RETRY_RECOVERY_PATIENCE: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -2305,10 +2307,7 @@ async fn an_unstorable_revision_writes_no_memory_in_a_committed_unit() {
 #[derive(Debug, Clone, Copy)]
 enum RoutedRefusal {
     Configuration(proxiima_core::embedding::EmbeddingConfigurationFault),
-    Input {
-        first: proxiima_core::embedding::EmbeddingInputRefusal,
-        later: proxiima_core::embedding::EmbeddingInputRefusal,
-    },
+    Input(proxiima_core::embedding::EmbeddingInputRefusal),
 }
 
 #[derive(Debug)]
@@ -2338,14 +2337,13 @@ impl RefusingRouteEmbedding {
 impl proxiima_core::embedding::EmbeddingClient for RefusingRouteEmbedding {
     async fn embed(&self, text: &str) -> Result<Vec<f32>, proxiima_core::embedding::LlmError> {
         use proxiima_core::embedding::LlmError;
-        let mut lengths = self.lengths.lock().expect("refusal recorder lock");
-        let first_call = lengths.is_empty();
-        lengths.push(text.len());
+        self.lengths
+            .lock()
+            .expect("refusal recorder lock")
+            .push(text.len());
         Err(match self.refusal {
             RoutedRefusal::Configuration(fault) => LlmError::Configuration(fault),
-            RoutedRefusal::Input { first, later } => {
-                LlmError::InputRefused(if first_call { first } else { later })
-            }
+            RoutedRefusal::Input(refusal) => LlmError::InputRefused(refusal),
         })
     }
 
@@ -2550,18 +2548,15 @@ async fn paused_jobs_allow_limit_one_progress_in_other_owner_and_next_spaces() {
 
 async fn terminal_input_refusal_case(
     fixture: &TwoOwnerFixture,
-    later: proxiima_core::embedding::EmbeddingInputRefusal,
+    refusal: proxiima_core::embedding::EmbeddingInputRefusal,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    use proxiima_core::embedding::{EmbeddingInputRefusal, MIN_EMBED_INPUT_CAP_CHARS};
-    let refused = RefusingRouteEmbedding::new(RoutedRefusal::Input {
-        first: EmbeddingInputRefusal::PayloadTooLarge,
-        later,
-    });
+    use proxiima_core::embedding::PASSAGE_CHARS;
+    let refused = RefusingRouteEmbedding::new(RoutedRefusal::Input(refusal));
     fixture
         .router
         .set_owner(fixture.personal, Some(refused.bound()));
     let handle = fixture
-        .remember("current", &"x".repeat(2 * MIN_EMBED_INPUT_CAP_CHARS))
+        .remember("current", &"x".repeat(2 * PASSAGE_CHARS))
         .await?;
     let engine = fixture.built.host().engine();
     let drained = engine.drain_embedding_jobs(1).await?;
@@ -2572,19 +2567,16 @@ async fn terminal_input_refusal_case(
     let (status, last_error) = &jobs[0];
     assert_eq!(status, "failed_permanent");
     assert!(
-        last_error.as_deref().is_some_and(
-            |error| error.contains(&format!("HTTP {}", later.status().expect("HTTP refusal")))
-        ),
-        "terminal job must record its final refusal: {last_error:?}"
+        last_error
+            .as_deref()
+            .is_some_and(|error| error
+                .contains(&format!("HTTP {}", refusal.status().expect("HTTP refusal")))),
+        "terminal job must record its refusal: {last_error:?}"
     );
-    let lengths = refused.lengths();
-    assert!(
-        lengths.len() > 2,
-        "long input must pass through chunk isolation: {lengths:?}"
-    );
-    assert!(
-        lengths.last() < lengths.first(),
-        "the final refusal belongs to a smaller segment: {lengths:?}"
+    assert_eq!(
+        refused.lengths().len(),
+        1,
+        "a memory is covered whole or not at all, so no later passage is sent"
     );
     assert_eq!(fixture.stored_space(&handle).await?, None);
     engine
@@ -2606,7 +2598,7 @@ async fn terminal_input_refusal_case(
 }
 
 #[tokio::test]
-async fn terminal_jobs_record_the_final_typed_input_refusal() {
+async fn terminal_jobs_record_their_typed_input_refusal() {
     use proxiima_core::embedding::EmbeddingInputRefusal;
     let split_db = clone_split_core_db("proxiima_core_route_input_status")
         .await
@@ -2614,11 +2606,11 @@ async fn terminal_jobs_record_the_final_typed_input_refusal() {
     let fixture = TwoOwnerFixture::boot(split_db.name())
         .await
         .expect("routing fixture");
-    for later in [
+    for refusal in [
         EmbeddingInputRefusal::PayloadTooLarge,
         EmbeddingInputRefusal::UnprocessableContent,
     ] {
-        terminal_input_refusal_case(&fixture, later)
+        terminal_input_refusal_case(&fixture, refusal)
             .await
             .expect("terminal input status");
     }
@@ -2651,7 +2643,7 @@ impl RetryFailure {
 enum RetryStage {
     Batch,
     IsolatedItem,
-    LaterChunk,
+    LaterPassage,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -2686,7 +2678,6 @@ impl RetryRouteEmbedding {
     }
 
     fn assert_failed_attempt(&self) {
-        use proxiima_core::embedding::CHUNKED_EMBED_MIN_BYTES;
         let calls = self.calls();
         assert_eq!(calls.batches.len(), 1, "one actual batch: {calls:?}");
         match self.stage {
@@ -2707,28 +2698,15 @@ impl RetryRouteEmbedding {
                 );
                 assert_eq!(calls.accepted_singles, 0);
             }
-            RetryStage::LaterChunk => {
-                assert_eq!(calls.batches[0].len(), 1);
+            RetryStage::LaterPassage => {
                 assert_eq!(
-                    calls.singles.len(),
-                    2,
-                    "no full-text replay or probe: {calls:?}"
-                );
-                let full = calls.batches[0][0];
-                assert_eq!(
-                    calls.singles.iter().sum::<usize>(),
-                    full,
-                    "two halves cover the entire input"
-                );
-                assert!(
-                    calls
-                        .singles
-                        .iter()
-                        .all(|length| *length >= CHUNKED_EMBED_MIN_BYTES && *length < full)
+                    calls.singles,
+                    calls.batches[0][..2],
+                    "the first two passages are tried alone: {calls:?}"
                 );
                 assert_eq!(
                     calls.accepted_singles, 1,
-                    "a chunk succeeded before the transient failure"
+                    "a passage succeeded before the transient failure"
                 );
             }
         }
@@ -2741,7 +2719,7 @@ impl proxiima_core::embedding::EmbeddingClient for RetryRouteEmbedding {
         let mut calls = self.calls.lock().expect("retry recorder lock");
         calls.singles.push(text.len());
         let accepted = text == "ok"
-            || matches!(self.stage, RetryStage::LaterChunk) && calls.singles.len() == 1;
+            || matches!(self.stage, RetryStage::LaterPassage) && calls.singles.len() == 1;
         if accepted {
             calls.accepted_singles += 1;
             let mut vector = vec![0.0; proxiima_core::embedding::EmbeddingDim::D1024.width()];
@@ -2763,7 +2741,7 @@ impl proxiima_core::embedding::EmbeddingClient for RetryRouteEmbedding {
             .push(texts.iter().map(String::len).collect());
         Err(match self.stage {
             RetryStage::Batch => self.failure.error(),
-            RetryStage::IsolatedItem | RetryStage::LaterChunk => {
+            RetryStage::IsolatedItem | RetryStage::LaterPassage => {
                 LlmError::InputRefused(EmbeddingInputRefusal::PayloadTooLarge)
             }
         })
@@ -2796,8 +2774,8 @@ async fn remember_retry_case(
                 .remember("current", &format!("{marker} second"))
                 .await?,
         ]),
-        RetryStage::LaterChunk => {
-            let mut body = "x".repeat(2 * proxiima_core::embedding::MIN_EMBED_INPUT_CAP_CHARS);
+        RetryStage::LaterPassage => {
+            let mut body = "x".repeat(3 * proxiima_core::embedding::PASSAGE_CHARS);
             body.replace_range(..marker.len(), &marker);
             Ok(vec![fixture.remember("current", &body).await?])
         }
@@ -2818,7 +2796,7 @@ async fn assert_retry_jobs_pending(
         assert_eq!(
             fixture.stored_space(handle).await?,
             None,
-            "no partial chunk or embedding head for {handle}"
+            "no single passage or embedding head for {handle}"
         );
     }
     Ok(())
@@ -2870,7 +2848,7 @@ async fn retryable_job_case(
     let recovered = engine.drain_embedding_jobs(10).await?;
     assert_eq!((recovered.processed, recovered.failed), (handles.len(), 0));
     assert!(recovered.configuration_faults.is_empty());
-    assert_eq!(healthy.texts().len(), handles.len());
+    assert_eq!(healthy.texts().len(), before.batches[0].len());
     assert_eq!(
         client.calls(),
         before,
@@ -2913,7 +2891,7 @@ async fn retryable_failures_retain_jobs_without_partial_embeddings() {
         for stage in [
             RetryStage::Batch,
             RetryStage::IsolatedItem,
-            RetryStage::LaterChunk,
+            RetryStage::LaterPassage,
         ] {
             for failure in [
                 RetryFailure::Http(408),

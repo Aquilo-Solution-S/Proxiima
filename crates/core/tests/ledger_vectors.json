@@ -2802,7 +2802,7 @@
   {"out": "routeMoved", "in": ["above", false]}],
  "Proxiima.Embeddings.drainAction":
  [{"out": "publish", "in": ["success"]},
-  {"out": "rescue", "in": ["inputRefused"]},
+  {"out": "isolate", "in": ["inputRefused"]},
   {"out": "defer", "in": ["transient"]},
   {"out": "release", "in": ["configuration"]},
   {"out": "release", "in": ["withheld"]}],

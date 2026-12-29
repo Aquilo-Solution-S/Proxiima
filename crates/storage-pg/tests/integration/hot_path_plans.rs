@@ -512,7 +512,8 @@ async fn hot_path_plans_use_expected_indexes() {
         .await?;
         // Every width lane is served by its own partial HNSW index: the
         // statement spells the lane's expression and a literal `dim = N`,
-        // so the planner proves the index predicate under any plan.
+        // so the planner proves the index predicate under any plan. A walk runs
+        // without sorting too, and asks for as many chunks as it may read.
         for dim in EmbeddingDim::ALL {
             let semantic = proxiima_storage_pg::vector_index::candidate_scan_sql_for_tests(dim);
             let semantic_explain = explain_json(semantic);
@@ -521,7 +522,7 @@ async fn hot_path_plans_use_expected_indexes() {
                     .bind(&owner_ids)
                     .bind("test-embed")
                     .bind(pgvector::Vector::from(unit_values(dim)))
-                    .bind(20_i64)
+                    .bind(proxiima_core::ledger!(Proxiima.Search.semanticScanCap))
                     .bind(true)
                     .bind(&schema_ids)
                     .bind(Some("fact"))

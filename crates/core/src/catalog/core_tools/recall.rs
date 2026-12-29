@@ -9,7 +9,7 @@ use futures::future::BoxFuture;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::MemoryId;
+use crate::embedding::{AskedVector, NearestPassage};
 use crate::engine::GetMemoriesReadRequest;
 use crate::protocol::tool as protocol_tool;
 use crate::read_models::{EARLIER_VERSIONS_MAX, MemorySnapshot};
@@ -19,7 +19,10 @@ use crate::verbs::goal_write::GoalState;
 use crate::verbs::query::{
     EarlierGoalWords, EntityKind, GoalMotivationFilter, GoalRow, QueryRequest, SupersessionStatus,
 };
-use crate::{GoalHandle, GoalId, MemoryKind, NextTurn, SentenceSpeaker, Tool, ToolCtx, ToolError};
+use crate::{
+    EmbeddableEntityRef, GoalHandle, GoalId, MemoryId, MemoryKind, NextTurn, SentenceSpeaker, Tool,
+    ToolCtx, ToolError,
+};
 use uuid::Uuid;
 
 use super::get_memories::memories_uri;
@@ -165,7 +168,7 @@ pub struct RecallConversations {
     pub has_more: bool,
 }
 
-/// One conversation turn, cut to a sketch.
+/// One conversation turn, cut to its start or the passage that matches.
 #[derive(Debug, Serialize, Deserialize, JsonSchema, Clone)]
 pub struct RecallTurn {
     pub handle: String,
@@ -241,8 +244,9 @@ pub struct RecallSketch {
     #[schemars(with = "Option<String>")]
     pub occurred_at: Option<time::OffsetDateTime>,
     pub sketch: String,
-    /// The start of the memory's own text, `…` where it is cut; for a Goal, of
-    /// what it asks for beside its title. Absent where `sketch` says all of it.
+    /// The start of the memory's own text or, of a long one, the passage that
+    /// matches the question; `…` where words are left out. For a Goal, of what
+    /// it asks for beside its title. Absent where `sketch` says all of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     pub reason: RecallReason,
@@ -524,10 +528,27 @@ async fn recall_here(
         }
     }
 
-    let shown = read_shown(ctx, &reader, packet.finish(args.kind, limit)).await?;
+    let shown = packet.finish(args.kind, limit);
+    let turns = asked.turns.iter().flat_map(|found| &found.turns);
+    let turns = turns.map(|hit| {
+        let turn = EmbeddableEntityRef::Memory {
+            kind: MemoryKind::Fact,
+            memory_id: MemoryId::new(hit.memory),
+        };
+        (crate::OwnerId::new(hit.owner), turn)
+    });
+    let versions: Vec<_> = shown.iter().map(Entry::version).chain(turns).collect();
+    let passages = async { Ok(reader.nearest_passages(&versions, &asked.vectors).await?) };
+    let (read, passages) =
+        futures::future::try_join(read_shown(ctx, &reader, &shown), passages).await?;
+    let conversations = asked
+        .turns
+        .map(|found| recalled_turns(ctx, found, &passages))
+        .transpose()?;
+    let shown = told(ctx, shown, read, &passages);
     Ok(RecallOutput {
         sketches: shown.into_iter().map(Entry::into_sketch).collect(),
-        conversations: asked.conversations,
+        conversations,
         degraded_to_lexical: asked.degraded_to_lexical,
         ..RecallOutput::empty(space.key)
     })
@@ -594,8 +615,8 @@ async fn name_goals(reader: &RowReader<'_>, packet: &mut Packet) -> Result<(), T
 async fn read_shown(
     ctx: &ToolCtx,
     reader: &RowReader<'_>,
-    shown: Vec<Entry>,
-) -> Result<Vec<Entry>, ToolError> {
+    shown: &[Entry],
+) -> Result<ShownRows, ToolError> {
     let ids = |goals: bool| {
         let shown = shown.iter();
         let kept = shown.filter(move |entry| (entry.kind == EntityKind::Goal) == goals);
@@ -646,12 +667,24 @@ async fn read_shown(
         })
     };
     let ((memories, beside), goals) = futures::future::try_join(memories, goals).await?;
-    Ok(told(ctx, shown, memories, &beside, goals))
+    Ok(ShownRows {
+        memories,
+        beside,
+        goals,
+    })
 }
 
 fn address_of_why(ctx: &ToolCtx, memory: &MemorySnapshot) -> Option<String> {
     let version = memory.memory_id.into_inner();
     why_uri(ctx, memory.schema_id.as_str(), version)
+}
+
+/// What is read of the shown entries.
+#[derive(Default)]
+struct ShownRows {
+    memories: Vec<MemorySnapshot>,
+    beside: Beside,
+    goals: ShownGoals,
 }
 
 /// What is read beside the shown memories.
@@ -675,20 +708,19 @@ struct ShownGoals {
 /// reasons and what a revised one said before. A memory that was forgotten or
 /// handed to another space since it was found is left out, and so is a Goal the
 /// caller can read no more.
-fn told(
-    ctx: &ToolCtx,
-    mut shown: Vec<Entry>,
-    read: Vec<MemorySnapshot>,
-    beside: &Beside,
-    goals: ShownGoals,
-) -> Vec<Entry> {
+fn told(ctx: &ToolCtx, mut shown: Vec<Entry>, read: ShownRows, passages: &Passages) -> Vec<Entry> {
+    let ShownRows {
+        memories,
+        beside,
+        goals,
+    } = read;
     let before = goals.before;
     let mut goals: HashMap<Uuid, GoalRow> = goals
         .rows
         .into_iter()
         .map(|goal| (goal.id.into_inner(), goal))
         .collect();
-    let mut read: HashMap<(Uuid, crate::OwnerId), MemorySnapshot> = read
+    let mut read: HashMap<(Uuid, crate::OwnerId), MemorySnapshot> = memories
         .into_iter()
         .map(|memory| ((memory.memory_id.into_inner(), memory.owner), memory))
         .collect();
@@ -699,7 +731,7 @@ fn told(
             };
             let words = before.get(&goal.id);
             entry.earlier = words.map(|words| Earlier::of_goal(ctx, &goal, words));
-            entry.text = entry.beside_sketch(goal.text);
+            entry.text = entry.beside_sketch(&goal.title, goal.text, passages);
             return true;
         }
         let Some(memory) = read.remove(&(entry.handle, entry.owner)) else {
@@ -712,12 +744,14 @@ fn told(
             .and_then(|last| Earlier::of(ctx, beside.replaced.get(last)?));
         let said = beside.said.get(&memory.memory_id);
         entry.said = said.map_or_else(Vec::new, |rows| start_of_sentences(rows));
-        entry.turn = memory
+        let display = memory
             .payload
             .as_ref()
-            .and_then(|payload| payload.display().turn)
-            .map(|words| Turn::of(&words, memory.occurred_at, memory.created_at).into());
-        entry.text = entry.beside_sketch(memory.text);
+            .map(crate::storage::SidecarPayload::display);
+        let (title, turn) = display.map_or((None, None), |said| (said.title, said.turn));
+        entry.turn =
+            turn.map(|words| Turn::of(&words, memory.occurred_at, memory.created_at).into());
+        entry.text = entry.beside_sketch(&title.unwrap_or_default(), memory.text, passages);
         true
     });
     shown
@@ -764,9 +798,11 @@ async fn collect_cue_touch(
 /// What the question found beside the sketches.
 #[derive(Default)]
 struct AskedQuestion {
-    conversations: Option<RecallConversations>,
+    turns: Option<SearchConversations>,
     /// Whether a read ran lexical-only.
     degraded_to_lexical: bool,
+    /// The question as it was asked by meaning.
+    vectors: Vec<AskedVector>,
 }
 
 /// Reads the question's matches into `packet`, the Goals after the memories, and
@@ -794,14 +830,11 @@ async fn collect_question(
     let reason = RecallReason::Question;
     let goals = goals_in_order(reader, answer.goals).await?;
     collect_goals(ctx, reader, goals, reason, named_goals, packet).await?;
-    let conversations = answer
-        .turns
-        .map(|found| recalled_turns(ctx, found))
-        .transpose()?;
     // Declared, not logged: the caller cannot see a log line.
     Ok(AskedQuestion {
-        conversations,
+        turns: answer.turns,
         degraded_to_lexical: answer.degraded_to_lexical,
+        vectors: answer.asked,
     })
 }
 
@@ -840,10 +873,14 @@ fn as_found(found: &[(GoalHandle, GoalId)], current: &[SeriesHead]) -> Vec<Serie
         .collect()
 }
 
+/// The passages that match the question, by the id of the version they are of.
+type Passages = HashMap<Uuid, NearestPassage>;
+
 /// The turns a search stands apart, as sketches, newest first.
 fn recalled_turns(
     ctx: &ToolCtx,
     found: SearchConversations,
+    passages: &Passages,
 ) -> Result<RecallConversations, ToolError> {
     let mut turns = found
         .turns
@@ -863,7 +900,8 @@ fn recalled_turns(
                     crate::OwnerId::new(hit.owner),
                 ),
                 written_by: hit.written_by,
-                sketch: truncate_sketch(&text),
+                sketch: passage_of(passages.get(&hit.memory), "", &text, SKETCH_CHARS)
+                    .unwrap_or_else(|| truncate_sketch(&text)),
                 turn: turn.into(),
                 next_turn: hit.next_turn,
                 person_reply: hit.person_reply,
@@ -1080,10 +1118,32 @@ impl Entry {
         }
     }
 
-    /// The start of `text`, unless the sketch says all of it.
-    fn beside_sketch(&self, text: Option<String>) -> Option<String> {
-        text.map(|text| start_of(&text))
-            .filter(|start| *start != self.sketch)
+    /// The version it shows, as it is embedded.
+    fn version(&self) -> (crate::OwnerId, EmbeddableEntityRef) {
+        let entity = match MemoryKind::of(self.kind) {
+            Some(kind) => EmbeddableEntityRef::Memory {
+                kind,
+                memory_id: MemoryId::new(self.handle),
+            },
+            None => EmbeddableEntityRef::Goal(GoalId::new(self.handle)),
+        };
+        (self.owner, entity)
+    }
+
+    /// Of the `text` under `title`, the passage nearest to the question
+    /// (`Proxiima.Embeddings.passageChars`), or the start where that shows as
+    /// much or none is known, unless the sketch says all of it.
+    fn beside_sketch(
+        &self,
+        title: &str,
+        text: Option<String>,
+        passages: &Passages,
+    ) -> Option<String> {
+        let text = text?;
+        let passage = passages.get(&self.handle);
+        let shown =
+            passage_of(passage, title, &text, TEXT_CHARS).unwrap_or_else(|| start_of(&text));
+        Some(shown).filter(|shown| *shown != self.sketch)
     }
 
     fn visible(&self, filter: Option<EntityKind>) -> bool {
@@ -1348,6 +1408,22 @@ fn start_of(body: &str) -> String {
     start(body, TEXT_CHARS)
 }
 
+/// The `passage` of the `body` under `title`, marked where `body` has more.
+/// `None` where the first `chars` characters of `body` show as much.
+fn passage_of(
+    passage: Option<&NearestPassage>,
+    title: &str,
+    body: &str,
+    chars: usize,
+) -> Option<String> {
+    let body = body.trim();
+    let (start, _) = body.char_indices().nth(chars)?;
+    let at = passage?.within(title, body).filter(|at| at.end > start)?;
+    let before = if at.start == 0 { "" } else { "… " };
+    let after = if at.end == body.len() { "" } else { " …" };
+    Some(format!("{before}{}{after}", &body[at]))
+}
+
 fn start(body: &str, chars: usize) -> String {
     let (mut start, cut) = super::search_memories::truncate_body(body.trim(), chars);
     if cut {
@@ -1513,17 +1589,14 @@ mod tests {
             packet.insert(&ctx, &sketch(n, kind, title), RecallReason::Question);
         }
 
-        let now = vec![read(10, 1, "its body"), read(25, 2, "in another space")];
-        let shown: Vec<_> = told(
-            &ctx,
-            packet.finish(None, 4),
-            now,
-            &Beside::default(),
-            ShownGoals::default(),
-        )
-        .into_iter()
-        .map(|entry| (entry.sketch, entry.text))
-        .collect();
+        let now = ShownRows {
+            memories: vec![read(10, 1, "its body"), read(25, 2, "in another space")],
+            ..ShownRows::default()
+        };
+        let shown: Vec<_> = told(&ctx, packet.finish(None, 4), now, &Passages::new())
+            .into_iter()
+            .map(|entry| (entry.sketch, entry.text))
+            .collect();
 
         assert_eq!(shown, [("kept".into(), Some("its body".into()))]);
     }

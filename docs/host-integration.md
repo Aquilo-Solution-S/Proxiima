@@ -283,10 +283,19 @@ store, then deploy the later schema-only guarded DROP release. A migrate-only
 job cannot run host inverses. See [data and erasure](data-and-erasure.md#spiice-scoped-erase-and-retention)
 and [the transactional DROP guard](contributing.md#migrations).
 
-The embedding provider receives the text of each memory whose schema embeds
-and the title and text of each Goal version, whatever its payload schema
-declares. The engine does not queue embedding calls; the provider queues or
-refuses what exceeds its capacity. `EmbeddingRuntimePolicy::with_drain_concurrency` sets how
+The embedding provider receives the text of each memory whose schema embeds and
+the title and text of each Goal version, whatever its payload schema declares,
+as passages: whole sentences up to the passage chars of the [embedding
+rules](ledger.md#embeddings), a longer sentence in pieces. Each passage has a
+vector, so one matter of a long text is found like a text of its own, and a
+recall shows the passage that matches (a store with a host's vector index: the
+start). A vector made before texts were cut so keeps answering. Reconciliation
+queues the current version of a text longer than a passage, and of every text of
+a host's own schemas, once more: the start of a server at most the reconcile
+default limit of the embedding rules, within its startup budget, and
+`maintain-embeddings` without `--limit` each whose job has not failed
+permanently. An earlier version keeps its vector. The engine does not queue
+embedding calls; the provider queues or refuses what exceeds its capacity. `EmbeddingRuntimePolicy::with_drain_concurrency` sets how
 many batches a drain pass sends at once; a batch sends the claims of each of its Owners at once. Every search query goes through the
 client's `EmbeddingClient::embed_query` operation; its default uses the
 ordinary embedding algorithm, and an HTTP adapter can carry the query purpose
@@ -1740,10 +1749,9 @@ it (zero-gap promotion, after step 7).
    Still refused, the migration fails with `StorageError::Retryable` (as
    `MigrationError::SchemaEvolution`), and the host runs it again once the
    purge finishes. The embedding drain reads the Owner's minimum before each Owner and space of a batch, before every provider call
-   it sends after that (the batch call, each isolation call of a refused
-   batch and each chunked rescue call), and before it fails a job
-   permanently; once the minimum passed the batch's route revision it sends
-   nothing more, fails no job and requeues the batch's claims. Storage also
+   it sends after that (each request of a batch and each isolation call of a
+   refused one), and before it fails a job permanently; once the minimum passed
+   the batch's route revision it sends nothing more, fails no job and requeues the batch's claims. Storage also
    refuses a vector write and a permanent job failure below the minimum under
    the route revision lock, so a batch whose vectors or refusal arrive after
    the purge is refused and requeued.

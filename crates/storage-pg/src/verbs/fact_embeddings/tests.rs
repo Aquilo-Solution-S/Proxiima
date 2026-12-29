@@ -25,8 +25,8 @@ mod pg_tests {
     use uuid::Uuid;
 
     use proxiima_core::EmbeddableEntityRef;
-    use proxiima_core::embedding::{CHUNKED_EMBED_MIN_BYTES, MIN_EMBED_INPUT_CAP_CHARS};
     use proxiima_core::embedding::{EmbeddingDim, SingleClientRouter};
+    use proxiima_core::embedding::{MIN_EMBED_INPUT_CAP_CHARS, PASSAGE_CHARS};
     use proxiima_core::lexical_language::LEXICAL_LANGUAGE_DEPLOYMENT_DEFAULT;
     use proxiima_core::{
         AgentDerivationV1, DerivationIdentity, DerivedMemory, MemoryId, OperatorId, SeriesHandle,
@@ -567,7 +567,7 @@ mod pg_tests {
                 )
                 .await?;
             assert_eq!(retried.embedding_version, 2);
-            assert_eq!(count_fact_embeddings(pool, memory.memory_id).await?, 3);
+            assert_eq!(count_fact_embeddings(pool, memory.memory_id).await?, 2);
             assert!(
                 job_state(pool, memory.memory_id.into_inner())
                     .await
@@ -1654,8 +1654,7 @@ mod pg_tests {
             assert_eq!(
                 stored,
                 [
-                    (two_chunks, stub.clone(), 1, 0, 1.0),
-                    (two_chunks, stub.clone(), 1, 1, 2.0),
+                    // Its first version went when the head moved on.
                     (two_chunks, stub.clone(), 2, 0, 3.0),
                     (other_model, stub.clone(), 1, 0, 3.0),
                     (other_model, other.clone(), 1, 0, 4.0),
@@ -3373,47 +3372,168 @@ mod pg_tests {
         Ok(())
     }
 
-    /// An input the provider refuses with a validated HTTP 400 is embedded
-    /// in pieces beside its batch, and the client stays ready for the next
-    /// job.
+    /// A text the provider refuses with a validated HTTP 400 fails alone: the
+    /// others of its request are embedded one by one, and the client stays ready
+    /// for the next job.
     #[tokio::test]
-    async fn a_bad_request_input_refusal_is_rescued_without_holding_the_client_back()
+    async fn a_refused_text_fails_alone_without_holding_the_client_back()
     -> Result<(), Box<dyn std::error::Error>> {
         let (pg, _database) = fresh_pg("proxiima_embed_400").await;
         let pg = Arc::new(pg.with_spiices(&SpiiceRegistry::new().freeze_or_panic_for_tests()));
         let pool = pg.pool_for_tests();
         let owner = owner_fixture();
         let provider = Arc::new(ProviderStub {
-            max_chars: MIN_EMBED_INPUT_CAP_CHARS,
+            max_chars: PASSAGE_CHARS - 1,
         });
         let mut notes = Vec::new();
         for index in 0..5 {
             notes.push(queued_note(&pg, owner, &format!("short note {index}")).await?);
         }
-        let long = queued_note(&pg, owner, &"long ".repeat(MIN_EMBED_INPUT_CAP_CHARS)).await?;
+        let refused = queued_note(&pg, owner, &"x".repeat(PASSAGE_CHARS)).await?;
         for index in 5..10 {
             notes.push(queued_note(&pg, owner, &format!("short note {index}")).await?);
         }
         let engine = provider_engine(&pg, &provider, 32)?;
 
         let drained = engine.drain_embedding_jobs(100).await?;
-        assert_eq!((drained.processed, drained.failed), (11, 0));
+        assert_eq!((drained.processed, drained.failed), (11, 1));
         assert!(drained.configuration_faults.is_empty());
-        assert!(count_fact_embeddings(pool, MemoryId::new(long)).await? > 1);
-        assert_chunk_ordinals(
-            pool,
-            MemoryId::new(long),
-            usize::try_from(count_fact_embeddings(pool, MemoryId::new(long)).await?)?,
-        )
-        .await?;
+        assert_eq!(job_state(pool, refused).await?.0, "failed_permanent");
         for id in notes {
             assert_eq!(count_fact_embeddings(pool, MemoryId::new(id)).await?, 1);
         }
 
-        let next = queued_note(&pg, owner, "after the rescue").await?;
+        let next = queued_note(&pg, owner, "after the refusal").await?;
         let drained = engine.drain_embedding_jobs(100).await?;
         assert_eq!(drained.processed, 1, "a backed-off client would skip it");
         assert_eq!(count_jobs(pool, next).await?, 0);
+        Ok(())
+    }
+
+    /// A text an earlier server embedded, also after this one had, is queued
+    /// again once, and keeps its vector until the new ones replace it.
+    #[tokio::test]
+    async fn a_text_embedded_whole_is_embedded_again() -> Result<(), Box<dyn std::error::Error>> {
+        let (pg, _database) = fresh_pg("proxiima_embed_cut").await;
+        let pg = Arc::new(pg.with_spiices(&SpiiceRegistry::new().freeze_or_panic_for_tests()));
+        let platform = pg.platform_scope_for_host();
+        let pool = pg.pool_for_tests();
+        let owner = owner_fixture();
+        let provider = Arc::new(ProviderStub {
+            max_chars: PASSAGE_CHARS,
+        });
+        let engine = provider_engine(&pg, &provider, 2)?;
+        let long = MemoryId::new(queued_note(&pg, owner, &"word ".repeat(PASSAGE_CHARS)).await?);
+        let mut notes = vec![long];
+        for note in ["a short one", "another one"] {
+            notes.push(MemoryId::new(queued_note(&pg, owner, note).await?));
+        }
+        assert_eq!(engine.drain_embedding_jobs(10).await?.processed, 3);
+        let passages = usize::try_from(count_fact_embeddings(pool, long).await?)?;
+        assert!(passages >= 5, "more than the two texts of a request");
+        assert_chunk_ordinals(pool, long, passages).await?;
+
+        // As a server leaves them that embeds every text whole: it moves the
+        // head's version alone.
+        sqlx::query(
+            "WITH whole AS (UPDATE proxiima_core.embeddings
+                               SET embedding_version = embedding_version + 1
+                             WHERE entity_id <> $1 AND chunk_ordinal = 0),
+                  gone AS (DELETE FROM proxiima_core.embeddings WHERE chunk_ordinal > 0)
+             UPDATE proxiima_core.embedding_heads SET embedding_version = embedding_version + 1
+              WHERE entity_id <> $1",
+        )
+        .bind(notes[2].into_inner())
+        .execute(pool)
+        .await?;
+        let missing =
+            super::super::list_missing_embeddings(pool, &owner, true, &STUB_SPACE, 9, &[]).await?;
+        let mut missing: Vec<_> = missing.iter().map(|text| text.entity_id()).collect();
+        missing.sort_unstable();
+        assert_eq!(missing, [notes[0], notes[1]].map(MemoryId::into_inner));
+        let queued = async || {
+            let options = missing_only(100);
+            reconcile_embeddings(pool, &platform, options, stale_claim_seconds()).await
+        };
+        assert_eq!(queued().await?.enqueued, 2);
+        assert_eq!(count_fact_embeddings(pool, long).await?, 1);
+        assert_eq!(engine.drain_embedding_jobs(10).await?.processed, 2);
+        assert_chunk_ordinals(pool, long, passages).await?;
+        for note in &notes[1..] {
+            assert_eq!(count_fact_embeddings(pool, *note).await?, 1);
+        }
+        assert_eq!(queued().await?.enqueued, 0);
+        Ok(())
+    }
+
+    /// A text can have vectors of two models. The one its owner is asked with
+    /// chooses the passage, not one another owner of the recall is asked with.
+    #[tokio::test]
+    async fn a_passage_is_chosen_by_what_its_own_owner_was_asked()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use proxiima_core::embedding::AskedVector;
+        use proxiima_core::storage_ports::EmbeddingTextPort;
+
+        let (pg, _database) = fresh_pg("proxiima_nearest_passage").await;
+        let pg = Arc::new(pg.with_spiices(&SpiiceRegistry::new().freeze_or_panic_for_tests()));
+        let pool = pg.pool_for_tests();
+        let owner = owner_fixture();
+        let other = OwnerId::from(proxiima_core::UserId::new(Uuid::now_v7()));
+        let provider = Arc::new(ProviderStub {
+            max_chars: PASSAGE_CHARS,
+        });
+        let sentence = |of: char| format!("{}.", String::from(of).repeat(PASSAGE_CHARS - 1));
+        let body = ['a', 'b', 'c'].map(sentence).join(" ");
+        let note = queued_note(&pg, owner, &body).await?;
+        let engine = provider_engine(&pg, &provider, 8)?;
+        assert_eq!(engine.drain_embedding_jobs(8).await?.processed, 1);
+        // The next model has them too. Its nearest is the last, theirs the one before.
+        let near = padded_embedding([0.0, 0.0, 1.0]);
+        for statement in [
+            "INSERT INTO proxiima_core.embedding_heads
+                 (entity_id, model_id, dim, embedding_version, owner_id, passages_version)
+             SELECT entity_id, 'next', dim, embedding_version, owner_id, passages_version
+               FROM proxiima_core.embedding_heads",
+            "INSERT INTO proxiima_core.embeddings
+                 (entity_id, model_id, embedding_version, owner_id, dim, chunk_ordinal, vec)
+             SELECT entity_id, 'next', embedding_version, owner_id, dim, chunk_ordinal, vec
+               FROM proxiima_core.embeddings",
+        ] {
+            sqlx::query(statement).execute(pool).await?;
+        }
+        let last: i32 = sqlx::query_scalar(
+            "UPDATE proxiima_core.embeddings e SET vec = $1
+               FROM (SELECT max(chunk_ordinal) AS last FROM proxiima_core.embeddings) m
+              WHERE e.chunk_ordinal = m.last - (e.model_id <> 'next')::integer
+          RETURNING m.last",
+        )
+        .bind(pgvector::Vector::from(near.clone()))
+        .fetch_one(pool)
+        .await?;
+
+        let next = EmbeddingSpace::new("next", EmbeddingDim::D1024);
+        let asked = |owner: OwnerId, vector: SpaceVector| AskedVector {
+            owners: vec![owner],
+            vector,
+        };
+        let theirs = || stub_vector(near.clone());
+        let by_next = || SpaceVector::new(next.clone(), near.clone()).expect("a vector");
+        let memory = EmbeddableEntityRef::Memory {
+            kind: MemoryKind::Fact,
+            memory_id: MemoryId::new(note),
+        };
+        let scope = proxiima_core::test_fixtures::owner_scope_for_tests(&[owner, other]);
+        let shown = async |asked: Vec<AskedVector>| {
+            pg.nearest_passages(Some(&scope), &[(owner, memory)], &asked)
+                .await
+                .map(|found| found.first().and_then(|passage| passage.within("", &body)))
+        };
+        let of = |nr: usize| Some(nr * (PASSAGE_CHARS + 1)..(nr + 1) * (PASSAGE_CHARS + 1) - 1);
+        assert!(last >= 2, "a passage for each sentence");
+        let own = vec![asked(owner, theirs()), asked(other, by_next())];
+        assert_eq!(shown(own).await?, of(1));
+        assert_eq!(shown(vec![asked(owner, by_next())]).await?, of(2));
+        assert_eq!(shown(vec![asked(other, by_next())]).await?, None);
         Ok(())
     }
 
@@ -3429,9 +3549,9 @@ mod pg_tests {
     }
 
     /// A long derived unit is admitted with a durable job before any provider
-    /// request. The drain retains complete, ordered chunk rescue.
+    /// request. The drain embeds it passage by passage, in text order.
     #[tokio::test]
-    async fn author_derived_queues_before_the_provider_then_drains_all_chunks()
+    async fn author_derived_queues_before_the_provider_then_drains_every_passage()
     -> Result<(), Box<dyn std::error::Error>> {
         let (pg, db_name) = fresh_pg("proxiima_spg_embed").await;
         let _platform = pg.platform_scope_for_host();
@@ -3485,21 +3605,12 @@ mod pg_tests {
             assert_eq!((drained.processed, drained.failed), (1, 0));
             assert_eq!(count_jobs(pool, outcome.memory_id.into_inner()).await?, 0);
             let offered = provider.offered();
+            assert!(offered.len() > cap * 3 / PASSAGE_CHARS, "{offered:?}");
             assert!(
-                offered.iter().any(|chars| *chars > cap),
-                "the whole text is offered first: {offered:?}"
+                offered.iter().all(|chars| *chars <= PASSAGE_CHARS),
+                "no more than a passage is ever sent: {offered:?}"
             );
-            let accepted = offered.iter().filter(|chars| **chars <= cap).count();
-            assert!(
-                accepted > 1,
-                "the text came back split into provider-acceptable pieces: {offered:?}"
-            );
-            assert_eq!(
-                count_fact_embeddings(pool, outcome.memory_id).await?,
-                i64::try_from(accepted)?,
-                "every successful provider chunk is stored in the drained version"
-            );
-            assert_chunk_ordinals(pool, outcome.memory_id, accepted).await?;
+            assert_chunk_ordinals(pool, outcome.memory_id, offered.len()).await?;
             Ok(())
         }
         .await;
@@ -3543,17 +3654,9 @@ mod pg_tests {
             provider.open_for_drain();
             let drained = engine.drain_embedding_jobs(1).await?;
             assert_eq!((drained.processed, drained.failed), (1, 0));
-            let accepted = provider
-                .offered()
-                .iter()
-                .filter(|chars| **chars <= cap)
-                .count();
-            assert!(accepted > 1, "the queued text requires multiple chunks");
-            assert_eq!(
-                count_fact_embeddings(pool, outcome.memory_id).await?,
-                i64::try_from(accepted)?
-            );
-            assert_chunk_ordinals(pool, outcome.memory_id, accepted).await?;
+            let offered = provider.offered();
+            assert!(offered.len() > 1, "the queued text has several passages");
+            assert_chunk_ordinals(pool, outcome.memory_id, offered.len()).await?;
             assert_eq!(
                 load_embedding_head_version(
                     pool,
@@ -3574,15 +3677,14 @@ mod pg_tests {
     }
 
     /// A provider's eventual input refusal cannot affect admission. Only the
-    /// drain classifies a queued text that is refused at every segment length.
+    /// drain fails a queued text for good that is refused.
     #[tokio::test]
-    async fn author_derived_defers_text_refused_at_every_length()
+    async fn author_derived_defers_a_text_the_provider_will_refuse()
     -> Result<(), Box<dyn std::error::Error>> {
         let (pg, db_name) = fresh_pg("proxiima_spg_embed").await;
         let _platform = pg.platform_scope_for_host();
         let result: Result<(), Box<dyn std::error::Error>> = async {
             let owner = owner_fixture();
-            // Refuses every segment the minimum split floor can produce.
             let (engine, authz, origin, provider) =
                 capped_authoring_fixture(&pg, &owner, 1).await?;
             let origins = [origin];
@@ -3591,13 +3693,13 @@ mod pg_tests {
             let outcome = engine
                 .derive_memory(
                     &authz,
-                    derived_request(owner, &origins, "a".repeat(CHUNKED_EMBED_MIN_BYTES * 3))?,
+                    derived_request(owner, &origins, "a".repeat(PASSAGE_CHARS * 3))?,
                 )
                 .await?;
 
             assert!(
                 outcome.embedding_deferred,
-                "a text refused at every length still defers to a job"
+                "a text that will be refused still defers to a job"
             );
             assert_eq!(
                 job_state(pool, outcome.memory_id.into_inner()).await?,

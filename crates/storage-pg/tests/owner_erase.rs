@@ -744,9 +744,7 @@ async fn erase_personal_owner_drops_memory_keys_and_embeddings() {
             .ingest_fact_atomic(&permit, &draft(Some(("src", "k1"))), None)
             .await?;
         let t = written.memory_id.into_inner();
-        for _version in 1..=2 {
-            create_embedding(&pg, owner, written.memory_id, "test-embed", 3).await?;
-        }
+        create_embedding(&pg, owner, written.memory_id, "test-embed", 3).await?;
 
         let other = OwnerId::from(UserId::new(Uuid::now_v7()));
         let other_permit = OwnerWritePermit::new_for_tests(other, MemoryKind::Fact);
@@ -767,8 +765,8 @@ async fn erase_personal_owner_drops_memory_keys_and_embeddings() {
         assert_eq!(counts.get("memories"), 1);
         assert_eq!(
             counts.get("embeddings"),
-            7,
-            "erase removes both versions' three chunks and their head"
+            4,
+            "erase removes the three chunks and their head"
         );
         // `ingest_keys` declares `counter: CounterRule::Counted("receipts")`, and the
         // generated leg tallies whatever its surface declares. The

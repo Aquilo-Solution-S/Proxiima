@@ -24,10 +24,8 @@ EXECUTE $generated_function$DROP FUNCTION IF EXISTS proxiima_core.vector_candida
                  AS $body$
 DECLARE
     target bigint := LEAST(GREATEST($4, 0), 1000);
-    chunk_window bigint := GREATEST(target, 1);
     candidate_ids uuid[] := '{}'::uuid[];
-    scanned_ids uuid[];
-    fetched bigint;
+    walked uuid;
     exact_budget bigint;
     owned bigint;
     walks boolean;
@@ -102,8 +100,7 @@ BEGIN
     gathers_first := tagged IS NOT NULL OR num_nonnulls($6, $7, $8, $9, $10, $11) > 0;
     LOOP
         IF walks AND NOT gathers_first THEN
-        LOOP
-            WITH scanned AS MATERIALIZED (
+        FOR walked IN
             SELECT emb.entity_id
               FROM proxiima_core.embeddings emb
              WHERE emb.dim = 384
@@ -134,16 +131,11 @@ BEGIN
                             WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle))
                )
              ORDER BY emb.vec::public.halfvec(384) OPERATOR(public.<=>) $3::public.halfvec(384)
-             LIMIT chunk_window
-            )
-            SELECT COALESCE(array_agg(DISTINCT s.entity_id), '{}'::uuid[]), count(*)
-              INTO scanned_ids, fetched FROM scanned s;
-            SELECT ARRAY(SELECT DISTINCT id FROM unnest(candidate_ids || scanned_ids) id)
-              INTO candidate_ids;
-            EXIT WHEN fetched < chunk_window
-                   OR cardinality(candidate_ids) >= target
-                   OR chunk_window >= 1000;
-            chunk_window := LEAST(chunk_window * 2, 1000);
+             LIMIT 1000
+        LOOP
+            CONTINUE WHEN walked = ANY(candidate_ids);
+            candidate_ids := candidate_ids || walked;
+            EXIT WHEN cardinality(candidate_ids) >= target;
         END LOOP;
             PERFORM set_config('enable_sort', sorts, true);
             EXIT WHEN cardinality(candidate_ids) >= target;
@@ -411,10 +403,8 @@ EXECUTE $generated_function$DROP FUNCTION IF EXISTS proxiima_core.vector_candida
                  AS $body$
 DECLARE
     target bigint := LEAST(GREATEST($4, 0), 1000);
-    chunk_window bigint := GREATEST(target, 1);
     candidate_ids uuid[] := '{}'::uuid[];
-    scanned_ids uuid[];
-    fetched bigint;
+    walked uuid;
     exact_budget bigint;
     owned bigint;
     walks boolean;
@@ -489,8 +479,7 @@ BEGIN
     gathers_first := tagged IS NOT NULL OR num_nonnulls($6, $7, $8, $9, $10, $11) > 0;
     LOOP
         IF walks AND NOT gathers_first THEN
-        LOOP
-            WITH scanned AS MATERIALIZED (
+        FOR walked IN
             SELECT emb.entity_id
               FROM proxiima_core.embeddings emb
              WHERE emb.dim = 768
@@ -521,16 +510,11 @@ BEGIN
                             WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle))
                )
              ORDER BY emb.vec::public.halfvec(768) OPERATOR(public.<=>) $3::public.halfvec(768)
-             LIMIT chunk_window
-            )
-            SELECT COALESCE(array_agg(DISTINCT s.entity_id), '{}'::uuid[]), count(*)
-              INTO scanned_ids, fetched FROM scanned s;
-            SELECT ARRAY(SELECT DISTINCT id FROM unnest(candidate_ids || scanned_ids) id)
-              INTO candidate_ids;
-            EXIT WHEN fetched < chunk_window
-                   OR cardinality(candidate_ids) >= target
-                   OR chunk_window >= 1000;
-            chunk_window := LEAST(chunk_window * 2, 1000);
+             LIMIT 1000
+        LOOP
+            CONTINUE WHEN walked = ANY(candidate_ids);
+            candidate_ids := candidate_ids || walked;
+            EXIT WHEN cardinality(candidate_ids) >= target;
         END LOOP;
             PERFORM set_config('enable_sort', sorts, true);
             EXIT WHEN cardinality(candidate_ids) >= target;
@@ -798,10 +782,8 @@ EXECUTE $generated_function$DROP FUNCTION IF EXISTS proxiima_core.vector_candida
                  AS $body$
 DECLARE
     target bigint := LEAST(GREATEST($4, 0), 1000);
-    chunk_window bigint := GREATEST(target, 1);
     candidate_ids uuid[] := '{}'::uuid[];
-    scanned_ids uuid[];
-    fetched bigint;
+    walked uuid;
     exact_budget bigint;
     owned bigint;
     walks boolean;
@@ -876,8 +858,7 @@ BEGIN
     gathers_first := tagged IS NOT NULL OR num_nonnulls($6, $7, $8, $9, $10, $11) > 0;
     LOOP
         IF walks AND NOT gathers_first THEN
-        LOOP
-            WITH scanned AS MATERIALIZED (
+        FOR walked IN
             SELECT emb.entity_id
               FROM proxiima_core.embeddings emb
              WHERE emb.dim = 1024
@@ -908,16 +889,11 @@ BEGIN
                             WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle))
                )
              ORDER BY emb.vec::public.halfvec(1024) OPERATOR(public.<=>) $3::public.halfvec(1024)
-             LIMIT chunk_window
-            )
-            SELECT COALESCE(array_agg(DISTINCT s.entity_id), '{}'::uuid[]), count(*)
-              INTO scanned_ids, fetched FROM scanned s;
-            SELECT ARRAY(SELECT DISTINCT id FROM unnest(candidate_ids || scanned_ids) id)
-              INTO candidate_ids;
-            EXIT WHEN fetched < chunk_window
-                   OR cardinality(candidate_ids) >= target
-                   OR chunk_window >= 1000;
-            chunk_window := LEAST(chunk_window * 2, 1000);
+             LIMIT 1000
+        LOOP
+            CONTINUE WHEN walked = ANY(candidate_ids);
+            candidate_ids := candidate_ids || walked;
+            EXIT WHEN cardinality(candidate_ids) >= target;
         END LOOP;
             PERFORM set_config('enable_sort', sorts, true);
             EXIT WHEN cardinality(candidate_ids) >= target;
@@ -1185,10 +1161,8 @@ EXECUTE $generated_function$DROP FUNCTION IF EXISTS proxiima_core.vector_candida
                  AS $body$
 DECLARE
     target bigint := LEAST(GREATEST($4, 0), 1000);
-    chunk_window bigint := GREATEST(target, 1);
     candidate_ids uuid[] := '{}'::uuid[];
-    scanned_ids uuid[];
-    fetched bigint;
+    walked uuid;
     exact_budget bigint;
     owned bigint;
     walks boolean;
@@ -1263,8 +1237,7 @@ BEGIN
     gathers_first := tagged IS NOT NULL OR num_nonnulls($6, $7, $8, $9, $10, $11) > 0;
     LOOP
         IF walks AND NOT gathers_first THEN
-        LOOP
-            WITH scanned AS MATERIALIZED (
+        FOR walked IN
             SELECT emb.entity_id
               FROM proxiima_core.embeddings emb
              WHERE emb.dim = 1536
@@ -1295,16 +1268,11 @@ BEGIN
                             WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle))
                )
              ORDER BY emb.vec::public.halfvec(1536) OPERATOR(public.<=>) $3::public.halfvec(1536)
-             LIMIT chunk_window
-            )
-            SELECT COALESCE(array_agg(DISTINCT s.entity_id), '{}'::uuid[]), count(*)
-              INTO scanned_ids, fetched FROM scanned s;
-            SELECT ARRAY(SELECT DISTINCT id FROM unnest(candidate_ids || scanned_ids) id)
-              INTO candidate_ids;
-            EXIT WHEN fetched < chunk_window
-                   OR cardinality(candidate_ids) >= target
-                   OR chunk_window >= 1000;
-            chunk_window := LEAST(chunk_window * 2, 1000);
+             LIMIT 1000
+        LOOP
+            CONTINUE WHEN walked = ANY(candidate_ids);
+            candidate_ids := candidate_ids || walked;
+            EXIT WHEN cardinality(candidate_ids) >= target;
         END LOOP;
             PERFORM set_config('enable_sort', sorts, true);
             EXIT WHEN cardinality(candidate_ids) >= target;
@@ -1572,10 +1540,8 @@ EXECUTE $generated_function$DROP FUNCTION IF EXISTS proxiima_core.vector_candida
                  AS $body$
 DECLARE
     target bigint := LEAST(GREATEST($4, 0), 1000);
-    chunk_window bigint := GREATEST(target, 1);
     candidate_ids uuid[] := '{}'::uuid[];
-    scanned_ids uuid[];
-    fetched bigint;
+    walked uuid;
     exact_budget bigint;
     owned bigint;
     walks boolean;
@@ -1650,8 +1616,7 @@ BEGIN
     gathers_first := tagged IS NOT NULL OR num_nonnulls($6, $7, $8, $9, $10, $11) > 0;
     LOOP
         IF walks AND NOT gathers_first THEN
-        LOOP
-            WITH scanned AS MATERIALIZED (
+        FOR walked IN
             SELECT emb.entity_id
               FROM proxiima_core.embeddings emb
              WHERE emb.dim = 2048
@@ -1682,16 +1647,11 @@ BEGIN
                             WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle))
                )
              ORDER BY emb.vec::public.halfvec(2048) OPERATOR(public.<=>) $3::public.halfvec(2048)
-             LIMIT chunk_window
-            )
-            SELECT COALESCE(array_agg(DISTINCT s.entity_id), '{}'::uuid[]), count(*)
-              INTO scanned_ids, fetched FROM scanned s;
-            SELECT ARRAY(SELECT DISTINCT id FROM unnest(candidate_ids || scanned_ids) id)
-              INTO candidate_ids;
-            EXIT WHEN fetched < chunk_window
-                   OR cardinality(candidate_ids) >= target
-                   OR chunk_window >= 1000;
-            chunk_window := LEAST(chunk_window * 2, 1000);
+             LIMIT 1000
+        LOOP
+            CONTINUE WHEN walked = ANY(candidate_ids);
+            candidate_ids := candidate_ids || walked;
+            EXIT WHEN cardinality(candidate_ids) >= target;
         END LOOP;
             PERFORM set_config('enable_sort', sorts, true);
             EXIT WHEN cardinality(candidate_ids) >= target;
@@ -1959,10 +1919,8 @@ EXECUTE $generated_function$DROP FUNCTION IF EXISTS proxiima_core.vector_candida
                  AS $body$
 DECLARE
     target bigint := LEAST(GREATEST($4, 0), 1000);
-    chunk_window bigint := GREATEST(target, 1);
     candidate_ids uuid[] := '{}'::uuid[];
-    scanned_ids uuid[];
-    fetched bigint;
+    walked uuid;
     exact_budget bigint;
     owned bigint;
     walks boolean;
@@ -2037,8 +1995,7 @@ BEGIN
     gathers_first := tagged IS NOT NULL OR num_nonnulls($6, $7, $8, $9, $10, $11) > 0;
     LOOP
         IF walks AND NOT gathers_first THEN
-        LOOP
-            WITH scanned AS MATERIALIZED (
+        FOR walked IN
             SELECT emb.entity_id
               FROM proxiima_core.embeddings emb
              WHERE emb.dim = 3072
@@ -2069,16 +2026,11 @@ BEGIN
                             WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle))
                )
              ORDER BY emb.vec::public.halfvec(3072) OPERATOR(public.<=>) $3::public.halfvec(3072)
-             LIMIT chunk_window
-            )
-            SELECT COALESCE(array_agg(DISTINCT s.entity_id), '{}'::uuid[]), count(*)
-              INTO scanned_ids, fetched FROM scanned s;
-            SELECT ARRAY(SELECT DISTINCT id FROM unnest(candidate_ids || scanned_ids) id)
-              INTO candidate_ids;
-            EXIT WHEN fetched < chunk_window
-                   OR cardinality(candidate_ids) >= target
-                   OR chunk_window >= 1000;
-            chunk_window := LEAST(chunk_window * 2, 1000);
+             LIMIT 1000
+        LOOP
+            CONTINUE WHEN walked = ANY(candidate_ids);
+            candidate_ids := candidate_ids || walked;
+            EXIT WHEN cardinality(candidate_ids) >= target;
         END LOOP;
             PERFORM set_config('enable_sort', sorts, true);
             EXIT WHEN cardinality(candidate_ids) >= target;

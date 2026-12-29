@@ -520,9 +520,7 @@ async fn transfer_moves_all_routed_chunks_and_purges_unrouted_spaces() {
         let written = pg.ingest_fact_atomic(&permit, &draft(), None).await?;
         let t = written.memory_id.into_inner();
         for model in ["kept-model", "removed-model"] {
-            for _version in 1..=2 {
-                create_embedding(&pg, owner, written.memory_id, model, 2).await?;
-            }
+            create_embedding(&pg, owner, written.memory_id, model, 2).await?;
             enqueue_embedding_job(&pg, owner, t, model).await?;
         }
 
@@ -573,14 +571,7 @@ async fn transfer_moves_all_routed_chunks_and_purges_unrouted_spaces() {
         .await?;
         assert_eq!(
             chunks,
-            [1_i32, 2]
-                .into_iter()
-                .flat_map(|version| {
-                    [0_i32, 1].map(|ordinal| {
-                        ("kept-model".to_owned(), version, ordinal, dest.into_inner())
-                    })
-                })
-                .collect::<Vec<_>>(),
+            [0, 1].map(|ordinal| ("kept-model".to_owned(), 1, ordinal, dest.into_inner())),
             "every kept chunk follows the owner; every unrouted chunk is removed"
         );
         let head: Vec<(String, i32, Uuid)> = sqlx::query_as(
@@ -590,7 +581,7 @@ async fn transfer_moves_all_routed_chunks_and_purges_unrouted_spaces() {
         .bind(t)
         .fetch_all(pool)
         .await?;
-        assert_eq!(head, vec![("kept-model".into(), 2, dest.into_inner())]);
+        assert_eq!(head, vec![("kept-model".into(), 1, dest.into_inner())]);
         let jobs: Vec<(String, Uuid)> = sqlx::query_as(
             "SELECT model_id, owner_id
                FROM proxiima_core.embedding_jobs WHERE entity_id = $1",

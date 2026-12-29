@@ -105,8 +105,8 @@ async fn last_chunk_matches_semantic_and_hybrid_with_full_precision_score() -> T
     Ok(())
 }
 
-/// 130 top chunks from one memory exceed the initial 40-row window and
-/// its first expansion. Distinct results and a second page must survive.
+/// The 130 nearest chunks are of one memory, more than are asked for. Distinct
+/// results and a second page must survive.
 #[tokio::test]
 async fn chunk_clusters_do_not_spend_distinct_memory_limit_or_cursor() -> TestResult {
     let (pg, _guard) = fresh_pg("clustered_embedding_chunks").await;
@@ -263,7 +263,9 @@ async fn candidate_paths_return_the_exact_ranking() -> TestResult {
     // twice the ratio's worth.
     let singles = u16::try_from(2 * EXACT_SCAN_RATIO_FOR_TESTS + 40)?;
     for step in 0..singles {
-        let degrees = 3.05 + 0.2 * f32::from(step);
+        // The first apart from the rest, for the index to rank it.
+        let apart = if step == 0 { 0.0 } else { 0.6 };
+        let degrees = 3.05 + apart + 0.2 * f32::from(step);
         let t = seed_note(&pg, owner, &format!("Single {step}"), "One chunk").await?;
         seed_chunks(&pg, owner, t, &[angle_vector(dim, degrees)]).await?;
         expected.push(Expected {
@@ -281,12 +283,14 @@ async fn candidate_paths_return_the_exact_ranking() -> TestResult {
             head: true,
         });
     }
-    let chunked = seed_note(&pg, owner, "Chunked", "Three chunks").await?;
-    let chunks = [80.0, 2.5, 50.0].map(|degrees| angle_vector(dim, degrees));
+    // Its two nearest chunks come before any other memory's, so a walk for two
+    // memories has to go on after two chunks.
+    let chunked = seed_note(&pg, owner, "Chunked", "Four chunks").await?;
+    let chunks = [80.0, 2.5, 2.2, 50.0].map(|degrees| angle_vector(dim, degrees));
     seed_chunks(&pg, owner, chunked, &chunks).await?;
     expected.push(Expected {
         t: chunked,
-        degrees: 2.5,
+        degrees: 2.2,
         head: true,
     });
     let old = TestNote::new("Revised", "First wording")
@@ -313,6 +317,17 @@ async fn candidate_paths_return_the_exact_ranking() -> TestResult {
     let reembedded = seed_note(&pg, owner, "Re-embedded", "Two versions").await?;
     seed_chunks(&pg, owner, reembedded, &[angle_vector(dim, 0.5)]).await?;
     seed_chunks(&pg, owner, reembedded, &[angle_vector(dim, 74.2)]).await?;
+    // An earlier server left the vectors of the first version in place.
+    sqlx::query(
+        "INSERT INTO proxiima_core.embeddings
+             (entity_id, model_id, embedding_version, owner_id, dim, chunk_ordinal, vec)
+         VALUES ($1, 'test-embed', 1, $2, 1024, 0, $3)",
+    )
+    .bind(reembedded)
+    .bind(owner.into_inner())
+    .bind(angle_vector(dim, 0.5))
+    .execute(pg.pool_for_tests())
+    .await?;
     expected.push(Expected {
         t: reembedded,
         degrees: 74.2,
@@ -354,6 +369,7 @@ async fn candidate_paths_return_the_exact_ranking() -> TestResult {
     // come only from the exact scan.
     for (target, starved) in [
         (1_usize, false),
+        (2, false),
         (2, true),
         (3, false),
         (40, false),

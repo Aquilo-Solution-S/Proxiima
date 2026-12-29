@@ -2789,6 +2789,87 @@ async fn goal_pause_reason_migration_adopts_pre_migration_pause_under_forced_rls
     result.expect("goal pause reason forced-RLS adoption test failed");
 }
 
+/// Migration 0112 marks the texts longer than a passage, and those of schemas
+/// it does not know, to be embedded again. A shorter one keeps its vector, for
+/// it is that of its only passage. It runs as the migration role, which forced
+/// row security must not leave without rows.
+#[tokio::test]
+async fn only_a_text_longer_than_a_passage_is_embedded_again_after_the_upgrade() {
+    use proxiima_core::embedding::PASSAGE_CHARS;
+
+    let db_name = format!("proxiima_test_{}", Uuid::now_v7().simple());
+    create_db(&db_name).await.expect("PG required");
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let admin = PgStorage::connect_for_tests(db_url(&db_name)).await?;
+        let pool = admin.pool_for_tests();
+        let (_, platform_url) = proxiima_pg_testkit::split_role_urls(&db_name).await?;
+        let migration = proxiima_storage_pg::PgMigrationStorage::connect_with_config(
+            &platform_url,
+            proxiima_storage_pg::PgPoolConfig::default(),
+            proxiima_storage_pg::PgTuning::default(),
+        )
+        .await?;
+        migration.run_migrations().await?;
+        let roles = migration.clone_pool_for_backend();
+        sqlx::query("ALTER TABLE proxiima_core.embedding_heads DROP COLUMN passages_version")
+            .execute(&roles)
+            .await?;
+        sqlx::query("DELETE FROM public._sqlx_migrations WHERE version = 112")
+            .execute(&roles)
+            .await?;
+
+        let user = UserId::new(Uuid::now_v7());
+        create_user(pool, user).await?;
+        let texts = [
+            ("fits", Some("x".repeat(PASSAGE_CHARS - "note ".len()))),
+            ("too long", Some("x".repeat(PASSAGE_CHARS))),
+            ("unknown", None),
+        ];
+        // Only the text and its head matter here, so no trigger asks for more.
+        let mut seed = pool.begin().await?;
+        sqlx::query("SET LOCAL session_replication_role = replica")
+            .execute(&mut *seed)
+            .await?;
+        for (model, body) in &texts {
+            let version = Uuid::now_v7();
+            if let Some(body) = body {
+                sqlx::query(
+                    "INSERT INTO proxiima_core.agent_note_v1 (t, note_id, title, body)
+                     VALUES ($1, $1, 'note', $2)",
+                )
+                .bind(version)
+                .bind(body)
+                .execute(&mut *seed)
+                .await?;
+            }
+            sqlx::query(
+                "INSERT INTO proxiima_core.embedding_heads
+                     (entity_id, model_id, dim, embedding_version, owner_id)
+                 VALUES ($1, $2, 1024, 1, $3)",
+            )
+            .bind(version)
+            .bind(model)
+            .bind(user.into_inner())
+            .execute(&mut *seed)
+            .await?;
+        }
+        seed.commit().await?;
+
+        migration.run_migrations().await?;
+        let current: Vec<String> = sqlx::query_scalar(
+            "SELECT model_id FROM proxiima_core.embedding_heads
+              WHERE passages_version = embedding_version",
+        )
+        .fetch_all(pool)
+        .await?;
+        assert_eq!(current, ["fits"]);
+        Ok(())
+    }
+    .await;
+    let _ = drop_db(&db_name).await;
+    result.expect("passage cut migration test failed");
+}
+
 /// The boot guardrail is bidirectional, like its projection sibling.
 #[tokio::test]
 async fn a_dropped_declaration_trigger_fails_the_boot_guardrail() {

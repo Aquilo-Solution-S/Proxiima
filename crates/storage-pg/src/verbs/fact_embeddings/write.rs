@@ -171,7 +171,8 @@ pub(crate) async fn complete_embedding_job_claims(
 /// Append one embedding version for each of `writes` and advance its
 /// independent latest head, in the same number of statements however many
 /// writes there are. Chunks keep text order, and the heads advance only after
-/// every chunk is stored. No two writes name one entity in one space.
+/// every chunk is stored; the versions they leave behind are deleted. No two
+/// writes name one entity in one space.
 ///
 /// Crate-private: this is a raw-owner write below the proof gate. External
 /// writers go through `EmbeddingWritePort`, which requires an
@@ -266,30 +267,61 @@ pub(crate) async fn insert_embeddings(
         .await
         .map_err(map_err)?;
 
-        sqlx::query(
-            "INSERT INTO proxiima_core.embedding_heads
-                (entity_id, model_id, dim, embedding_version, owner_id)
-             SELECT w.entity_id, w.model_id, w.dim, w.version, w.owner_id
-               FROM unnest($1::uuid[], $2::text[], $3::smallint[], $4::uuid[], $5::integer[])
-                    AS w(entity_id, model_id, dim, owner_id, version)
-              WHERE w.version > 0
-             ON CONFLICT (entity_id, model_id, dim)
-             DO UPDATE SET embedding_version = EXCLUDED.embedding_version",
-        )
-        .bind(&entity_ids)
-        .bind(&model_ids)
-        .bind(&dims)
-        .bind(&owner_ids)
-        .bind(&versions)
-        .execute(tx.as_mut())
-        .await
-        .map_err(map_err)?;
+        advance_heads(tx, &entity_ids, &model_ids, &dims, &owner_ids, &versions).await?;
     }
 
     Ok(versions
         .into_iter()
         .map(|embedding_version| EmbeddingWriteOutcome { embedding_version })
         .collect())
+}
+
+/// Move the head of each key to its new version of `versions`, `0` where there
+/// is none, and delete the vectors it moved past: no search reads them.
+async fn advance_heads(
+    tx: &mut Transaction<'_, Postgres>,
+    entity_ids: &[Uuid],
+    model_ids: &[String],
+    dims: &[i16],
+    owner_ids: &[Uuid],
+    versions: &[i32],
+) -> Result<(), StorageError> {
+    sqlx::query(
+        "INSERT INTO proxiima_core.embedding_heads
+            (entity_id, model_id, dim, embedding_version, owner_id, passages_version)
+         SELECT w.entity_id, w.model_id, w.dim, w.version, w.owner_id, w.version
+           FROM unnest($1::uuid[], $2::text[], $3::smallint[], $4::uuid[], $5::integer[])
+                AS w(entity_id, model_id, dim, owner_id, version)
+          WHERE w.version > 0
+         ON CONFLICT (entity_id, model_id, dim)
+         DO UPDATE SET embedding_version = EXCLUDED.embedding_version,
+                       passages_version = EXCLUDED.passages_version",
+    )
+    .bind(entity_ids)
+    .bind(model_ids)
+    .bind(dims)
+    .bind(owner_ids)
+    .bind(versions)
+    .execute(tx.as_mut())
+    .await
+    .map_err(map_err)?;
+    sqlx::query(
+        "DELETE FROM proxiima_core.embeddings e
+          USING unnest($1::uuid[], $2::text[], $3::smallint[], $4::integer[])
+                AS w(entity_id, model_id, dim, version)
+          WHERE e.entity_id = w.entity_id
+            AND e.model_id = w.model_id
+            AND e.dim = w.dim
+            AND e.embedding_version < w.version",
+    )
+    .bind(entity_ids)
+    .bind(model_ids)
+    .bind(dims)
+    .bind(versions)
+    .execute(tx.as_mut())
+    .await
+    .map(drop)
+    .map_err(map_err)
 }
 
 fn embedding_lock_key(entity_id: uuid::Uuid, model_id: &str, dim: i16) -> String {
@@ -623,10 +655,15 @@ pub(crate) async fn commit_remote_publish_heads(
         consume_owned_publish_intent(tx.as_mut(), entity_id, model_id, dim, put.generation).await?;
         let committed_version: Option<i32> = sqlx::query_scalar(
             "INSERT INTO proxiima_core.embedding_heads
-                 (entity_id, model_id, dim, embedding_version, owner_id, vector_generation)
-             VALUES ($1, $2, $3, $4, $5, $6)
+                 (entity_id, model_id, dim, embedding_version, owner_id, vector_generation,
+                  passages_version)
+             VALUES ($1, $2, $3, $4, $5, $6, $4)
              ON CONFLICT (entity_id, model_id, dim) DO UPDATE
                  SET embedding_version = GREATEST(
+                         proxiima_core.embedding_heads.embedding_version + 1,
+                         EXCLUDED.embedding_version
+                     ),
+                     passages_version = GREATEST(
                          proxiima_core.embedding_heads.embedding_version + 1,
                          EXCLUDED.embedding_version
                      ),

@@ -112,11 +112,11 @@ macro_rules! next_of_owner {
 /// `Proxiima.Embeddings.candidateMetadata` and `Proxiima.Embeddings.reconcileJob`.
 /// One page of the reconcile scan: the next `$9` live memories and Goal
 /// versions after `$8` in key order, of the owners and age asked for. Of
-/// those, the heads that lack coverage or a job in the space are the
-/// candidates, and the first `$2` of them are enqueued, the heads with no
-/// embedding in the space first. Their rows are locked apart from that
-/// choice, the memories and then the Goals, each in ascending id order:
-/// locked in the missing-first order, two reconciles of one Owner in
+/// those, the heads that lack coverage or a job in the space, or have only
+/// vectors of an earlier server, are the candidates, and the first `$2` of them
+/// are enqueued, the heads with no embedding in the space first.
+/// Their rows are locked apart from that choice, the memories and then the
+/// Goals, each in ascending id order: locked in the missing-first order, two reconciles of one Owner in
 /// two spaces, each missing the head the other covers, would lock the same
 /// two rows in opposite orders. A Goal version is never changed or forgotten,
 /// so its lock keeps out only what the erase of its owner deletes, another
@@ -213,7 +213,8 @@ WITH RECURSIVE named AS (
      SELECT p.t AS entity_id,
             p.goal,
             p.owner_id,
-            h2.embedding_version AS head_version
+            h2.embedding_version AS head_version,
+            h2.passages_version IS DISTINCT FROM h2.embedding_version AS whole
        FROM page p
       CROSS JOIN LATERAL (
             (SELECT mh.schema_id
@@ -227,7 +228,7 @@ WITH RECURSIVE named AS (
               LIMIT 1)
        ) head
        LEFT JOIN LATERAL (
-            SELECT eh.embedding_version
+            SELECT eh.embedding_version, eh.passages_version
               FROM proxiima_core.embedding_heads eh
              WHERE eh.entity_id = p.t
                AND eh.model_id = $1
@@ -242,7 +243,7 @@ WITH RECURSIVE named AS (
        FROM scoped s
       WHERE (
             CASE WHEN $3::text = 'missing_only'
-            THEN s.head_version IS NULL
+            THEN s.head_version IS NULL OR s.whole
             ELSE true
             END
         )

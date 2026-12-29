@@ -193,16 +193,16 @@ impl OpenAiCompatEmbeddingTransport {
         caps: EmbedCaps,
     ) -> Result<OpenAiCompatEmbeddingClient, LlmError> {
         // Rejected at construction rather than tolerated at call time: a cap
-        // under the floor makes over-long input terminal instead of chunked,
-        // and it does so invisibly — every component behaves as documented
-        // and the memory is simply never embedded. Refusing to boot names the
-        // misconfiguration while someone is still looking at it.
+        // under the floor refuses long queries with their instruction, and below
+        // a passage's length every longer text, and it does so invisibly.
+        // Refusing to boot names the misconfiguration while someone is still
+        // looking at it.
         if let Some(max) = caps.max_input_chars {
             let floor = MIN_EMBED_INPUT_CAP_CHARS;
             if (max.get() as usize) < floor {
                 return Err(LlmError::Internal(format!(
-                    "max_input_chars is {max}, below the {floor}-char floor the chunked-embedding \
-                     rescue can satisfy; a longer input would go terminal instead of being split",
+                    "max_input_chars is {max}, below the {floor}-char floor a query with its \
+                     instruction needs",
                 )));
             }
         }
@@ -382,7 +382,7 @@ fn read_status(
 }
 
 /// What a status means alone. A search query keeps an HTTP 400 transient:
-/// it has no input to rescue and a second request would delay the search.
+/// it has no other input to isolate and a second request would delay the search.
 fn embed_http_error(
     status: reqwest::StatusCode,
     retry_after: Option<Duration>,
@@ -567,7 +567,7 @@ impl OpenAiCompatEmbeddingClient {
     }
 
     /// Refuse over-cap input before sending it. The typed local refusal
-    /// carries the actual length and configured bound into chunk rescue.
+    /// carries the actual length and the configured bound.
     fn refuse_over_cap(&self, inputs: &[&str]) -> Result<(), LlmError> {
         let Some(max) = self.caps.max_input_chars else {
             return Ok(());

@@ -10,9 +10,10 @@ use super::{
     Hit, LaneArm, OnlyPage, OwnerLane, OwnerRoutePlan, PreparedSearch, RouteRevisions,
     SearchConversations, SearchMemoriesArgs, SearchMemoriesMode, SearchMemoriesSupersession,
     SpaceSearchResult, Statement, StatementFailure, StatementShared, ToolCtx, ToolError,
-    effective_body_max_chars, embed_owner_routes, per_space, resolve_owner_routes,
-    resolve_search_spaces, route_revisions, search_statement, shown_hits, statements,
+    embed_owner_routes, per_space, resolve_owner_routes, resolve_search_spaces, route_revisions,
+    search_statement, shown_hits, statements,
 };
+use crate::embedding::AskedVector;
 use crate::engine::AuthorizedSearchOwner;
 use crate::engine::row_reader::RowReader;
 use crate::verbs::query::{SearchMode, SearchOrder, SearchTimeBasis, TagMatch};
@@ -56,11 +57,20 @@ pub(in super::super) struct RecallAnswer {
     pub(in super::super) degraded_to_lexical: bool,
     /// The Goals that match, best first, each with the version that does.
     pub(in super::super) goals: Vec<(GoalHandle, GoalId)>,
+    /// The question as it was asked by meaning and answered, each vector once.
+    pub(in super::super) asked: Vec<AskedVector>,
 }
 
 impl RecallAnswer {
-    fn of(memories: &OnlyPage, turns: Option<OnlyPage>, goals: &OnlyPage, degraded: bool) -> Self {
+    fn of(
+        memories: &OnlyPage,
+        turns: Option<OnlyPage>,
+        goals: &OnlyPage,
+        degraded: bool,
+        asked: Vec<AskedVector>,
+    ) -> Self {
         Self {
+            asked,
             memories: memories
                 .hits
                 .iter()
@@ -241,6 +251,33 @@ impl<'a> Reads<'a> {
     }
 }
 
+/// The vectors the `statements` that have a result asked with, each once with
+/// every owner it was asked of. One that had to do without vectors has none.
+fn answered_vectors<'a>(
+    statements: impl Iterator<Item = &'a Statement>,
+    results: &[Result<SpaceSearchResult, StatementFailure>],
+) -> Vec<AskedVector> {
+    let mut asked: Vec<AskedVector> = Vec::new();
+    for (statement, result) in statements.zip(results) {
+        let (Some(vector), Ok(_)) = (statement.arm.semantic(), result) else {
+            continue;
+        };
+        if let Some(asked) = asked.iter_mut().find(|asked| asked.vector == *vector) {
+            asked.owners.extend(statement.owners());
+        } else {
+            asked.push(AskedVector {
+                owners: statement.owners(),
+                vector: vector.clone(),
+            });
+        }
+    }
+    for asked in &mut asked {
+        asked.owners.sort_unstable();
+        asked.owners.dedup();
+    }
+    asked
+}
+
 impl RecallQuestion<'_> {
     pub(in super::super) async fn ask(&self, ctx: &ToolCtx) -> Result<RecallAnswer, ToolError> {
         let query = self.query;
@@ -288,6 +325,9 @@ impl RecallQuestion<'_> {
             search_statement(&shared, statement, None).await
         });
         let mut results = per_space(asks.collect()).await;
+        let wordings = [Some(&own), other.as_ref()].into_iter().flatten();
+        let statements = wordings.flat_map(|wording| reads.statements(wording));
+        let vectors = answered_vectors(statements.map(|(_, statement)| statement), &results);
         let others = results.split_off(reads.statements(&own).count());
         let mut found = reads.found(&own, results).await?;
         if let Some(other) = &other {
@@ -302,7 +342,8 @@ impl RecallQuestion<'_> {
             with_related(asked, found.memories, self.related_places(), found.turns).await?;
         // Last: the memories' own second reads do not depend on the Goals'.
         let degraded = degraded || found.goals_degraded;
-        Ok(RecallAnswer::of(&memories, turns, &found.goals, degraded))
+        let goals = &found.goals;
+        Ok(RecallAnswer::of(&memories, turns, goals, degraded, vectors))
     }
 
     async fn worded(
@@ -317,7 +358,8 @@ impl RecallQuestion<'_> {
             query: Some(words.to_owned()),
             since: None,
             until: None,
-            body_max_chars: effective_body_max_chars(None),
+            // Recall cuts what it shows itself, from anywhere in a turn.
+            body_max_chars: usize::MAX,
             limit,
         };
         Ok(Wording {

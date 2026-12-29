@@ -4466,8 +4466,9 @@ async fn coordinated_backfill_and_retained_provider_restore_cutover() -> TestRes
     for (id, generation) in [(backfilled, 25_i64), (restored_head, 5_i64)] {
         sqlx::query(
             "INSERT INTO proxiima_core.embedding_heads
-                 (entity_id, model_id, dim, embedding_version, owner_id, vector_generation)
-             VALUES ($1, 'memory-index', 384, 1, $2, $3)",
+                 (entity_id, model_id, dim, embedding_version, owner_id, vector_generation,
+                  passages_version)
+             VALUES ($1, 'memory-index', 384, 1, $2, $3, 1)",
         )
         .bind(id)
         .bind(owner.into_inner())

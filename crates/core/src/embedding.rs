@@ -9,10 +9,12 @@ use crate::env::{
     PROXIIMA_EMBED_WORKER_INTERVAL_SECONDS, Setting,
 };
 
+mod passages;
 mod query;
 mod route;
 mod space;
 
+pub use passages::{AskedVector, NearestPassage, PASSAGE_CHARS, passages};
 pub use query::{
     QUERY_PLACEHOLDER, QueryInstruction, QueryInstructionError, QueryInstructions, QueryTask,
     SemanticWeight, SemanticWeightError,
@@ -26,7 +28,7 @@ pub use space::{
     VectorWidthMismatch,
 };
 
-/// A submitted input was refused; isolation and chunk rescue may still succeed.
+/// A submitted input was refused; each of its texts alone may still succeed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum EmbeddingInputRefusal {
     #[error("HTTP 413: embedding input is too large")]
@@ -143,7 +145,7 @@ pub const MAX_EMBED_STALE_CLAIM_TIMEOUT: Duration =
 /// claims at once, a search query goes out
 /// when it is asked, and the provider queues or refuses what exceeds its capacity.
 /// Claims are renewed on a separate task every third of
-/// `stale_claim_timeout`, so poison isolation and chunk rescue may make
+/// `stale_claim_timeout`, so long texts and poison isolation may make
 /// several bounded provider calls without looking abandoned to a concurrent
 /// reconciler.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -498,187 +500,10 @@ pub async fn embed_many_with_timeout(
         })?
 }
 
-/// Smallest piece, in bytes, the chunked-embedding rescue can produce.
-/// A rejected segment is split only if both halves reach this floor.
-pub const CHUNKED_EMBED_MIN_BYTES: usize = MIN_EMBED_INPUT_CAP_CHARS.div_ceil(2);
-
-/// Smallest character cap whose over-cap inputs can all be split for rescue.
-/// A cap below this floor can turn a rescuable input terminal.
-/// See `Proxiima.Embeddings.inputCapMin`.
+/// Smallest character cap a client may have: room for a query with its
+/// instruction, which is longer than any passage. See
+/// `Proxiima.Embeddings.inputCapMin`.
 pub const MIN_EMBED_INPUT_CAP_CHARS: usize = crate::ledger!(Proxiima.Embeddings.inputCapMin);
-
-/// Complete chunk coverage or the final refusal at the minimum split size.
-#[derive(Debug, PartialEq)]
-pub enum ChunkedEmbedding {
-    Embedded(Vec<Vec<f32>>),
-    InputRefused(EmbeddingInputRefusal),
-}
-
-/// Bisect explicitly refused input into accepted pieces in text order.
-/// Only [`LlmError::InputRefused`] enters rescue. Partial coverage is never
-/// returned: a later non-input error discards earlier successful pieces.
-///
-/// # Errors
-///
-/// Returns the first provider failure that is not an input refusal.
-pub async fn embed_in_chunks(
-    client: &dyn EmbeddingClient,
-    text: &str,
-) -> Result<ChunkedEmbedding, LlmError> {
-    embed_in_chunks_with(client, text, None, |client, segment| {
-        Box::pin(client.embed(segment))
-    })
-    .await
-}
-
-/// [`embed_in_chunks`] with the deadline applied separately to every call.
-///
-/// # Errors
-///
-/// Returns the first non-input failure, including a request timeout.
-pub async fn embed_in_chunks_with_timeout(
-    client: &dyn EmbeddingClient,
-    text: &str,
-    request_timeout: Duration,
-) -> Result<ChunkedEmbedding, LlmError> {
-    embed_in_chunks_with(client, text, None, |client, segment| {
-        Box::pin(embed_with_timeout(client, segment, request_timeout))
-    })
-    .await
-}
-
-/// Rescue a known input refusal without submitting the full input again.
-///
-/// A retryable failure cannot authorize input splitting.
-///
-/// ```compile_fail
-/// # use proxiima_core::embedding::{EmbeddingClient, LlmError, embed_in_chunks_after_failure};
-/// # fn rescue(client: &dyn EmbeddingClient) {
-/// let _ = embed_in_chunks_after_failure(client, "text", LlmError::retryable("busy"));
-/// # }
-/// ```
-///
-/// # Errors
-///
-/// Returns the first later provider failure that is not an input refusal.
-pub async fn embed_in_chunks_after_failure(
-    client: &dyn EmbeddingClient,
-    text: &str,
-    refusal: EmbeddingInputRefusal,
-) -> Result<ChunkedEmbedding, LlmError> {
-    embed_in_chunks_with(client, text, Some(refusal), |client, segment| {
-        Box::pin(client.embed(segment))
-    })
-    .await
-}
-
-/// Timeout-bounded form of [`embed_in_chunks_after_failure`].
-///
-/// # Errors
-///
-/// Returns the first later non-input failure, including a request timeout.
-pub async fn embed_in_chunks_after_failure_with_timeout(
-    client: &dyn EmbeddingClient,
-    text: &str,
-    refusal: EmbeddingInputRefusal,
-    request_timeout: Duration,
-) -> Result<ChunkedEmbedding, LlmError> {
-    embed_in_chunks_with(client, text, Some(refusal), |client, segment| {
-        Box::pin(embed_with_timeout(client, segment, request_timeout))
-    })
-    .await
-}
-
-/// A LIFO stack takes the left half first, preserving text order.
-fn push_left_half_first<'a>(pending: &mut Vec<&'a str>, left: &'a str, right: &'a str) {
-    pending.push(right);
-    pending.push(left);
-}
-
-async fn embed_in_chunks_with<'a, F>(
-    client: &'a dyn EmbeddingClient,
-    text: &'a str,
-    initial_refusal: Option<EmbeddingInputRefusal>,
-    mut embed: F,
-) -> Result<ChunkedEmbedding, LlmError>
-where
-    F: for<'b> FnMut(
-        &'b dyn EmbeddingClient,
-        &'b str,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<Vec<f32>, LlmError>> + Send + 'b>,
-    >,
-{
-    rescue_in_chunks(text, initial_refusal, |segment| embed(client, segment)).await
-}
-
-/// A failure of one call in a chunked rescue: an input refusal splits the
-/// segment, any other failure ends the rescue.
-pub(crate) trait RescueFailure: Sized {
-    /// The input refusal this failure is, or the failure itself.
-    fn into_input_refusal(self) -> Result<EmbeddingInputRefusal, Self>;
-}
-
-impl RescueFailure for LlmError {
-    fn into_input_refusal(self) -> Result<EmbeddingInputRefusal, Self> {
-        match self {
-            Self::InputRefused(refusal) => Ok(refusal),
-            other => Err(other),
-        }
-    }
-}
-
-/// Bisect `text` into pieces `embed` accepts, in text order, starting from
-/// `initial_refusal` of the whole text when given. The first failure that is
-/// not an input refusal ends the rescue and discards earlier pieces.
-pub(crate) async fn rescue_in_chunks<'a, E, Fut>(
-    text: &'a str,
-    initial_refusal: Option<EmbeddingInputRefusal>,
-    mut embed: impl FnMut(&'a str) -> Fut,
-) -> Result<ChunkedEmbedding, E>
-where
-    E: RescueFailure,
-    Fut: std::future::Future<Output = Result<Vec<f32>, E>>,
-{
-    let mut pending = Vec::new();
-    let mut vectors = Vec::new();
-    if let Some(refusal) = initial_refusal {
-        let Some((left, right)) = split_segment(text) else {
-            return Ok(ChunkedEmbedding::InputRefused(refusal));
-        };
-        push_left_half_first(&mut pending, left, right);
-    } else {
-        pending.push(text);
-    }
-    while let Some(segment) = pending.pop() {
-        match embed(segment)
-            .await
-            .map_err(RescueFailure::into_input_refusal)
-        {
-            Ok(vector) => vectors.push(vector),
-            Err(Ok(refusal)) => {
-                let Some((left, right)) = split_segment(segment) else {
-                    return Ok(ChunkedEmbedding::InputRefused(refusal));
-                };
-                push_left_half_first(&mut pending, left, right);
-            }
-            Err(Err(error)) => return Err(error),
-        }
-    }
-    Ok(ChunkedEmbedding::Embedded(vectors))
-}
-
-fn split_segment(segment: &str) -> Option<(&str, &str)> {
-    let midpoint = segment.len() / 2;
-    let lower = segment.floor_char_boundary(midpoint);
-    let cut = if lower >= CHUNKED_EMBED_MIN_BYTES {
-        lower
-    } else {
-        segment.ceil_char_boundary(midpoint)
-    };
-    (cut >= CHUNKED_EMBED_MIN_BYTES && segment.len() - cut >= CHUNKED_EMBED_MIN_BYTES)
-        .then(|| segment.split_at(cut))
-}
 
 #[cfg(test)]
 #[path = "embedding_tests.rs"]

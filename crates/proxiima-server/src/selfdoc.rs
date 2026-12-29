@@ -1144,8 +1144,8 @@ fn push_reading(out: &mut String, s: Surface) {
              the best two, two that share a name with the best, and the Goals it finds, in any `state`; `kind: \"Goal\"` shows \
              Goals alone. The subjects' Perspectives and other Active or InProgress Goals come \
              from the selected space (default `current`, echoed in `space`). Each sketch's \
-             `space` names its own home; `text`, where it says more, is the start of a memory, \
-             `…` where cut. This is how Self is retrieved. When query matches fill the packet, \
+             `space` names its own home; `text`, where it says more, is the start of a memory or, \
+             of a long one, the passage that matches, `…` where words are left out. This is how Self is retrieved. When query matches fill the packet, \
              the first eligible Goal motivated by a supplied current Perspective takes the last \
              of their slots, unless a Goal the query found stands there. Conversation \
              turns stand apart in `conversations`, newest first: the best few and up to two later ones near the best.{search_first}"

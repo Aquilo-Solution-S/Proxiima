@@ -409,7 +409,11 @@ macro_rules! ledger {
     (Proxiima.Embeddings.blockedRouteRefreshSeconds) => {
         2
     };
-    // Minimum client character cap for chunk rescue.
+    // Characters of one passage. A text is embedded passage by passage, so that one matter of a long text is found like a text of its own.
+    (Proxiima.Embeddings.passageChars) => {
+        300
+    };
+    // Minimum client character cap: room for a query with its instruction, which is longer than any passage.
     (Proxiima.Embeddings.inputCapMin) => {
         4095
     };
@@ -1109,11 +1113,11 @@ macro_rules! ledger {
     (Proxiima.Query.maxRecallSubjects) => {
         16
     };
-    // Maximum characters in a local recall sketch.
+    // Characters of a recall sketch cut from the start of a text. A turn's sketch is the passage nearest to the question where that reaches further, at most `Proxiima.Embeddings.passageChars`.
     (Proxiima.Query.sketchChars) => {
         160
     };
-    // Maximum characters of a memory's own text beside its sketch in a recall.
+    // Characters of a memory's own text beside its sketch in a recall. Of a longer text the passage nearest to the question is shown where it is known and this start does not hold it, at most `Proxiima.Embeddings.passageChars`.
     (Proxiima.Query.recallTextChars) => {
         240
     };

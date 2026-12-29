@@ -113,14 +113,14 @@ impl EmbeddingClient for SharedWords {
 type Said<'a> = (u8, &'a str, &'a str, &'a str);
 
 /// A caller with a space of their own and a group's, each with a provider.
-struct Home {
-    fixture: TwoOwnerFixture,
+pub(super) struct Home {
+    pub(super) fixture: TwoOwnerFixture,
     own: Arc<SharedWords>,
     group: Arc<SharedWords>,
 }
 
 impl Home {
-    async fn boot(db_name: &str) -> TestResult<Self> {
+    pub(super) async fn boot(db_name: &str) -> TestResult<Self> {
         let fixture = TwoOwnerFixture::boot(db_name).await?;
         let (own, group) = (SharedWords::new("own"), SharedWords::new("group"));
         for (owner, client) in [(fixture.personal, &own), (fixture.shared, &group)] {
@@ -134,7 +134,7 @@ impl Home {
         })
     }
 
-    async fn call(&self, tool: &str, args: Value) -> TestResult<Value> {
+    pub(super) async fn call(&self, tool: &str, args: Value) -> TestResult<Value> {
         let home = &self.fixture;
         Ok(
             call_test_model_tool(&home.tools, home.authz.clone(), home.personal, tool, args)

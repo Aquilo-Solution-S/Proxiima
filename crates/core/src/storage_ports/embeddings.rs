@@ -48,9 +48,22 @@ pub trait EmbeddingTextPort: Send + Sync {
         non_embeddable_schemas: &[String],
     ) -> Result<Vec<Option<String>>, StorageError>;
 
+    /// The passage of each of `items` nearest to a question, by the vectors of
+    /// `asked` that were asked of the item's owner. Absent are an item whose
+    /// vectors `scope` does not read, one an earlier server embedded whole, and
+    /// every item of a store that keeps no vectors itself.
+    async fn nearest_passages(
+        &self,
+        _scope: Option<&OwnerScope>,
+        _items: &[(OwnerId, EmbeddableEntityRef)],
+        _asked: &[crate::embedding::AskedVector],
+    ) -> Result<Vec<crate::embedding::NearestPassage>, StorageError> {
+        Ok(Vec::new())
+    }
+
     /// Live memory heads across layers and current Goal versions with no
-    /// embedding head in `space`, by id. Eligibility here uses schema
-    /// metadata. The drain resolves the text. A `scope` that does not read
+    /// embedding head of the current cut in `space`, by id. Eligibility here
+    /// uses schema metadata. The drain resolves the text. A `scope` that does not read
     /// every Goal of `owner` is told of none.
     ///
     /// `non_embeddable_schemas` excludes ids of memories that declined

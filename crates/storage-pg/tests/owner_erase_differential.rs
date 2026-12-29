@@ -797,6 +797,9 @@ pub const UNPAIRED_COLUMNS: &[(&str, &str)] = &[
     // 0109 derives the text a Goal is embedded from out of its title and
     // text; `goal_embeddings.rs` pins it.
     ("goal", "embed_text"),
+    // 0112 names the version embedded passage by passage; the reconciliation
+    // and migration tests pin it.
+    ("embedding_heads", "passages_version"),
 ];
 
 /// 0097 records the change that wrote each Goal version and the series a

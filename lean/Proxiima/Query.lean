@@ -490,10 +490,10 @@ def maxRecallLimit : Nat := 32
 /-- Maximum number of subjects in a recall cue. -/
 def maxRecallSubjects : Nat := 16
 
-/-- Maximum characters in a local recall sketch. -/
+/-- Characters of a recall sketch cut from the start of a text. A turn's sketch is the passage nearest to the question where that reaches further, at most `Proxiima.Embeddings.passageChars`. -/
 def sketchChars : Nat := 160
 
-/-- Maximum characters of a memory's own text beside its sketch in a recall. -/
+/-- Characters of a memory's own text beside its sketch in a recall. Of a longer text the passage nearest to the question is shown where it is known and this start does not hold it, at most `Proxiima.Embeddings.passageChars`. -/
 def recallTextChars : Nat := 240
 
 /-- The most earlier versions a memory read names beside the version it reads, the newest ones. -/

@@ -36,7 +36,7 @@ fn drain_actions_match_ledger_vectors() {
         };
         let action = match drain_action(result) {
             DrainAction::Publish(_) => "publish",
-            DrainAction::Rescue(_) => "rescue",
+            DrainAction::Isolate(_) => "isolate",
             DrainAction::Stop(Stop::Defer(_)) => "defer",
             DrainAction::Stop(Stop::Release(_)) => "release",
         };
@@ -623,7 +623,7 @@ async fn drain_embedding_jobs_until_stops_every_stalled_owner_and_releases_their
     });
     let ports = crate::StoragePorts::rejecting_with_embedding_job_and_text(
         job_port.clone(),
-        Arc::new(StaticTextPort),
+        Arc::new(StaticTextPort::default()),
     );
 
     let entered = Arc::new(tokio::sync::Notify::new());
@@ -838,7 +838,7 @@ async fn drain_embedding_jobs_until_wakes_stalled_batch_across_more_than_30_batc
     });
     let ports = crate::StoragePorts::rejecting_with_embedding_job_and_text(
         job_port.clone(),
-        Arc::new(StaticTextPort),
+        Arc::new(StaticTextPort::default()),
     );
     let stalled_entered = Arc::new(tokio::sync::Notify::new());
     let router = Arc::new(StallFirstBatchRouter {
@@ -1334,8 +1334,15 @@ mod drain_ports {
         }
     }
 
+    /// Answers one text for every entity.
     #[derive(Debug)]
-    pub(super) struct StaticTextPort;
+    pub(super) struct StaticTextPort(pub(super) String);
+
+    impl Default for StaticTextPort {
+        fn default() -> Self {
+            Self("embeddable text".to_owned())
+        }
+    }
 
     #[async_trait::async_trait]
     impl EmbeddingTextPort for StaticTextPort {
@@ -1346,7 +1353,7 @@ mod drain_ports {
             _entity: EmbeddableEntityRef,
             _non_embeddable_schemas: &[String],
         ) -> Result<Option<String>, StorageError> {
-            Ok(Some("embeddable text".to_owned()))
+            Ok(Some(self.0.clone()))
         }
         async fn load_embedding_texts(
             &self,
@@ -1354,7 +1361,7 @@ mod drain_ports {
             items: &[(OwnerId, EmbeddableEntityRef)],
             _non_embeddable_schemas: &[String],
         ) -> Result<Vec<Option<String>>, StorageError> {
-            Ok(vec![Some("embeddable text".to_owned()); items.len()])
+            Ok(vec![Some(self.0.clone()); items.len()])
         }
         async fn list_missing_embeddings(
             &self,
@@ -1606,7 +1613,7 @@ async fn a_drain_refresh_below_the_floor_never_embeds_in_the_retired_space() {
         crate::SpiiceRegistry::new().try_freeze().expect("freeze"),
         crate::StoragePorts::rejecting_with_embedding_job_and_text(
             job_port.clone(),
-            Arc::new(StaticTextPort),
+            Arc::new(StaticTextPort::default()),
         ),
     )
     .with_embedding_router(router.clone());
@@ -1945,7 +1952,7 @@ async fn a_move_during_an_owners_embed_keeps_its_next_space_off_the_retired_mode
         crate::SpiiceRegistry::new().try_freeze().expect("freeze"),
         crate::StoragePorts::rejecting_with_embedding_job_and_text(
             job_port.clone(),
-            Arc::new(StaticTextPort),
+            Arc::new(StaticTextPort::default()),
         ),
     )
     .with_embedding_router(router.clone());
@@ -2067,7 +2074,7 @@ async fn refused_batch_after_a_move(claims: u128) {
         crate::SpiiceRegistry::new().try_freeze().expect("freeze"),
         crate::StoragePorts::rejecting_with_embedding_job_and_text(
             job_port.clone(),
-            Arc::new(StaticTextPort),
+            Arc::new(StaticTextPort::default()),
         ),
     )
     .with_embedding_router(router.clone());
@@ -2251,6 +2258,155 @@ async fn an_inline_embedding_rechecks_the_floor_after_its_text_loads() {
         0,
         "the retired model never sees the memory's text"
     );
+}
+
+/// A text of `count` passages.
+fn passages_text(count: usize) -> String {
+    vec!["x".repeat(crate::embedding::PASSAGE_CHARS); count].join(" ")
+}
+
+/// A client that sends one text in a request embeds a long one in several. A
+/// move that raises the Owner's minimum during the first keeps the rest from the
+/// model it retires.
+#[tokio::test]
+async fn a_move_between_two_passages_keeps_the_second_from_the_retired_model() {
+    use std::sync::Arc;
+
+    use crate::embedding::{BoundEmbeddingClient, EmbeddingClient, EmbeddingRoute};
+    use crate::{MemoryId, OwnerId, StorageError};
+
+    #[derive(Debug, Default)]
+    struct HeldClient {
+        asked: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl EmbeddingClient for HeldClient {
+        async fn embed(&self, _text: &str) -> Result<Vec<f32>, LlmError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.asked.notify_one();
+            self.release.notified().await;
+            Ok(vec![0.0; 1024])
+        }
+        fn model_id(&self) -> &'static str {
+            "model-a"
+        }
+        fn dim(&self) -> usize {
+            1024
+        }
+    }
+
+    let client = Arc::new(HeldClient::default());
+    let route = EmbeddingRoute::current(BoundEmbeddingClient::bind(client.clone()).expect("bind"));
+    let router = Arc::new(LaggingRouter {
+        cached: std::sync::Mutex::new(route.clone().with_revision(1)),
+        fresh: std::sync::Mutex::new(route.clone().with_revision(1)),
+    });
+    let engine = crate::Engine::new_or_panic_for_tests(
+        crate::SpiiceRegistry::new().try_freeze().expect("freeze"),
+        crate::StoragePorts::rejecting_with_embedding_job_and_text(
+            Arc::new(RecordingJobPort::default()),
+            Arc::new(StaticTextPort(passages_text(2))),
+        ),
+    )
+    .with_embedding_router(router.clone());
+    let owner = OwnerId::new(uuid::Uuid::from_u128(6101));
+    let memory = MemoryId::new(uuid::Uuid::from_u128(6102));
+    let move_owner = async {
+        client.asked.notified().await;
+        *router.fresh.lock().expect("router lock") = route.with_revision(2);
+        let raised = engine.fence_embedding_writes_at_revision(&owner, 2).await;
+        assert!(matches!(raised, Ok(crate::AtRevision::Done(_))));
+        client.release.notify_one();
+    };
+    let (refused, ()) = tokio::join!(engine.ensure_fact_embedding(&owner, memory), move_owner);
+    assert!(
+        matches!(refused, Err(StorageError::RouteRevisionStale(_))),
+        "{refused:?}"
+    );
+    assert_eq!(client.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// A long text's last passage can stand alone in its request. Refused there, it
+/// fails its job at once: sent again it would be refused again, and a transient
+/// failure on the way would hide that.
+#[tokio::test]
+async fn a_passage_refused_alone_is_not_sent_again() {
+    use std::sync::{Arc, Mutex};
+
+    use crate::embedding::{BoundEmbeddingClient, EmbeddingClient, EmbeddingRoute};
+    use crate::{EmbeddingJobClaim, MemoryId, OwnerId};
+
+    /// Refuses what stands alone; keeps the size of each request.
+    #[derive(Debug, Default)]
+    struct PairsOnly(Mutex<Vec<usize>>);
+
+    #[async_trait::async_trait]
+    impl EmbeddingClient for PairsOnly {
+        async fn embed(&self, text: &str) -> Result<Vec<f32>, LlmError> {
+            let mut one = self.embed_many(&[text.to_owned()]).await?;
+            Ok(one.remove(0))
+        }
+        async fn embed_many(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, LlmError> {
+            self.0.lock().expect("requests").push(texts.len());
+            if texts.len() == 1 {
+                let refusal = EmbeddingInputRefusal::UnprocessableContent;
+                return Err(LlmError::InputRefused(refusal));
+            }
+            Ok(vec![vec![0.0; 1024]; texts.len()])
+        }
+        fn batches_requests(&self) -> bool {
+            true
+        }
+        fn model_id(&self) -> &'static str {
+            "pairs"
+        }
+        fn dim(&self) -> usize {
+            1024
+        }
+    }
+
+    let client = Arc::new(PairsOnly::default());
+    let bound = BoundEmbeddingClient::bind(client.clone()).expect("bind");
+    let job = uuid::Uuid::from_u128(6201);
+    let owner = OwnerId::new(uuid::Uuid::from_u128(6202));
+    let jobs = Arc::new(RecordingJobPort {
+        pending: Mutex::new(vec![EmbeddingJobClaim {
+            job_id: job,
+            owner,
+            entity: fact(MemoryId::new(uuid::Uuid::from_u128(6203))),
+            space: bound.space().clone(),
+            deferred: false,
+            claim_token: uuid::Uuid::from_u128(6204),
+        }]),
+        ..RecordingJobPort::default()
+    });
+    let defaults = crate::EmbeddingRuntimePolicy::default();
+    let pairs = crate::EmbeddingRuntimePolicy::new(
+        defaults.request_timeout(),
+        2,
+        defaults.worker_interval(),
+        defaults.stale_claim_timeout(),
+    );
+    let route = EmbeddingRoute::current(bound).with_revision(1);
+    let engine = crate::Engine::new_or_panic_for_tests(
+        crate::SpiiceRegistry::new().try_freeze().expect("freeze"),
+        crate::StoragePorts::rejecting_with_embedding_job_and_text(
+            jobs.clone(),
+            Arc::new(StaticTextPort(passages_text(3))),
+        ),
+    )
+    .with_embedding_runtime_policy(pairs.expect("a policy"))
+    .with_embedding_router(Arc::new(LaggingRouter {
+        cached: Mutex::new(route.clone()),
+        fresh: Mutex::new(route),
+    }));
+    let drained = engine.drain_embedding_jobs(8).await.expect("drain");
+    assert_eq!((drained.processed, drained.failed), (1, 1));
+    assert_eq!(*client.0.lock().expect("requests"), [2, 1]);
+    assert_eq!(*jobs.failed_permanently.lock().expect("failed"), [job]);
 }
 
 /// A named reconcile refuses a negative limit at the Engine on both entry

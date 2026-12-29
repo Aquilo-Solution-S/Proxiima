@@ -448,7 +448,8 @@ most `limit` of them, and never more than
 reads a few matches for each place. One that says again what the same speaker of
 the same owner says in a better one is chosen only after those that say
 something else, so a question asked on many days leaves room for its answer. A
-sketch is cut short, so search before relying on one.
+sketch is the start of what was said or, of a longer turn, the passage nearest to
+the question, so search before relying on one.
 
 `other_words` is the same question once more, in the words people may have used
 when they said or noted it. Each of the
@@ -468,12 +469,16 @@ beside the `limit`, among the others by their time. A best turn whose time is no
 known brings none. If a space of the recall could not be asked by vectors, or the
 second question fails, they are missing and `degraded_to_lexical` is `true`.
 
-A recall's other `sketches` show a memory by a short `sketch` and by the
-start of its own text in `text`, at most
-[`Proxiima.Query.recallTextChars`](ledger.md#query) characters and `…` where it
-is cut. A Goal's `text` is the start of what it asks for. `text` is absent where
-`sketch` says all of it. A memory that was forgotten before a recall reads the
-memories it shows is left out.
+A recall's other `sketches` show a memory by a short `sketch` and by its own
+words in `text`: the start of them,
+[`Proxiima.Query.recallTextChars`](ledger.md#query) characters, or of a longer
+text the passage nearest to the question in meaning, at most
+[`Proxiima.Embeddings.passageChars`](ledger.md#embeddings). `…` stands where
+words are left out, so a text that begins with it is shown from within. The start
+is shown where no passage is known: of a text not embedded in passages yet, of a
+Goal read through a share of it alone, and of every text of a store that keeps
+its vectors in a host's index. A Goal's `text` is of what it asks for. `text` is absent where `sketch` says all of it. A memory
+that was forgotten before a recall reads the memories it shows is left out.
 
 A memory that was revised carries `earlier`: in `text` the start of what the
 version before it said, cut like `text`, and in `read` the address that reads

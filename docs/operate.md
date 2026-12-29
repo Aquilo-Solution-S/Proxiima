@@ -409,11 +409,14 @@ standard OpenTelemetry variables (`OTEL_EXPORTER_OTLP_*`,
 The export is a push: there is no scrape endpoint.
 
 Accepted memory and Goal writes enqueue embedding work atomically without
-calling the provider. Only typed input refusals (413, 422, a local input cap, or a 400 the
-HTTP adapter shows to be the input's) enter chunk rescue and can become
-permanent job failures. OpenAI-compatible providers answer an input over the
-model's context with 400, so after an indexing 400 the adapter sends one
-one-character sentinel with the same model, width and credentials: an embedded
+calling the provider. A text is embedded passage by passage, so a long one
+takes several inputs of a request. Only typed input refusals (413, 422, a local
+input cap, or a 400 the HTTP adapter shows to be the input's) can become
+permanent job failures. After a refused request with several inputs its texts are
+sent one after the other, a passage in each request; the first passage refused
+alone fails the job of its text, and the rest of that text is not sent.
+OpenAI-compatible providers answer an input over the model's context with 400,
+so after an indexing 400 the adapter sends one one-character sentinel with the same model, width and credentials: an embedded
 sentinel makes the 400 an input refusal, a sentinel refused with 400, 401, 403
 or 404 a configuration fault, and any other answer a transient failure. A
 search query's 400 is transient and sends no sentinel. Transient failures keep
@@ -470,10 +473,17 @@ owner between models.
 | Poor minimum sampled recall | Inspect the affected model/dimension and HNSW tuning/index health; an aggregate can conceal a degraded owner |
 
 `proxiima-mcp maintain-embeddings` performs one maintenance pass under the
-embedding maintenance lease; when `PROXIIMA_EMBED_ROUTER_URL` is configured, it
-reconciles each owner's routed `current` and `next` spaces rather than a single
-model, and skips an owner whose route still lags its minimum route revision;
-a single-model pass skips every owner a model move fenced. The host's operator-only observability APIs expose backlog, coverage,
+embedding maintenance lease. Without `--limit` it queues each current version of
+an embeddable schema that has no vectors recorded as those of its passages
+(`embedding_heads.passages_version`), unless its job failed permanently; an
+earlier version keeps the vector it has. The start of a server
+queues at most the reconcile default limit of the [embedding
+rules](ledger.md#embeddings), and stops at its startup budget. When
+`PROXIIMA_EMBED_ROUTER_URL` is configured, the pass reconciles each owner's
+routed `current` and `next` spaces rather than a single model, and skips an
+owner whose route still lags its minimum route revision; a single-model pass
+skips every owner a model move fenced. The host's operator-only observability
+APIs expose backlog, coverage,
 orphan counts, and recall checks. Their authorization is distinct from ordinary
 owner retrieval. Vacuum and index rebuild scheduling depend on measured tuples,
 bytes, latency, and recall; they are database operations.

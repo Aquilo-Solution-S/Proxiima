@@ -304,9 +304,9 @@ async fn without_a_cap_every_input_is_offered_to_the_provider() {
 
 /// A cap below the floor is refused while someone is looking at it. The
 /// alternative is a configuration that boots, behaves as documented at
-/// every layer, and silently never embeds a long memory.
+/// every layer, and silently refuses long queries.
 #[test]
-fn a_cap_the_chunked_rescue_cannot_satisfy_is_refused_at_construction() {
+fn a_cap_below_the_floor_is_refused_at_construction() {
     let err = super::OpenAiCompatEmbeddingClient::new(
         "test-embed",
         probe_caps().with_max_input_chars(
@@ -316,7 +316,7 @@ fn a_cap_the_chunked_rescue_cannot_satisfy_is_refused_at_construction() {
     )
     .expect_err("a cap under the floor must not build a client");
     assert!(
-        matches!(err, LlmError::Internal(ref m) if m.contains("terminal")),
+        matches!(err, LlmError::Internal(ref m) if m.contains("a query with its instruction needs")),
         "the refusal must say what goes wrong, not just that it did: {err:?}",
     );
 }

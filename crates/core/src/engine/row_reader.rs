@@ -9,6 +9,7 @@ use super::read_verbs::{
     validate_search_request,
 };
 use crate::authz::AuthzContext;
+use crate::embedding::{AskedVector, NearestPassage};
 use crate::error::ProtocolError;
 use crate::read_models::{MemorySketch, RetractedGroundsSummary};
 use crate::verbs::query::{
@@ -144,6 +145,28 @@ impl RowReader<'_> {
             .await
             .map_err(|error| storage_error("earlier_goal_words", &error))?;
         Ok(words.into_iter().map(|words| (words.goal, words)).collect())
+    }
+
+    /// The passage of each of `shown` nearest to the question `asked`, by the id
+    /// of its version, where one is known.
+    ///
+    /// # Errors
+    /// Returns storage failures.
+    pub(crate) async fn nearest_passages(
+        &self,
+        shown: &[(OwnerId, crate::EmbeddableEntityRef)],
+        asked: &[AskedVector],
+    ) -> Result<HashMap<uuid::Uuid, NearestPassage>, ProtocolError> {
+        if shown.is_empty() || asked.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let port = &self.engine.storage.ingest.embedding_text;
+        let passages = port
+            .nearest_passages(self.authz.owner_scope(), shown, asked)
+            .await
+            .map_err(|error| storage_error("nearest_passages", &error))?;
+        let passages = passages.into_iter();
+        Ok(passages.map(|one| (one.entity_id, one)).collect())
     }
 
     /// Read declared pins both ways around one star under the ordinary

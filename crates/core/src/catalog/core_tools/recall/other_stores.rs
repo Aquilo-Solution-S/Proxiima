@@ -2,9 +2,10 @@
 
 use super::{
     Earlier, NAMED_GOALS, RecallConversations, RecallOutput, RecallReason, RecallSketch,
-    RecallTurn, cut_said, newest_first, start_of, truncate_sketch,
+    RecallTurn, cut_said, newest_first, start, start_of, truncate_sketch,
 };
 use crate::NextTurn;
+use crate::embedding::PASSAGE_CHARS;
 use crate::storage_ports::other_stores::{OtherStoresError, RemoteRecall, rrf_merge};
 use crate::verbs::query::EntityKind;
 
@@ -107,7 +108,7 @@ fn of_store(store: u16, sketch: RecallSketch) -> RecallSketch {
     RecallSketch {
         store: Some(store),
         sketch: truncate_sketch(&sketch.sketch),
-        text: sketch.text.as_deref().map(start_of),
+        text: sketch.text.as_deref().map(cut_there),
         said: cut_said(said.map(|sentence| (sentence.speaker, sentence.text.as_str()))),
         earlier: sketch
             .earlier
@@ -118,11 +119,18 @@ fn of_store(store: u16, sketch: RecallSketch) -> RecallSketch {
     }
 }
 
+/// The start or the passage another store cut out, held to the length of a
+/// passage and its two marks.
+fn cut_there(text: &str) -> String {
+    const MARKS: usize = 4;
+    start(text, PASSAGE_CHARS + MARKS)
+}
+
 fn turn_of_store(store: u16, turn: RecallTurn) -> RecallTurn {
     let first_line = |text: String| NextTurn::of(crate::Speaker::User, &text).line;
     RecallTurn {
         store: Some(store),
-        sketch: truncate_sketch(&turn.sketch),
+        sketch: cut_there(&turn.sketch),
         next_turn: turn
             .next_turn
             .map(|next| NextTurn::of(next.speaker, &next.line)),
@@ -297,7 +305,7 @@ mod tests {
         assert!(foreign.to_string().contains("another store"), "{foreign}");
         let cut = of(1, "x".repeat(9_000)).expect("its own").matches.memories;
         let text = cut[0].text.as_deref().expect("a text");
-        assert_eq!(text, start_of(&"x".repeat(9_000)));
+        assert_eq!(text, cut_there(&"x".repeat(9_000)));
         assert!(text.len() < 1_000);
     }
 }
