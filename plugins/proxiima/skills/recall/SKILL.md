@@ -51,7 +51,10 @@ order.
    through `proxiima://memories?ids=…` (or `proxiima://memory/{id}`
    where only the single read exists), a Goal through `proxiima://goal/{id}`,
    which answers its current version, or an earlier one through its
-   `/versions`. Judgment: hydrate only those. Why: a
+   `/versions`. A hit whose `store` is not this one's lies in another store:
+   its memory is read the same way, its conversation and its Goal only by a
+   session there.
+   Judgment: hydrate only those. Why: a
    cut body can drop the number, name or date the answer needs.
 4. **Walk down to the Facts under a conclusion.** An Abstraction keeps a
    conclusion and often drops the exact names, numbers and dates of its

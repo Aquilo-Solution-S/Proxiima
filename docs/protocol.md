@@ -319,6 +319,25 @@ script without capital letters it looks only for what holds a digit.
 Related memories take their places also where fewer memories match than `limit`:
 such an answer can hold more than the matches, never more memories than `limit`.
 
+Where the host connects other stores, a recall with a `query` asks each of them
+too, all at once and beside its own search. Each answers with its own
+`core_recall`: it embeds the question by the routes of its own spaces, and finds
+what the caller may read there, Goals and related memories included. Its
+`question` sketches stand among those found here by rank and carry the store's
+number in `store`: at most half of `limit` (rounded up) and, where `kind` is not
+`Goal`, up to four Goals beyond it. What it would show for another reason, such
+as an open Goal the question does not name, is left out. The `space` of such a
+sketch is the key that store gives the space. Its turns join
+`conversations` by their time. They come on top: a memory found here gives no
+place to one of another store. A store that does not answer in time is named in
+`unanswered` as in a search, and `inventory_unanswered` means the same. `stores`
+picks the stores to ask, and as in a search it refuses one that cannot be
+listed. Without this store among them nothing of it is shown but the `subjects`
+and what belongs to them, which are always looked up here. A recall that names a
+`space`, or has `subjects` alone, asks this store only and refuses another one in
+`stores`. `proxiima://memories?ids=…` reads a memory of another store whole; the
+rest of its conversation or of a Goal is read in that store.
+
 When question matches fill the packet, the first eligible Goal motivated
 by an explicitly supplied current Perspective can take the last question
 slot, unless a Goal the question names stands there. The remaining matches
@@ -470,8 +489,8 @@ space. Where that turn is the agent's, `person_reply` is the first line of the
 next one the person said: a decision often is their answer to a suggestion. A
 found turn of the agent also carries `replies_to`, the first line of what the
 person said last before it: an agent's "done, it is Sundays now" is often what
-matches, and the person's words before it are what was decided. A hit from another
-store carries neither of these two.
+matches, and the person's words before it are what was decided. A search shows
+neither of these two on a hit from another store.
 
 A tool that forks a conversation copies its turns into the new one. A search
 with a query and a recall show such a message once on each page, by the turn

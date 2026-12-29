@@ -149,9 +149,7 @@ fn inventory_ctx(reply: InventoryReply) -> (ToolCtx, Arc<InventoryPort>) {
 #[tokio::test]
 async fn invalid_inventories_refuse_search_and_metadata_without_fanout() {
     use crate::Tool;
-    use crate::catalog::core_tools::search_memories::{
-        SearchMemoriesArgs, SearchMemoriesTool, caller_input_schema,
-    };
+    use crate::catalog::core_tools::search_memories::{SearchMemoriesArgs, SearchMemoriesTool};
 
     for (numbers, expected) in [
         (vec![1, 0], OtherStoresError::LocalStoreInInventory(0)),
@@ -168,10 +166,7 @@ async fn invalid_inventories_refuse_search_and_metadata_without_fanout() {
                 .await,
             Err(expected.clone()),
         );
-        assert_eq!(
-            caller_input_schema(&ctx, serde_json::json!({"type": "object"})).await,
-            Err(expected.clone()),
-        );
+        assert_eq!(readable_stores(&ctx).await, Err(expected.clone()));
         for (stores, schema_id) in [
             (None, None),
             (Some(vec![0]), None),
@@ -290,13 +285,7 @@ async fn valid_inventories_route_each_selected_remote_once_in_request_order() {
 async fn unavailable_inventory_is_reported_and_refuses_named_stores() {
     for reply in [InventoryReply::Unavailable, InventoryReply::Pending] {
         let (ctx, port) = inventory_ctx(reply);
-        let schema = serde_json::json!({"type": "object", "properties": {}});
-        assert_eq!(
-            super::super::search_memories::caller_input_schema(&ctx, schema.clone())
-                .await
-                .expect("unavailable inventory"),
-            schema,
-        );
+        assert_eq!(readable_stores(&ctx).await, Ok(None));
         let routed = route_search(&ctx, None, None).await.expect("local route");
         assert_eq!(
             routed.route,

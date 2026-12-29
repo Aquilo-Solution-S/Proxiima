@@ -127,6 +127,9 @@ mod recall_packet;
 #[path = "core_mcp_pg/recall_earlier.rs"]
 mod recall_earlier;
 
+#[path = "core_mcp_pg/recall_all_homes.rs"]
+mod recall_all_homes;
+
 #[path = "core_mcp_pg/memory_reads_alike.rs"]
 mod memory_reads_alike;
 

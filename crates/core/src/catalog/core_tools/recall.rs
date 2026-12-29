@@ -13,6 +13,7 @@ use crate::MemoryId;
 use crate::engine::GetMemoriesReadRequest;
 use crate::protocol::tool as protocol_tool;
 use crate::read_models::{EARLIER_VERSIONS_MAX, MemorySnapshot};
+use crate::storage_ports::other_stores::RemoteRecall;
 use crate::verbs::decision::SentenceRow;
 use crate::verbs::goal_write::GoalState;
 use crate::verbs::query::{
@@ -22,11 +23,15 @@ use crate::{GoalHandle, GoalId, MemoryKind, NextTurn, SentenceSpeaker, Tool, Too
 use uuid::Uuid;
 
 use super::get_memories::memories_uri;
+use super::memory_spaces::ResolvedMemorySpace;
 use super::memory_why::why_uri;
-use super::search_memories::SearchConversations;
+use super::other_stores::{SearchStores, only_here, recall_remotes, route_search};
 use super::search_memories::recall_question::{NamedGoals, RecallQuestion};
+use super::search_memories::{SearchConversations, UnansweredStore};
 use super::turn::{SaidBy, Turn, newest_first};
 use super::written_by::{Asker, WrittenBy};
+
+pub(super) mod other_stores;
 
 const DEFAULT_LIMIT: u32 = crate::ledger!(Proxiima.Query.defaultRecallLimit);
 const MAX_LIMIT: u32 = crate::ledger!(Proxiima.Query.maxRecallLimit);
@@ -67,6 +72,13 @@ pub struct RecallArgs {
     #[serde(default)]
     #[schemars(description = "Key from core_memory_spaces. Omit for all.")]
     pub space: Option<String>,
+    /// The stores the query asks. Left out of the static schema: a deployment
+    /// with an other-stores port renders it per caller
+    /// ([`super::render_stores`]); without one only this
+    /// store's number is accepted.
+    #[serde(default)]
+    #[schemars(skip)]
+    pub stores: Option<Vec<u16>>,
 }
 
 fn default_limit() -> u32 {
@@ -101,8 +113,31 @@ pub struct RecallOutput {
     /// Also `true` where only a second question failed, the one for the turns
     /// said later (`Proxiima.Search.laterTurnsMax`) or for the newer memories
     /// (`Proxiima.Search.laterMemoriesMax`): then those are missing. Those that
-    /// share a name with the best match need no vectors.
+    /// share a name with the best match need no vectors. It says so of another
+    /// store's answer too.
     pub degraded_to_lexical: bool,
+    /// Present when the question asked other stores: each that did not answer,
+    /// as `{store, why}`. What they hold on the matter is missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unanswered: Option<Vec<UnansweredStore>>,
+    /// `true` when other stores are wired but their list did not answer, so the
+    /// question asked this store only. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inventory_unanswered: Option<bool>,
+}
+
+impl RecallOutput {
+    /// Nothing found in the space `space`.
+    fn empty(space: String) -> Self {
+        Self {
+            space,
+            sketches: Vec::new(),
+            conversations: None,
+            degraded_to_lexical: false,
+            unanswered: None,
+            inventory_unanswered: None,
+        }
+    }
 }
 
 /// The turns of a recall that stand apart from its sketches.
@@ -126,6 +161,9 @@ pub struct RecallConversations {
 #[derive(Debug, Serialize, Deserialize, JsonSchema, Clone)]
 pub struct RecallTurn {
     pub handle: String,
+    /// As on a [`RecallSketch`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store: Option<u16>,
     /// The space the turn is in, as on a [`RecallSketch`].
     pub space: String,
     /// Present where somebody else wrote it, so that its "I" and "my" are not
@@ -145,7 +183,7 @@ pub struct RecallTurn {
     pub person_reply: Option<String>,
     /// On an agent's turn: the first line of what the person said last before
     /// it, so that a confirmation shows what it confirms. Absent when they said
-    /// nothing before it, and on a hit from another store.
+    /// nothing before it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replies_to: Option<String>,
     /// The handles of the other turns that store this message, as a forked
@@ -157,10 +195,15 @@ pub struct RecallTurn {
 #[derive(Debug, Serialize, Deserialize, JsonSchema, Clone)]
 pub struct RecallSketch {
     pub handle: String,
+    /// The number of the other store that holds it. Absent on a memory of this
+    /// one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store: Option<u16>,
     /// The memory's owning space, as a `proxiima://memory/{id}` read reports it: `current`
     /// for the session's own owner, otherwise the owner's key from
     /// `core_memory_spaces`. Always present; `null` means the owner is
-    /// unknown: the memory is no longer readable.
+    /// unknown: the memory is no longer readable. Beside `store`, the key that
+    /// store gives the space, where `current` is the caller's own space there.
     /// A missing `space` is refused, never read as unknown.
     #[serde(deserialize_with = "Option::deserialize")]
     pub space: Option<String>,
@@ -230,17 +273,23 @@ pub struct SaidSentence {
 /// The first `TEXT_CHARS` characters of what `rows` show their reader
 /// (`Proxiima.Decisions.shows`).
 fn start_of_sentences(rows: &[SentenceRow]) -> Vec<SaidSentence> {
+    let shown = rows.iter().filter_map(|row| row.shown().words());
+    cut_said(shown.map(|sentence| (sentence.speaker, sentence.words.as_ref())))
+}
+
+/// The first `TEXT_CHARS` characters of `sentences` together.
+fn cut_said<'a>(sentences: impl Iterator<Item = (SentenceSpeaker, &'a str)>) -> Vec<SaidSentence> {
     let mut left = TEXT_CHARS;
     let mut said = Vec::new();
-    for sentence in rows.iter().filter_map(|row| row.shown().words()) {
+    for (speaker, words) in sentences {
         if left == 0 {
             break;
         }
         said.push(SaidSentence {
-            speaker: sentence.speaker,
-            text: start(&sentence.words, left),
+            speaker,
+            text: start(words, left),
         });
-        left = left.saturating_sub(sentence.words.chars().count());
+        left = left.saturating_sub(words.chars().count());
     }
     said
 }
@@ -290,7 +339,9 @@ pub enum RecallReason {
 }
 
 impl Tool for RecallTool {
-    const OPEN_WORLD: bool = false;
+    const OPEN_WORLD: bool = true;
+    // `stores` is rendered per caller.
+    const CALLER_RENDERED_FIELDS: &'static [&'static str] = &["stores"];
     const NAME: &'static str = protocol_tool::CORE_RECALL;
     const TITLE: &'static str = "Recall a memory";
     const DESCRIPTION: &'static str = "Sketches for a query and/or subject handles, long text cut (`…`). A query asks every readable space, or only `space`; Goals it matches come in any state. Perspectives and other Active/InProgress Goals from `space` (default current), other subjects from any. Matching conversation turns and later ones on the matter stand apart in `conversations`, newest first and cut short: search before you rely on one, and say its tool and day where known. A recall goes by meaning, not by date: for what happened, was said or decided in a period use core_search_memories with since and until; also for other filters. For what the user is working on, should do next, has open, paused, finished or gave up, do not query: read the list `proxiima://goals?state=Active,InProgress,Paused,Achieved,Abandoned` with the states asked for, `&space=` for one space.";
@@ -320,11 +371,64 @@ async fn recall(ctx: ToolCtx, args: RecallArgs) -> Result<RecallOutput, ToolErro
         .map(crate::validate_search_query)
         .transpose()?;
     let limit = args.limit.min(MAX_LIMIT);
-    let space = super::memory_spaces::resolve_space_owner(
-        &ctx,
-        args.space.as_deref(),
-        super::memory_spaces::SpaceDefault::Current,
-    )?;
+    let stores = stores_asked(&ctx, &args, question).await?;
+    let here = async {
+        // The subjects are looked up here, whoever is asked the question.
+        if stores.route.local || !args.subjects.is_empty() {
+            recall_here(&ctx, &args, question, limit, stores.route.local).await
+        } else {
+            Ok(RecallOutput::empty(space_of(&ctx, &args)?.key))
+        }
+    };
+    let there = async {
+        let (query, service) = question.zip(stores.service.as_deref())?;
+        if stores.route.remotes.is_empty() {
+            return None;
+        }
+        let asked = RemoteRecall {
+            query: query.to_owned(),
+            kind: args.kind,
+            limit: limit.div_ceil(2),
+        };
+        Some(recall_remotes(&ctx, service, &stores.route.remotes, &asked).await)
+    };
+    let (mut answer, there) = futures::future::try_join(here, async { Ok(there.await) }).await?;
+    answer.inventory_unanswered = stores.inventory_unanswered.then_some(true);
+    if let Some((answered, unanswered)) = there {
+        answer.add(answered.into_iter().map(|(_, found)| found).collect());
+        let unanswered = unanswered.into_iter();
+        let unanswered = unanswered.map(|(store, why)| UnansweredStore { store, why });
+        answer.unanswered = Some(unanswered.collect());
+    }
+    Ok(answer)
+}
+
+/// The stores the question goes to. A space is one of this store, and a memory
+/// among the subjects is looked up here.
+async fn stores_asked(
+    ctx: &ToolCtx,
+    args: &RecallArgs,
+    question: Option<&str>,
+) -> Result<SearchStores, ToolError> {
+    let named = args.stores.as_deref();
+    super::other_stores::require_a_store(named)?;
+    match (question, &args.space) {
+        (Some(_), None) => route_search(ctx, named, None).await,
+        (Some(_), Some(_)) => only_here(ctx, "space", named),
+        (None, _) => only_here(ctx, "subjects", named),
+    }
+}
+
+/// What this store holds: the subjects and what belongs to them. Where the
+/// question is `asked_here`, also what matches it and the open Goals of the space.
+async fn recall_here(
+    ctx: &ToolCtx,
+    args: &RecallArgs,
+    question: Option<&str>,
+    limit: u32,
+    asked_here: bool,
+) -> Result<RecallOutput, ToolError> {
+    let space = space_of(ctx, args)?;
     let engine = ctx.engine();
     let mut subjects = Vec::new();
     for raw in &args.subjects {
@@ -335,12 +439,12 @@ async fn recall(ctx: ToolCtx, args: RecallArgs) -> Result<RecallOutput, ToolErro
     let mut packet = Packet::new();
     let mut asked = AskedQuestion::default();
     // `Causa.situatedSelf`.
-    collect_subjects(&ctx, &reader, space.owner, &subjects, &mut packet).await?;
-    collect_cue_touch(&ctx, &reader, space.owner, &subjects, &mut packet).await?;
+    collect_subjects(ctx, &reader, space.owner, &subjects, &mut packet).await?;
+    collect_cue_touch(ctx, &reader, space.owner, &subjects, &mut packet).await?;
     // A recall of Goals shows no memory. It needs the Perspectives that match,
     // for the Goals they motivate, and those of the selected space.
     let goals_only = args.kind == Some(EntityKind::Goal);
-    if let Some(query) = question {
+    if let Some(query) = question.filter(|_| asked_here) {
         let named_goals = if goals_only { limit } else { NAMED_GOALS };
         let question = RecallQuestion {
             query,
@@ -357,25 +461,34 @@ async fn recall(ctx: ToolCtx, args: RecallArgs) -> Result<RecallOutput, ToolErro
             goals_read: named_goals + packet.held_goals(),
             space: (args.space.is_some() || goals_only).then_some(space.key.as_str()),
         };
-        asked = collect_question(&ctx, &reader, &question, named_goals, &mut packet).await?;
+        asked = collect_question(ctx, &reader, &question, named_goals, &mut packet).await?;
     }
     mark_perspective_heads(&reader, &mut packet).await?;
     if includes_goals(args.kind) {
         let slot = packet.goal_slot(args.kind, limit);
         let perspectives = packet.head_perspective_ids(space.owner, slot);
-        collect_assigned_goals(&ctx, &reader, perspectives, limit, &mut packet).await?;
-        if slot == GoalSlot::Available {
-            collect_unassigned_goals(&ctx, engine, space.owner, limit, &mut packet).await?;
+        collect_assigned_goals(ctx, &reader, perspectives, limit, &mut packet).await?;
+        if slot == GoalSlot::Available && asked_here {
+            collect_unassigned_goals(ctx, engine, space.owner, limit, &mut packet).await?;
         }
     }
 
-    let shown = read_shown(&ctx, &reader, packet.finish(args.kind, limit)).await?;
+    let shown = read_shown(ctx, &reader, packet.finish(args.kind, limit)).await?;
     Ok(RecallOutput {
-        space: space.key,
         sketches: shown.into_iter().map(Entry::into_sketch).collect(),
         conversations: asked.conversations,
         degraded_to_lexical: asked.degraded_to_lexical,
+        ..RecallOutput::empty(space.key)
     })
+}
+
+/// The space the Goals and Perspectives of a recall come from.
+fn space_of(ctx: &ToolCtx, args: &RecallArgs) -> Result<ResolvedMemorySpace, ToolError> {
+    super::memory_spaces::resolve_space_owner(
+        ctx,
+        args.space.as_deref(),
+        super::memory_spaces::SpaceDefault::Current,
+    )
 }
 
 async fn collect_subjects(
@@ -673,6 +786,7 @@ fn recalled_turns(
                 .ok_or_else(|| ToolError::Other("a recalled turn has no payload".into()))?;
             Ok(RecallTurn {
                 handle: hit.memory.to_string(),
+                store: None,
                 // A hit repeats the key the search was asked for; a sketch
                 // names the space the memory is in.
                 space: super::memory_spaces::space_key_for_owner(
@@ -880,6 +994,7 @@ impl Entry {
     fn into_sketch(self) -> RecallSketch {
         RecallSketch {
             handle: self.handle.to_string(),
+            store: None,
             space: Some(self.space),
             written_by: self.written_by,
             kind: self.kind,
@@ -1537,6 +1652,7 @@ mod wire_tests {
     #[test]
     fn a_sketch_keeps_the_words_clients_read() {
         let sketch = RecallSketch {
+            store: None,
             handle: "h".into(),
             space: Some("current".into()),
             written_by: None,
@@ -1618,6 +1734,8 @@ mod wire_tests {
             sketches: Vec::new(),
             conversations: None,
             degraded_to_lexical: false,
+            unanswered: None,
+            inventory_unanswered: None,
         };
         let wire = serde_json::to_value(&empty).expect("serializes");
         assert_eq!(

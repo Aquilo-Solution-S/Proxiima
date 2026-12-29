@@ -2,11 +2,14 @@
 
 use std::sync::Arc;
 
+use tokio::time::timeout;
+
+use super::recall::other_stores::StoreRecall;
 use crate::MemoryKind;
 use crate::storage_ports::other_stores::{
     OtherStoresError, OtherStoresService, ReadAt, ReadOrigin, RemoteAncestors, RemoteAncestorsPage,
-    RemoteEdge, RemoteGraphRead, RemoteMemory, RemoteOriginRead, RemoteRead, RemoteSearch,
-    RemoteSearchResult, StoreCaller, StoreInventory, StoreRoute, route_stores,
+    RemoteEdge, RemoteGraphRead, RemoteMemory, RemoteOriginRead, RemoteRead, RemoteRecall,
+    RemoteSearch, RemoteSearchResult, StoreCaller, StoreInventory, StoreRoute, route_stores,
 };
 use crate::{ToolCtx, ToolError};
 
@@ -218,6 +221,77 @@ pub(crate) async fn resolve_remote_origins(
         .collect()
 }
 
+/// The stores this caller may read. `None` where no other-stores port is wired
+/// or it does not answer in time.
+///
+/// # Errors
+///
+/// Refuses an answered inventory containing local or duplicate store numbers.
+pub async fn readable_stores(ctx: &ToolCtx) -> Result<Option<StoreInventory>, OtherStoresError> {
+    let Some(service) = service(ctx) else {
+        return Ok(None);
+    };
+    let local_number = ctx.engine().store_number();
+    service.stores_bounded(caller(ctx), local_number).await
+}
+
+/// `schema`, the `inputSchema` of `tool`, for a caller with this `inventory`: a
+/// tool that asks other stores gets `stores`, an enum of this store's number and
+/// every readable store's, with their display names. Unchanged where there is no
+/// other store to choose.
+#[must_use]
+pub fn render_stores(
+    tool: &str,
+    mut schema: serde_json::Value,
+    inventory: &StoreInventory,
+) -> serde_json::Value {
+    use crate::protocol::tool::{CORE_RECALL, CORE_SEARCH_MEMORIES};
+    use std::fmt::Write as _;
+    let purpose = match tool {
+        CORE_SEARCH_MEMORIES => {
+            "Stores to search; omit for all of them. A schema_id only one store declares searches that store only. Other stores answer on the first page only. A federated page may skip local hits pushed past the limit because the local cursor is kept."
+        }
+        CORE_RECALL => {
+            "Stores the query asks; omit for all of them. Each other store adds up to half of `limit` and four Goals; `store` names it on a sketch. With `space`, only this store."
+        }
+        _ => return schema,
+    };
+    if inventory.remotes().is_empty() {
+        return schema;
+    }
+    let local_number = inventory.local_number();
+    let mut names = vec![serde_json::Value::from(local_number)];
+    let mut described = vec![
+        serde_json::json!({"const": local_number, "description": "This deployment's own memories."}),
+    ];
+    let mut prose = format!("- `{local_number}`: this deployment's own memories.");
+    for info in inventory.remotes() {
+        names.push(serde_json::Value::from(info.number));
+        described.push(
+            serde_json::json!({"const": info.number, "title": info.name, "description": info.description}),
+        );
+        let _ = write!(
+            prose,
+            "\n- `{}` ({}): {}",
+            info.number, info.name, info.description
+        );
+    }
+    let property = serde_json::json!({
+        "type": "array",
+        "uniqueItems": true,
+        "minItems": 1,
+        "items": {"type": "integer", "minimum": 0, "maximum": 65535, "enum": names, "oneOf": described},
+        "description": format!("{purpose}\n{prose}"),
+    });
+    if let Some(properties) = schema
+        .get_mut("properties")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        properties.insert("stores".into(), property);
+    }
+    schema
+}
+
 pub(crate) struct SearchStores {
     pub(crate) route: StoreRoute,
     pub(crate) service: Option<Arc<OtherStoresService>>,
@@ -275,10 +349,19 @@ pub(crate) async fn route_search(
     })
 }
 
-/// A search that skips rows uses this store alone: the other stores' search
-/// contract has no such place to start.
-/// A named other store is refused, never dropped in silence.
-pub(crate) fn local_window(
+/// Omitted, `stores` takes the default route; an empty list names none.
+pub(crate) fn require_a_store(requested: Option<&[u16]>) -> Result<(), ToolError> {
+    if requested.is_some_and(<[u16]>::is_empty) {
+        return Err(ToolError::InvalidInput(
+            "stores must name at least one store when given".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The input `reason` names asks this store alone. A named other store is
+/// refused, never dropped in silence.
+pub(crate) fn only_here(
     ctx: &ToolCtx,
     reason: &str,
     requested: Option<&[u16]>,
@@ -290,7 +373,7 @@ pub(crate) fn local_window(
         .any(|number| *number != local_number)
     {
         return Err(ToolError::InvalidInput(format!(
-            "{reason}: this search lists this store only; pass stores: [{local_number}] or omit stores"
+            "{reason}: it asks this store only; pass stores: [{local_number}] or omit stores"
         )));
     }
     Ok(SearchStores {
@@ -303,39 +386,63 @@ pub(crate) fn local_window(
     })
 }
 
-pub(crate) async fn search_remotes(
-    ctx: &ToolCtx,
+/// Each store's answer, and why the others gave none.
+type Answers<T> = (Vec<(u16, T)>, Vec<(u16, String)>);
+
+/// Asks every store at once, each under the service's time bound.
+async fn ask_each<T, Asked>(
     service: &OtherStoresService,
     stores: &[u16],
-    args: &RemoteSearch,
-) -> (Vec<(u16, RemoteSearchResult)>, Vec<(u16, String)>) {
-    let caller = caller(ctx);
-    let calls = stores.iter().map(|store| async move {
-        let result = tokio::time::timeout(
-            service.timeout(),
-            service.port().search(caller, *store, args),
-        )
-        .await
-        .map(|result| {
-            result.and_then(|result| checked_remote_hits(*store, args.neighbor_edges, result))
-        });
-        (*store, result)
-    });
+    ask: impl Fn(u16) -> Asked,
+) -> Answers<T>
+where
+    Asked: Future<Output = Result<T, OtherStoresError>>,
+{
+    let calls = stores
+        .iter()
+        .map(|store| async { (*store, timeout(service.timeout(), ask(*store)).await) });
     let mut answered = Vec::new();
     let mut unanswered = Vec::new();
     for (store, result) in futures::future::join_all(calls).await {
         match result {
-            Ok(Ok(mut result)) => {
-                result
-                    .hits
-                    .truncate(usize::try_from(args.limit).unwrap_or(usize::MAX));
-                answered.push((store, result));
-            }
+            Ok(Ok(result)) => answered.push((store, result)),
             Ok(Err(error)) => unanswered.push((store, error.to_string())),
             Err(elapsed) => unanswered.push((store, elapsed.to_string())),
         }
     }
     (answered, unanswered)
+}
+
+pub(crate) async fn search_remotes(
+    ctx: &ToolCtx,
+    service: &OtherStoresService,
+    stores: &[u16],
+    args: &RemoteSearch,
+) -> Answers<RemoteSearchResult> {
+    let caller = caller(ctx);
+    ask_each(service, stores, |store| async move {
+        let found = service.port().search(caller, store, args).await?;
+        let mut found = checked_remote_hits(store, args.neighbor_edges, found)?;
+        let limit = usize::try_from(args.limit).unwrap_or(usize::MAX);
+        found.hits.truncate(limit);
+        Ok(found)
+    })
+    .await
+}
+
+/// Every store's own recall of one question.
+pub(crate) async fn recall_remotes(
+    ctx: &ToolCtx,
+    service: &OtherStoresService,
+    stores: &[u16],
+    asked: &RemoteRecall,
+) -> Answers<StoreRecall> {
+    let caller = caller(ctx);
+    ask_each(service, stores, |store| async move {
+        let recalled = service.port().recall(caller, store, asked).await?;
+        StoreRecall::of(store, recalled, asked)
+    })
+    .await
 }
 
 /// A port response belongs to the requested numbered store and its edges to

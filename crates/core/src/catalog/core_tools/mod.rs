@@ -28,6 +28,7 @@ pub mod memory_impact;
 pub mod memory_spaces;
 pub mod memory_why;
 pub(crate) mod other_stores;
+pub use other_stores::{readable_stores, render_stores};
 pub mod retention;
 pub mod retracted_grounds;
 pub mod share;

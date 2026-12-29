@@ -57,6 +57,7 @@ pub use proxiima_core::NextTurn;
 /// The owned handle [`BuiltProxiima::system_context_sealer`] and
 /// [`RunningProxiima::system_context_sealer`] return.
 pub use proxiima_core::authz::SystemContextSealer;
+pub use proxiima_core::catalog::core_tools::recall::RecallOutput;
 pub use proxiima_core::catalog::core_tools::turn::{SaidBy, Turn, TurnCopy};
 /// The node states a [`RemoteLineageNode`] carries, as a lineage walk reports them.
 pub use proxiima_core::catalog::core_tools::{NodeStatus, UnavailableReason};
@@ -161,8 +162,8 @@ pub use proxiima_core::storage_ports::HostStatePayloadOwners;
 pub use proxiima_core::storage_ports::other_stores::{
     OtherStores, OtherStoresError, OtherStoresService, ReadAt, ReadOrigin, RemoteAncestors,
     RemoteAncestorsPage, RemoteBody, RemoteEdge, RemoteEdgeTarget, RemoteGraphRead, RemoteHit,
-    RemoteLineageEdge, RemoteLineageNode, RemoteMemory, RemoteOriginRead, RemoteRead, RemoteSearch,
-    RemoteSearchResult, StoreCaller, StoreInfo, StoreInventory,
+    RemoteLineageEdge, RemoteLineageNode, RemoteMemory, RemoteOriginRead, RemoteRead, RemoteRecall,
+    RemoteSearch, RemoteSearchResult, StoreCaller, StoreInfo, StoreInventory,
 };
 /// Cited-blob delivery admission, verified reads and reconciliation.
 ///

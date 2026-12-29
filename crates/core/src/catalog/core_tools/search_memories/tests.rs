@@ -2410,8 +2410,7 @@ mod other_stores {
 
     use super::super::{
         MemoryKind, Page, SearchMemoriesMode, SearchMemoriesOutput, SearchMemoriesSupersession,
-        SearchMemoriesTool, SearchMemoryOutput, SearchRanking, UnansweredStore,
-        caller_input_schema, merge_store_hits,
+        SearchMemoriesTool, SearchMemoryOutput, SearchRanking, UnansweredStore, merge_store_hits,
     };
     use crate::catalog::core_tools::memory_spaces::ResolvedMemorySpace;
     use crate::storage_ports::other_stores::{
@@ -3532,6 +3531,15 @@ mod other_stores {
         crate::catalog::schema::mcp_tool_schema::<super::super::SearchMemoriesArgs>().schema
     }
 
+    async fn caller_input_schema(ctx: &crate::ToolCtx, tool: &str) -> serde_json::Value {
+        let stores = super::super::super::readable_stores(ctx).await;
+        stores
+            .expect("a valid inventory")
+            .map_or_else(static_schema, |stores| {
+                super::super::super::render_stores(tool, static_schema(), &stores)
+            })
+    }
+
     #[tokio::test]
     async fn without_a_port_the_schema_is_the_static_one() {
         let ctx = super::super::super::memory_spaces::test_ctx::ctx_for(
@@ -3541,9 +3549,7 @@ mod other_stores {
         let schema = static_schema();
         assert!(schema["properties"].get("stores").is_none(), "{schema}");
         assert_eq!(
-            caller_input_schema(&ctx, schema.clone())
-                .await
-                .expect("no port"),
+            caller_input_schema(&ctx, SearchMemoriesTool::NAME).await,
             schema
         );
     }
@@ -3556,9 +3562,7 @@ mod other_stores {
         );
         ctx.try_insert_service(OtherStoresService::new(Arc::new(TwoStores)))
             .expect("the fixture context holds no service");
-        let schema = caller_input_schema(&ctx, static_schema())
-            .await
-            .expect("valid inventory");
+        let schema = caller_input_schema(&ctx, SearchMemoriesTool::NAME).await;
         let stores = &schema["properties"]["stores"];
         assert_eq!(stores["type"], "array");
         assert_eq!(stores["items"]["enum"], serde_json::json!([0, 1, 2]));
@@ -3576,6 +3580,10 @@ mod other_stores {
             .expect("props")
             .remove("stores");
         assert_eq!(without, static_schema());
+        let recall = caller_input_schema(&ctx, crate::protocol::tool::CORE_RECALL).await;
+        assert_eq!(recall["properties"]["stores"]["items"], stores["items"]);
+        let elsewhere = caller_input_schema(&ctx, crate::protocol::tool::CORE_REMEMBER).await;
+        assert_eq!(elsewhere, static_schema());
     }
 }
 

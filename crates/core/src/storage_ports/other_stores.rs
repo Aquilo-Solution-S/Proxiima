@@ -15,6 +15,7 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use crate::catalog::core_tools::memory_spaces::ResolvedMemorySpace;
+use crate::catalog::core_tools::recall::RecallOutput;
 use crate::catalog::core_tools::turn::{Turn, TurnCopy};
 use crate::verbs::query::{
     EntityKind, SearchMode, SearchOrder, SearchTimeBasis, SupersessionStatus, TagMatch,
@@ -172,6 +173,15 @@ impl RemoteSearch {
             (clock, _) => Some(clock.time_of(occurred_at, created_at)),
         }
     }
+}
+
+/// The question a recall asks another store: the arguments of its own
+/// `core_recall`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteRecall {
+    pub query: String,
+    pub kind: Option<EntityKind>,
+    pub limit: u32,
 }
 
 /// One store's answer, including lexical fallback even when it found no hits.
@@ -601,6 +611,22 @@ pub trait OtherStores: Send + Sync {
         store: u16,
         args: &'a RemoteSearch,
     ) -> BoxFuture<'a, Result<RemoteSearchResult, OtherStoresError>>;
+
+    /// What `store`'s own `core_recall` answers `caller`, so that the question
+    /// is embedded there, by the route of each space, and finds the Goals and
+    /// the related memories a recall there finds. An adapter asks for that store
+    /// alone (`stores: [store]`): two stores that can read each other would
+    /// otherwise ask in a circle. A server that knows no such argument asks no
+    /// other store. A port that cannot serve the recall refuses it as
+    /// [`OtherStoresError::Unavailable`], never with an empty answer.
+    fn recall<'a>(
+        &'a self,
+        _caller: StoreCaller<'a>,
+        _store: u16,
+        _asked: &'a RemoteRecall,
+    ) -> BoxFuture<'a, Result<RecallOutput, OtherStoresError>> {
+        Box::pin(async { Err(OtherStoresError::Unavailable("recall not served".into())) })
+    }
 
     /// Read one memory of one store as `caller`: the version `id` names, or
     /// the head of its series. [`RemoteMemory::handle`] says which version

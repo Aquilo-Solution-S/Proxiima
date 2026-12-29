@@ -10,7 +10,9 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use proxiima_core::catalog::core_tools::{MemorySpacesTool, RememberTool};
+use proxiima_core::catalog::core_tools::{
+    MemorySpacesTool, RememberTool, readable_stores, render_stores,
+};
 use proxiima_core::catalog::{
     ResourceLink, ToolAnnotations, ToolContent, ToolDescriptor, ToolDescriptorView, ToolEffect,
     ToolErrorKind, ToolReply, all_core_resources, core_action_meta, mcp_wire_output_schema,
@@ -498,23 +500,10 @@ impl ServerHandler for DynamicHandler {
         async move {
             let ctx = listing?;
             let caller = Caller::listing(auth.as_ref(), ctx.as_ref());
-            // `core_search_memories` names the caller's readable stores when
-            // an other-stores port is wired; the port is asked once here
-            // because the projection below is synchronous.
-            let search_schema = match ctx.as_ref() {
-                Some(ctx) => Some(
-                    caller_search_input_schema(
-                        ctx,
-                        self.server
-                            .registry()
-                            .list_mcp_tools()
-                            .iter()
-                            .find(|d| d.name == proxiima_core::protocol::tool::CORE_SEARCH_MEMORIES)
-                            .map(|d| project_dispatcher_actions_for_auth(caller, d))
-                            .unwrap_or_default(),
-                    )
-                    .await?,
-                ),
+            // A tool that asks other stores names those the caller may read; the
+            // port is asked once here because the projection below is synchronous.
+            let stores = match ctx.as_ref() {
+                Some(ctx) => readable_stores(ctx).await.map_err(generic_internal_error)?,
                 None => None,
             };
             let mut tools: Vec<Tool> = self
@@ -524,14 +513,10 @@ impl ServerHandler for DynamicHandler {
                 .iter()
                 .filter(|descriptor| tool_allowed_for_auth(caller, descriptor))
                 .map(|descriptor| {
-                    let schema = match &search_schema {
-                        Some(schema)
-                            if descriptor.name
-                                == proxiima_core::protocol::tool::CORE_SEARCH_MEMORIES =>
-                        {
-                            schema.clone()
-                        }
-                        _ => project_dispatcher_actions_for_auth(caller, descriptor),
+                    let schema = project_dispatcher_actions_for_auth(caller, descriptor);
+                    let schema = match &stores {
+                        Some(stores) => render_stores(descriptor.name, schema, stores),
+                        None => schema,
                     };
                     titled(
                         Tool::new(
@@ -1164,15 +1149,6 @@ pub(crate) fn description_for_auth(
         }
         _ => Cow::Borrowed(descriptor.description),
     }
-}
-
-async fn caller_search_input_schema(
-    ctx: &ToolCtx,
-    schema: serde_json::Value,
-) -> Result<serde_json::Value, ErrorData> {
-    proxiima_core::catalog::core_tools::search_memories::caller_input_schema(ctx, schema)
-        .await
-        .map_err(generic_internal_error)
 }
 
 /// `tool` served with `title` as its `title` and its `annotations.title`,

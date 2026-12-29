@@ -4,10 +4,15 @@ use crate::setup_error;
 use setup_error::described;
 use std::future::Future;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures::future::BoxFuture;
+use proxiima::host::{
+    OtherStores, OtherStoresError, ReadAt, RemoteRead, RemoteSearch, RemoteSearchResult,
+    StoreCaller, StoreInfo,
+};
 use proxiima::spiice::{NamedMigrator, SpiiceBundle, SpiiceRegistry, SpiiceRegistryError};
 use proxiima::{
     AppInfo, AuthzContext, HostTool, HostTools, Proxiima, RunningProxiima, ServedSurface,
@@ -116,6 +121,37 @@ impl HostTools for GateTools {
             .map_err(|err| ToolError::Other(err.to_string()))?
             .forget();
         Ok(ToolReply::Structured(json!({"released": true})))
+    }
+}
+
+/// Other stores that are listed and hold nothing.
+#[derive(Default)]
+struct Neighbours(Mutex<Vec<StoreInfo>>);
+
+impl OtherStores for Neighbours {
+    fn stores<'a>(
+        &'a self,
+        _caller: StoreCaller<'a>,
+    ) -> BoxFuture<'a, Result<Vec<StoreInfo>, OtherStoresError>> {
+        Box::pin(async { Ok(self.0.lock().expect("neighbours").clone()) })
+    }
+
+    fn search<'a>(
+        &'a self,
+        _caller: StoreCaller<'a>,
+        _store: u16,
+        _args: &'a RemoteSearch,
+    ) -> BoxFuture<'a, Result<RemoteSearchResult, OtherStoresError>> {
+        Box::pin(async { Err(OtherStoresError::UnsupportedSearch("nothing".into())) })
+    }
+
+    fn read<'a>(
+        &'a self,
+        _caller: StoreCaller<'a>,
+        _id: Uuid,
+        _at: ReadAt,
+    ) -> BoxFuture<'a, Result<RemoteRead, OtherStoresError>> {
+        Box::pin(async { Ok(RemoteRead::NotFound) })
     }
 }
 
@@ -301,6 +337,10 @@ struct GateHost {
 impl GateHost {
     /// `idle` is the transport's session idle timeout; `None` turns it off.
     async fn serve(idle: Option<Duration>) -> TestResult<Self> {
+        Self::serve_beside(idle, Arc::default()).await
+    }
+
+    async fn serve_beside(idle: Option<Duration>, neighbours: Arc<Neighbours>) -> TestResult<Self> {
         let db = within(
             "the test database was not created",
             SplitRoleDb::create("proxiima_session_idle", &[]),
@@ -323,6 +363,7 @@ impl GateHost {
                     .mcp_bind(SocketAddr::from(([127, 0, 0, 1], 0)))
                     .served_surface(ServedSurface::All)
                     .host_tools(Arc::clone(&gate) as Arc<dyn HostTools>)
+                    .other_stores(neighbours)
                     .mcp_transport(proxiima_server::McpTransportConfig {
                         session_idle_timeout,
                         ..proxiima_server::McpTransportConfig::default()
@@ -529,5 +570,43 @@ async fn a_tool_call_completes_with_the_session_idle_timeout_off() -> TestResult
     host.gate.release.add_permits(1);
     let messages = sse_stream(response, |_| {}).await?;
     assert_released(&messages)?;
+    host.shutdown().await
+}
+
+/// The served tool list offers a choice of stores to the two tools that ask
+/// other stores, and only while there is another one to choose.
+#[tokio::test]
+async fn the_tool_list_names_the_stores_a_caller_can_choose() -> TestResult {
+    let neighbours = Arc::<Neighbours>::default();
+    let host = GateHost::serve_beside(None, neighbours.clone()).await?;
+    let session = open_session(&host.client, &host.base, host.subject).await?;
+    let next_door = StoreInfo {
+        number: 7,
+        name: "next door".into(),
+        description: "The home next door".into(),
+        schema_ids: Vec::new(),
+    };
+    let choice = json!([0, 7]);
+    let chosen = |tool: &str| (tool.to_owned(), choice.clone());
+    for (listed, offered) in [
+        (vec![], vec![]),
+        (
+            vec![next_door],
+            vec![chosen("core_search_memories"), chosen("core_recall")],
+        ),
+    ] {
+        *neighbours.0.lock().expect("neighbours") = listed;
+        let tools = list_tools(&host.client, &host.base, host.subject, &session).await?;
+        let tools = sse_json(tools).await?;
+        let tools = tools["result"]["tools"].as_array().ok_or("tools")?.iter();
+        let choices = tools.filter_map(|tool| {
+            let stores = tool["inputSchema"]["properties"].get("stores")?;
+            Some((
+                tool["name"].as_str()?.to_owned(),
+                stores["items"]["enum"].clone(),
+            ))
+        });
+        assert_eq!(choices.collect::<Vec<_>>(), offered);
+    }
     host.shutdown().await
 }

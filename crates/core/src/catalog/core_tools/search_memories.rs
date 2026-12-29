@@ -186,7 +186,7 @@ pub struct SearchMemoriesArgs {
     pub skip: u32,
     /// Stores to search. Left out of the static schema: a deployment with
     /// an other-stores port renders it per caller
-    /// ([`caller_input_schema`]); without one only this store's number is accepted.
+    /// ([`super::render_stores`]); without one only this store's number is accepted.
     #[serde(default)]
     #[schemars(skip)]
     pub stores: Option<Vec<u16>>,
@@ -395,7 +395,7 @@ impl Tool for SearchMemoriesTool {
         " in a listing, each about 350 tokens without its body. How many memories a space holds: read proxiima://memories/counts?space=<key>. Scores compare within one result list, with `ranking` rank within one space. With a query, conversation turns come apart in `conversations`; to page them pass schema_id core/utterance-v1. `next_turn` is the first line said after it. `turn` names the tool and the day (`said_at`): say those known in an answer drawn from one. Read on from a turn with proxiima://conversation?from=<memory>."
     );
     const EFFECT: Option<ToolEffect> = Some(ToolEffect::ReadOnly);
-    // `stores` is rendered per caller (see `caller_input_schema`).
+    // `stores` is rendered per caller (see `core_tools::render_stores`).
     const CALLER_RENDERED_FIELDS: &'static [&'static str] = &["stores"];
     type Args = SearchMemoriesArgs;
     type Output = SearchMemoriesOutput;
@@ -665,76 +665,11 @@ async fn search_stores(
 ) -> Result<super::other_stores::SearchStores, ToolError> {
     let stores = args.stores.as_deref();
     if args.skip > 0 {
-        super::other_stores::local_window(ctx, "skip", stores)
+        // The other stores' search has no such place to start.
+        super::other_stores::only_here(ctx, "skip", stores)
     } else {
         super::other_stores::route_search(ctx, stores, args.schema_id.as_deref()).await
     }
-}
-
-/// `core_search_memories`'s `inputSchema` for one caller: with an
-/// other-stores port wired, `stores` is added as an enum of this store's
-/// number and every readable store's number, with display names as metadata. Without a port
-/// (or when the port does not answer in time) the static schema is
-/// returned unchanged.
-///
-/// # Errors
-///
-/// Refuses an answered inventory containing local or duplicate store numbers.
-pub async fn caller_input_schema(
-    ctx: &ToolCtx,
-    schema: serde_json::Value,
-) -> Result<serde_json::Value, crate::storage_ports::other_stores::OtherStoresError> {
-    let Some(service) = super::other_stores::service(ctx) else {
-        return Ok(schema);
-    };
-    let engine = ctx.engine();
-    let Some(inventory) = service
-        .stores_bounded(super::other_stores::caller(ctx), engine.store_number())
-        .await?
-    else {
-        return Ok(schema);
-    };
-    Ok(with_stores_property(schema, &inventory))
-}
-
-fn with_stores_property(
-    mut schema: serde_json::Value,
-    inventory: &crate::storage_ports::other_stores::StoreInventory,
-) -> serde_json::Value {
-    use std::fmt::Write as _;
-    let local_number = inventory.local_number();
-    let mut names = vec![serde_json::Value::from(local_number)];
-    let mut described = vec![
-        serde_json::json!({"const": local_number, "description": "This deployment's own memories."}),
-    ];
-    let mut prose = format!("- `{local_number}`: this deployment's own memories.");
-    for info in inventory.remotes() {
-        names.push(serde_json::Value::from(info.number));
-        described.push(
-            serde_json::json!({"const": info.number, "title": info.name, "description": info.description}),
-        );
-        let _ = write!(
-            prose,
-            "\n- `{}` ({}): {}",
-            info.number, info.name, info.description
-        );
-    }
-    let property = serde_json::json!({
-        "type": "array",
-        "uniqueItems": true,
-        "minItems": 1,
-        "items": {"type": "integer", "minimum": 0, "maximum": 65535, "enum": names, "oneOf": described},
-        "description": format!(
-            "Stores to search; omit for all of them. A schema_id only one store declares searches that store only. Other stores answer on the first page only. A federated page may skip local hits pushed past the limit because the local cursor is kept.\n{prose}"
-        ),
-    });
-    if let Some(properties) = schema
-        .get_mut("properties")
-        .and_then(serde_json::Value::as_object_mut)
-    {
-        properties.insert("stores".into(), property);
-    }
-    schema
 }
 
 /// Fuse this store's page with every other store's hits by reciprocal
@@ -3276,12 +3211,7 @@ fn fold_tag_filter(tags: &mut Vec<String>) {
 }
 
 fn validate_list_caps(args: &SearchMemoriesArgs) -> Result<(), ToolError> {
-    // Omitted `stores` takes the default route; an empty list names none.
-    if args.stores.as_ref().is_some_and(Vec::is_empty) {
-        return Err(ToolError::InvalidInput(
-            "stores must name at least one store when given".into(),
-        ));
-    }
+    super::other_stores::require_a_store(args.stores.as_deref())?;
     if args.all_spaces && !args.spaces.is_empty() {
         return Err(ToolError::InvalidInput(
             "all_spaces searches every readable space: leave spaces empty".into(),
