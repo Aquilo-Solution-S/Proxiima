@@ -2143,6 +2143,42 @@ async fn write_limits_reach_clients_in_argument_descriptions() {
 }
 
 #[tokio::test]
+async fn goal_writes_point_to_the_version_in_full_and_scoped_catalogs() {
+    use proxiima_core::protocol::{action, tool};
+    use proxiima_core::{ScopeKey, ToolScope};
+
+    let service = mcp_service();
+    let start = ScopeKey::parse(action::CORE_GOAL_START).unwrap();
+    for scope in [ToolScope::All, ToolScope::Palette(vec![start])] {
+        let mut auth = auth_for(personal_owner());
+        auth.authz = auth.authz.with_tool_scope(scope);
+        let listed = first_message(service.clone(), authed_rpc("tools/list", auth)).await;
+        let goal = listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == tool::CORE_GOAL)
+            .unwrap();
+        let argument = goal["inputSchema"]["properties"]["goal"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(argument.contains("latest version UUID"), "{argument}");
+        assert!(
+            argument.contains("`goal` from a detail or full list row"),
+            "{argument}"
+        );
+        assert!(
+            argument.contains("list `handle` names the series"),
+            "{argument}"
+        );
+        let description = goal["description"].as_str().unwrap();
+        for uri in ["proxiima://goal/{id}", "proxiima://goals?include_text=true"] {
+            assert!(description.contains(uri), "{description}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn write_limits_describe_goal_reasons_for_each_authorized_action() {
     use proxiima_core::protocol::action;
     use proxiima_core::{GoalNote, PauseReason, ScopeKey, ToolScope};

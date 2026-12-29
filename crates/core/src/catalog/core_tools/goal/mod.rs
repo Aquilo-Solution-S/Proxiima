@@ -38,7 +38,9 @@ const _: () = {
 // One description per field every action shares, so the rendered schema
 // carries one line per field instead of one per action; the per-action
 // teaching is in `proxiima://how-to`.
-const GOAL_DOC: &str = "Latest: `goal` of a Goal read, else `handle`.";
+const GOAL_DOC: &str = "Use the latest version UUID. Copy `goal` from a detail or full list row, \
+    or `handle` from the latest Goal write or a local recall sketch with `state`. \
+    A list `handle` names the series.";
 const WORK_MEMORY_DOC: &str =
     "Memory UUID: publish takes that exact version, bind_work its series.";
 const EVIDENCE_DOC: &str =
@@ -420,7 +422,7 @@ impl Tool for CoreGoalTool {
     const OPEN_WORLD: bool = true;
     const NAME: &'static str = protocol_tool::CORE_GOAL;
     const TITLE: &'static str = "Goals";
-    const DESCRIPTION: &'static str = "Write Goals: create, decompose, start, release, pause, resume, abandon, modify (send only what changes), achieve, share, publish, or bind work (pause needs pending and reason). Read via proxiima://goals or proxiima://goal/{id}.";
+    const DESCRIPTION: &'static str = "Write Goals: create, decompose, start, release, pause, resume, abandon, modify (send only what changes), achieve, share, publish, or bind work (pause needs pending and reason). Read proxiima://goal/{id} or proxiima://goals?include_text=true.";
     const PRODUCES_SCHEMA_IDS: &'static [&'static str] = CORE_GOAL_PRODUCES_SCHEMA_IDS;
     // A Goal command's effect: `Proxiima.Goals.commandEffect`.
     const ACTION_ARG_SPECS: &'static [ActionArgSpec] = &[
