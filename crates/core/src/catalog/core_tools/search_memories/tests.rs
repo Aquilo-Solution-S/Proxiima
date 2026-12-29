@@ -2135,6 +2135,7 @@ async fn a_byte_cut_freezes_the_plan_and_never_limits_recalls_inner_search() {
             .unwrap()
             .is_some()
     );
+    let reader = ctx.engine().row_reader(ctx.authz()).await.unwrap();
     let recall = RecallQuestion {
         query: "needle",
         other_words: None,
@@ -2145,7 +2146,7 @@ async fn a_byte_cut_freezes_the_plan_and_never_limits_recalls_inner_search() {
         goals_read: 0,
         space: None,
     }
-    .ask(&ctx)
+    .ask(&ctx, &reader)
     .await
     .unwrap();
     assert_eq!(recall.memories.len(), owners.len());
