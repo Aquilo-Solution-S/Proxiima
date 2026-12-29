@@ -2694,6 +2694,16 @@ mod other_stores {
         assert_eq!(whole.get("title"), None, "a hit without a title");
     }
 
+    fn local_reference(source: uuid::Uuid, target: uuid::Uuid) -> crate::Edge {
+        let endpoint = |id| crate::EdgeEndpoint::memory(MemoryKind::Fact, crate::MemoryId::new(id));
+        crate::Edge {
+            source: endpoint(source),
+            target: crate::EdgeTargetProjection::visible(endpoint(target)),
+            kind: crate::EdgeKind::Reference,
+            created_at: time::OffsetDateTime::UNIX_EPOCH,
+        }
+    }
+
     fn remote_hit(store: u16) -> RemoteHit {
         RemoteHit::fixture(crate::new_memory_uuid(store))
     }
@@ -2724,6 +2734,7 @@ mod other_stores {
             asker: crate::catalog::core_tools::written_by::Asker::person(1),
             local: None,
             omitted_remote: super::super::answer::RemoteOmissions::default(),
+            edges: super::super::StoreEdges::default(),
             memories: memories.into_iter().map(super::super::Hit::new).collect(),
             turns: None,
             output,
@@ -2912,16 +2923,13 @@ mod other_stores {
         let mut remote = remote_hit(1);
         remote.occurred_at = Some(local.created_at + time::Duration::seconds(1));
         let remote_id = remote.handle;
+        let edge = local_reference(local.memory, crate::new_memory_uuid(0));
         let mut page = page_of(SearchMemoriesOutput {
             mode: Some(SearchMode::Lexical),
             degraded_to_lexical: false,
             ranking: SearchRanking::Score,
             conversations: None,
-            neighbor_edges: vec![super::super::NeighborEdge {
-                source: local.memory.to_string(),
-                target: crate::new_memory_uuid(0).to_string(),
-                kind: crate::EdgeKind::Reference,
-            }],
+            neighbor_edges: Vec::new(),
             memories: vec![local],
             next_cursor: Some("local-cursor".into()),
             has_more: true,
@@ -2930,6 +2938,7 @@ mod other_stores {
             unsearched_spaces: Vec::new(),
             omitted: Vec::new(),
         });
+        page.edges.local.push(edge);
         merge_store_hits(
             &mut page,
             vec![(
@@ -2943,6 +2952,7 @@ mod other_stores {
             &remote_request(1, SearchOrder::Recency),
             0,
         );
+        page.project_edges(&scoped_ctx(true));
         let output = page.finish();
         assert_eq!(output.memories[0].memory, remote_id);
         assert!(output.neighbor_edges.is_empty());
@@ -2957,31 +2967,27 @@ mod other_stores {
         let rows = vectors["Proxiima.Search.neighborEdgeEligible"]
             .as_array()
             .unwrap();
+        let ctx = scoped_ctx(true);
+        let args = super::args(SearchMemoriesMode::Lexical);
         for row in rows {
             let source = local_hit();
             let target = local_hit();
-            let edge = || super::super::NeighborEdge {
-                source: source.memory.to_string(),
-                target: target.memory.to_string(),
-                kind: crate::EdgeKind::Reference,
-            };
-            let mut edges = if row["in"][2].as_bool().unwrap() {
-                vec![edge(), edge()]
-            } else {
-                vec![edge()]
-            };
-            let mut page = Vec::new();
+            let edge = local_reference(source.memory, target.memory);
+            let mut page = page_of(super::super::remote_only_output(&args, true));
+            page.edges.local.push(edge);
+            if row["in"][2].as_bool().unwrap() {
+                page.edges.local.push(edge);
+            }
             if row["in"][0].as_bool().unwrap() {
-                page.push(source);
+                page.memories.push(Listed::new(source));
             }
             if row["in"][1].as_bool().unwrap() {
-                page.push(target);
+                page.memories.push(Listed::new(target));
             }
-            let prior_present = row["in"][2].as_bool().unwrap() && !page.is_empty();
-            let page = page.into_iter().map(|hit| hit.memory.to_string()).collect();
-            super::super::retain_surviving_neighbor_edges(&page, &mut edges);
+            let prior_present = row["in"][2].as_bool().unwrap() && !page.memories.is_empty();
+            page.project_edges(&ctx);
             let expected = usize::from(prior_present) + usize::from(row["out"].as_bool().unwrap());
-            assert_eq!(edges.len(), expected, "{row}");
+            assert_eq!(page.output.neighbor_edges.len(), expected, "{row}");
         }
     }
 
@@ -3742,19 +3748,19 @@ mod other_stores {
                 None,
                 None,
             ));
-            let source = page.memories[0].shown().memory.to_string();
-            page.output.neighbor_edges = (0..400)
-                .map(|_| super::super::NeighborEdge {
-                    source: source.clone(),
-                    target: crate::new_memory_uuid(0).to_string(),
-                    kind: crate::EdgeKind::Reference,
-                })
+            let source = page.memories[0].shown().memory;
+            page.edges.local = (0..400)
+                .map(|_| local_reference(source, crate::new_memory_uuid(0)))
                 .collect();
             page.turns = Some(OnlyPage {
                 hits: vec![Listed::new(local_hit())],
                 has_more: false,
             });
-            let last = serde_json::to_value(page.output.neighbor_edges.last().unwrap()).unwrap();
+            let last = super::super::neighbor_edges_from_rows(
+                &ctx,
+                vec![*page.edges.local.last().unwrap()],
+            );
+            let last = serde_json::to_value(&last[0]).unwrap();
             let answer = page.answer(&ctx, &args).await.unwrap();
             assert_bounded(&answer);
             let advice = answer.omitted.join(" ");
@@ -4575,8 +4581,206 @@ mod other_stores {
         }
     }
 
-    #[test]
-    fn a_stores_edges_follow_its_own_surviving_hits() {
+    #[tokio::test]
+    async fn a_stores_edges_need_its_own_endpoint_after_the_byte_cut() {
+        let ctx = scoped_ctx(true);
+        let mut args = super::args(SearchMemoriesMode::Lexical);
+        args.limit = 2;
+        args.include_body = true;
+        args.neighbor_edges = crate::NeighborEdges::Structural;
+        let request = RemoteSearch {
+            include_body: true,
+            neighbor_edges: args.neighbor_edges,
+            ..remote_request(args.limit, args.order())
+        };
+        for large in [false, true] {
+            let mut local = local_hit();
+            local.kind = EntityKind::Perspective;
+            local.body = Some(format!("needle {}", "a".repeat(3993)));
+            local.body_truncated = Some(false);
+            let mut remote = remote_hit(1);
+            remote.kind = EntityKind::Perspective;
+            remote.body = Some(RemoteBody {
+                text: format!("needle {}", "🌊".repeat(if large { 7800 } else { 1 })),
+                truncated: false,
+            });
+            let id = remote.handle;
+            let target = local.memory;
+            let edge = RemoteEdge {
+                source: id,
+                target: RemoteEdgeTarget::Visible(target),
+                kind: crate::EdgeKind::Reference,
+            };
+            let service =
+                OtherStoresService::new(Arc::new(CapturingStore::new(Ok(RemoteSearchResult {
+                    hits: vec![remote],
+                    degraded_to_lexical: false,
+                    neighbor_edges: vec![edge, edge],
+                }))));
+            let mut page = page_of(super::super::remote_only_output(&args, true));
+            page.memories.push(Listed::new(local));
+            page.ask_stores(&ctx, &service, &[1], &request, None).await;
+            assert_eq!(page.memories.len(), 2);
+            let answer = page.answer(&ctx, &args).await.unwrap();
+            assert_bounded(&answer);
+            assert_eq!(answer.memories[0].memory, target);
+            if large {
+                assert_eq!(answer.memories.len(), 1);
+                assert!(answer.omitted.join(" ").contains(&id.to_string()));
+                assert!(answer.neighbor_edges.is_empty());
+            } else {
+                assert_eq!(answer.memories[1].memory, id);
+                assert_eq!(answer.neighbor_edges.len(), 1);
+                assert_eq!(answer.neighbor_edges[0].source, id.to_string());
+                assert_eq!(answer.neighbor_edges[0].target, target.to_string());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stores_edges_follow_its_copy_only_while_the_preview_survives() {
+        let ctx = scoped_ctx(true);
+        let mut args = super::args(SearchMemoriesMode::Lexical);
+        args.limit = 1;
+        args.neighbor_edges = crate::NeighborEdges::Structural;
+        let mut request = remote_request(1, args.order());
+        request.neighbor_edges = args.neighbor_edges;
+        request.exclude_schema_ids.push("core/utterance-v1".into());
+        let turns = RemoteSearch {
+            schema_id: Some("core/utterance-v1".into()),
+            exclude_schema_ids: Vec::new(),
+            limit: 4,
+            ..request.clone()
+        };
+        for large in [false, true] {
+            let note = local_hit();
+            let id = note.memory;
+            let mut turn = remote_turn(1, 1);
+            turn.turn.as_mut().unwrap().said_at = turn.occurred_at;
+            if large {
+                turn.copies[0].conversation_id = "🌊".repeat(9000);
+            }
+            let copy = turn.copies[0].memory;
+            let edge = RemoteEdge {
+                source: id,
+                target: RemoteEdgeTarget::Visible(copy),
+                kind: crate::EdgeKind::Reference,
+            };
+            let service =
+                OtherStoresService::new(Arc::new(CapturingStore::new(Ok(RemoteSearchResult {
+                    hits: vec![turn],
+                    degraded_to_lexical: false,
+                    neighbor_edges: vec![edge],
+                }))));
+            let mut page = page_of(super::super::remote_only_output(&args, true));
+            page.memories.push(Listed::new(note));
+            page.turns = Some(OnlyPage::default());
+            page.ask_stores(&ctx, &service, &[1], &request, Some((turns.clone(), 1)))
+                .await;
+            let answer = page.answer(&ctx, &args).await.unwrap();
+            assert_bounded(&answer);
+            assert_eq!(answer.memories[0].memory, id);
+            let preview = answer.conversations.unwrap();
+            if large {
+                assert!(preview.turns.is_empty() && preview.has_more);
+                assert!(answer.omitted.join(" ").contains(&copy.to_string()));
+                assert!(answer.neighbor_edges.is_empty());
+            } else {
+                assert_eq!(preview.turns[0].copies[0].memory, copy);
+                assert_eq!(answer.neighbor_edges.len(), 1);
+                assert_eq!(answer.neighbor_edges[0].target, copy.to_string());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stores_edges_are_deduplicated_after_each_store_checks_its_hits() {
+        let ctx = scoped_ctx(true);
+        let mut args = super::args(SearchMemoriesMode::Lexical);
+        args.include_body = true;
+        args.order = Some(SearchOrder::Recency);
+        args.neighbor_edges = crate::NeighborEdges::Structural;
+        for (limit, both) in [(1, false), (1, true), (2, false), (2, true)] {
+            args.limit = limit;
+            let mut local = local_hit();
+            local.body = Some("🌊".repeat(4000));
+            local.body_truncated = Some(false);
+            let mut remote = remote_hit(1);
+            remote.occurred_at = Some(local.created_at + time::Duration::days(1));
+            let id = remote.handle;
+            let source = local.memory;
+            let mut page = page_of(super::super::remote_only_output(&args, true));
+            page.memories.push(Listed::new(local));
+            // At limit two, both hits initially fit. Their edges force a
+            // second measurement. A duplicate from the surviving issuer
+            // must still be available after the local hit goes.
+            page.edges.local.push(local_reference(source, id));
+            page.edges
+                .local
+                .extend((1..200).map(|_| local_reference(source, crate::new_memory_uuid(0))));
+            let also_remote = RemoteEdge {
+                source,
+                target: RemoteEdgeTarget::Visible(id),
+                kind: crate::EdgeKind::Reference,
+            };
+            let request = RemoteSearch {
+                include_body: true,
+                neighbor_edges: args.neighbor_edges,
+                ..remote_request(limit, args.order())
+            };
+            merge_store_hits(
+                &mut page,
+                vec![(
+                    1,
+                    RemoteSearchResult {
+                        hits: vec![remote],
+                        degraded_to_lexical: false,
+                        neighbor_edges: if both { vec![also_remote] } else { Vec::new() },
+                    },
+                )],
+                &request,
+                ctx.engine().store_number(),
+            );
+            assert_eq!(page.memories.len(), limit as usize);
+            let answer = page.answer(&ctx, &args).await.unwrap();
+            assert_bounded(&answer);
+            assert_eq!(answer.memories.len(), 1);
+            assert_eq!(answer.memories[0].memory, id);
+            assert_eq!(answer.neighbor_edges.len(), usize::from(both));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stores_edges_recheck_the_endpoint_after_copies_are_shortened() {
+        let turn = remote_message_with_copies(2);
+        let id = turn.handle;
+        let copy = turn.copies[0].memory;
+        let edge = |target| RemoteEdge {
+            source: copy,
+            target: RemoteEdgeTarget::Visible(target),
+            kind: crate::EdgeKind::Read,
+        };
+        let port = Arc::new(CapturingStore::new(Ok(RemoteSearchResult {
+            hits: vec![turn],
+            degraded_to_lexical: false,
+            neighbor_edges: vec![edge(crate::new_memory_uuid(0)), edge(id)],
+        })));
+        let mut args = remote_args(SearchMemoriesMode::Lexical);
+        args.neighbor_edges = crate::NeighborEdges::All;
+        args.schema_id = Some("core/utterance-v1".into());
+        let answer = SearchMemoriesTool::call(remote_ctx(&port), args)
+            .await
+            .unwrap();
+        assert_bounded(&answer);
+        assert!(answer.memories[0].copies.is_empty());
+        assert!(answer.omitted.join(" ").contains(&copy.to_string()));
+        assert_eq!(answer.neighbor_edges.len(), 1);
+        assert_eq!(answer.neighbor_edges[0].source, copy.to_string());
+        assert_eq!(answer.neighbor_edges[0].target, id.to_string());
+    }
+
+    #[tokio::test]
+    async fn a_stores_edges_follow_its_own_surviving_hits() {
         for neighbor_edges in [crate::NeighborEdges::Structural, crate::NeighborEdges::None] {
             let local = local_hit();
             let local_id = local.memory;
@@ -4623,7 +4827,11 @@ mod other_stores {
                 &request,
                 0,
             );
-            let output = page.finish();
+            let mut args = super::args(SearchMemoriesMode::Lexical);
+            args.limit = request.limit;
+            args.neighbor_edges = neighbor_edges;
+            let output = page.answer(&scoped_ctx(true), &args).await.unwrap();
+            assert_bounded(&output);
             let mut kept: Vec<_> = output.memories.iter().map(|hit| hit.memory).collect();
             let mut expected_kept = vec![local_id, first_id];
             kept.sort_unstable();

@@ -248,7 +248,7 @@ impl Page {
         let mut cuts = Cuts::default();
         self.cut_memories(prefix.len() - 1, store);
         loop {
-            self.retain_edges();
+            self.project_edges(ctx);
             let emitted = self
                 .memories
                 .iter()

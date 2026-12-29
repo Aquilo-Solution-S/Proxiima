@@ -11,6 +11,7 @@ use crate::embedding::BoundEmbeddingClient;
 use crate::engine::SearchReadRequest;
 use crate::engine::row_reader::RowReader;
 use crate::protocol::tool as protocol_tool;
+use crate::storage_ports::other_stores::{RemoteEdge, RemoteEdgeTarget};
 use crate::verbs::query::{
     EntityKind, GOAL_IS_NOT_A_SEARCH_KIND, MemorySearchRequest, SearchCursor, SearchMode,
     SearchOrder, SearchTimeBasis, SupersessionStatus, TagMatch, search_page_limit,
@@ -502,6 +503,7 @@ impl Tool for SearchMemoriesTool {
                     asker: Asker::of(&ctx),
                     local: None,
                     omitted_remote: answer::RemoteOmissions::default(),
+                    edges: StoreEdges::default(),
                     memories: Vec::new(),
                     turns: turn_search.as_ref().map(|_| OnlyPage::default()),
                     output: remote_only_output(&args, query.is_some()),
@@ -639,6 +641,7 @@ struct Page {
     asker: Asker,
     local: Option<answer::LocalPage>,
     omitted_remote: answer::RemoteOmissions,
+    edges: StoreEdges,
     memories: Vec<Hit>,
     turns: Option<OnlyPage>,
     output: SearchMemoriesOutput,
@@ -700,31 +703,30 @@ impl Page {
         }
     }
 
-    fn retain_edges(&mut self) {
-        if self.output.neighbor_edges.is_empty() {
+    fn project_edges(&mut self, ctx: &ToolCtx) {
+        if self.edges.local.is_empty() && self.edges.remote.is_empty() {
             return;
         }
-        let turns = self
+        let local = ctx.engine().store_number();
+        let mut surviving = std::collections::HashSet::new();
+        for hit in &self.memories {
+            let store = hit.shown().store.unwrap_or(local);
+            surviving.extend(hit_memories(hit).map(|id| (store, id)));
+        }
+        for turn in self
             .output
             .conversations
             .iter()
-            .flat_map(|list| &list.turns);
-        let turn_ids = turns.flat_map(|turn| {
-            std::iter::once(turn.memory).chain(turn.copies.iter().map(|copy| copy.memory))
-        });
-        let survivors = self
-            .memories
-            .iter()
-            .flat_map(hit_memories)
-            .chain(turn_ids)
-            .map(|memory| memory.to_string())
-            .collect();
-        retain_surviving_neighbor_edges(&survivors, &mut self.output.neighbor_edges);
+            .flat_map(|list| &list.turns)
+        {
+            let store = turn.store.unwrap_or(local);
+            surviving.insert((store, turn.memory));
+            surviving.extend(turn.copies.iter().map(|copy| (store, copy.memory)));
+        }
+        self.output.neighbor_edges = self.edges.project(ctx, &surviving);
     }
 
     fn finish(mut self) -> SearchMemoriesOutput {
-        self.project_turns();
-        self.retain_edges();
         self.output.memories = shown_hits(self.memories);
         self.output
     }
@@ -848,14 +850,12 @@ fn merge_store_hits(
     } else {
         (local, Vec::new())
     };
-    let (hits, edges) = fuse_store_hits(page, local, answered, request, local_number);
-    page.memories = hits;
+    page.memories = fuse_store_hits(page, local, answered, request, local_number);
     page.cut_memories(
         usize::try_from(request.limit).unwrap_or(usize::MAX),
         local_number,
     );
     LocalCopy::restore(copies, &mut page.memories, local_number);
-    keep_touching_edges(&mut page.output, &page.memories, edges);
     page.output.ranking = if page.output.mode.is_none() {
         SearchRanking::Score
     } else {
@@ -878,8 +878,7 @@ fn merge_store_turns(
         let read: usize = result.hits.iter().map(|hit| 1 + hit.copies.len()).sum();
         read >= full
     });
-    let (hits, edges) = fuse_store_hits(page, turns.hits, answered, request, local_number);
-    turns.hits = hits;
+    turns.hits = fuse_store_hits(page, turns.hits, answered, request, local_number);
     for hit in turns
         .hits
         .iter()
@@ -888,12 +887,8 @@ fn merge_store_turns(
         page.omitted_remote.dropped(hit.shown(), local_number);
     }
     turns.cut(shown);
-    keep_touching_edges(&mut page.output, &turns.hits, edges);
     page.turns = Some(turns);
 }
-
-/// Every store's edges, each with the store that answered it.
-type StoreEdges = Vec<(u16, crate::storage_ports::other_stores::RemoteEdge)>;
 
 /// One list of every store's hits in the request's order, uncut. A turn that
 /// its store sent without `turn` is left out and the store named, so a hit
@@ -904,7 +899,7 @@ fn fuse_store_hits(
     answered: Vec<(u16, crate::storage_ports::other_stores::RemoteSearchResult)>,
     request: &crate::storage_ports::other_stores::RemoteSearch,
     local_number: u16,
-) -> (Vec<Hit>, StoreEdges) {
+) -> Vec<Hit> {
     let mut lists = vec![
         local
             .into_iter()
@@ -914,7 +909,6 @@ fn fuse_store_hits(
             })
             .collect::<Vec<_>>(),
     ];
-    let mut edges = Vec::new();
     for (store, mut result) in answered {
         let sent = result.hits.len();
         result
@@ -925,7 +919,9 @@ fn fuse_store_hits(
         }
         page.output.degraded_to_lexical |= result.degraded_to_lexical;
         if request.neighbor_edges.is_enabled() {
-            edges.extend(result.neighbor_edges.into_iter().map(|edge| (store, edge)));
+            page.edges
+                .remote
+                .extend(result.neighbor_edges.into_iter().map(|edge| (store, edge)));
         }
         lists.push(
             result
@@ -955,32 +951,13 @@ fn fuse_store_hits(
         }
     }
     let ranked = page.output.mode.is_some();
-    let hits = merged
+    merged
         .into_iter()
         .map(|(mut hit, score)| {
             hit.shown_mut().score = if ranked { score } else { 0.0 };
             hit
         })
-        .collect();
-    (hits, edges)
-}
-
-/// A store's edge stays while it touches a hit of that store the list kept,
-/// or a copy the hit names.
-fn keep_touching_edges(output: &mut SearchMemoriesOutput, hits: &[Hit], edges: StoreEdges) {
-    let kept = edges.into_iter().filter(|(store, edge)| {
-        hits.iter()
-            .filter(|hit| hit.shown().store == Some(*store))
-            .flat_map(hit_memories)
-            .any(|memory| edge.touches(memory))
-    });
-    output
-        .neighbor_edges
-        .extend(kept.map(|(_, edge)| NeighborEdge {
-            source: edge.source.to_string(),
-            target: super::wire_ref::format_remote_target(edge.target),
-            kind: edge.kind,
-        }));
+        .collect()
 }
 
 fn remote_hit_output(
@@ -1234,6 +1211,7 @@ async fn search_local(
             }),
         }),
         omitted_remote: answer::RemoteOmissions::default(),
+        edges: StoreEdges::default(),
         memories: window.hits,
         turns,
         output: SearchMemoriesOutput {
@@ -1261,7 +1239,7 @@ async fn search_local(
         )
         .await?;
         edges.extend(of_turns);
-        page.output.neighbor_edges = edges;
+        page.edges.local = edges;
     }
     Ok(page)
 }
@@ -1721,7 +1699,7 @@ async fn hydrate_neighbor_edges(
     authorized: &std::collections::HashMap<crate::OwnerId, crate::engine::AuthorizedSearchOwner>,
     hits: impl Iterator<Item = &Hit>,
     scope: crate::EdgeScope,
-) -> Result<Vec<NeighborEdge>, ToolError> {
+) -> Result<Vec<crate::Edge>, ToolError> {
     let mut by_owner: std::collections::BTreeMap<crate::OwnerId, Vec<MemoryId>> =
         std::collections::BTreeMap::new();
     for hit in hits {
@@ -1742,11 +1720,7 @@ async fn hydrate_neighbor_edges(
             }
         }))
         .await?;
-    let mut edges = Vec::new();
-    for rows in per_owner {
-        edges.extend(neighbor_edges_from_rows(ctx, rows));
-    }
-    Ok(edges)
+    Ok(per_owner.into_iter().flatten().collect())
 }
 
 #[derive(Clone)]
@@ -3251,17 +3225,60 @@ async fn embed_query_for_search(
     })
 }
 
-// `Proxiima.Search.neighborEdgeEligible`.
-fn retain_surviving_neighbor_edges(
-    surviving: &std::collections::HashSet<String>,
-    edges: &mut Vec<NeighborEdge>,
-) {
-    let mut seen_edges = std::collections::HashSet::new();
-    edges.retain(|edge| {
-        let touches = surviving.contains(&edge.source) || surviving.contains(&edge.target);
-        // Short-circuit so only edges that touch the page are marked seen.
-        touches && seen_edges.insert((edge.source.clone(), edge.target.clone(), edge.kind))
-    });
+/// Keep each sample with its issuing store. When both stores report a
+/// cross-store edge, either store may lose its endpoint on a later cut.
+#[derive(Default)]
+struct StoreEdges {
+    local: Vec<crate::Edge>,
+    remote: Vec<(u16, RemoteEdge)>,
+}
+
+impl StoreEdges {
+    /// `Proxiima.Search.neighborEdgeEligible` uses survival in the issuing
+    /// store. Project and deduplicate only the edges that still qualify.
+    fn project(
+        &self,
+        ctx: &ToolCtx,
+        surviving: &std::collections::HashSet<(u16, uuid::Uuid)>,
+    ) -> Vec<NeighborEdge> {
+        let touches = |store, source, target: Option<uuid::Uuid>| {
+            surviving.contains(&(store, source))
+                || target.is_some_and(|id| surviving.contains(&(store, id)))
+        };
+        let local = ctx.engine().store_number();
+        let rows = self
+            .local
+            .iter()
+            .filter(|edge| {
+                touches(
+                    local,
+                    edge.source.entity_id(),
+                    edge.target.endpoint().map(crate::EdgeEndpoint::entity_id),
+                )
+            })
+            .copied()
+            .collect();
+        let mut edges = neighbor_edges_from_rows(ctx, rows);
+        edges.extend(self.remote.iter().filter_map(|(store, edge)| {
+            let target = match edge.target {
+                RemoteEdgeTarget::Visible(id) => Some(id),
+                RemoteEdgeTarget::Redacted
+                | RemoteEdgeTarget::Forgotten
+                | RemoteEdgeTarget::Erased => None,
+            };
+            if !touches(*store, edge.source, target) {
+                return None;
+            }
+            Some(NeighborEdge {
+                source: edge.source.to_string(),
+                target: super::wire_ref::format_remote_target(edge.target),
+                kind: edge.kind,
+            })
+        }));
+        let mut seen = std::collections::HashSet::new();
+        edges.retain(|edge| seen.insert((edge.source.clone(), edge.target.clone(), edge.kind)));
+        edges
+    }
 }
 
 fn parse_rfc3339(
