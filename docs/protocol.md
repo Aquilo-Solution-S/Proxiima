@@ -406,8 +406,13 @@ past it. Either way in needs read access to the space: a turn that a Goal
 publishes to a guest does not open the rest of its conversation. A conversation
 with no readable turn answers an empty `turns`. The read covers this store.
 
-A search hit, a read by handle, a batch read and this one carry the object
-`turn` where the memory is a conversation turn, also one of another store:
+In a search hit, `schema_id: "core/utterance-v1"` identifies a conversation
+turn even when the page size limit leaves out `turn`. Check the page's
+`omitted` for details. If the caller's token permits a memory read, follow
+the hit's `uri` to read the exact version with its full `turn` metadata.
+
+Conversation reads include this `turn` object, as do reads by handle and
+batch reads of turns from this or another store.
 
 ```json
 {"speaker": "user", "conversation_id": "codex/0198c2f4-6d1e-7a3b-9c55-2f4e8a1b7d90",
@@ -416,9 +421,8 @@ A search hit, a read by handle, a batch read and this one carry the object
 
 All four members are present. `tool` is the listed tool that the ID names
 before its first `/` ([`Proxiima.Memory`](ledger.md#memory)), and `said_at`
-the time sent with the turn. `null` means not known. In the reads named here a
-memory without `turn` is no turn; others, such as a lineage, show a turn's
-words without it. `created_at` is only when a turn was stored, and
+the time sent with the turn. `null` means not known. Other reads, such as a
+lineage, show a turn's words without it. `created_at` is when a turn was stored.
 `occurred_at` of a turn sent without a time shows that same instant. A recall
 leaves the `conversation_id` out of `turn`: it would be about a fifth of the
 answer, and `?from=<handle>` opens the conversation without it.
@@ -583,8 +587,9 @@ reported in `unanswered` as `{store, why}`, where `why` is that error,
 without a retry that drops filters. A store that does not answer in time
 carries the deadline error the same way. Recency orders the
 combined candidates newest first before the result limit. Other stores answer
-on the first page; the local page retains its own cursor. A listing that skips
-its newest memories asks this store only.
+only on the first page. Follow `next_cursor` for local hits displaced by
+other stores, even when the first page contains only remote hits. A listing
+that skips its newest memories asks this store only.
 
 When other stores are wired but their list does not answer (it failed or timed
 out), a search that names no store returns this store's hits with

@@ -249,7 +249,7 @@ pub fn render_stores(
     use std::fmt::Write as _;
     let purpose = match tool {
         CORE_SEARCH_MEMORIES => {
-            "Stores to search; omit for all of them. A schema_id only one store declares searches that store only. Other stores answer on the first page only. A federated page may skip local hits pushed past the limit because the local cursor is kept."
+            "Omit for all readable stores. A `schema_id` unique to one store selects it alone. Other stores answer on the first page only. Follow `next_cursor` for displaced local hits."
         }
         CORE_RECALL => {
             "Stores the query asks; omit for all of them. Each other store adds up to half of `limit` and four Goals; `store` names it on a sketch. With `space`, only this store."
