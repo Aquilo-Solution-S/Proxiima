@@ -902,7 +902,8 @@ async fn decision_answer_belongs_to_its_question() -> TestResult {
     shop.turn("agent", 1, "Shall we paint the door?").await?;
     let older = shop.turn("user", 2, "Yes.").await?;
     let asked = shop.turn("agent", 3, question).await?;
-    let ask = json!({"turn": asked, "anchor": "until 17:00"});
+    // A turn knows its speaker; naming them too is no fault.
+    let ask = json!({"turn": asked, "anchor": "until 17:00", "speaker": "agent"});
 
     // No later "Yes." is stored yet, and the older one answers nothing here.
     for yes in [
@@ -973,6 +974,7 @@ async fn decision_refusals_name_the_item_and_write_nothing() -> TestResult {
                 {"turn": foreign, "anchor": "15"},
                 {"turn": Uuid::now_v7(), "anchor": "15"},
                 {"said": "x".repeat(1001), "speaker": "person"},
+                {"turn": turn, "anchor": "Open", "speaker": "agent"},
             ]}),
         )
         .await?;
@@ -983,10 +985,15 @@ async fn decision_refusals_name_the_item_and_write_nothing() -> TestResult {
             "quote_not_found",
             "turn_not_usable",
             "turn_not_usable",
-            "sentence_too_long"
+            "sentence_too_long",
+            "quote_not_found"
         ]
     );
-    assert_eq!(refused["refusals"][1]["item"], 2);
+    let items = refused["refusals"].as_array().unwrap().iter();
+    assert_eq!(
+        items.map(|refusal| &refusal["item"]).collect::<Vec<_>>(),
+        [0, 2, 3, 4, 5, 6]
+    );
     assert_eq!(
         shop.count("SELECT count(*) FROM proxiima_core.decision_v1")
             .await?,

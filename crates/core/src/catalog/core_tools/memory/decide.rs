@@ -72,7 +72,7 @@ pub struct RestsOn {
     #[schemars(description = "The whole sentence, word for word, without a stored turn.")]
     pub said: Option<String>,
     #[serde(default)]
-    #[schemars(description = "With `said`: who said it.")]
+    #[schemars(description = "Who said it. `said` needs it, a turn knows it.")]
     pub speaker: Option<SentenceSpeaker>,
     #[serde(default)]
     #[schemars(
@@ -88,7 +88,7 @@ pub struct RestsOn {
     )]
     pub anchor: Option<String>,
     #[serde(default)]
-    #[schemars(description = "Position in this list of the question it answers.")]
+    #[schemars(description = "Position in this list, from 0, of the question it answers.")]
     pub answers: Option<usize>,
 }
 
@@ -150,7 +150,7 @@ pub struct DecideRefusal {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum RefusalCode {
-    /// The anchor does not stand in the turn.
+    /// The anchor does not stand in the turn, or `speaker` did not say it.
     QuoteNotFound,
     /// The anchor stands in the turn more than once. Give more words.
     QuoteAmbiguous,
@@ -272,6 +272,8 @@ enum Source {
     Turn {
         turn: MemoryId,
         anchor: String,
+        /// Whom the caller takes for the speaker. The turn knows it.
+        taken_for: Option<SentenceSpeaker>,
     },
 }
 
@@ -285,8 +287,13 @@ impl Source {
                 speaker,
                 ..
             } => stored.sentence.speaker == *speaker && words == normalized(said),
-            Self::Turn { turn, anchor } => {
+            Self::Turn {
+                turn,
+                anchor,
+                taken_for,
+            } => {
                 stored.turn.is_none_or(|stored| stored == *turn)
+                    && taken_for.is_none_or(|speaker| speaker == stored.sentence.speaker)
                     && words.contains(&normalized(anchor))
             }
         }
@@ -361,7 +368,7 @@ impl Item {
             },
             RestsOn {
                 said: None,
-                speaker: None,
+                speaker,
                 conversation_id: None,
                 turn: Some(turn),
                 anchor: Some(anchor),
@@ -369,6 +376,7 @@ impl Item {
             } => Source::Turn {
                 turn: MemoryId::new(crate::catalog::ids::parse_wire_uuid(&turn)?),
                 anchor,
+                taken_for: speaker,
             },
             _ => return Err(invalid("takes said with speaker, or turn with anchor")),
         };
@@ -876,10 +884,17 @@ async fn find(
                 }
             }))
         }
-        Source::Turn { turn, anchor } => {
+        Source::Turn {
+            turn,
+            anchor,
+            taken_for,
+        } => {
             let Some(turn) = read(TurnsWanted::Turn(*turn)).await?.pop() else {
                 return Ok(Err(RefusalCode::TurnNotUsable));
             };
+            if taken_for.is_some_and(|speaker| speaker != turn.speaker) {
+                return Ok(Err(RefusalCode::QuoteNotFound));
+            }
             let words = match around_anchor(&turn.text, anchor) {
                 Ok(words) => words,
                 Err(AnchorRefusal::NotFound) => return Ok(Err(RefusalCode::QuoteNotFound)),
