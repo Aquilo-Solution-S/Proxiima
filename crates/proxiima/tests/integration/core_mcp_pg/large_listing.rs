@@ -348,6 +348,139 @@ async fn an_unrepresentable_conversation_id_is_read_in_full_by_its_version()
     assert!(page["omitted"].to_string().contains("conversation_id"));
     let full = env.read(hit["uri"].as_str().unwrap()).await?;
     assert_eq!(full["turn"]["conversation_id"], conversation);
+    let target = handle_of(&turn)?;
+    let source = env.interpret("Keep the reply", &target).await?;
+    for scopes in [
+        &["core_search_memories", "resource:memories"][..],
+        &["core_search_memories"][..],
+    ] {
+        let authz = super::host_authz(&env.owner, super::palette_of(scopes));
+        let answer = env
+            .call_as_member(
+                env.owner,
+                &authz,
+                "core_search_memories",
+                json!({
+                    "schema_id": "core/utterance-v1", "limit": 1,
+                    "include_body": false, "neighbor_edges": "structural"
+                }),
+            )
+            .await?;
+        assert!(serde_json::to_vec(&answer)?.len() <= 32 * 1024);
+        assert!(answer["memories"][0].get("turn").is_none());
+        assert_eq!(
+            answer["neighbor_edges"],
+            json!([{"source":source, "target":target, "kind":"reference"}])
+        );
+        let advice = answer["omitted"].to_string();
+        assert!(advice.contains("conversation_id"));
+        assert!(!advice.contains("neighbor edges") && !advice.contains("fewer hits"));
+        let wire = answer.to_string();
+        assert!(!wire.contains("proxiima://memory/") && !wire.contains("?neighbor_edges="));
+        assert_eq!(
+            wire.contains("proxiima://memories?ids="),
+            scopes.contains(&"resource:memories")
+        );
+    }
+    env.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_edge_hint_reads_a_fork_copy_that_alone_has_the_missing_reference()
+-> Result<(), Box<dyn std::error::Error>> {
+    let env = Env::new("proxiima_search_fork_edges").await?;
+    let mut ids = Vec::new();
+    for key in ["a", "b"] {
+        let turn = env
+            .call(
+                "core_record_utterance",
+                json!({
+                    "conversation_id": format!("codex/{}", key.repeat(12 * 1024)),
+                    "speaker": "user", "text": "amethyst harbour",
+                    "observed_at": "2021-03-02T11:00:00Z", "idempotency_key":key
+                }),
+            )
+            .await?;
+        ids.push(handle_of(&turn)?);
+    }
+    let mut sources = HashSet::new();
+    for index in 0..100 {
+        sources.insert(
+            env.interpret(&format!("Interpretation {index}"), &ids[1])
+                .await?,
+        );
+    }
+    let authz = super::host_authz(
+        &env.owner,
+        super::palette_of(&["core_search_memories", "resource:memory"]),
+    );
+    let page = env
+        .call_as_member(
+            env.owner,
+            &authz,
+            "core_search_memories",
+            json!({
+                "query":"amethyst", "mode":"lexical", "limit":1,
+                "include_body":false, "neighbor_edges":"structural"
+            }),
+        )
+        .await?;
+    assert!(serde_json::to_vec(&page)?.len() <= 32 * 1024);
+    let shown = &page["conversations"]["turns"][0];
+    assert_eq!(shown["memory"], ids[0]);
+    assert_eq!(shown["copies"][0]["memory"], ids[1]);
+    let sample = page["neighbor_edges"].as_array().ok_or("edge sample")?;
+    assert!(!sample.is_empty() && sample.len() < sources.len());
+    for edge in sample {
+        assert_eq!(edge["target"], ids[1]);
+        assert!(sources.remove(edge["source"].as_str().ok_or("source")?));
+    }
+    let main_uri = shown["uri"].as_str().ok_or("version address")?;
+    let main = env
+        .read_as_member(
+            env.owner,
+            &authz,
+            &format!("{main_uri}?neighbor_edges=structural"),
+        )
+        .await?;
+    assert_eq!(main["neighbor_edges"], json!([]));
+    let advice = page["omitted"]
+        .as_array()
+        .ok_or("omissions")?
+        .iter()
+        .filter_map(Value::as_str)
+        .find(|line| line.contains("neighbor edges"))
+        .ok_or("edge advice")?;
+    assert!(advice.contains("copies"));
+    let uri = advice
+        .split_whitespace()
+        .find(|word| word.starts_with("proxiima://memory/"))
+        .ok_or("copy edge address")?;
+    assert_eq!(
+        uri,
+        format!("proxiima://memory/{}?neighbor_edges=structural", ids[1])
+    );
+    let recovered = env.read_as_member(env.owner, &authz, uri).await?;
+    assert_eq!(recovered["memory"], ids[1]);
+    assert_eq!(recovered["neighbor_edges_truncated"], false);
+    let edges = recovered["neighbor_edges"].as_array().ok_or("copy edges")?;
+    let mut extended = page.clone();
+    let mut recovered_missing = 0;
+    for edge in edges {
+        assert_eq!(edge["target"], ids[1]);
+        if sources.remove(edge["source"].as_str().ok_or("source")?) {
+            if recovered_missing == 0 {
+                extended["neighbor_edges"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(edge.clone());
+            }
+            recovered_missing += 1;
+        }
+    }
+    assert!(sources.is_empty() && recovered_missing > 0);
+    assert!(serde_json::to_vec(&extended)?.len() > 32 * 1024);
     env.shutdown().await;
     Ok(())
 }

@@ -3754,12 +3754,19 @@ mod other_stores {
                 hits: vec![Listed::new(local_hit())],
                 has_more: false,
             });
+            let last = serde_json::to_value(page.output.neighbor_edges.last().unwrap()).unwrap();
             let answer = page.answer(&ctx, &args).await.unwrap();
             assert_bounded(&answer);
             let advice = answer.omitted.join(" ");
             assert!(answer.conversations.as_ref().unwrap().has_more);
             assert!(advice.contains("core/utterance-v1"));
             assert!(answer.neighbor_edges.len() < 400);
+            let mut extended = serde_json::to_value(&answer).unwrap();
+            extended["neighbor_edges"]
+                .as_array_mut()
+                .unwrap()
+                .push(last);
+            assert!(serde_json::to_vec(&extended).unwrap().len() > 32 * 1024);
             assert_eq!(advice.contains("?neighbor_edges=all"), single);
             if !single {
                 assert!(
@@ -3770,6 +3777,73 @@ mod other_stores {
                         .starts_with("proxiima://memories?ids=")
                 );
                 assert!(!advice.contains("?neighbor_edges="));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn shortening_display_text_keeps_copy_edges_and_scopes_the_recovery() {
+        let mut turn = remote_turn(1, 2);
+        turn.snippet = "🌱\u{1}".repeat(4000);
+        // The displayed turn cannot fit even without its copies. The
+        // copy carrying the edges fits once the turn metadata is omitted.
+        let primary = turn.turn.as_mut().unwrap();
+        primary.said_at = turn.occurred_at;
+        primary.conversation_id = format!("codex/{}", "🍏".repeat(10000));
+        turn.copies[0].conversation_id = format!("codex/{}", "b".repeat(12000));
+        let copy = turn.copies[0].memory;
+        let neighbor_edges = (0..400)
+            .map(|_| RemoteEdge {
+                source: crate::new_memory_uuid(1),
+                target: RemoteEdgeTarget::Visible(copy),
+                kind: crate::EdgeKind::Reference,
+            })
+            .collect();
+        let port = Arc::new(CapturingStore::new(Ok(RemoteSearchResult {
+            hits: vec![turn],
+            degraded_to_lexical: false,
+            neighbor_edges,
+        })));
+        for resource in [Some("resource:memory"), Some("resource:memories"), None] {
+            let keys = std::iter::once("core_search_memories")
+                .chain(resource)
+                .map(|key| crate::ScopeKey::parse(key).unwrap())
+                .collect();
+            let mut ctx = context_with(crate::ToolScope::Palette(keys));
+            ctx.try_insert_service(OtherStoresService::new(port.clone()))
+                .unwrap();
+            let mut args = remote_args(SearchMemoriesMode::Lexical);
+            args.limit = 1;
+            args.neighbor_edges = crate::NeighborEdges::Structural;
+            args.schema_id = Some("core/utterance-v1".into());
+            let answer = SearchMemoriesTool::call(ctx, args).await.unwrap();
+            assert_bounded(&answer);
+            assert!(answer.memories[0].turn.is_none());
+            assert_eq!(answer.memories[0].copies.len(), 2);
+            assert!(!answer.neighbor_edges.is_empty() && answer.neighbor_edges.len() < 400);
+            assert!(
+                answer
+                    .neighbor_edges
+                    .iter()
+                    .all(|edge| edge.target == copy.to_string())
+            );
+            let advice = answer.omitted.join(" ");
+            assert!(advice.contains("snippet") && advice.contains("neighbor edges"));
+            assert!(advice.contains("conversation_id"));
+            assert!(!advice.contains("fewer hits"));
+            let wire = serde_json::to_string(&answer).unwrap();
+            if resource == Some("resource:memory") {
+                assert!(advice.contains("copies"));
+                assert!(advice.contains(&format!(
+                    "proxiima://memory/{copy}?neighbor_edges=structural"
+                )));
+            } else {
+                assert!(advice.contains("single-memory read access"));
+                assert!(!wire.contains("proxiima://memory/") && !wire.contains("?neighbor_edges="));
+                assert_eq!(
+                    wire.contains("proxiima://memories?ids="),
+                    resource.is_some()
+                );
             }
         }
     }

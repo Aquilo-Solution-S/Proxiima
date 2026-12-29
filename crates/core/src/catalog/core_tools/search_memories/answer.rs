@@ -23,7 +23,6 @@ fn full_text_uri(ctx: &ToolCtx, memory: Uuid) -> Option<String> {
 
 #[derive(Default)]
 struct Cuts {
-    edges: bool,
     local_copies: bool,
     reasons: bool,
     remote_ids: Option<usize>,
@@ -118,6 +117,26 @@ fn citation_advice(ctx: &ToolCtx, hit: &SearchMemoryOutput) -> String {
         )
     } else {
         format!("Fact citation omitted. Request citation access for Fact {fact} at store {store}.")
+    }
+}
+
+/// A memory read samples edges of that version alone. A batch read
+/// accepts no neighbor selector, and a fork's other versions have their own edges.
+fn edge_advice(ctx: &ToolCtx, hit: &SearchMemoryOutput, scope: crate::NeighborEdges) -> String {
+    let copy = hit.copies.first();
+    let version = copy.map_or(hit.memory, |copy| copy.memory);
+    let Some(uri) = memory_uri(ctx, version) else {
+        return "Some neighbor edges omitted. Ask for single-memory read access to sample edges for each version.".into();
+    };
+    let scope = scope.as_str();
+    if copy.is_some() {
+        format!(
+            "Some neighbor edges omitted. Append ?neighbor_edges={scope} to the hit's uri. For copies, use each copies[].memory as the UUID in {uri}?neighbor_edges={scope}"
+        )
+    } else {
+        format!(
+            "Some neighbor edges omitted. Read this version's edge sample at {uri}?neighbor_edges={scope}"
+        )
     }
 }
 
@@ -257,11 +276,13 @@ impl Page {
                     self.omitted_remote.dropped(&hit, store);
                 }
                 turns.has_more = true;
-            } else if !self.output.neighbor_edges.is_empty() {
-                self.output
-                    .neighbor_edges
-                    .truncate(self.output.neighbor_edges.len() / 2);
-                cuts.edges = true;
+            } else if self.fit_edges(
+                ctx,
+                args.neighbor_edges,
+                &mut size,
+                prefix[self.memories.len()],
+            )? {
+                break;
             } else {
                 self.shorten_first(ctx, &mut size, &mut cuts)?;
                 prefix = size.prefix(&self.memories)?;
@@ -281,6 +302,44 @@ impl Page {
             local.publish(ctx).await?;
         }
         Ok(output)
+    }
+
+    /// Try the longest prefix of the admitted sample in its original
+    /// order. If even the hit and guidance cannot fit, keep every edge
+    /// for the next measurement after shortening the hit.
+    fn fit_edges(
+        &mut self,
+        ctx: &ToolCtx,
+        scope: crate::NeighborEdges,
+        size: &mut JsonSize,
+        hit_bytes: usize,
+    ) -> Result<bool, ToolError> {
+        if self.output.neighbor_edges.is_empty() {
+            return Ok(false);
+        }
+        let hit = self
+            .memories
+            .first()
+            .map(Hit::shown)
+            .or_else(|| self.output.conversations.as_ref()?.turns.first())
+            .ok_or_else(|| too_wide(None))?;
+        let edges = std::mem::take(&mut self.output.neighbor_edges);
+        self.output.omitted.push(edge_advice(ctx, hit, scope));
+        let mut used = size.measure(&self.output)? + hit_bytes;
+        if used > ANSWER_BYTES {
+            self.output.neighbor_edges = edges;
+            self.output.omitted.pop();
+            return Ok(false);
+        }
+        // The serialized envelope already includes the empty array.
+        for (index, edge) in edges.into_iter().enumerate() {
+            used += usize::from(index > 0) + size.measure(&edge)?;
+            if used > ANSWER_BYTES {
+                break;
+            }
+            self.output.neighbor_edges.push(edge);
+        }
+        Ok(true)
     }
 
     /// Shorten diagnostics before displacing healthy rows. Keep every
@@ -333,7 +392,9 @@ impl Page {
             .remote_ids
             .take()
             .unwrap_or(self.omitted_remote.versions.len());
-        if size.measure(&hit.copies)? > 2048 {
+        // A turn wider than the whole page must go even without copies.
+        // Keep the copies and their eligible edges for the next measurement.
+        if size.measure(&hit.copies)? > 2048 && size.measure(&hit.turn)? <= ANSWER_BYTES {
             if let Some(remote) = hit.store.filter(|number| *number != store) {
                 self.omitted_remote
                     .record(remote, hit.copies.iter().map(|copy| copy.memory));
@@ -399,21 +460,6 @@ impl Page {
                 "More turns may match. Search with schema_id core/utterance-v1 to page local turns."
                     .into(),
             );
-        }
-        if cuts.edges {
-            let how = if hits
-                .clone()
-                .next()
-                .is_some_and(|hit| memory_uri(ctx, hit.memory).is_some())
-            {
-                format!(
-                    "Append ?neighbor_edges={} to each uri.",
-                    args.neighbor_edges.as_str()
-                )
-            } else {
-                "Request fewer hits without bodies.".into()
-            };
-            omitted.push(format!("Some neighbor edges omitted. {how}"));
         }
         if !cuts.fields.is_empty() {
             omitted.push(format!(
