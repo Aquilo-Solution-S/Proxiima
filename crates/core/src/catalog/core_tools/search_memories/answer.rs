@@ -4,7 +4,7 @@ use super::{
     Hit, Page, SearchMemoriesArgs, SearchMemoriesOutput, SearchMemoryOutput, Statement, ToolCtx,
     ToolError, freeze_plan, merge_copies, pagination,
 };
-use crate::catalog::core_tools::get_memories::memories_uri;
+use crate::catalog::core_tools::get_memories::{MAX_BATCH_GET_MEMORIES, memories_uri};
 use crate::catalog::core_tools::get_memory::memory_uri;
 use uuid::Uuid;
 
@@ -21,8 +21,92 @@ fn full_text_uri(ctx: &ToolCtx, memory: Uuid) -> Option<String> {
 #[derive(Default)]
 struct Cuts {
     edges: bool,
-    copies: bool,
+    local_copies: bool,
+    remote_turns: RemoteTurns,
+    next_turn: Option<String>,
     fields: Vec<&'static str>,
+}
+
+/// Only local matches have a cursor. Save addresses before discarding a
+/// remote turn or its copies, bounded to one batch of versions per answer.
+#[derive(Default)]
+struct RemoteTurns {
+    stores: std::collections::BTreeSet<u16>,
+    versions: Vec<Uuid>,
+    count: usize,
+}
+
+impl RemoteTurns {
+    fn record(&mut self, store: u16, versions: impl Iterator<Item = Uuid>) {
+        self.stores.insert(store);
+        for id in versions {
+            self.count += 1;
+            if self.versions.len() < MAX_BATCH_GET_MEMORIES {
+                self.versions.push(id);
+            }
+        }
+    }
+
+    fn dropped(&mut self, hit: &SearchMemoryOutput, local: u16) {
+        if let Some(store) = hit.store.filter(|store| *store != local)
+            && hit.turn.is_some()
+        {
+            self.record(
+                store,
+                std::iter::once(hit.memory).chain(hit.copies.iter().map(|copy| copy.memory)),
+            );
+        }
+    }
+
+    fn advice(&self, ctx: &ToolCtx) -> String {
+        let sources = self
+            .stores
+            .iter()
+            .map(|store| format!("store {store}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut advice = format!(
+            "{} remote turn versions omitted, including copies. Read any versions without links directly from {sources}.",
+            self.count
+        );
+        for &id in &self.versions {
+            advice.push(' ');
+            advice.push_str(&full_text_uri(ctx, id).unwrap_or_else(|| id.to_string()));
+        }
+        advice
+    }
+}
+
+impl Cuts {
+    fn cut_memories(&mut self, page: &mut Page, keep: usize, local: u16) {
+        for hit in &page.memories[keep..] {
+            self.remote_turns.dropped(hit.shown(), local);
+        }
+        page.cut_memories(keep, local);
+    }
+
+    fn omit_turn(&mut self, ctx: &ToolCtx, hit: &mut SearchMemoryOutput) {
+        const CONVERSATION: &crate::spiice::ResourceContract =
+            crate::spiice::spiice0::resource(crate::protocol::resource::CONVERSATION);
+        // A partial conversation id would identify a different conversation.
+        self.fields.push("turn (including conversation_id)");
+        if hit.next_turn.take().is_none() {
+            return;
+        }
+        let local = ctx.engine().store_number();
+        let store = hit.store.unwrap_or(local);
+        self.next_turn = Some(if store == local && ctx.may_read_resource(CONVERSATION) {
+            format!(
+                "next_turn omitted. Read the following turn at proxiima://{}?from={}",
+                CONVERSATION.path, hit.memory
+            )
+        } else {
+            format!(
+                "next_turn omitted. Read the conversation directly at store {store} starting from turn {}.",
+                hit.memory
+            )
+        });
+    }
 }
 
 pub(super) enum Plan {
@@ -128,11 +212,10 @@ impl Page {
         for hit in self.memories.iter_mut().map(Hit::shown_mut).chain(turns) {
             hit.uri = full_text_uri(ctx, hit.memory);
         }
-        let local = self.local.take();
         let store = ctx.engine().store_number();
         let mut prefix = size.prefix(&self.memories)?;
-        self.cut_memories(prefix.len() - 1, store);
         let mut cuts = Cuts::default();
+        cuts.cut_memories(&mut self, prefix.len() - 1, store);
         loop {
             self.retain_edges();
             let emitted = self
@@ -140,7 +223,7 @@ impl Page {
                 .iter()
                 .filter(|hit| hit.shown().store.is_none_or(|number| number == store))
                 .count();
-            self.output.next_cursor = local.as_ref().and_then(|page| page.token(emitted));
+            self.output.next_cursor = self.local.as_ref().and_then(|page| page.token(emitted));
             self.output.has_more = self.output.next_cursor.is_some();
             self.describe_omissions(ctx, args, &cuts);
             if size.measure(&self.output)? + prefix[self.memories.len()] <= ANSWER_BYTES {
@@ -149,11 +232,14 @@ impl Page {
             // Keep at least one match. A conversation preview has its own
             // search, so it never blocks progress through matching memories.
             if self.memories.len() > 1 {
-                self.cut_memories(self.memories.len() - 1, store);
+                let keep = self.memories.len() - 1;
+                cuts.cut_memories(&mut self, keep, store);
             } else if let Some(turns) = self.output.conversations.as_mut()
                 && turns.turns.len() > usize::from(self.memories.is_empty())
             {
-                turns.turns.pop();
+                if let Some(hit) = turns.turns.pop() {
+                    cuts.remote_turns.dropped(&hit, store);
+                }
                 turns.has_more = true;
             } else if !self.output.neighbor_edges.is_empty() {
                 self.output
@@ -163,14 +249,21 @@ impl Page {
             } else if let Some(hit) = self.first_hit() {
                 if !hit.shorten(&mut size, &mut cuts.fields)? {
                     if size.measure(&hit.copies)? > 2048 {
+                        if let Some(remote) = hit.store.filter(|number| *number != store) {
+                            cuts.remote_turns
+                                .record(remote, hit.copies.iter().map(|copy| copy.memory));
+                        } else {
+                            cuts.local_copies = true;
+                        }
                         hit.copies.clear();
-                        cuts.copies = true;
                         if let Some(turns) = &mut self.output.conversations {
                             turns.has_more = true;
                         }
                     } else if hit.turn.take().is_some() {
-                        // A partial identifier can name another conversation.
-                        cuts.fields.push("turn (including conversation_id)");
+                        cuts.omit_turn(ctx, hit);
+                    } else if !cuts.remote_turns.versions.is_empty() {
+                        let keep = cuts.remote_turns.versions.len() / 2;
+                        cuts.remote_turns.versions.truncate(keep);
                     } else {
                         return Err(too_wide(hit.uri.as_deref()));
                     }
@@ -180,6 +273,7 @@ impl Page {
                 return Err(too_wide(None));
             }
         }
+        let local = self.local.take();
         if local.as_ref().is_some_and(|page| page.merges_copies) {
             self.memories = merge_copies(self.memories);
         }
@@ -233,18 +327,25 @@ impl Page {
                 omitted.push(format!("{count} hits omitted from stores=[{store}].{read}"));
             }
         }
-        if cuts.copies {
-            omitted.push("Turn copies omitted. Repeat the search without cursor, with schema_id=core/utterance-v1 and limit=1. Follow next_cursor to read each copy separately.".into());
-        } else if self
-            .output
-            .conversations
-            .as_ref()
-            .is_some_and(|list| list.has_more)
+        if cuts.remote_turns.count > 0 {
+            omitted.push(cuts.remote_turns.advice(ctx));
+        }
+        if cuts.local_copies {
+            omitted.push("Local turn copies omitted. Repeat the search without cursor, with schema_id=core/utterance-v1 and limit=1. Follow next_cursor to read each local copy separately.".into());
+        } else if self.local.is_some()
+            && self
+                .output
+                .conversations
+                .as_ref()
+                .is_some_and(|list| list.has_more)
         {
             omitted.push(
-                "More turns may match. Search with schema_id core/utterance-v1 to page them."
+                "More turns may match. Search with schema_id core/utterance-v1 to page local turns."
                     .into(),
             );
+        }
+        if let Some(advice) = &cuts.next_turn {
+            omitted.push(advice.clone());
         }
         if cuts.edges {
             let how = if hits
@@ -307,8 +408,6 @@ impl SearchMemoryOutput {
         for (field, text) in [
             ("snippet", Some(&mut self.snippet)),
             ("title", self.title.as_mut()),
-            ("person_reply", self.person_reply.as_mut()),
-            ("replies_to", self.replies_to.as_mut()),
         ] {
             if let Some(text) = text
                 && text.len() > 512

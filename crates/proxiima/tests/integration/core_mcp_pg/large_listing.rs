@@ -381,9 +381,11 @@ async fn an_oversized_fork_preview_pages_each_copy_by_schema()
         1
     );
     assert_eq!(preview["conversations"]["has_more"], true);
-    let hint = preview["omitted"].to_string();
+    let guidance = preview["omitted"].to_string();
     assert!(
-        hint.contains("copies") && hint.contains("core/utterance-v1") && hint.contains("limit=1")
+        guidance.contains("copies")
+            && guidance.contains("core/utterance-v1")
+            && guidance.contains("limit=1")
     );
     args["schema_id"] = json!("core/utterance-v1");
     args["limit"] = json!(1);
@@ -450,6 +452,57 @@ async fn a_batch_only_reader_recovers_the_whole_search_body()
             assert!(!wire.contains("proxiima://memories?"));
         }
     }
+    env.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn oversized_conversation_keeps_both_reply_lines_and_recovers_the_following_turn()
+-> Result<(), Box<dyn std::error::Error>> {
+    let env = Env::new("proxiima_search_around").await?;
+    let conversation = format!("codex/{}", "x".repeat(40000));
+    let before = "🦋".repeat(160);
+    let after = "🍎".repeat(160);
+    for (speaker, text, minute) in [
+        ("user", before.as_str(), 1),
+        ("agent", "moonstone", 2),
+        ("agent", "Choose the green one.", 3),
+        ("user", after.as_str(), 4),
+    ] {
+        env.call(
+            "core_record_utterance",
+            json!({
+                "conversation_id":conversation, "speaker":speaker, "text":text,
+                "observed_at":format!("2021-03-02T11:0{minute}:00Z")
+            }),
+        )
+        .await?;
+    }
+    let args = json!({"query":"moonstone","mode":"lexical","schema_id":"core/utterance-v1"});
+    let answer = env.call("core_search_memories", args.clone()).await?;
+    assert_page(&answer);
+    let hit = &answer["memories"][0];
+    assert_eq!(hit["replies_to"], before);
+    assert_eq!(hit["person_reply"], after);
+    assert!(hit.get("turn").is_none());
+    assert!(hit.get("next_turn").is_none());
+    let advice = answer["omitted"].to_string();
+    assert!(advice.contains("next_turn"));
+    let from = format!(
+        "proxiima://conversation?from={}",
+        hit["memory"].as_str().unwrap()
+    );
+    assert!(advice.contains(&from));
+    let full = env.read(&from).await?;
+    assert_eq!(full["turns"][0]["memory"], hit["memory"]);
+    assert_eq!(full["turns"][1]["text"], "Choose the green one.");
+    let limited = super::host_authz(&env.owner, super::palette_of(&["core_search_memories"]));
+    let restricted = env
+        .call_as_member(env.owner, &limited, "core_search_memories", args)
+        .await?;
+    assert!(!restricted.to_string().contains("proxiima://"));
+    assert!(restricted["omitted"].to_string().contains("next_turn"));
+    assert!(restricted["memories"][0].get("next_turn").is_none());
     env.shutdown().await;
     Ok(())
 }
