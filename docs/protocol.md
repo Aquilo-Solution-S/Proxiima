@@ -691,8 +691,8 @@ each time, since a Goal read does not show it, and a version from before version
 stored their text needs a `text`. A `schema_version` left out is the one registered
 for the schema.
 
-Every Goal read, the `proxiima://goals` page included, says in
-`may_mark_achieved` whether its caller may mark that exact version achieved
+Use `proxiima://goals?include_text=true` to list full Goal rows. Each full
+row's `may_mark_achieved` says whether the caller may mark that version achieved
 now: it is the series' head, Active or InProgress, no child is open (hidden
 and paused children included), and the caller administers the space or holds
 a current Goal grant that works the Goal
@@ -921,9 +921,10 @@ Goal evidence (`core_goal` set, modify, decompose children, `mark_achieved`)
 may name a memory on another store. The write reads it there as the caller
 first, so an unreadable memory is `not_found` and an unanswering store is
 `store_unavailable`, both before any write; nothing of the memory is copied.
-A Goal version's `evidence`, in `proxiima://goal/{id}` and `proxiima://goals`,
-is the evidence in force at that version: the series' declarations replayed up
-to it. A modify that supplies a list, `[]` included, replaces it; a modify
+In `proxiima://goal/{id}` and `proxiima://goals?include_text=true`, the
+`evidence` field shows the evidence in force at the returned Goal version
+by replaying the series' declarations through that version.
+A modify that supplies a list, `[]` included, replaces it; a modify
 that omits evidence and every lifecycle change keep it and read no store;
 `mark_achieved` adds its list after it. Only a list the write supplies is
 read. A listed id is a pointer: opening it is an ordinary read, which may
