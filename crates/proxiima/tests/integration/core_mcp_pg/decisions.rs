@@ -894,6 +894,92 @@ async fn decision_correction_keeps_sentences_and_needs_the_head() -> TestResult 
     Ok(())
 }
 
+/// Someone reads the stored conversations later and records what they find.
+#[tokio::test]
+async fn decision_found_later_is_of_the_day_it_was_taken() -> TestResult {
+    let shop = Shop::new("proxiima_decision_day").await?;
+    let turn = async |speaker: &str, said: Option<&str>, text: &str| -> TestResult<String> {
+        let mut turn = json!({"conversation_id": "undated", "speaker": speaker,
+                              "text": text, "idempotency_key": text});
+        if let Some(said) = said {
+            turn["conversation_id"] = json!(CONVERSATION);
+            turn["observed_at"] = json!(said);
+        }
+        let store = "core_record_utterance";
+        let member = shop.env.call_as_member(shop.person, &shop.me, store, turn);
+        handle_of(&member.await?)
+    };
+    let asked = turn(
+        "agent",
+        Some("2026-03-02T23:58:00Z"),
+        "Shall we close at five?",
+    )
+    .await?;
+    let said = turn(
+        "user",
+        Some("2026-03-04T09:03:00Z"),
+        "Yes. The till is slow.",
+    )
+    .await?;
+    let undated = turn("user", None, "Six is too late.").await?;
+    let times = async |decision: &str| -> TestResult<[Value; 2]> {
+        let read = format!("proxiima://memory/{decision}");
+        let read = shop.env.read(&read).await?;
+        Ok(["occurred_at", "created_at"].map(|time| read[time].clone()))
+    };
+    let decide = json!({"statement": "The shop closes at five", "idempotency_key": "five",
+        "rests_on": [{"turn": asked, "anchor": "close at five"},
+                     {"turn": said, "anchor": "Yes", "answers": 0}]});
+    let made = shop.call(DECIDE, decide.clone()).await?;
+    let first = handle_of(&made)?;
+    assert_eq!(times(&first).await?[0], "2026-03-04T00:00:00Z");
+    let that_day = shop
+        .call(
+            "core_search_memories",
+            json!({"query": "closes", "mode": "lexical", "schema_id": "core/decision-v1",
+                   "time_basis": "observed",
+                   "since": "2026-03-04T00:00:00Z", "until": "2026-03-04T23:59:59Z"}),
+        )
+        .await?;
+    assert_eq!(that_day["memories"][0]["memory"], first, "{that_day}");
+
+    // A sentence of an earlier day than the first version's is of its own day,
+    // and the version that brings it is the current one all the same.
+    let next = shop
+        .call(
+            DECIDE,
+            json!({"statement": "The shop closes at five sharp", "supersedes": first,
+                   "rests_on": [{"turn": asked, "anchor": "Shall we close"}]}),
+        )
+        .await?;
+    let second = handle_of(&next)?;
+    assert_eq!(times(&second).await?[0], "2026-03-02T00:00:00Z");
+    let again = shop.call(DECIDE, decide).await?;
+    assert_eq!(again["handle"], first);
+    assert_eq!(times(&first).await?[0], "2026-03-04T00:00:00Z");
+
+    // Who drops a sentence, here the answer, does so now. Words of no stored
+    // turn, and those of a turn sent without a time, are of now.
+    let mut of_now = vec![
+        json!({"statement": "The shop closes at five", "supersedes": second,
+                                 "drop": [slot(&made, 1)]}),
+    ];
+    for sentence in [
+        json!({"said": "Nine will do.", "speaker": "person"}),
+        json!({"turn": undated, "anchor": "Six is too late"}),
+    ] {
+        of_now.push(json!({"statement": "The hours change",
+                           "rests_on": [{"turn": said, "anchor": "till is slow"}, sentence]}));
+    }
+    for call in of_now {
+        let made = handle_of(&shop.call(DECIDE, call).await?)?;
+        let [occurred, created] = times(&made).await?;
+        assert_eq!(occurred, created);
+    }
+    shop.env.shutdown().await;
+    Ok(())
+}
+
 // `Proxiima.Decisions.others_learn_only_a_count`.
 #[tokio::test]
 async fn decision_deleted_sentence_shows_as_deleted_to_its_sayer_alone() -> TestResult {

@@ -3234,6 +3234,15 @@
   {"out": "refuseMovedHead", "in": ["ownOlder"]},
   {"out": "correctPrivately", "in": ["groupHead"]},
   {"out": "refuseMovedHead", "in": ["groupOlder"]}],
+ "Proxiima.Decisions.decidedAt":
+ [{"out": "daySaid", "in": [true, true, true]},
+  {"out": "noted", "in": [true, true, false]},
+  {"out": "noted", "in": [true, false, true]},
+  {"out": "noted", "in": [true, false, false]},
+  {"out": "noted", "in": [false, true, true]},
+  {"out": "noted", "in": [false, true, false]},
+  {"out": "noted", "in": [false, false, true]},
+  {"out": "noted", "in": [false, false, false]}],
  "Proxiima.Decisions.countsForWriter":
  [{"out": true, "in": ["own"]},
   {"out": false, "in": ["ownDeleted"]},

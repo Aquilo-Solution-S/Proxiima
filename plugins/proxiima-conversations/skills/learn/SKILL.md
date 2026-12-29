@@ -107,8 +107,8 @@ is not yours.
    user would search with. An appointment, what the user agreed with others and
    what somebody else decided for them is such a note.
 
-   Put into a statement the day it was decided, and dates into a note: their own
-   time is the time you write them. Where `said_at` is `null`, say no day.
+   Put into a statement the day it was decided, and dates into a note: a note's
+   own time is the time you write it. Where `said_at` is `null`, say no day.
 
    A statement and a note are read without their conversation, by somebody who
    asks in other words. Say what the matter is and what each name in it stands

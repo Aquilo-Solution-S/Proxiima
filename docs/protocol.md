@@ -62,7 +62,13 @@ sign-in without one it may write to, as one for a group, is not offered the
 tool. When `supersedes` names a version a group holds, the answer is a
 private decision that `corrects` it, and the group reads nothing new. A call
 that cannot be written as given answers `"recorded": false` with one refusal
-per item and writes nothing.
+per item and writes nothing. A decision's `occurred_at` is the time of
+the call, unless the turns stored when it looks them up tell when each of its
+new sentences was said and the last was said before today: then it is that day,
+as its first instant in UTC
+([`Proxiima.Decisions.decidedAt`](ledger.md#decisions)). A decision taken in
+March and found in May in the stored conversations is one of March. A turn that
+arrives later still proves its sentence, and changes no day.
 
 `core_share` hands a decision to a group and takes no `space` either.
 `core_preview_share` is the read beside it, a tool with a key of its own. Both

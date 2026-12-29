@@ -538,6 +538,7 @@ async fn write(
     let now = OffsetDateTime::now_utc();
     let found = find_all(ctx, owner, &decision.items, now).await?;
     let turns: Vec<_> = found.iter().map(|found| found.turn).collect();
+    let decided_at = decided_at(&found, now);
     let new = arrange(found);
     let payload = DecisionV1 {
         statement: decision.statement.clone(),
@@ -549,10 +550,11 @@ async fn write(
     };
     let language = crate::lexical_language::resolve_lexical_language(None, &payload.statement)
         .map_err(|error| ToolError::InvalidInput(error.to_string()))?;
-    let draft = FactWriteCommand::from_payload(SOURCE_ID, &payload)
+    let mut draft = FactWriteCommand::from_payload(SOURCE_ID, &payload)
         .with_lexical_language(Some(language))
         .with_handle(series)
         .request_key(decision.request.clone());
+    draft.occurred_at = decided_at;
     let authorized = engine
         .authorize_fact_ingest(authz, draft, &[SidecarPayload::fact(payload)])
         .await?
@@ -722,6 +724,20 @@ const fn placed_by(proof: SentenceProof) -> Moment {
         SentenceProof::Proven => Moment::Said,
         SentenceProof::Noted | SentenceProof::Typed => Moment::Noted,
     }
+}
+
+/// The day the decision that brings these sentences was taken, as its first
+/// instant (UTC): the day the last of them was said, if that was before today.
+/// `None` where one was said at no known time, or there is none: the decision
+/// is of the moment it is written, `now`. A turn stored after this lookup
+/// still proves its sentence and dates no decision.
+// `Proxiima.Decisions.decidedAt`,
+// `Proxiima.Decisions.an_unknown_time_dates_no_decision`.
+fn decided_at(found: &[Found], now: OffsetDateTime) -> Option<OffsetDateTime> {
+    let day = |at: OffsetDateTime| at.to_offset(time::UtcOffset::UTC).date();
+    let said: Option<Vec<_>> = found.iter().map(|found| found.said_at.map(day)).collect();
+    let last = said?.into_iter().max()?;
+    (last < day(now)).then(|| last.midnight().assume_utc())
 }
 
 /// A sentence the caller gave, looked up among the stored turns.
@@ -1052,6 +1068,34 @@ mod tests {
                 let found = quote(&stored, &stored.text[7..], stands, 3);
                 assert_eq!((found.proof, found.place), (proof, place), "{row}");
             }
+        }
+    }
+
+    #[test]
+    fn decision_days_match_ledger_vectors() {
+        let person = SentenceSpeaker::Person;
+        // The question was asked the day before.
+        let [asked, said] = [1 - 24 * 60, 3].map(|at| turn(1, person, at, "Make it 15."));
+        let day = at(0);
+        for row in rows("decidedAt") {
+            let [brings, known, before_today] =
+                [0, 1, 2].map(|at| row["in"][at].as_bool().unwrap());
+            let mut found = vec![
+                quote(&said, &said.text, true, 0),
+                quote(&asked, &asked.text, known, 1),
+            ];
+            found.truncate(if brings { 2 } else { 0 });
+            let now = if before_today {
+                day + time::Duration::DAY
+            } else {
+                at(9)
+            };
+            let taken = match row["out"].as_str().unwrap() {
+                "daySaid" => Some(day),
+                "noted" => None,
+                other => panic!("unknown time {other}"),
+            };
+            assert_eq!(decided_at(&found, now), taken, "{row}");
         }
     }
 

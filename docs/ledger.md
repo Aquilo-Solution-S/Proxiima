@@ -3567,6 +3567,11 @@ stateDiagram-v2
 - said: When its stored turn was said.
 - noted: When it was written down. Nobody knows when it was said.
 
+**Decision time**: When a version of a decision happened.
+
+- daySaid: The day its last new sentence was said, without the time of day.
+- noted: The moment it is written down.
+
 **Superseded**: What `supersedes` names in a decision write.
 
 - nothing
@@ -3946,6 +3951,19 @@ stateDiagram-v2
 
 - placed by: What places a sentence among the others. An answer never stands before its question.
 
+| brings sentences | every time known | last before today | decided at |
+| --- | --- | --- | --- |
+| yes | yes | yes | daySaid |
+| yes | yes | no | noted |
+| yes | no | yes | noted |
+| yes | no | no | noted |
+| no | yes | yes | noted |
+| no | yes | no | noted |
+| no | no | yes | noted |
+| no | no | no | noted |
+
+- decided at: When a version of a decision happened. Where the turns stored when its write looks the sentences up tell when each of its new sentences was said, and the last of them was said before today (UTC), it is that day. Otherwise it is the moment the version is written down, and so for one that brings no new sentence. A decision found later in stored conversations thus counts on the day it was taken, and whoever reads it learns the day, not the time of day. A turn that arrives after that still proves its sentence and changes no day.
+
 | superseded | decision write |
 | --- | --- |
 | nothing | startSeries |
@@ -4276,6 +4294,10 @@ stateDiagram-v2
 
 `∀ (proof : Proxiima.Decisions.Proof), Proxiima.Decisions.placedBy proof = Proxiima.Decisions.Moment.said ↔ proof = Proxiima.Decisions.Proof.proven`
 
+✓ **an unknown time dates no decision**: A sentence said at no known time dates no decision back.
+
+`∀ (bringsSentences lastBeforeToday : Bool), Proxiima.Decisions.decidedAt bringsSentences false lastBeforeToday = Proxiima.Decisions.DecisionTime.noted`
+
 ✓ **a write without a share changes nothing a group reads**: Only the caller's own series gets another version, so a group reads nothing new before somebody shares.
 
 `∀ (named : Proxiima.Decisions.Superseded), Proxiima.Decisions.decisionWrite named = Proxiima.Decisions.DecisionWrite.appendToOwnSeries → named = Proxiima.Decisions.Superseded.ownHead`
@@ -4284,7 +4306,7 @@ stateDiagram-v2
 
 `Proxiima.Decisions.keepsAnswer false true = false`
 
-✓ **others learn only a count**: Of a blank sentence everybody but its sayer learns that there is one, and nothing else: not even whether it was deleted.
+✓ **others learn only a count**: Of a blank sentence everybody but its sayer learns that there is one, and nothing else: not even whether it was deleted. What the version itself shows, its writer, its time (`decidedAt`) and its statement, stands beside that.
 
 `∀ (original : Proxiima.Decisions.Original) (reader : Proxiima.Decisions.Reader), reader ≠ Proxiima.Decisions.Reader.sayer → Proxiima.Decisions.shows Proxiima.Decisions.Sentence.blank original reader = Proxiima.Decisions.Shown.countOnly`
 

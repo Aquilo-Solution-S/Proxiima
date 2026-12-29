@@ -388,6 +388,25 @@ theorem only_a_stored_turn_dates_a_sentence (proof : Proof) :
     placedBy proof = .said ↔ proof = .proven := by
   cases proof <;> decide
 
+/-- When a version of a decision happened. -/
+inductive DecisionTime where
+  /-- The day its last new sentence was said, without the time of day. -/
+  | daySaid
+  /-- The moment it is written down. -/
+  | noted
+  deriving DecidableEq
+
+/-- When a version of a decision happened. Where the turns stored when its write looks the sentences up tell when each of its new sentences was said, and the last of them was said before today (UTC), it is that day. Otherwise it is the moment the version is written down, and so for one that brings no new sentence. A decision found later in stored conversations thus counts on the day it was taken, and whoever reads it learns the day, not the time of day. A turn that arrives after that still proves its sentence and changes no day. -/
+def decidedAt : (bringsSentences : Bool) → (everyTimeKnown : Bool) → (lastBeforeToday : Bool) → DecisionTime
+  | true, true, true => .daySaid
+  | true, true, false | true, false, true | true, false, false
+  | false, true, true | false, true, false | false, false, true | false, false, false => .noted
+
+/-- A sentence said at no known time dates no decision back. -/
+theorem an_unknown_time_dates_no_decision (bringsSentences lastBeforeToday : Bool) :
+    decidedAt bringsSentences false lastBeforeToday = .noted := by
+  cases bringsSentences <;> cases lastBeforeToday <;> rfl
+
 /-- What `supersedes` names in a decision write. -/
 inductive Superseded where
   | nothing
@@ -469,7 +488,7 @@ def shows : Sentence → Original → Reader → Shown
   | .filled, .held, .goalAudience | .filled, .deleted, .goalAudience
   | .blank, .held, .goalAudience | .blank, .deleted, .goalAudience => .countOnly
 
-/-- Of a blank sentence everybody but its sayer learns that there is one, and nothing else: not even whether it was deleted. -/
+/-- Of a blank sentence everybody but its sayer learns that there is one, and nothing else: not even whether it was deleted. What the version itself shows, its writer, its time (`decidedAt`) and its statement, stands beside that. -/
 theorem others_learn_only_a_count (original : Original) (reader : Reader) (other : reader ≠ .sayer) :
     shows .blank original reader = .countOnly := by
   cases original <;> cases reader <;> first | rfl | exact absurd rfl other
