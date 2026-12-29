@@ -1,12 +1,13 @@
 ---
 name: consolidate
-description: Store this session's work in Proxiima. Decide what it established, remember the observations no Fact holds yet, then derive an Abstraction for each conclusion they support. Use at a natural break, after the context was compacted, or when the user asks to consolidate.
+description: Store this session's work in Proxiima. Decide what it established, remember the observations no Fact holds yet, then derive an Abstraction for each conclusion they support. Use when work is done or the user ends the session, after the context was compacted, or when the user asks to consolidate.
 ---
 
 # Consolidate
 
 The server's `proxiima://how-to` resource documents the tools and handles
-named here. This skill only puts them in order.
+named here. This skill only puts them in order. Skip a step whose tool the
+server does not offer.
 
 1. **Decide what is new before writing anything.** If your context was
    compacted, first find the session's earlier memories again: the summary
@@ -15,8 +16,9 @@ named here. This skill only puts them in order.
    ids, numbers) match the summary: the search also returns other sessions'
    memories that merely resemble them, such as another build's failures. Then
    name what the session established that no memory you read already states:
-   observations (a measured result, an error and its cause), decisions and
-   the conclusions they support together, drawn now if nobody drew them yet;
+   observations (a finding with its numbers, an error and its cause, an option that was
+   ruled out and why, who does what, what is still open and by when), decisions
+   and the conclusions they support together, drawn now if nobody drew them yet;
    Facts the session stored that no Abstraction covers are the usual source. A
    conclusion says what none of its observations says alone; observations that
    only happened in the same session support none. If there is nothing, write

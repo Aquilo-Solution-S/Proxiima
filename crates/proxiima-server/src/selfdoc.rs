@@ -265,8 +265,12 @@ pub fn build_instructions(
              about a person, customer, project or process, remember it right away with `core_remember`;",
             if s.decide { "" } else { " a decision," }
         );
-    }
-    if s.derive {
+        out.push_str(
+            " when work is done or the user ends the session, first store what a later session \
+             needs: `core_remember` each finding with its numbers, what was ruled out and why, who \
+             does what, what is open and by when;",
+        );
+    } else if s.derive {
         out.push_str(
             " when a piece of work is done, consolidate what it established: `core_derive` an \
              Abstraction over the Facts it rests on;",
@@ -295,10 +299,6 @@ pub fn build_instructions(
     if let Some(read) = hydrate_read(s) {
         let _ = write!(out, "Read a memory whole at {read}. ");
     }
-    out.push_str(
-        "Three layers: Facts (observations), Abstractions (conclusions), Perspectives \
-         (stances). ",
-    );
     if s.remember {
         out.push_str("One Fact per observation: short title, self-contained body. ");
     }
@@ -2097,7 +2097,7 @@ mod tests {
         let loop_end = instructions
             .find("re-save a memory only if asked.")
             .expect("the loop's last step");
-        assert!(loop_end < instructions.find("Three layers").expect("the structure"));
+        assert!(loop_end < instructions.find("One Fact per").expect("the structure"));
     }
 
     #[test]
