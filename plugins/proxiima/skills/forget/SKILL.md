@@ -24,4 +24,5 @@ adds what to forget and what to report.
 3. **Report the effect.** Tell the user how many Facts, Abstractions and
    Perspectives you forgot and which conclusions you derived again, and,
    apart, the matches you could not forget: those in another store or in a
-   space you cannot write. Do not repeat what was forgotten.
+   space you cannot write, and the Goals that still hold it, whose earlier
+   versions stay. Do not repeat what was forgotten.
