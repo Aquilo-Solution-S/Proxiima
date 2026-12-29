@@ -373,69 +373,53 @@ async fn assert_reads_as(
     let readable = |kind: EntityKind| role.may_read_entry(kind);
     let ids = seeded.ids()?;
 
-    let check_kinds = |hits: &[Value], mode: &str| -> TestResult {
-        for hit in hits {
-            let kind = hit["kind"].as_str().ok_or("kind")?;
-            assert!(
-                KINDS.iter().any(|k| k.as_str() == kind && readable(*k)),
-                "{name} {mode} returned a {kind}"
-            );
-        }
-        Ok(())
-    };
-    for mode in ["lexical", "semantic", "hybrid"] {
-        let out = call(
-            tools,
-            &authz,
-            group,
-            "core_search_memories",
-            json!({"query": "kindrule", "mode": mode, "limit": 50,
-                   "neighbor_edges": "structural"}),
-        )
-        .await?;
-        assert_eq!(out["degraded_to_lexical"], false, "{name} {mode}");
-        let hits = out["memories"].as_array().ok_or("memories")?;
-        check_kinds(hits, mode)?;
-        for (kind, t) in ids {
-            let found = hits.iter().any(|hit| hit["memory"] == t.to_string());
-            assert_eq!(found, readable(kind), "{name} {mode} finds the {kind:?}");
-        }
-        let edges = serde_json::to_string(&out["neighbor_edges"])?;
-        for (kind, t) in ids {
-            if !readable(kind) {
-                assert!(
-                    !edges.contains(&t.to_string()),
-                    "{name} {mode} edge names {kind:?}"
-                );
-            }
-        }
-    }
-
-    // A recency window counts only rows the role reads. A page may hit the
-    // answer byte limit first, so follow its cursor up to the same logical end.
-    let listed = async |skip: usize, limit: usize| -> TestResult<Vec<Value>> {
-        let mut args = json!({"order": "recency"});
-        if skip > 0 {
-            args["skip"] = json!(skip);
-        }
+    // Structural edges can push even a tied hit onto the next page. Check
+    // each page under this role and keep the requested window in search order.
+    let search = async |mode: &str, mut args: Value, limit: usize| -> TestResult<Vec<Value>> {
         let mut memories = Vec::new();
         while memories.len() < limit {
             args["limit"] = json!(limit - memories.len());
             let page = call(tools, &authz, group, "core_search_memories", args.clone()).await?;
+            assert_eq!(page["degraded_to_lexical"], false, "{name} {mode}");
             let hits = page["memories"].as_array().ok_or("memories")?;
-            check_kinds(hits, "recency")?;
-            memories.extend(hits.iter().map(|hit| hit["memory"].clone()));
-            assert!(memories.len() <= limit, "{name} recency limit");
+            for hit in hits {
+                let kind = hit["kind"].as_str().ok_or("kind")?;
+                assert!(
+                    KINDS.iter().any(|k| k.as_str() == kind && readable(*k)),
+                    "{name} {mode} returned a {kind}"
+                );
+                memories.push(hit["memory"].clone());
+            }
+            let edges = serde_json::to_string(&page["neighbor_edges"])?;
+            for (kind, t) in ids {
+                if !readable(kind) {
+                    assert!(
+                        !edges.contains(&t.to_string()),
+                        "{name} {mode} edge names {kind:?}"
+                    );
+                }
+            }
+            assert!(memories.len() <= limit, "{name} {mode} limit");
             let Some(cursor) = page["next_cursor"].as_str() else {
                 break;
             };
-            assert!(!hits.is_empty(), "{name} recency made no progress");
+            assert!(!hits.is_empty(), "{name} {mode} made no progress");
             args["cursor"] = json!(cursor);
         }
         Ok(memories)
     };
-    let whole = listed(0, 50).await?;
-    let window = listed(1, 49).await?;
+    for mode in ["lexical", "semantic", "hybrid"] {
+        let args = json!({"query": "kindrule", "mode": mode, "neighbor_edges": "structural"});
+        let memories = search(mode, args, 50).await?;
+        for (kind, t) in ids {
+            let found = memories.contains(&json!(t));
+            assert_eq!(found, readable(kind), "{name} {mode} finds the {kind:?}");
+        }
+    }
+
+    // Skipping one readable row and asking for one less ends at the same row.
+    let whole = search("recency", json!({"order": "recency"}), 50).await?;
+    let window = search("recency", json!({"order": "recency", "skip": 1}), 49).await?;
     assert_eq!(window, whole.get(1..).unwrap_or_default(), "{name} window");
 
     for (kind, t) in ids {
