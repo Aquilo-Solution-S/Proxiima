@@ -55,6 +55,12 @@ pub struct RecallArgs {
     pub query: Option<String>,
     #[serde(default)]
     #[schemars(
+        length(max = crate::catalog::MAX_QUERY_CHARS),
+        description = "The query again in other words: the everyday ones people may have said or noted it in, in their language. Often finds more."
+    )]
+    pub other_words: Option<String>,
+    #[serde(default)]
+    #[schemars(
         length(max = MAX_SUBJECTS),
         description = "Memories the situation is about, by UUID."
     )]
@@ -153,8 +159,9 @@ pub struct RecallConversations {
     /// Whether more turns matched the question than are shown, or may have:
     /// what was left unread can also be copies of the shown ones.
     /// `core_search_memories` over the same spaces with
-    /// `schema_id: "core/utterance-v1"` pages through all of them. A turn said
-    /// later that stands here need not match the question itself.
+    /// `schema_id: "core/utterance-v1"` pages through all of them, one wording of
+    /// the question at a time. A turn said later that stands here need not match
+    /// the question itself.
     pub has_more: bool,
 }
 
@@ -376,22 +383,17 @@ impl Tool for RecallTool {
 
 async fn recall(ctx: ToolCtx, args: RecallArgs) -> Result<RecallOutput, ToolError> {
     crate::reject_zero_limit(Some(args.limit))?;
-    require_cue(args.query.as_deref(), &args.subjects)?;
+    let question = Question::of(&args);
+    require_cue(!matches!(question, Ok(None)), &args.subjects)?;
     if args.subjects.len() > MAX_SUBJECTS {
         return Err(ToolError::InvalidInput(format!(
             "at most {MAX_SUBJECTS} subjects; got {}",
             args.subjects.len()
         )));
     }
-    let question = args
-        .query
-        .as_deref()
-        .map(str::trim)
-        .filter(|q| !q.is_empty())
-        .map(crate::validate_search_query)
-        .transpose()?;
+    let question = question?;
     let limit = args.limit.min(MAX_LIMIT);
-    let stores = stores_asked(&ctx, &args, question).await?;
+    let stores = stores_asked(&ctx, &args, question.is_some()).await?;
     let here = async {
         // The subjects are looked up here, whoever is asked the question.
         if stores.route.local || !args.subjects.is_empty() {
@@ -401,12 +403,13 @@ async fn recall(ctx: ToolCtx, args: RecallArgs) -> Result<RecallOutput, ToolErro
         }
     };
     let there = async {
-        let (query, service) = question.zip(stores.service.as_deref())?;
+        let (question, service) = question.zip(stores.service.as_deref())?;
         if stores.route.remotes.is_empty() {
             return None;
         }
         let asked = RemoteRecall {
-            query: query.to_owned(),
+            query: question.query.to_owned(),
+            other_words: question.other_words.map(str::to_owned),
             kind: args.kind,
             limit: limit.div_ceil(2),
         };
@@ -423,19 +426,46 @@ async fn recall(ctx: ToolCtx, args: RecallArgs) -> Result<RecallOutput, ToolErro
     Ok(answer)
 }
 
+/// The question of a recall in the wordings it is given in.
+#[derive(Clone, Copy)]
+struct Question<'a> {
+    query: &'a str,
+    other_words: Option<&'a str>,
+}
+
+impl<'a> Question<'a> {
+    /// The one wording given is the query, whichever argument holds it.
+    fn of(args: &'a RecallArgs) -> Result<Option<Self>, ToolError> {
+        let words = |field, given: &'a Option<String>| {
+            let given = given.as_deref().filter(|words| !words.trim().is_empty());
+            given
+                .map(|words| crate::validate_trimmed_len(field, words, crate::MAX_QUERY_CHARS))
+                .transpose()
+        };
+        let other_words = words("other_words", &args.other_words)?;
+        Ok(match words("query", &args.query)? {
+            Some(query) => Some(Self { query, other_words }),
+            None => other_words.map(|query| Self {
+                query,
+                other_words: None,
+            }),
+        })
+    }
+}
+
 /// The stores the question goes to. A space is one of this store, and a memory
 /// among the subjects is looked up here.
 async fn stores_asked(
     ctx: &ToolCtx,
     args: &RecallArgs,
-    question: Option<&str>,
+    question: bool,
 ) -> Result<SearchStores, ToolError> {
     let named = args.stores.as_deref();
     super::other_stores::require_a_store(named)?;
     match (question, &args.space) {
-        (Some(_), None) => route_search(ctx, named, None).await,
-        (Some(_), Some(_)) => only_here(ctx, "space", named),
-        (None, _) => only_here(ctx, "subjects", named),
+        (true, None) => route_search(ctx, named, None).await,
+        (true, Some(_)) => only_here(ctx, "space", named),
+        (false, _) => only_here(ctx, "subjects", named),
     }
 }
 
@@ -444,7 +474,7 @@ async fn stores_asked(
 async fn recall_here(
     ctx: &ToolCtx,
     args: &RecallArgs,
-    question: Option<&str>,
+    question: Option<Question<'_>>,
     limit: u32,
     asked_here: bool,
 ) -> Result<RecallOutput, ToolError> {
@@ -464,10 +494,11 @@ async fn recall_here(
     // A recall of Goals shows no memory. It needs the Perspectives that match,
     // for the Goals they motivate, and those of the selected space.
     let goals_only = args.kind == Some(EntityKind::Goal);
-    if let Some(query) = question.filter(|_| asked_here) {
+    if let Some(Question { query, other_words }) = question.filter(|_| asked_here) {
         let named_goals = if goals_only { limit } else { NAMED_GOALS };
         let question = RecallQuestion {
             query,
+            other_words,
             kind: args
                 .kind
                 .map(|kind| MemoryKind::of(kind).unwrap_or(MemoryKind::Perspective)),
@@ -1325,10 +1356,9 @@ fn start(body: &str, chars: usize) -> String {
     start
 }
 
-fn require_cue(question: Option<&str>, subjects: &[String]) -> Result<(), ToolError> {
+fn require_cue(question: bool, subjects: &[String]) -> Result<(), ToolError> {
     // `Proxiima.Query.recallHasCue`.
-    let question = question.map(str::trim).filter(|q| !q.is_empty());
-    if question.is_none() && subjects.is_empty() {
+    if !question && subjects.is_empty() {
         return Err(ToolError::InvalidInput(
             "recall requires a query and/or subjects; Self is not parameterless".into(),
         ));
@@ -1346,7 +1376,7 @@ fn recall_cue_admission_matches_ledger_vectors() {
         .as_array()
         .expect("cue vectors");
     for row in rows {
-        let question = row["in"][0].as_bool().expect("question").then_some("why?");
+        let question = row["in"][0].as_bool().expect("question");
         let subjects: Vec<String> = row["in"][1]
             .as_bool()
             .expect("subjects")
@@ -1415,7 +1445,7 @@ mod tests {
 
     #[test]
     fn empty_cue_is_rejected() {
-        let err = require_cue(None, &[]).expect_err("empty");
+        let err = require_cue(false, &[]).expect_err("empty");
         assert!(err.to_string().contains("not parameterless"));
     }
 
@@ -1442,8 +1472,8 @@ mod tests {
 
     #[test]
     fn question_or_subject_is_enough() {
-        assert!(require_cue(Some("what do I believe"), &[]).is_ok());
-        assert!(require_cue(None, &["00000000-0000-8000-8000-000000000001".into()]).is_ok());
+        assert!(require_cue(true, &[]).is_ok());
+        assert!(require_cue(false, &["00000000-0000-8000-8000-000000000001".into()]).is_ok());
     }
 
     fn read(n: u128, owner: u128, text: &str) -> MemorySnapshot {

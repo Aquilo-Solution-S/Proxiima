@@ -1007,13 +1007,13 @@ configured timeout. `OtherStores::read` takes a `ReadAt`: `Version` answers
 the exact memory asked for, `SeriesHead` the newest version of its series the
 caller may read, and `RemoteMemory::series` names that series.
 `OtherStores::recall` passes a recall's question on: call `core_recall` of that
-store as the caller with the `query`, `kind` and `limit` of `RemoteRecall` and
-`stores` holding that store's number alone, and parse the answer as
+store as the caller with the `query`, `other_words`, `kind` and `limit` of
+`RemoteRecall` and `stores` holding that store's number alone, and parse the answer as
 `RecallOutput`. Pass that number always, also where the tool list of the store
 shows no `stores` just then: without it two stores that read each other would ask
-in a circle. A server of an earlier version refuses the argument and asks no other
-store, so ask that one again without it. A port that does not serve it is named in each recall's
-`unanswered`. Goal evidence
+in a circle. A server of an earlier version refuses `stores` and asks no other
+store, and one refuses `other_words`: ask that one again without what it names. A
+port that does not serve recalls is named in each recall's `unanswered`. Goal evidence
 names a remote memory through the same owner-authorized read. The adapter also
 supplies the stored owner, payload and occurrence time; display text and writer
 attribution do not establish ownership. A Fact carries its occurrence time,

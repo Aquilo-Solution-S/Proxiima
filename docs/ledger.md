@@ -12376,6 +12376,8 @@ a search takes, never what it answers.
 
 **recall turns max** = 12: The most conversation turns matching its question that a recall answers apart from its sketches. Its turns are cut short, so it can show more of them than a search.
 
+**recall wordings** = 2: How many wordings of its question a recall takes: the query, and once the same in other words. People note a thing in the words of that day, and who asks later seldom uses them. Each wording is asked as the query alone would be. What they find stands in turn, the query's best first, each memory once, and shares the places one wording has.
+
 **later turns max** = 2: The most turns a recall adds to those that were said later on the matter of the best one it found. A talk that changes a matter is often near the talk that opened it, not near the question.
 
 **later memories max** = 2: The most places of a recall's sketches that go to memories newer than one of the first matches and near to it: the last ones, and never more than half. A note that changes a matter is often near the note it changes, not near the question.
@@ -12394,7 +12396,7 @@ a search takes, never what it answers.
 
 **spaces max** = 16: The maximum number of search space selectors before deduplication.
 
-**lane concurrency** = 8: The most per-space route lookups, query embeddings and vector statements one search runs at once.
+**lane concurrency** = 8: The most per-space route lookups, query embeddings and vector statements one search runs at once. A recall runs the statements of both its wordings within it, and looks up and embeds each wording as a search of its own, so that neither waits for the other.
 
 **relevance depth max** = 5000: The maximum consumed depth of a relevance cursor.
 

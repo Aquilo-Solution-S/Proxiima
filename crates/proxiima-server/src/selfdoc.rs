@@ -1132,8 +1132,8 @@ fn push_reading(out: &mut String, s: Surface) {
     if s.recall {
         let search_first = if s.search {
             " A sketch is cut short: search before you rely on one. When `has_more`, a search over \
-             the same spaces with `schema_id: \"core/utterance-v1\"` pages through the matches \
-             (`all_spaces: true` where you named none)."
+             the same spaces with `schema_id: \"core/utterance-v1\"` pages through the matches, \
+             one wording at a time (`all_spaces: true` where you named none)."
         } else {
             ""
         };

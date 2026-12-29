@@ -44,6 +44,9 @@ mod turns_by_day;
 #[path = "core_mcp_pg/other_stores.rs"]
 mod other_stores;
 
+#[path = "core_mcp_pg/other_words.rs"]
+mod other_words;
+
 #[path = "core_mcp_pg/forgotten_targets.rs"]
 mod forgotten_targets;
 

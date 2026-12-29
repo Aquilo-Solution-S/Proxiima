@@ -180,6 +180,9 @@ impl RemoteSearch {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteRecall {
     pub query: String,
+    /// The query in other words. A server whose `core_recall` does not take it
+    /// is asked without.
+    pub other_words: Option<String>,
     pub kind: Option<EntityKind>,
     pub limit: u32,
 }

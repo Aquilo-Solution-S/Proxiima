@@ -562,6 +562,38 @@ impl OnlyPage {
         self.hits.truncate(shown);
     }
 
+    /// The rows of two questions in turn, this one's first: their scores are on
+    /// two scales (`Proxiima.Search.recallWordings`). A series both found stands
+    /// once, at its better place and by its newer version: one may have come
+    /// between the two reads.
+    fn in_turn_with(self, other: Self) -> Self {
+        let has_more = self.has_more || other.has_more;
+        let (mut own, mut other) = (self.hits.into_iter(), other.hits.into_iter());
+        let turns = std::iter::from_fn(|| match (own.next(), other.next()) {
+            (None, None) => None,
+            (own, other) => Some(own.into_iter().chain(other)),
+        });
+        let mut places = std::collections::HashMap::new();
+        let mut hits: Vec<Hit> = Vec::new();
+        for hit in turns.flatten() {
+            let place = *places.entry(hit.shown().series).or_insert(hits.len());
+            match hits.get_mut(place) {
+                None => hits.push(hit),
+                Some(found) if found.shown().memory < hit.shown().memory => *found = hit,
+                Some(_) => {}
+            }
+        }
+        Self { hits, has_more }
+    }
+
+    /// Where `shared` lists messages: each at the place of its best copy.
+    fn each_message_once(mut self, shared: &StatementShared<'_>) -> Self {
+        if shared.merges_copies {
+            self.hits = merge_copies(self.hits);
+        }
+        self
+    }
+
     /// As [`Self::cut`], but words said again leave their place to other ones.
     fn choose(&mut self, shown: u32) {
         let shown = usize::try_from(shown).unwrap_or(usize::MAX);

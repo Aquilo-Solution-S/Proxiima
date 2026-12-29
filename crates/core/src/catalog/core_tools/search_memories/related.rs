@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use crate::spiice::spiice0::BAND_SUBSTRING;
 use crate::verbs::query::SearchMode;
 
-use super::conversations::only_page;
+use super::conversations::{every_row, only_page};
 use super::{
     Hit, OnlyPage, PreparedSearch, ResolvedMemorySpace, SearchMemoriesArgs, SearchMemoriesMode,
     SearchMemoryOutput, SpaceSearchResult, Statement, StatementFailure, StatementShared, ToolError,
@@ -43,10 +43,11 @@ pub(super) struct Asked<'a> {
     pub(super) degraded: bool,
 }
 
-/// What the question found in one of a recall's two lists, best first.
+/// What the question found in one of a recall's two lists, best first, with a row
+/// for each stored copy of a message.
 pub(super) struct FirstRead<'a> {
     shared: StatementShared<'a>,
-    page: OnlyPage,
+    rows: OnlyPage,
     /// How many of them the recall shows.
     shown: u32,
 }
@@ -59,13 +60,19 @@ impl<'a> FirstRead<'a> {
         results: Vec<Result<SpaceSearchResult, StatementFailure>>,
         shown: u32,
     ) -> Result<(Self, bool), ToolError> {
-        let (page, degraded) = only_page(&shared, statements, results).await?;
+        let (rows, degraded) = every_row(&shared, statements, results).await?;
         let read = Self {
             shared,
-            page,
+            rows,
             shown,
         };
         Ok((read, degraded))
+    }
+
+    /// Both lists in turn; what is read next is read as for this one.
+    pub(super) fn in_turn_with(mut self, other: Self) -> Self {
+        self.rows = self.rows.in_turn_with(other.rows);
+        self
     }
 }
 
@@ -101,7 +108,8 @@ pub(super) async fn with_related(
 ) -> Result<(OnlyPage, Option<OnlyPage>, bool), ToolError> {
     let later_turns = async {
         let turns = turns?;
-        Some(choose_with_later(&turns.shared, asked, turns.page, turns.shown).await)
+        let page = turns.rows.each_message_once(&turns.shared);
+        Some(choose_with_later(&turns.shared, asked, page, turns.shown).await)
     };
     let (memories, turns) =
         futures::future::join(cut_with_related(asked, memories, places), later_turns).await;
@@ -119,7 +127,7 @@ async fn cut_with_related(
 ) -> Result<(OnlyPage, bool), ToolError> {
     let FirstRead {
         shared,
-        mut page,
+        rows: mut page,
         shown,
     } = memories;
     let Some(best) = page.hits.first().map(Hit::shown) else {

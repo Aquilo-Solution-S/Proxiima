@@ -3,7 +3,7 @@
 use crate::verbs::query::MAX_SEARCH_PAGE_LIMIT;
 use crate::{FactPayload, UtteranceV1};
 
-use super::super::turn::{TurnPlace, merge_copies, turn_place};
+use super::super::turn::{TurnPlace, turn_place};
 use super::{
     LaneArm, ListPosition, MergeKind, OnlyPage, SearchMemoriesArgs, SpaceSearchResult, Statement,
     StatementFailure, StatementShared, ToolError, degrade_unavailable_statements,
@@ -73,6 +73,16 @@ pub(super) fn is_turns(schema_id: &str) -> bool {
 /// after them, and whether any statement fell back to lexical.
 pub(super) async fn only_page(
     shared: &StatementShared<'_>,
+    statements: Vec<Statement>,
+    results: Vec<Result<SpaceSearchResult, StatementFailure>>,
+) -> Result<(OnlyPage, bool), ToolError> {
+    let (rows, degraded) = every_row(shared, statements, results).await?;
+    Ok((rows.each_message_once(shared), degraded))
+}
+
+/// As [`only_page`], with a row for each stored copy of a message.
+pub(super) async fn every_row(
+    shared: &StatementShared<'_>,
     mut statements: Vec<Statement>,
     mut results: Vec<Result<SpaceSearchResult, StatementFailure>>,
 ) -> Result<(OnlyPage, bool), ToolError> {
@@ -110,11 +120,7 @@ pub(super) async fn only_page(
         ),
     };
     let page = OnlyPage {
-        hits: if shared.merges_copies {
-            merge_copies(rows)
-        } else {
-            rows
-        },
+        hits: rows,
         has_more: more_rows,
     };
     Ok((page, degraded))

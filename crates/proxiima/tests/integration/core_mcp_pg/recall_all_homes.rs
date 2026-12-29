@@ -184,8 +184,8 @@ impl OtherStores for NextDoor {
             }
             let home = self.home.get().and_then(|(_, home)| home.upgrade());
             let home = home.ok_or(OtherStoresError::UnknownStore(store))?;
-            let args = json!({"query": asked.query, "kind": asked.kind, "limit": asked.limit,
-                "stores": [store]});
+            let args = json!({"query": asked.query, "other_words": asked.other_words,
+                "kind": asked.kind, "limit": asked.limit, "stores": [store]});
             let down = |error: Box<dyn std::error::Error>| {
                 OtherStoresError::Unavailable(error.to_string())
             };
@@ -266,7 +266,8 @@ async fn a_recall_asks_every_home_by_its_own_recall() -> TestResult {
     let meets = Arc::new(Barrier::new(2));
     *here.model.meets.lock().expect("meets") = Some(meets.clone());
     *here.next_door.meets.lock().expect("meets") = Some(meets);
-    let both = here.recall(json!({"query": question}));
+    let other_words = "who mends the leak";
+    let both = here.recall(json!({"query": question, "other_words": other_words}));
     let both = tokio::time::timeout(Duration::from_secs(20), both).await??;
     let found = shown(&both);
     assert_eq!(found[0], (None, "the boathouse roof leaks"));
@@ -283,13 +284,13 @@ async fn a_recall_asks_every_home_by_its_own_recall() -> TestResult {
     assert_eq!(said, [(Some(1), "The boathouse roof can wait until May")]);
     for home in &homes {
         let texts = home.texts();
-        assert!(
-            texts.iter().any(|text| text.contains(question)),
-            "{texts:?}"
-        );
+        for words in [question, other_words] {
+            assert!(texts.iter().any(|text| text.contains(words)), "{texts:?}");
+        }
     }
     let asked = RemoteRecall {
         query: question.into(),
+        other_words: Some(other_words.into()),
         kind: None,
         limit: 8,
     };

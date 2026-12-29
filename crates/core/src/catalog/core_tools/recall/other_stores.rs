@@ -241,6 +241,7 @@ mod tests {
 
     const ASKED: RemoteRecall = RemoteRecall {
         query: String::new(),
+        other_words: None,
         kind: None,
         limit: 2,
     };

@@ -1,14 +1,19 @@
 //! The question of a recall: the search's own read, without a page after it.
 
+use std::collections::HashMap;
+
+use futures::future::OptionFuture;
+
 use super::conversations::{RECALL_TURNS, TurnSearch, only_page};
 use super::related::{Asked, FirstRead, RelatedPlaces, with_related};
 use super::{
     Hit, LaneArm, OnlyPage, OwnerLane, OwnerRoutePlan, PreparedSearch, RouteRevisions,
     SearchConversations, SearchMemoriesArgs, SearchMemoriesMode, SearchMemoriesSupersession,
-    Statement, StatementShared, ToolCtx, ToolError, effective_body_max_chars, embed_owner_routes,
-    per_space, resolve_owner_routes, resolve_search_spaces, route_revisions, search_statement,
-    shown_hits, statements,
+    SpaceSearchResult, Statement, StatementFailure, StatementShared, ToolCtx, ToolError,
+    effective_body_max_chars, embed_owner_routes, per_space, resolve_owner_routes,
+    resolve_search_spaces, route_revisions, search_statement, shown_hits, statements,
 };
+use crate::engine::AuthorizedSearchOwner;
 use crate::engine::row_reader::RowReader;
 use crate::verbs::query::{SearchMode, SearchOrder, SearchTimeBasis, TagMatch};
 use crate::{GoalHandle, GoalId, MemoryId, MemoryKind, NeighborEdges, OwnerId};
@@ -21,6 +26,8 @@ use super::super::turn::{TurnPlace, turn_place};
 pub(in super::super) struct RecallQuestion<'a> {
     /// As `validate_search_query` answers it.
     pub(in super::super) query: &'a str,
+    /// The question once more in other words, as `query` is answered.
+    pub(in super::super) other_words: Option<&'a str>,
     pub(in super::super) kind: Option<MemoryKind>,
     pub(in super::super) limit: u32,
     /// `false` where the recall reads them for the Goals they motivate alone.
@@ -82,6 +89,158 @@ struct Routed {
     revisions: RouteRevisions,
 }
 
+/// One wording of the question, ready to be asked.
+struct Wording {
+    routed: Routed,
+    memories: PreparedSearch,
+    goals: PreparedSearch,
+    /// `None` where the recall shows no turns.
+    turns: Option<PreparedSearch>,
+}
+
+/// What every wording of a question reads in.
+#[derive(Clone, Copy)]
+struct Reads<'a> {
+    ctx: &'a ToolCtx,
+    memories: &'a SearchMemoriesArgs,
+    goals: &'a SearchMemoriesArgs,
+    turns: Option<&'a TurnSearch>,
+    authorized: &'a HashMap<OwnerId, AuthorizedSearchOwner>,
+    goal_reader: Option<&'a RowReader<'a>>,
+}
+
+/// What a wording found.
+struct Found<'a> {
+    memories: FirstRead<'a>,
+    turns: Option<FirstRead<'a>>,
+    /// Whether these two miss what vectors would have found.
+    degraded: bool,
+    goals: OnlyPage,
+    goals_degraded: bool,
+}
+
+impl Found<'_> {
+    /// What both wordings found, in turn (`Proxiima.Search.recallWordings`).
+    fn in_turn_with(self, other: Self) -> Self {
+        Self {
+            memories: self.memories.in_turn_with(other.memories),
+            turns: self
+                .turns
+                .zip(other.turns)
+                .map(|(own, other)| own.in_turn_with(other)),
+            degraded: self.degraded || other.degraded,
+            goals: self.goals.in_turn_with(other.goals),
+            goals_degraded: self.goals_degraded || other.goals_degraded,
+        }
+    }
+}
+
+/// How the three lists of a wording are read.
+struct Lists<'a> {
+    memories: StatementShared<'a>,
+    /// Beside the most turns the recall shows.
+    turns: Option<(StatementShared<'a>, u32)>,
+    goals: StatementShared<'a>,
+}
+
+impl<'a> Reads<'a> {
+    fn lists(self, wording: &'a Wording) -> Lists<'a> {
+        let memories = StatementShared {
+            ctx: self.ctx,
+            args: self.memories,
+            prepared: &wording.memories,
+            authorized: self.authorized,
+            revisions: &wording.routed.revisions,
+            merges_copies: false,
+            goals: None,
+        };
+        let turns = |(turns, prepared): (&'a TurnSearch, _)| {
+            let shared = StatementShared {
+                args: &turns.args,
+                prepared,
+                merges_copies: true,
+                ..memories
+            };
+            (shared, turns.shown)
+        };
+        Lists {
+            memories,
+            turns: self.turns.zip(wording.turns.as_ref()).map(turns),
+            goals: StatementShared {
+                args: self.goals,
+                prepared: &wording.goals,
+                goals: self.goal_reader,
+                ..memories
+            },
+        }
+    }
+
+    /// Every statement of `wording`: for its memories, its turns, its Goals.
+    fn statements(
+        self,
+        wording: &'a Wording,
+    ) -> impl Iterator<Item = (StatementShared<'a>, &'a Statement)> {
+        let Lists {
+            memories,
+            turns,
+            goals,
+        } = self.lists(wording);
+        let turns = turns.map(|(shared, _)| shared);
+        let asked = std::iter::once(memories).chain(turns);
+        let each = |shared| {
+            let statements = wording.routed.statements.iter();
+            statements.map(move |statement| (shared, statement))
+        };
+        let goals = wording
+            .routed
+            .goal_statements
+            .iter()
+            .map(move |s| (goals, s));
+        asked.flat_map(each).chain(goals)
+    }
+
+    /// What the `results` of [`Self::statements`] hold.
+    async fn found(
+        self,
+        wording: &'a Wording,
+        mut results: Vec<Result<SpaceSearchResult, StatementFailure>>,
+    ) -> Result<Found<'a>, ToolError> {
+        let Lists {
+            memories,
+            turns,
+            goals,
+        } = self.lists(wording);
+        let Routed {
+            statements,
+            goal_statements,
+            ..
+        } = &wording.routed;
+        let goal_results = results.split_off(results.len() - goal_statements.len());
+        let turn_results = results.split_off(statements.len());
+        let (goals, goals_degraded) =
+            only_page(&goals, goal_statements.clone(), goal_results).await?;
+        let shown = wording.memories.limit;
+        let (memories, mut degraded) =
+            FirstRead::of(memories, statements.clone(), results, shown).await?;
+        let turns = match turns {
+            Some((shared, shown)) => {
+                let (turns, fell_back) =
+                    FirstRead::of(shared, statements.clone(), turn_results, shown).await?;
+                degraded |= fell_back;
+                Some(turns)
+            }
+            None => None,
+        };
+        Ok(Found {
+            memories,
+            turns,
+            degraded,
+            goals,
+            goals_degraded,
+        })
+    }
+}
+
 impl RecallQuestion<'_> {
     pub(in super::super) async fn ask(&self, ctx: &ToolCtx) -> Result<RecallAnswer, ToolError> {
         let query = self.query;
@@ -108,86 +267,65 @@ impl RecallQuestion<'_> {
             .and_then(|_| spaces.first())
             .map(|space| space.owner);
         let goals = self.goal_reader(owner);
-        let Routed {
-            statements,
-            goal_statements,
-            revisions,
-        } = self
-            .routed(ctx, &spaces, goals.as_ref(), args.all_spaces)
-            .await?;
-
-        let prepared = PreparedSearch {
-            query: Some(query.to_owned()),
-            since: None,
-            until: None,
-            body_max_chars: effective_body_max_chars(None),
-            limit: self.limit,
-        };
-        let memories = StatementShared {
+        let turns = turn_search.as_ref();
+        let worded = |words| self.worded(ctx, words, &spaces, goals.as_ref(), turns);
+        // The other words are the same question, so it is asked as the first is.
+        let other = OptionFuture::from(self.other_words.map(worded));
+        let (own, other) = futures::future::join(worded(query), other).await;
+        let (own, other) = (own?, other.transpose()?);
+        let reads = Reads {
             ctx,
-            args: &args,
-            prepared: &prepared,
+            memories: &args,
+            goals: &goal_args,
+            turns,
             authorized: &authorized,
-            revisions: &revisions,
-            merges_copies: false,
-            goals: None,
+            goal_reader: goals.as_ref(),
         };
-        let goal_prepared = PreparedSearch {
-            limit: self.goals_read,
-            ..prepared.clone()
-        };
-        let goals = StatementShared {
-            args: &goal_args,
-            prepared: &goal_prepared,
-            goals: goals.as_ref(),
-            ..memories
-        };
-        let turn_prepared = turn_search.as_ref().map(|turns| PreparedSearch {
-            limit: turns.args.limit,
-            ..prepared.clone()
+        let asks = [Some(&own), other.as_ref()].into_iter().flatten();
+        let asks = asks.flat_map(|wording| reads.statements(wording));
+        // One limit for both: they are one search (`Proxiima.Search.laneConcurrency`).
+        let asks = asks.map(|(shared, statement)| async move {
+            search_statement(&shared, statement, None).await
         });
-        let turns = turn_search
-            .as_ref()
-            .zip(turn_prepared.as_ref())
-            .map(|(turns, prepared)| StatementShared {
-                args: &turns.args,
-                prepared,
-                merges_copies: true,
-                ..memories
-            });
-        let asked = std::iter::once(&memories).chain(&turns);
-        let mut results = per_space(
-            asked
-                .flat_map(|shared| statements.iter().map(move |statement| (shared, statement)))
-                .chain(goal_statements.iter().map(|statement| (&goals, statement)))
-                .map(|(shared, statement)| search_statement(shared, statement, None))
-                .collect::<Vec<_>>(),
-        )
-        .await;
-        let goal_results = results.split_off(results.len() - goal_statements.len());
-        let turn_results = results.split_off(statements.len());
-        let (goals, goals_degraded) = only_page(&goals, goal_statements, goal_results).await?;
-        let (memories, mut degraded) =
-            FirstRead::of(memories, statements.clone(), results, self.limit).await?;
-        let turns = match (turns, &turn_search) {
-            (Some(shared), Some(search)) => {
-                let (turns, fell_back) =
-                    FirstRead::of(shared, statements, turn_results, search.shown).await?;
-                degraded |= fell_back;
-                Some(turns)
-            }
-            _ => None,
-        };
+        let mut results = per_space(asks.collect()).await;
+        let others = results.split_off(reads.statements(&own).count());
+        let mut found = reads.found(&own, results).await?;
+        if let Some(other) = &other {
+            found = found.in_turn_with(reads.found(other, others).await?);
+        }
         let asked = Asked {
             query,
             spaces: &spaces,
-            degraded,
+            degraded: found.degraded,
         };
         let (memories, turns, degraded) =
-            with_related(asked, memories, self.related_places(), turns).await?;
+            with_related(asked, found.memories, self.related_places(), found.turns).await?;
         // Last: the memories' own second reads do not depend on the Goals'.
-        let degraded = degraded || goals_degraded;
-        Ok(RecallAnswer::of(&memories, turns, &goals, degraded))
+        let degraded = degraded || found.goals_degraded;
+        Ok(RecallAnswer::of(&memories, turns, &found.goals, degraded))
+    }
+
+    async fn worded(
+        &self,
+        ctx: &ToolCtx,
+        words: &str,
+        spaces: &[ResolvedMemorySpace],
+        goals: Option<&RowReader<'_>>,
+        turns: Option<&TurnSearch>,
+    ) -> Result<Wording, ToolError> {
+        let prepared = |limit| PreparedSearch {
+            query: Some(words.to_owned()),
+            since: None,
+            until: None,
+            body_max_chars: effective_body_max_chars(None),
+            limit,
+        };
+        Ok(Wording {
+            routed: self.routed(ctx, words, spaces, goals).await?,
+            memories: prepared(self.limit),
+            goals: prepared(self.goals_read),
+            turns: turns.map(|turns| prepared(turns.args.limit)),
+        })
     }
 
     /// The statements for the memories of `spaces` and for the Goals `goals`
@@ -196,14 +334,15 @@ impl RecallQuestion<'_> {
     async fn routed(
         &self,
         ctx: &ToolCtx,
+        words: &str,
         spaces: &[ResolvedMemorySpace],
         goals: Option<&RowReader<'_>>,
-        every_space: bool,
     ) -> Result<Routed, ToolError> {
         // Recall always asks for Hybrid; a space that cannot have it answers
         // lexically, and the answer says so.
         const MODE: SearchMode = SearchMode::Hybrid;
-        let query = Some(self.query);
+        let query = Some(words);
+        let every_space = self.space.is_none();
         let asked = |owner| spaces.iter().any(|space| space.owner == owner);
         let owners = goals.map_or(&[][..], RowReader::owners);
         let mut read = spaces.to_vec();
@@ -215,11 +354,9 @@ impl RecallQuestion<'_> {
             .filter(|owner| read.iter().all(|space| space.owner != **owner))
             .map(|owner| space_of(ctx, *owner))
             .collect();
-        let (read, only_share) = futures::future::try_join(
-            resolve_owner_routes(ctx, MODE, query, read, every_space, false),
-            resolve_owner_routes(ctx, MODE, query, only_share, true, false),
-        )
-        .await?;
+        // One after the other, so that both keep to `Proxiima.Search.laneConcurrency`.
+        let read = resolve_owner_routes(ctx, MODE, query, read, every_space, false).await?;
+        let only_share = resolve_owner_routes(ctx, MODE, query, only_share, true, false).await?;
         let mut revisions = route_revisions(&read.plans);
         revisions.extend(route_revisions(&only_share.plans));
         let mut lanes = embed_owner_routes(MODE, query, read).await?;
@@ -331,6 +468,7 @@ mod tests {
         let places = |shows_memories| {
             RecallQuestion {
                 query: "who minds the hut",
+                other_words: None,
                 kind: None,
                 limit: 16,
                 shows_memories,

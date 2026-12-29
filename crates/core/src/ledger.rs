@@ -1185,6 +1185,10 @@ macro_rules! ledger {
     (Proxiima.Search.recallTurnsMax) => {
         12
     };
+    // How many wordings of its question a recall takes: the query, and once the same in other words. People note a thing in the words of that day, and who asks later seldom uses them. Each wording is asked as the query alone would be. What they find stands in turn, the query's best first, each memory once, and shares the places one wording has.
+    (Proxiima.Search.recallWordings) => {
+        2
+    };
     // The most turns a recall adds to those that were said later on the matter of the best one it found. A talk that changes a matter is often near the talk that opened it, not near the question.
     (Proxiima.Search.laterTurnsMax) => {
         2
@@ -1221,7 +1225,7 @@ macro_rules! ledger {
     (Proxiima.Search.spacesMax) => {
         16
     };
-    // The most per-space route lookups, query embeddings and vector statements one search runs at once.
+    // The most per-space route lookups, query embeddings and vector statements one search runs at once. A recall runs the statements of both its wordings within it, and looks up and embeds each wording as a search of its own, so that neither waits for the other.
     (Proxiima.Search.laneConcurrency) => {
         8
     };

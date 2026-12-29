@@ -2409,8 +2409,9 @@ mod other_stores {
     use futures::future::BoxFuture;
 
     use super::super::{
-        MemoryKind, Page, SearchMemoriesMode, SearchMemoriesOutput, SearchMemoriesSupersession,
-        SearchMemoriesTool, SearchMemoryOutput, SearchRanking, UnansweredStore, merge_store_hits,
+        Listed, MemoryKind, OnlyPage, Page, SearchMemoriesMode, SearchMemoriesOutput,
+        SearchMemoriesSupersession, SearchMemoriesTool, SearchMemoryOutput, SearchRanking,
+        StoredTurn, Turn, UnansweredStore, merge_copies, merge_store_hits,
     };
     use crate::catalog::core_tools::memory_spaces::ResolvedMemorySpace;
     use crate::storage_ports::other_stores::{
@@ -2453,6 +2454,81 @@ mod other_stores {
             citation: None,
             copies: Vec::new(),
         }
+    }
+
+    /// Two questions' rows stand in turn, the first one's first. What both found
+    /// stands once at its better place, by its newer version where one came between
+    /// the two reads.
+    #[test]
+    fn the_rows_of_two_questions_stand_in_turn() {
+        let page = |rows: &[(u128, u128)], has_more| {
+            let hit = |&(series, memory)| {
+                Listed::new(SearchMemoryOutput {
+                    series: uuid::Uuid::from_u128(series),
+                    memory: uuid::Uuid::from_u128(memory),
+                    ..local_hit()
+                })
+            };
+            let hits = rows.iter().map(hit).collect();
+            OnlyPage { hits, has_more }
+        };
+        let own = [(1, 1), (2, 2), (3, 3)];
+        let other = [(4, 4), (1, 1), (3, 30), (5, 5), (6, 6)];
+        for (own, other, joint) in [
+            (&own[..], &other[..], &[1, 4, 2, 30, 5, 6][..]),
+            (&other, &own, &[4, 1, 2, 30, 5, 6]),
+            (&own, &[], &[1, 2, 3]),
+        ] {
+            for more in [[false, false], [true, false], [false, true]] {
+                let found = page(own, more[0]).in_turn_with(page(other, more[1]));
+                let memories = found.hits.iter().map(|hit| hit.shown().memory.as_u128());
+                assert_eq!(memories.collect::<Vec<_>>(), joint);
+                assert_eq!(found.has_more, more.contains(&true));
+            }
+        }
+    }
+
+    /// Each wording can find another copy of a message: the entry names both, and
+    /// stands where the first one does.
+    #[test]
+    fn two_questions_put_their_copies_of_a_message_together() {
+        let page = |rows: &[(u128, &str)]| {
+            let hit = |&(memory, conversation): &(u128, &str)| {
+                let memory = uuid::Uuid::from_u128(memory);
+                let shown = SearchMemoryOutput {
+                    series: memory,
+                    memory,
+                    ..local_hit()
+                };
+                let turn = Turn {
+                    speaker: crate::Speaker::User,
+                    conversation_id: conversation.into(),
+                    tool: Some("Codex".into()),
+                    said_at: Some(time::OffsetDateTime::UNIX_EPOCH),
+                };
+                Listed::turn(
+                    shown,
+                    StoredTurn {
+                        memory,
+                        owner: crate::OwnerId::new(uuid::Uuid::from_u128(4)),
+                        turn,
+                        text: "Ana keeps the keys".into(),
+                    },
+                )
+            };
+            OnlyPage {
+                hits: rows.iter().map(hit).collect(),
+                has_more: false,
+            }
+        };
+        let own = page(&[(2, "codex/b")]);
+        let joint = own.in_turn_with(page(&[(3, "codex/c"), (1, "codex/a"), (2, "codex/b")]));
+        let mut messages = merge_copies(joint.hits);
+        assert_eq!(messages.len(), 1);
+        let (shown, copies) = messages.remove(0).into_parts();
+        assert_eq!(shown.memory.as_u128(), 1, "the one stored first");
+        let copies = copies.iter().map(|copy| copy.memory.as_u128());
+        assert_eq!(copies.collect::<Vec<_>>(), [2, 3]);
     }
 
     /// The three scores, long and tiny ones too, read back near the ones held.
