@@ -10930,13 +10930,18 @@ stateDiagram-v2
 
 - seriesHandle
 - createdAt
-- occurredAt
+- observedAt
 - admissionId
 
-**Search time basis**: Search windows and recency use creation time by default or observation time for local Facts.
+**Search time basis**: The clock of a search's window and of its order of recency: the day a memory is about, which is the default, or the day it was stored.
 
-- created
 - observed
+- created
+
+**Clock time**: The time of a memory that a clock reads.
+
+- occurrence: When a Fact happened or was said.
+- storing: When the memory was stored.
 
 **Ascending page key**: A page's ordered keys are compared oldest first.
 
@@ -11222,10 +11227,19 @@ stateDiagram-v2
 
 - asks remote stores: A page past the newest row, a continuation that reuses the local cursor or a listing that skips its newest rows, asks no remote store; only the first page asks them for hits.
 
+| search time basis | occurs | clock time |
+| --- | --- | --- |
+| observed | yes | occurrence |
+| observed | no | storing |
+| created | yes | storing |
+| created | no | storing |
+
+- clock time: The time a clock reads of a memory with or without an occurrence, which Facts alone have (`Proxiima.Memory.occurrenceSource`).
+
 | search time basis | search recency keys |
 | --- | --- |
+| observed | \[observedAt, admissionId] |
 | created | \[createdAt, admissionId] |
-| observed | \[occurredAt, admissionId] |
 
 - search recency keys: A recency search resumes by the selected timestamp and then by admission ID.
 
@@ -11594,6 +11608,14 @@ stateDiagram-v2
 | leftOut | no |
 
 - question reads schema: Recall's question search reads the memories of a schema only when it is a search surface declared searched.
+
+✓ **every memory has a day**: What happened in a week includes what was concluded in it: a memory that did not happen counts on the day it was stored, so no kind is outside every window.
+
+`Proxiima.Query.clockTime Proxiima.Query.SearchTimeBasis.observed false = Proxiima.Query.ClockTime.storing`
+
+✓ **the storing clock reads no occurrence**: A reader who takes up what was stored since it last read asks for that clock, and no backdated Fact escapes it.
+
+`∀ (occurs : Bool), Proxiima.Query.clockTime Proxiima.Query.SearchTimeBasis.created occurs = Proxiima.Query.ClockTime.storing`
 
 ✓ **search recency breaks ties**: Both clocks break timestamp ties by exact admission, including batched imports.
 
@@ -12101,9 +12123,10 @@ lists a whole window takes a few pages, not one per `pageSizeMax` rows.
 
 ### A turn answers for the day it was said
 
-A search with a query is the question of what was said. A listing is how a
-reader takes up what was stored since it last read, so it keeps the clock it
-is asked for.
+A search with a query is the question of what was said, so a turn whose time
+nobody sent stands apart from the days it can be asked for. This holds for the
+day a memory is about (`Proxiima.Query.SearchTimeBasis.observed`); by the day of
+storing every turn has one.
 
 ### Why `spacesMax` bounds a list and not a reader
 
@@ -12457,15 +12480,6 @@ a search takes, never what it answers.
 
 - search kind: The kind a search of memories may ask for is a Memory layer. A Goal is none of them: a recall asks the same search for Goals by itself, so they never stand among the memories of a page.
 
-| ranked | asked | turn time basis |
-| --- | --- | --- |
-| yes | created | observed |
-| yes | observed | observed |
-| no | created | created |
-| no | observed | observed |
-
-- turn time basis: The clock a search bounds and orders conversation turns by: with a query the time each was said, whatever the request asks for its other memories.
-
 | ranked | windowed | time sent | window holds turn |
 | --- | --- | --- | --- |
 | yes | yes | yes | yes |
@@ -12477,7 +12491,7 @@ a search takes, never what it answers.
 | no | no | yes | yes |
 | no | no | no | yes |
 
-- window holds turn: Whether a window can hold a turn. A turn sent without a time was said on no known day, so a search with a query and a window leaves it out rather than count the day it was stored.
+- window holds turn: Whether a window of observed time can hold a turn. A turn sent without a time was said on no known day, so a search with a query and a window leaves it out rather than count the day it was stored.
 
 | ranked | time sent | stands after dated turns |
 | --- | --- | --- |
@@ -12486,7 +12500,7 @@ a search takes, never what it answers.
 | no | yes | no |
 | no | no | no |
 
-- stands after dated turns: Whether a turn stands after every dated one when turns are listed newest first. A search with a query puts a turn sent without a time there, as a recall does (`Proxiima.Query.standsBefore`); a listing keeps its own clock.
+- stands after dated turns: Whether a turn stands after every dated one when turns are listed newest first by observed time. A search with a query puts a turn sent without a time there, as a recall does (`Proxiima.Query.standsBefore`); a listing puts it on the day it was stored.
 
 | ranked | owner readable | shows next turn |
 | --- | --- | --- |
@@ -12778,14 +12792,6 @@ stateDiagram-v2
 ✓ **search kind eq memory kind**: Search kinds are the Memory layers.
 
 `∀ (kind : Proxiima.Memory.EntityKind), Proxiima.Search.searchKind kind = Proxiima.Memory.memoryKind kind`
-
-✓ **a ranked search reads turns by the time said**: A question for last week is about what was said last week, however late it was stored.
-
-`∀ (asked : Proxiima.Query.SearchTimeBasis), Proxiima.Search.turnTimeBasis true asked = Proxiima.Query.SearchTimeBasis.observed`
-
-✓ **a listing keeps its clock**: A listing answers the clock it is asked for.
-
-`∀ (asked : Proxiima.Query.SearchTimeBasis), Proxiima.Search.turnTimeBasis false asked = asked`
 
 ✓ **no window holds every turn**: Without a window a search finds a turn whether or not its time was sent.
 

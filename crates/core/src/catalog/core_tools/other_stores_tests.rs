@@ -246,6 +246,7 @@ async fn valid_inventories_route_each_selected_remote_once_in_request_order() {
             tags: Vec::new(),
             tag_match: crate::verbs::query::TagMatch::Any,
             mode: crate::verbs::query::SearchMode::Lexical,
+            time_basis: crate::verbs::query::SearchTimeBasis::Observed,
             since: None,
             until: None,
             order: crate::verbs::query::SearchOrder::Relevance,

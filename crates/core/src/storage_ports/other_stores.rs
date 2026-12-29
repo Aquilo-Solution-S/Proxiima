@@ -16,7 +16,9 @@ use uuid::Uuid;
 
 use crate::catalog::core_tools::memory_spaces::ResolvedMemorySpace;
 use crate::catalog::core_tools::turn::{Turn, TurnCopy};
-use crate::verbs::query::{EntityKind, SearchMode, SearchOrder, SupersessionStatus, TagMatch};
+use crate::verbs::query::{
+    EntityKind, SearchMode, SearchOrder, SearchTimeBasis, SupersessionStatus, TagMatch,
+};
 use crate::{AuthzContext, EdgeKind, NextTurn, OwnerId, SchemaVersion, WriterAttribution};
 
 /// How long a search waits for one other store before reporting it as
@@ -132,12 +134,10 @@ pub struct RemoteSearch {
     pub tag_match: TagMatch,
     /// Requested mode; each store resolves its own embedding availability.
     pub mode: SearchMode,
-    /// The window. With a `query` and the turns' `schema_id`, `since`,
-    /// `until` and recency order mean the time a turn was said, and a turn
-    /// sent without a time is in no window (`Proxiima.Search.turnTimeBasis`,
-    /// `Proxiima.Search.windowHoldsTurn`). With `order=recency` such a turn
-    /// stands after every dated one, also when no window is set
-    /// (`Proxiima.Search.standsAfterDatedTurns`).
+    /// The clock of the window and of recency order, which
+    /// [`Self::time_of`] reads.
+    pub time_basis: SearchTimeBasis,
+    /// The first and the last instant of the window, both inside.
     pub since: Option<time::OffsetDateTime>,
     pub until: Option<time::OffsetDateTime>,
     pub order: SearchOrder,
@@ -151,6 +151,27 @@ pub struct RemoteSearch {
     pub body_max_chars: usize,
     /// Which one-hop edges touching this store's hits to return.
     pub neighbor_edges: crate::NeighborEdges,
+}
+
+impl RemoteSearch {
+    /// The time the window and the order of recency read of a memory, with
+    /// its `turn` where it is one. `None` for a turn that no window holds and
+    /// that stands after every other hit: a query on the observed clock asks
+    /// for the time said, and nobody sent one
+    /// (`Proxiima.Search.windowHoldsTurn`,
+    /// `Proxiima.Search.standsAfterDatedTurns`).
+    #[must_use]
+    pub fn time_of(
+        &self,
+        turn: Option<&Turn>,
+        occurred_at: Option<time::OffsetDateTime>,
+        created_at: time::OffsetDateTime,
+    ) -> Option<time::OffsetDateTime> {
+        match (self.time_basis, turn) {
+            (SearchTimeBasis::Observed, Some(turn)) if self.query.is_some() => turn.said_at,
+            (clock, _) => Some(clock.time_of(occurred_at, created_at)),
+        }
+    }
 }
 
 /// One store's answer, including lexical fallback even when it found no hits.

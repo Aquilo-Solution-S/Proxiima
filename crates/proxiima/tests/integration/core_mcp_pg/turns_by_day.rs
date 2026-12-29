@@ -92,11 +92,7 @@ async fn a_window_reads_turns_by_the_day_said() -> TestResult {
     let named = with(search.clone(), &json!({"schema_id": TURNS}));
     let week = json!({"since": from_now(-10), "until": from_now(-4)});
     let since_yesterday = json!({"since": from_now(-2), "until": from_now(1)});
-    for asked in [
-        json!({}),
-        json!({"time_basis": "created"}),
-        json!({"time_basis": "observed"}),
-    ] {
+    for asked in [json!({}), json!({"time_basis": "observed"})] {
         let asked_week = with(week.clone(), &asked);
         let found = env.call(SEARCH, with(search.clone(), &asked_week)).await?;
         assert_eq!(
@@ -120,6 +116,23 @@ async fn a_window_reads_turns_by_the_day_said() -> TestResult {
         );
         assert_eq!(handles(&found["memories"]), [note.as_str()], "{asked}");
     }
+
+    // Asked for the day each was stored, the search holds them all today.
+    let stored = json!({"time_basis": "created"});
+    let asked = with(with(search.clone(), &week), &stored);
+    let found = env.call(SEARCH, asked).await?;
+    assert_eq!(
+        handles(&found["conversations"]["turns"]),
+        [""; 0],
+        "{found}"
+    );
+    let asked = with(with(search.clone(), &since_yesterday), &stored);
+    let found = env.call(SEARCH, asked).await?;
+    assert_eq!(
+        handles(&found["conversations"]["turns"]).len(),
+        3,
+        "{found}"
+    );
 
     // Without a window the turn without a time is found too.
     let found = env.call(SEARCH, search.clone()).await?;
@@ -149,26 +162,52 @@ async fn a_window_reads_turns_by_the_day_said() -> TestResult {
         [yesterday.as_str(), last_week.as_str()]
     );
 
-    // A bound finer than the store's clock is refused for turns, which go by
-    // the time said, and stands for a note's own clock.
-    let fine = json!({"since": "2020-01-01T00:00:00.0000000001Z"});
-    for asked in [search.clone(), named.clone()] {
-        let refused = env.call(SEARCH, with(asked, &fine)).await;
-        let why = refused.expect_err("an over-long fraction").to_string();
-        assert!(why.contains("at most nine fractional"), "{why}");
+    // A bound finer than a parsed time is refused rather than cut.
+    for asked in [
+        json!({"since": "2020-01-01T00:00:00.0000000001Z"}),
+        json!({"until": "2020-01-01.00:00:00.0000000001Z"}),
+    ] {
+        for clock in [&json!({}), &stored] {
+            let asked = with(with(search.clone(), &asked), clock);
+            let refused = env.call(SEARCH, asked.clone()).await;
+            let why = refused.expect_err("an over-long fraction").to_string();
+            assert!(why.contains("at most nine fractional"), "{asked}: {why}");
+        }
     }
-    let notes = with(search.clone(), &json!({"schema_id": "core/agent-note-v1"}));
-    let found = env.call(SEARCH, with(notes, &fine)).await?;
-    assert_eq!(handles(&found["memories"]), [note.as_str()], "{found}");
 
-    // A listing keeps the clock it asks for: here, when each was stored.
-    let listing = json!({"order": "recency", "schema_id": TURNS, "since": from_now(-1)});
-    let listed = env.call(SEARCH, listing).await?;
+    // A listing puts a turn sent without a time on the day it was stored, and
+    // lists by the storing alone where that is asked for.
+    let listing = json!({"order": "recency", "schema_id": TURNS});
+    let listed = env.call(SEARCH, listing.clone()).await?;
+    assert_eq!(
+        handles(&listed["memories"]),
+        [&undated_too, &undated, &yesterday, &last_week].map(String::as_str),
+        "{listed}"
+    );
+    let since = with(listing, &json!({"since": from_now(-1)}));
+    let listed = env.call(SEARCH, with(since, &stored)).await?;
     assert_eq!(
         handles(&listed["memories"]),
         [undated_too, undated, last_week, yesterday],
         "{listed}"
     );
+    env.shutdown().await;
+    Ok(())
+}
+
+/// However long ago a turn was said, it comes before one said on no known day,
+/// here one stored after it.
+#[tokio::test]
+async fn an_undated_turn_comes_after_the_oldest_dated_one() -> TestResult {
+    let env = Env::new("proxiima_turns_undated_last").await?;
+    let mut ancient = turn("codex/a", "user", "ferry of the ancients", None);
+    ancient["observed_at"] = json!("0000-01-01T00:00:00Z");
+    let ancient = handle_of(&env.call(SAY, ancient).await?)?;
+    let undated = say(&env, "codex/b", "user", "ferry at dusk", None).await?;
+    let undated_too = say(&env, "codex/c", "user", "ferry at dawn", None).await?;
+    let page = json!({"query": "ferry", "mode": "lexical", "schema_id": TURNS,
+                      "order": "recency", "limit": 1});
+    assert_eq!(paged(&env, page).await?, [ancient, undated_too, undated]);
     env.shutdown().await;
     Ok(())
 }

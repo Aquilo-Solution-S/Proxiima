@@ -424,6 +424,9 @@ fn fan_query() -> SpaceVector {
     .expect("matching query width")
 }
 
+/// The schema whose memories [`seed_fan`] writes as Abstractions.
+const CONCLUSION: &str = "core/agent-derivation-v1";
+
 /// `count` Facts of `schema`, their one chunk `first + step·i` degrees from
 /// [`fan_query`], returned nearest first. `marks` of its components are positive
 /// and too small to move its score: each puts its signature one step farther.
@@ -435,21 +438,44 @@ async fn seed_fan(
     (first, step): (f64, f64),
     marks: i32,
 ) -> Result<Vec<Uuid>, sqlx::Error> {
+    let kind = if schema == CONCLUSION {
+        "abstraction"
+    } else {
+        "fact"
+    };
     let mut tx = pg.pool_for_tests().begin().await?;
     // Raw INSERTs on purpose: bulk volume; the write path admits one Fact per call.
     let fan: Vec<Uuid> = sqlx::query_scalar(
         "INSERT INTO proxiima_core.memory_head (handle, kind, schema_id, owner_id, t)
-         SELECT uuidv7(), 'fact', $1, $2, uuidv7() FROM generate_series(1, $3)
+         SELECT uuidv7(), $4::proxiima_core.memory_kind, $1, $2, uuidv7()
+           FROM generate_series(1, $3)
          RETURNING t",
     )
     .bind(schema)
     .bind(owner.into_inner())
     .bind(count)
+    .bind(kind)
     .fetch_all(&mut *tx)
     .await?;
+    // An Abstraction has a content and an origin, and no occurrence.
     sqlx::query(
-        "INSERT INTO proxiima_core.memory (handle, t, kind, owner_id, schema_id, occurred_at, \"by\")
-         SELECT h.handle, h.t, 'fact', h.owner_id, h.schema_id, now(), h.owner_id
+        "INSERT INTO proxiima_core.content (content_id, owner_id, schema_id, content_hash)
+         SELECT h.t, h.owner_id, h.schema_id, uuid_send(h.t) || uuid_send(h.handle)
+           FROM proxiima_core.memory_head h WHERE h.t = ANY($1) AND h.kind <> 'fact'",
+    )
+    .bind(&fan)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO proxiima_core.memory
+                (handle, t, kind, owner_id, schema_id, content_id, occurred_at, origins, \"by\")
+         SELECT h.handle, h.t, h.kind, h.owner_id, h.schema_id,
+                CASE WHEN h.kind <> 'fact' THEN h.t END,
+                CASE WHEN h.kind = 'fact' THEN now() END,
+                CASE WHEN h.kind = 'fact' THEN '{}'
+                     ELSE ARRAY(SELECT f.t FROM proxiima_core.memory f
+                                 WHERE f.owner_id = h.owner_id AND f.kind = 'fact' LIMIT 1)
+                END, h.owner_id
            FROM proxiima_core.memory_head h WHERE h.t = ANY($1)",
     )
     .bind(&fan)
@@ -724,6 +750,7 @@ async fn a_filter_narrows_the_memories_before_the_candidate_window() -> TestResu
     seed_fan(&pg, owner, note, NEARER, (1.0, 0.001), 8).await?;
     apart().await;
     let left = seed_fan(&pg, owner, note, 5, (20.0, 2.0), 8).await?;
+    let concluded = seed_fan(&pg, owner, CONCLUSION, 1, (35.0, 1.0), 8).await?;
     apart().await;
     seed_fan(&pg, owner, note, NEARER, (1.0, 0.001), 8).await?;
     // The nearer ones carry one of the two tags.
@@ -734,16 +761,18 @@ async fn a_filter_narrows_the_memories_before_the_candidate_window() -> TestResu
     .bind(&left)
     .execute(pool)
     .await?;
-    let (first, last, said): (
+    let (first, last, said, concluded_at): (
+        time::OffsetDateTime,
         time::OffsetDateTime,
         time::OffsetDateTime,
         time::OffsetDateTime,
     ) = sqlx::query_as(
         "SELECT min(proxiima_core.memory_created_at(t)), max(proxiima_core.memory_created_at(t)),
-                min(occurred_at)
+                min(occurred_at), proxiima_core.memory_created_at($2)
            FROM unnest($1::uuid[]) t JOIN proxiima_core.memory USING (t)",
     )
     .bind(&left)
+    .bind(concluded[0])
     .fetch_one(pool)
     .await?;
     sqlx::query("ANALYZE proxiima_core.embeddings, proxiima_core.memory, proxiima_core.memory_head, proxiima_core.projection")
@@ -762,36 +791,52 @@ async fn a_filter_narrows_the_memories_before_the_candidate_window() -> TestResu
         tag_match,
         ..all.clone()
     };
-    let observed = MemorySearchRequest {
-        time_basis: SearchTimeBasis::Observed,
-        kind: Some(EntityKind::Fact),
-        ..all.clone()
+    // What was concluded that day is in the day's window beside its Facts.
+    let that_day = [left.clone(), concluded].concat();
+    let conclusions = MemorySearchProjection {
+        schema_id: SchemaId::new(CONCLUSION.into()),
+        kind: PayloadKind::Abstraction,
+        ..note_projection()
     };
-    for (label, req) in [
-        ("any tag", tags(&["amber", "chalk"], TagMatch::Any)),
-        ("all tags", tags(&["amber", "brass"], TagMatch::All)),
+    for (label, req, expected) in [
+        ("any tag", tags(&["amber", "chalk"], TagMatch::Any), &left),
+        ("all tags", tags(&["amber", "brass"], TagMatch::All), &left),
         (
             "stored within",
             MemorySearchRequest {
+                time_basis: SearchTimeBasis::Created,
                 since: Some(first),
                 until: Some(last),
+                kind: Some(EntityKind::Fact),
                 ..all.clone()
             },
+            &left,
         ),
         (
             "observed within",
             MemorySearchRequest {
                 since: Some(said),
                 until: Some(said),
-                ..observed.clone()
+                ..all.clone()
             },
+            &left,
+        ),
+        (
+            "about that day",
+            MemorySearchRequest {
+                since: Some(said),
+                until: Some(concluded_at),
+                limit: 6,
+                ..all.clone()
+            },
+            &that_day,
         ),
     ] {
         let page = pg
             .search_memories(
                 Some(&owner_scope_for_tests(&[owner])),
                 &req,
-                &[note_projection()],
+                &[note_projection(), conclusions.clone()],
             )
             .await?;
         let found: Vec<Uuid> = page
@@ -799,7 +844,7 @@ async fn a_filter_narrows_the_memories_before_the_candidate_window() -> TestResu
             .iter()
             .map(|hit| hit.memory_id.into_inner())
             .collect();
-        assert_eq!(found, left, "{label}");
+        assert_eq!(&found, expected, "{label}");
     }
     Ok(())
 }

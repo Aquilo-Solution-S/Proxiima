@@ -1,12 +1,13 @@
 //! The installed lexical functions seek by version id. A backdated match can
-//! be anywhere in that stream, so read successive batches in one statement,
-//! then take the requested window on the occurrence clock. No projection
+//! be anywhere after its own day in that stream, so read successive batches in
+//! one statement, then take the requested window on the observation clock. No projection
 //! privileges or function signature changes are needed.
 
+use proxiima_core::verbs::query::UNDATED_TURN_RECENCY;
 use proxiima_core::{FactPayload, UtteranceV1};
 
 use super::{
-    Hit, HitBatch, MemorySearchRequest, PgConnection, SearchOrder, SpiiceScan, SqlText,
+    Hit, HitBatch, MemorySearchRequest, OBSERVED, PgConnection, SearchOrder, SpiiceScan, SqlText,
     StorageError, SubstringArm, SupersessionStatus, TagMatch, candidate_order, kind_literal,
     like_pattern, map_err, statement_bound, uses_hybrid_fusion,
 };
@@ -26,9 +27,9 @@ fn matches_sql(table: &str, substring: bool, dated: bool) -> Result<SqlText, Sto
     );
     sql.push_ident(&name)
         .push(if substring {
-            "($15, $2, $3, NULL, NULL, prev.t, ARRAY[missing.owner_id], missing.schemas,"
+            "($16, $2, $3, $15, NULL, prev.t, ARRAY[missing.owner_id], missing.schemas,"
         } else {
-            "($1, $2, $3, NULL, NULL, prev.t, $7, $8,"
+            "($1, $2, $3, $15, NULL, prev.t, $7, $8,"
         })
         .push(
             " $9, true, $10, $11, $12) c
@@ -38,16 +39,24 @@ fn matches_sql(table: &str, substring: bool, dated: bool) -> Result<SqlText, Sto
                CASE WHEN m.schema_id = '",
         );
     // A turn sent without a time is the oldest here, as `recency_at` ranks it.
-    sql.push(<UtteranceV1 as FactPayload>::SCHEMA_ID).push(
-        "' AND m.occurred_at = proxiima_core.memory_created_at(m.t)
-                    THEN '0001-01-01 00:00:00+00'::timestamptz
-                    ELSE m.occurred_at END AS occurred_at,
+    sql.push(<UtteranceV1 as FactPayload>::SCHEMA_ID)
+        .push(
+            "' AND m.occurred_at = proxiima_core.memory_created_at(m.t)
+                    THEN to_timestamp(-",
+        )
+        .push_u64(UNDATED_TURN_RECENCY.unix_timestamp().unsigned_abs())
+        .push(") ELSE ")
+        .push(OBSERVED)
+        .push(
+            " END AS at,
                b.lexical_score
         FROM batches b JOIN proxiima_core.live_memory m ON m.t = b.t
-        WHERE m.occurred_at IS NOT NULL
-          AND ($4::timestamptz IS NULL OR m.occurred_at >= $4)
-          AND ($5::timestamptz IS NULL OR m.occurred_at <= $5)",
-    );
+        WHERE ($4::timestamptz IS NULL OR ",
+        )
+        .push(OBSERVED)
+        .push(" >= $4) AND ($5::timestamptz IS NULL OR ")
+        .push(OBSERVED)
+        .push(" <= $5)");
     if dated {
         sql.push_text(&super::dated_turns_sql());
     }
@@ -76,7 +85,7 @@ fn select_windows(sql: &mut SqlText, req: &MemorySearchRequest, budget: u32) {
         )
         .push(match order {
             SearchOrder::Relevance => "lexical_score DESC, t DESC",
-            SearchOrder::Recency => "occurred_at DESC, t DESC",
+            SearchOrder::Recency => "at DESC, t DESC",
         })
         .push(" LIMIT ")
         .push_u64(u64::from(budget))
@@ -119,7 +128,7 @@ pub(super) async fn scan(
         sql.push(
             " UNION ALL SELECT fallback.*, missing.schemas FROM (
                 SELECT o.owner_id, array_agg(s.schema_id ORDER BY s.schema_id) AS schemas
-                FROM unnest($7::uuid[]) o(owner_id) CROSS JOIN unnest($16::text[]) s(schema_id)
+                FROM unnest($7::uuid[]) o(owner_id) CROSS JOIN unnest($17::text[]) s(schema_id)
                 WHERE NOT EXISTS (SELECT 1 FROM ranked r
                     WHERE r.owner_id = o.owner_id AND r.schema_id = s.schema_id)
                 GROUP BY o.owner_id
@@ -129,7 +138,7 @@ pub(super) async fn scan(
         .push(") fallback");
     }
     sql.push(
-        ") candidates WHERE ($6::timestamptz IS NULL OR (occurred_at, t) < ($6, $13::uuid))
+        ") candidates WHERE ($6::timestamptz IS NULL OR (at, t) < ($6, $13::uuid))
         AND ($14::real IS NULL OR lexical_score >= $14))",
     );
     select_windows(&mut sql, req, budget);
@@ -148,7 +157,8 @@ pub(super) async fn scan(
         .bind(kind_literal(req.kind))
         .bind(matches!(req.tag_match, TagMatch::All))
         .bind(before.map(|(_, id)| id))
-        .bind(req.min_score.filter(|_| !uses_hybrid_fusion(req)));
+        .bind(req.min_score.filter(|_| !uses_hybrid_fusion(req)))
+        .bind(super::stored_since(req.since));
     if !substring_schemas.is_empty() {
         query = query.bind(like_pattern(query_text)).bind(substring_schemas);
     }

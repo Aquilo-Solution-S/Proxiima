@@ -115,6 +115,9 @@ pub enum SearchOrder {
 }
 
 /// Clock used for inclusive search bounds and recency ordering.
+// `Observed` is the day a memory is about: when a Fact happened or was said, and
+// for every other memory, which has no such time, when it was stored
+// (`Proxiima.Query.clockTime`). `Created` is when it was stored.
 #[derive(
     Debug,
     Clone,
@@ -129,16 +132,17 @@ pub enum SearchOrder {
 #[serde(rename_all = "lowercase")]
 pub enum SearchTimeBasis {
     #[default]
-    Created,
     Observed,
+    Created,
 }
 
-/// The recency of a turn sent without a time: before any time a turn is said
-/// at, and one PostgreSQL holds, for the cursor that passes it.
-const UNDATED_TURN_RECENCY: time::OffsetDateTime = match time::Date::from_ordinal_date(1, 1) {
-    Ok(first) => first.midnight().assume_utc(),
-    Err(_) => panic!("the first day of year 1 is a date"),
-};
+/// The recency of a turn sent without a time: the first instant PostgreSQL
+/// holds, for the cursor that passes it. No stored time is before it.
+pub const UNDATED_TURN_RECENCY: time::OffsetDateTime =
+    match time::Date::from_calendar_date(-4713, time::Month::November, 24) {
+        Ok(first) => first.midnight().assume_utc(),
+        Err(_) => panic!("the first day PostgreSQL holds is a date"),
+    };
 
 /// A query listing turns newest first puts one sent without a time after
 /// every dated one (`Proxiima.Search.standsAfterDatedTurns`,
@@ -156,50 +160,46 @@ impl SearchTimeBasis {
         matches!(self, Self::Created)
     }
 
-    /// Resolve an omitted kind before selecting the participating schemas.
-    ///
-    /// # Errors
-    /// Only Facts have an occurrence time.
-    pub fn search_kind(self, kind: Option<EntityKind>) -> Result<Option<EntityKind>, &'static str> {
-        match self {
-            Self::Created => Ok(kind),
-            Self::Observed => match kind {
-                Some(EntityKind::Fact) | None => Ok(Some(EntityKind::Fact)),
-                Some(EntityKind::Abstraction | EntityKind::Perspective | EntityKind::Goal) => {
-                    Err("time_basis=observed requires Facts")
-                }
-            },
-        }
+    /// The clock of a cursor that names none: the first cursors knew only this
+    /// one, and a cursor of it is still written without a name.
+    const fn of_unmarked_cursor() -> Self {
+        Self::Created
     }
 
     /// The time `row` takes in the order of recency: of its clock, and for a
     /// turn a query lists by the time said, after every dated one if nobody
     /// sent one.
     #[must_use]
-    pub fn recency_at(
-        self,
-        row: &MemorySearchResult,
-        ranked: bool,
-    ) -> Option<time::OffsetDateTime> {
-        let at = self.timestamp(row)?;
+    pub fn recency_at(self, row: &MemorySearchResult, ranked: bool) -> time::OffsetDateTime {
+        let at = self.timestamp(row);
         let said_clock = self == Self::Observed
             && row.schema_id.as_str() == <UtteranceV1 as FactPayload>::SCHEMA_ID;
         let time_sent = SaidAt::of(at, row.created_at).known().is_some();
-        Some(
-            if said_clock && stands_after_dated_turns(ranked, time_sent) {
-                UNDATED_TURN_RECENCY
-            } else {
-                at
-            },
-        )
+        if said_clock && stands_after_dated_turns(ranked, time_sent) {
+            UNDATED_TURN_RECENCY
+        } else {
+            at
+        }
     }
 
-    /// An absent occurrence is never replaced with the version's creation time.
+    /// `row`'s time on this clock.
     #[must_use]
-    pub fn timestamp(self, row: &MemorySearchResult) -> Option<time::OffsetDateTime> {
+    pub fn timestamp(self, row: &MemorySearchResult) -> time::OffsetDateTime {
+        self.time_of(row.occurred_at, row.created_at)
+    }
+
+    /// The time this clock reads of a memory stored at `created_at`
+    /// (`Proxiima.Query.clockTime`, `Proxiima.Query.every_memory_has_a_day`,
+    /// `Proxiima.Query.the_storing_clock_reads_no_occurrence`).
+    #[must_use]
+    pub fn time_of(
+        self,
+        occurred_at: Option<time::OffsetDateTime>,
+        created_at: time::OffsetDateTime,
+    ) -> time::OffsetDateTime {
         match self {
-            Self::Created => Some(row.created_at),
-            Self::Observed => row.occurred_at,
+            Self::Created => created_at,
+            Self::Observed => occurred_at.unwrap_or(created_at),
         }
     }
 }
@@ -252,14 +252,20 @@ pub fn valid_search_score(score: f32) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SearchCursor {
     Relevance {
-        #[serde(default, skip_serializing_if = "SearchTimeBasis::is_created")]
+        #[serde(
+            default = "SearchTimeBasis::of_unmarked_cursor",
+            skip_serializing_if = "SearchTimeBasis::is_created"
+        )]
         time_basis: SearchTimeBasis,
         score_bits: u32,
         memory_id: MemoryId,
         seen: u32,
     },
     Recency {
-        #[serde(default, skip_serializing_if = "SearchTimeBasis::is_created")]
+        #[serde(
+            default = "SearchTimeBasis::of_unmarked_cursor",
+            skip_serializing_if = "SearchTimeBasis::is_created"
+        )]
         time_basis: SearchTimeBasis,
         /// Selected timestamp. Existing creation-time tokens retain their wire key.
         #[serde(rename = "created_at")]
@@ -372,7 +378,7 @@ pub struct MemorySearchRequest {
     pub tags: Vec<String>,
     #[serde(default)]
     pub tag_match: TagMatch,
-    #[serde(default, skip_serializing_if = "SearchTimeBasis::is_created")]
+    #[serde(default)]
     pub time_basis: SearchTimeBasis,
     #[serde(default)]
     pub since: Option<time::OffsetDateTime>,
@@ -426,7 +432,7 @@ pub struct MemorySearchRequest {
 }
 
 impl MemorySearchRequest {
-    /// List current memories in one scope, newest write first.
+    /// List current memories in one scope, newest first by the day each is about.
     #[must_use]
     pub fn listing(scope: MemorySearchScope, limit: u32) -> Self {
         Self {
@@ -1514,21 +1520,41 @@ mod tests {
 }
 
 #[cfg(test)]
-mod turn_recency_tests {
-    use super::stands_after_dated_turns;
+mod search_clock_tests {
+    use super::{SearchTimeBasis, stands_after_dated_turns};
 
-    #[test]
-    fn stands_after_dated_turns_matches_ledger_vectors() {
+    fn rows(definition: &str) -> Vec<serde_json::Value> {
         let vectors: serde_json::Value =
             serde_json::from_str(include_str!("../../tests/ledger_vectors.json"))
                 .expect("ledger vectors are valid JSON");
-        let rows = vectors["Proxiima.Search.standsAfterDatedTurns"]
-            .as_array()
-            .expect("ledger rows");
+        let rows = vectors[definition].as_array().expect("ledger rows");
         assert_eq!(rows.len(), 4);
-        for row in rows {
+        rows.clone()
+    }
+
+    #[test]
+    fn stands_after_dated_turns_matches_ledger_vectors() {
+        for row in rows("Proxiima.Search.standsAfterDatedTurns") {
             let [ranked, sent] = [0, 1].map(|at| row["in"][at].as_bool().expect("a flag"));
             assert_eq!(row["out"], stands_after_dated_turns(ranked, sent), "{row}");
+        }
+    }
+
+    #[test]
+    fn a_clock_reads_the_ledger_time() {
+        let [occurrence, storing] =
+            [1, 2].map(|day| time::OffsetDateTime::UNIX_EPOCH + time::Duration::days(day));
+        for row in rows("Proxiima.Query.clockTime") {
+            let clock: SearchTimeBasis =
+                serde_json::from_value(row["in"][0].clone()).expect("a clock");
+            let occurs = row["in"][1].as_bool().expect("a flag");
+            let read = clock.time_of(occurs.then_some(occurrence), storing);
+            let named = if read == occurrence {
+                "occurrence"
+            } else {
+                "storing"
+            };
+            assert_eq!(row["out"], named, "{row}");
         }
     }
 }

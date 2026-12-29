@@ -170,19 +170,6 @@ fn granted_authz(owner: &OwnerId) -> ResolvedAuthz {
 }
 
 #[tokio::test]
-async fn observed_search_rejects_non_facts_before_dispatch() {
-    let owner = owner();
-    let mut request = search_req(&owner);
-    request.search.kind = Some(crate::EntityKind::Perspective);
-    request.search.time_basis = crate::verbs::query::SearchTimeBasis::Observed;
-    let err = engine()
-        .search(&granted_authz(&owner), &request)
-        .await
-        .expect_err("a Perspective has no occurrence");
-    assert_eq!(err.code, ErrorCode::InvalidArgument);
-}
-
-#[tokio::test]
 async fn a_memory_search_refuses_goals() {
     let owner = owner();
     let mut req = search_req(&owner);
@@ -265,7 +252,7 @@ async fn search_rejects_out_of_range_floor_weight_and_cursor() {
 
     let mut order_mismatch = search_req(&owner);
     order_mismatch.search.after = Some(SearchCursor::Recency {
-        time_basis: crate::verbs::query::SearchTimeBasis::Created,
+        time_basis: order_mismatch.search.time_basis,
         recency_at: time::OffsetDateTime::UNIX_EPOCH,
         memory_id: MemoryId::new(uuid::Uuid::now_v7()),
         seen: 8,
@@ -278,7 +265,7 @@ async fn search_rejects_out_of_range_floor_weight_and_cursor() {
 
     let mut too_deep = search_req(&owner);
     too_deep.search.after = Some(SearchCursor::Relevance {
-        time_basis: crate::verbs::query::SearchTimeBasis::Created,
+        time_basis: too_deep.search.time_basis,
         score_bits: 0.5_f32.to_bits(),
         memory_id: MemoryId::new(uuid::Uuid::now_v7()),
         seen: MAX_RELEVANCE_SEARCH_DEPTH + 1,

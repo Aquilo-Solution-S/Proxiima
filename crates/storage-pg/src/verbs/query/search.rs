@@ -203,19 +203,15 @@ pub(crate) async fn search_memories(
         crate::owner_scope::search_owners(scope)
     };
     let mut req = req.clone();
-    req.kind = req
-        .time_basis
-        .search_kind(req.kind)
-        .map_err(|why| StorageError::ConstraintViolation(why.into()))?;
-    if req.time_basis == SearchTimeBasis::Observed {
-        align_observation_bounds(&mut req)?;
-    }
+    align_bounds(&mut req)?;
     req.read_owners
         .retain(|owner| authenticated.contains(&owner.into_inner()));
     search_memories_on_connection(&mut read, &req, projections, vectors).await
 }
 
-fn align_observation_bounds(req: &mut MemorySearchRequest) -> Result<(), StorageError> {
+/// Moves both bounds inwards to a tick PostgreSQL holds, so that a statement
+/// that compares ids and one that compares times admit the same memories.
+fn align_bounds(req: &mut MemorySearchRequest) -> Result<(), StorageError> {
     const TICK_NS: u32 = proxiima_core::ledger!(Proxiima.Memory.occurrenceQuantumNanoseconds);
     if let Some(since) = &mut req.since {
         let ns = since.nanosecond();
@@ -364,6 +360,12 @@ fn candidate_overfetch(req: &MemorySearchRequest, limit: u32, cap: u32) -> u32 {
     }
 }
 
+/// Whether the candidates a search takes depend on its clock: through a window
+/// or their order.
+fn clock_picks_candidates(req: &MemorySearchRequest) -> bool {
+    req.since.is_some() || req.until.is_some() || candidate_order(req) == SearchOrder::Recency
+}
+
 fn candidate_order(req: &MemorySearchRequest) -> SearchOrder {
     if uses_hybrid_fusion(req) {
         SearchOrder::Relevance
@@ -479,6 +481,72 @@ type ListingQuery<'q> = sqlx::query::QueryAs<
     sqlx::postgres::PgArguments,
 >;
 
+/// When `m` was stored, which its id says.
+const STORED: &str = "proxiima_core.memory_created_at(m.t)";
+/// The day `m` is about: when a Fact happened or was said, and [`STORED`] for
+/// every other memory, which has no such time (`Proxiima.Query.clockTime`,
+/// `Proxiima.Memory.occurrenceSource`).
+pub(crate) const OBSERVED: &str = "COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t))";
+
+/// The ids stored within a window: the first inside, and the first after it.
+/// An id tells whole milliseconds, so that one is the first at or past the next
+/// instant.
+fn stored_window(
+    since: Option<time::OffsetDateTime>,
+    until: Option<time::OffsetDateTime>,
+) -> (Option<uuid::Uuid>, Option<uuid::Uuid>) {
+    (
+        since.map(since_floor),
+        until.map(|until| since_floor(until.saturating_add(time::Duration::NANOSECOND))),
+    )
+}
+
+/// The earliest a memory about a day of this window was stored: no Fact is
+/// stored more than [`proxiima_core::OCCURRED_AT_FUTURE_BOUND`] before it
+/// happened. An id tells the millisecond it was stored in, so this is the start
+/// of one.
+fn stored_since(since: Option<time::OffsetDateTime>) -> Option<time::OffsetDateTime> {
+    since.map(|since| {
+        let earliest = since.saturating_sub(proxiima_core::OCCURRED_AT_FUTURE_BOUND);
+        earliest
+            .replace_millisecond(earliest.millisecond())
+            .unwrap_or(earliest)
+    })
+}
+
+/// How one stream of a listing reads its rows' time.
+#[derive(Clone, Copy)]
+enum StreamClock {
+    /// When `m` or a head `h` was stored: a range of its ids.
+    Stored(&'static str),
+    /// When the Fact `m` happened or was said.
+    Occurred,
+    /// Either, whichever `m` has.
+    Observed,
+}
+
+impl StreamClock {
+    fn sql(self) -> SqlText {
+        let mut sql = SqlText::new("");
+        match self {
+            Self::Stored(alias) => sql
+                .push("proxiima_core.memory_created_at(")
+                .push(alias)
+                .push(".t)"),
+            Self::Occurred => sql.push("m.occurred_at"),
+            Self::Observed => sql.push(OBSERVED),
+        };
+        sql
+    }
+
+    const fn alias(self) -> &'static str {
+        match self {
+            Self::Stored(alias) => alias,
+            Self::Occurred | Self::Observed => "m",
+        }
+    }
+}
+
 /// What a listing narrows on beyond its owners (`$1`) and participating
 /// schemas (`$2`, already narrowed by kind, `schema_id`, tags and
 /// exclusions). Each narrowing is present only when the request asks for it,
@@ -492,6 +560,8 @@ struct ListingNarrowing<'a> {
     since: Option<time::OffsetDateTime>,
     until: Option<time::OffsetDateTime>,
     time_basis: SearchTimeBasis,
+    /// How many of the participating schemas, which come first, are Facts'.
+    fact_schemas: usize,
     before: Option<(time::OffsetDateTime, uuid::Uuid)>,
     tag_specs: Vec<TagSpec>,
     tags: &'a [String],
@@ -545,7 +615,7 @@ impl ListingNarrowing<'_> {
             .push(" WHERE ")
             .push(alias)
             .push(".owner_id = o.owner_id")
-            .push_text(&self.predicates(alias))
+            .push_text(&self.predicates(StreamClock::Stored(alias)))
             .push(live_check)
             .push(" ORDER BY ")
             .push(alias)
@@ -554,7 +624,7 @@ impl ListingNarrowing<'_> {
             .push(") page WHERE o.owner_id = ANY($1::uuid[])) UNION (SELECT m.t FROM ")
             .push(goal_source)
             .push(" v JOIN proxiima_core.live_memory m ON m.t = v.memory_t WHERE NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL AND v.owner_id = ANY($1::uuid[])")
-            .push_text(&self.predicates("m"))
+            .push_text(&self.predicates(StreamClock::Stored("m")))
             .push(" ORDER BY m.t DESC LIMIT ")
             .push_u64(stream_limit)
             .push(")) candidates ORDER BY t DESC");
@@ -580,7 +650,7 @@ impl ListingNarrowing<'_> {
             SupersessionStatus::IncludeSuperseded
         }))
         .push("))")
-        .push_text(&self.predicates("m"));
+        .push_text(&self.predicates(StreamClock::Occurred));
         if heads_only {
             sql.push(" AND (")
                 .push_text(&is_series_head(Searched::Memories))
@@ -594,11 +664,13 @@ impl ListingNarrowing<'_> {
     }
 
     /// The listing on the observation clock, newest first. `memory_head` lacks
-    /// the occurrence, so each readable owner's newest observations of each
-    /// participating schema come from `memory` through
-    /// `memory_owner_schema_occurred_idx`, which orders them, and the
-    /// Goal-visible stream joins them as in [`Self::statement`]. A window seeks
-    /// in that index and never changes which version is the head.
+    /// the occurrence, so each readable owner's newest memories of each
+    /// participating schema come from `memory`: Facts through
+    /// `memory_owner_schema_occurred_idx`, which orders them by it, and every
+    /// other schema, whose memories have none, through
+    /// `memory_owner_schema_t_idx`. The Goal-visible stream joins them as in
+    /// [`Self::statement`]. A window seeks in the first index and never changes
+    /// which version is the head.
     fn observed_statement(&self, heads_only: bool, skip: u64, fetch_limit: u64) -> SqlText {
         // The head is looked up per row the stream reads: the OFFSET keeps a
         // plan from hashing every head before the ordered stream starts. A
@@ -613,39 +685,76 @@ impl ListingNarrowing<'_> {
         } else {
             ("", SupersessionStatus::IncludeSuperseded)
         };
-        let mut page = self.predicates("m");
-        page.push(" ORDER BY m.occurred_at DESC, m.t DESC LIMIT ")
-            .push_u64(skip.saturating_add(fetch_limit));
-        let mut sql = SqlText::new(
-            "SELECT t, occurred_at FROM ((SELECT page.t, page.occurred_at
-               FROM proxiima_core.owners o CROSS JOIN unnest($2::text[]) s(schema_id)
-              CROSS JOIN LATERAL (SELECT m.t, m.occurred_at FROM proxiima_core.live_memory m",
-        );
-        sql.push(head)
-            .push(
-                " WHERE m.owner_id = o.owner_id AND m.schema_id = s.schema_id
-                    AND m.occurred_at IS NOT NULL",
-            )
-            .push_text(&page)
-            .push(") page WHERE o.owner_id = ANY($1::uuid[])) UNION (SELECT m.t, m.occurred_at FROM (")
+        let stream_limit = skip.saturating_add(fetch_limit);
+        let mut sql = SqlText::new("SELECT t, at FROM (");
+        // A stored time is read off `t`, so `t` alone orders by it.
+        for (clock, has_occurrence, order, places) in [
+            (
+                StreamClock::Occurred,
+                "m.occurred_at IS NOT NULL",
+                "m.occurred_at DESC, m.t DESC",
+                " <= ",
+            ),
+            (
+                StreamClock::Stored("m"),
+                "m.occurred_at IS NULL",
+                "m.t DESC",
+                " > ",
+            ),
+        ] {
+            sql.push("(SELECT page.t, page.at FROM proxiima_core.owners o CROSS JOIN unnest($2::text[]) WITH ORDINALITY s(schema_id, place) CROSS JOIN LATERAL (SELECT m.t, ")
+                .push_text(&clock.sql())
+                .push(" AS at FROM proxiima_core.live_memory m")
+                .push(head)
+                .push(" WHERE m.owner_id = o.owner_id AND m.schema_id = s.schema_id AND ")
+                .push(has_occurrence)
+                .push_text(&self.predicates(clock))
+                .push(" ORDER BY ")
+                .push(order)
+                .push(" LIMIT ")
+                .push_u64(stream_limit)
+                .push(") page WHERE o.owner_id = ANY($1::uuid[]) AND s.place")
+                .push(places)
+                .push_u64(self.fact_schemas as u64)
+                .push(") UNION ");
+        }
+        sql.push("(SELECT m.t, ")
+            .push(OBSERVED)
+            .push(" AS at FROM (")
             .push(goal_visible_memories_sql(goal_visible))
-            .push(") v JOIN proxiima_core.live_memory m ON m.t = v.memory_t WHERE m.occurred_at IS NOT NULL")
-            .push_text(&page)
-            .push(")) candidates ORDER BY occurred_at DESC, t DESC OFFSET ")
+            .push(") v JOIN proxiima_core.live_memory m ON m.t = v.memory_t WHERE true")
+            .push_text(&self.predicates(StreamClock::Observed))
+            .push(" ORDER BY at DESC, m.t DESC LIMIT ")
+            .push_u64(stream_limit)
+            .push(")) candidates ORDER BY at DESC, t DESC OFFSET ")
             .push_u64(skip)
             .push(" LIMIT ")
             .push_u64(fetch_limit);
         sql
     }
 
+    /// The ids a [`StreamClock::Stored`] stream of the observation clock reads:
+    /// those of the window, and none newer than the resume point.
+    fn stored_ids(&self) -> (Option<uuid::Uuid>, Option<uuid::Uuid>) {
+        let resume = self
+            .before
+            .map(|(at, _)| at)
+            .filter(|_| self.time_basis == SearchTimeBasis::Observed);
+        let end = self.until.into_iter().chain(resume).min();
+        stored_window(self.since, end)
+    }
+
     /// The values of [`Self::predicates`]'s placeholders after `$2`, in the
     /// order it renders them.
     fn bind<'q>(&'q self, mut query: ListingQuery<'q>) -> ListingQuery<'q> {
-        if let Some(since) = self.since {
-            query = query.bind(since);
+        let (first, end) = self.stored_ids();
+        for id in first.into_iter().chain(end) {
+            query = query.bind(id);
         }
-        if let Some(until) = self.until {
-            query = query.bind(until);
+        if self.time_basis == SearchTimeBasis::Observed {
+            for at in self.since.into_iter().chain(self.until) {
+                query = query.bind(at);
+            }
         }
         if let Some((at, before)) = self.before {
             if self.time_basis == SearchTimeBasis::Observed {
@@ -672,7 +781,9 @@ impl ListingNarrowing<'_> {
         query
     }
 
-    fn predicates(&self, alias: &'static str) -> SqlText {
+    /// What a stream that reads its rows' time by `clock` narrows by.
+    fn predicates(&self, clock: StreamClock) -> SqlText {
+        let alias = clock.alias();
         let mut sql = SqlText::new(" AND ");
         sql.push(alias).push(".schema_id = ANY($2::text[])");
         if let Some(kind) = self.kind {
@@ -683,18 +794,26 @@ impl ListingNarrowing<'_> {
                 .push("'::proxiima_core.memory_kind");
         }
         let mut next: u64 = 3;
-        let mut clock = SqlText::new("");
-        match self.time_basis {
-            SearchTimeBasis::Created => clock
-                .push("proxiima_core.memory_created_at(")
-                .push(alias)
-                .push(".t)"),
-            SearchTimeBasis::Observed => clock.push("m.occurred_at"),
-        };
-        for (bound, op) in [(self.since, " >= $"), (self.until, " <= $")] {
+        let (first, end) = self.stored_ids();
+        for (bound, op) in [(first, ".t >= $"), (end, ".t < $")] {
             if bound.is_some() {
-                sql.push(" AND ").push_text(&clock).push(op).push_u64(next);
+                if matches!(clock, StreamClock::Stored(_)) {
+                    sql.push(" AND ").push(alias).push(op).push_u64(next);
+                }
                 next += 1;
+            }
+        }
+        if self.time_basis == SearchTimeBasis::Observed {
+            for (bound, op) in [(self.since, " >= $"), (self.until, " <= $")] {
+                if bound.is_some() {
+                    if !matches!(clock, StreamClock::Stored(_)) {
+                        sql.push(" AND ")
+                            .push_text(&clock.sql())
+                            .push(op)
+                            .push_u64(next);
+                    }
+                    next += 1;
+                }
             }
         }
         if self.before.is_some() {
@@ -703,7 +822,10 @@ impl ListingNarrowing<'_> {
                     sql.push(" AND ").push(alias).push(".t < $").push_u64(next)
                 }
                 SearchTimeBasis::Observed => {
-                    sql.push(" AND (m.occurred_at, m.t) < ($").push_u64(next);
+                    sql.push(" AND (")
+                        .push_text(&clock.sql())
+                        .push(", m.t) < ($")
+                        .push_u64(next);
                     next += 1;
                     sql.push(", $").push_u64(next).push(")")
                 }
@@ -806,7 +928,10 @@ async fn list_on_connection(
     limit: u32,
 ) -> Result<Listed, StorageError> {
     let owner_ids = search_owner_ids(req);
-    let participating: Vec<_> = spiices.iter().flat_map(|spiice| &spiice.schemas).collect();
+    let mut participating: Vec<_> = spiices.iter().flat_map(|spiice| &spiice.schemas).collect();
+    participating.sort_by_key(|projection| projection.kind != PayloadKind::Fact);
+    let fact_schemas =
+        participating.partition_point(|projection| projection.kind == PayloadKind::Fact);
     let schema_ids: Vec<_> = participating
         .iter()
         .map(|projection| projection.schema_id.as_str())
@@ -835,6 +960,7 @@ async fn list_on_connection(
         since: req.since,
         until: req.until,
         time_basis: req.time_basis,
+        fact_schemas,
         before: recency_seek(req),
         tag_specs,
         tags: &req.tags,
@@ -1018,7 +1144,7 @@ async fn scan_one_spiice_on_connection(
     let query_text = req.query.as_deref().ok_or_else(|| {
         StorageError::ConstraintViolation("lexical search requires a query".into())
     })?;
-    if req.time_basis == SearchTimeBasis::Observed {
+    if req.time_basis == SearchTimeBasis::Observed && clock_picks_candidates(req) {
         return observed::scan(connection, req, spiice, query_text, limit, rescue).await;
     }
     let budget = candidate_overfetch(req, limit, spiice.head().overfetch_k);
@@ -3117,8 +3243,8 @@ fn request_admit_sql(req: &MemorySearchRequest) -> SqlText {
 /// head up among its memory's owner's heads alone.
 fn search_admit_sql(searched: Searched, heads_only: bool, time_basis: SearchTimeBasis) -> SqlText {
     let clock = match time_basis {
-        SearchTimeBasis::Created => "proxiima_core.memory_created_at(m.t)",
-        SearchTimeBasis::Observed => "m.occurred_at",
+        SearchTimeBasis::Created => STORED,
+        SearchTimeBasis::Observed => OBSERVED,
     };
     // A heads-only admission keeps the heads alone, so the filter already
     // answers the flag; only a search over every version probes for it.
@@ -3158,9 +3284,6 @@ fn search_admit_sql(searched: Searched, heads_only: bool, time_basis: SearchTime
                  OR ").push(clock).push(" <= $6)
             ",
         );
-    if time_basis == SearchTimeBasis::Observed {
-        sql.push(" AND m.occurred_at IS NOT NULL");
-    }
     if heads_only {
         sql.push(" AND (").push_text(&is_head).push(")");
     }
@@ -3415,14 +3538,15 @@ fn local_narrowing<'a>(req: &'a MemorySearchRequest, spiices: &[SpiiceScan<'a>])
             Searched::Goals => Some(crate::vector_index::GOAL_KIND),
         },
         window: match req.time_basis {
-            SearchTimeBasis::Created => TimeWindow::Stored(
-                req.since.map(since_floor),
-                // An id tells whole milliseconds, so the first one stored after
-                // `until` is the first at or past the next instant.
-                req.until
-                    .map(|until| since_floor(until.saturating_add(time::Duration::NANOSECOND))),
-            ),
-            SearchTimeBasis::Observed => TimeWindow::Observed(req.since, req.until),
+            SearchTimeBasis::Created => {
+                let (first, end) = stored_window(req.since, req.until);
+                TimeWindow::Stored(first, end)
+            }
+            SearchTimeBasis::Observed => TimeWindow::Observed {
+                stored_since: stored_since(req.since).map(since_floor),
+                since: req.since,
+                until: req.until,
+            },
         },
         tags: (!req.tags.is_empty())
             .then_some((req.tags.as_slice(), matches!(req.tag_match, TagMatch::All))),
@@ -4101,7 +4225,7 @@ fn page_hits(
     {
         results.retain(|result| {
             (recency_of(result, req), result.memory_id.into_inner())
-                >= (Some(resume.0), resume.1.into_inner())
+                >= (resume.0, resume.1.into_inner())
         });
         if page_len > 0 && results.len() >= page_len {
             None
@@ -4122,10 +4246,7 @@ fn page_hits(
     }
 }
 
-fn recency_of(
-    result: &MemorySearchResult,
-    req: &MemorySearchRequest,
-) -> Option<time::OffsetDateTime> {
+fn recency_of(result: &MemorySearchResult, req: &MemorySearchRequest) -> time::OffsetDateTime {
     req.time_basis.recency_at(result, req.query.is_some())
 }
 
@@ -4150,7 +4271,7 @@ fn ranks_after_cursor(
             ..
         } => {
             (recency_of(result, req), result.memory_id.into_inner())
-                < (Some(recency_at), memory_id.into_inner())
+                < (recency_at, memory_id.into_inner())
         }
     }
 }
@@ -4360,6 +4481,7 @@ pub fn conversation_listing_sql_for_tests() -> SqlText {
         since: None,
         until: None,
         time_basis: SearchTimeBasis::Observed,
+        fact_schemas: 1,
         before: None,
         tag_specs: Vec::new(),
         tags: &[],
@@ -4370,8 +4492,9 @@ pub fn conversation_listing_sql_for_tests() -> SqlText {
 }
 
 /// The listing of a reader's Fact heads on the observation clock, newest
-/// first, binding `$1` the owners and `$2` the schemas, and with `windowed`
-/// `$3` and `$4`, the ends of its time window.
+/// first, binding `$1` the owners and `$2` two Fact schemas, and with `windowed`
+/// its time window: `$3` and `$4`, the ids stored in it, then `$5` and `$6`,
+/// its ends.
 #[cfg(any(test, feature = "testkit"))]
 #[doc(hidden)]
 #[must_use]
@@ -4382,6 +4505,7 @@ pub fn observed_listing_sql_for_tests(windowed: bool) -> SqlText {
         since: end,
         until: end,
         time_basis: SearchTimeBasis::Observed,
+        fact_schemas: 2,
         before: None,
         tag_specs: Vec::new(),
         tags: &[],

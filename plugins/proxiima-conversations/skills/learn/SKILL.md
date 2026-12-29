@@ -28,7 +28,8 @@ this skill before turns grow that old.
 
 2. **Read turns in pages, newest first.** `core_search_memories` with
    `schema_id: "core/utterance-v1"`, `order: "recency"`, `limit: 20`,
-   `spaces: ["current"]`, and `since` = `done up to` when the marker has one.
+   `spaces: ["current"]`, `time_basis: "created"`, and `since` = `done up to`
+   when the marker has one.
    - A pass that is not finished goes on below where it stopped: add `until` =
      `walked down to`.
    - Otherwise a new pass starts at the newest turn. The `created_at` of the

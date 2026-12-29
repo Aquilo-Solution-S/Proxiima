@@ -158,8 +158,8 @@ mixes conversations.
 Pack turns up to the advertised item and byte limits. Count the UTF-8 bytes
 of all decoded string values, including metadata and the space key, before
 trimming. The HTTP body limit applies separately to the encoded request.
-Use the original `observed_at` for historical searches with
-`time_basis=observed`. The default search clock remains ingestion time.
+Send the original `observed_at`: a search for a period goes by it, whenever the
+turn was stored.
 
 Read `results` in request order. Each entry has the single-turn result shape.
 If a turn fails, the error identifies its zero-based index and the transaction
@@ -437,14 +437,12 @@ is cut. A Goal's `text` is the start of what it asks for. `text` is absent where
 `sketch` says all of it. A memory that was forgotten before a recall reads the
 memories it shows is left out.
 
-With a `query`, a turn's `since`, `until` and recency are the time it was
-said, whatever `time_basis` the request sends for its other memories
-([`Proxiima.Search.turnTimeBasis`](ledger.md#search)). A turn sent without a
-time was said on no known day, so a window leaves it out; without one it is
-found as before, and with `order: "recency"` it comes after every dated turn
-([`Proxiima.Search.standsAfterDatedTurns`](ledger.md#search)). A listing keeps the
-clock it asks for, so a reader can still take up what was stored since it last
-read.
+A turn's `since`, `until` and recency are the time it was said, unless
+`time_basis` is `created`. One sent without a time was said on no known day: a
+search with a `query` finds it only
+without a window, and with `order: "recency"` puts it after every dated turn
+([`Proxiima.Search.standsAfterDatedTurns`](ledger.md#search)). A listing puts it
+on the day it was stored.
 
 A turn a `query` finds, in `memories`, `conversations` or a recall, carries
 `next_turn`: `speaker` and `line`, the first line of the turn after it in its
@@ -477,20 +475,20 @@ and `order=recency` is explicit, without embedding or text matching.
 query searches, including searches of other stores. See the
 [live catalog](#protocol) for arguments and defaults.
 
-Search bounds (`since` and `until`, inclusive) and recency use the version's
-write time by default, except for the conversation turns of a search with a
-`query`, which [use the time said](#conversation-turns-stand-apart). With `time_basis: "observed"`, both use the Fact's
-`occurred_at` instead. For example, an observation made on Tuesday and
-imported on Thursday belongs to Tuesday's observed window and Thursday's
-default window. Both timestamps remain in the hit. Head selection and
-relevance scoring keep their existing meanings.
+Search bounds (`since` and `until`, inclusive) and recency go by the day a
+memory is about: a Fact's `occurred_at`, and for an Abstraction or Perspective,
+which has none, the time its version was stored
+([`Proxiima.Query.clockTime`](ledger.md#query)). An observation made on Tuesday
+and imported on Thursday belongs to Tuesday, and so does what was concluded on
+Tuesday. With `time_basis: "created"` everything goes by the time it was
+stored, so a reader can take up what was stored since it last read. Both
+timestamps remain in the hit. Head selection and relevance scoring keep their
+existing meanings.
 
-Observation-time search selects local Facts. Omit `kind` and `stores`, or
-specify `Fact` and only this store. Other kinds and remote stores are
-refused. Observation bounds accept up to nine fractional digits. A window
+Bounds accept up to nine fractional digits. A window
 between two stored microseconds contains no observations. Use the same
 time basis when continuing a page. Equal timestamps
-are ordered by version UUID, newest first. An observation window describes
+are ordered by version UUID, newest first. A window describes
 when the events occurred. It cannot reconstruct what a caller knew then.
 
 For an exhaustive time window, omit the query and list by recency. Semantic

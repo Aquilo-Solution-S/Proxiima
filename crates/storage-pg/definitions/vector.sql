@@ -125,8 +125,8 @@ BEGIN
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
-                OR (($10 IS NULL OR m.occurred_at >= $10)
-                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+                OR (($10 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $10)
+                    AND ($11 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
            AND (NOT $5::boolean
                 OR (NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
@@ -159,8 +159,8 @@ BEGIN
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
-                OR (($10 IS NULL OR m.occurred_at >= $10)
-                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+                OR (($10 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $10)
+                    AND ($11 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
            AND (NOT $5::boolean
                 OR EXISTS (SELECT 1 FROM proxiima_core.goal_head mh
                             WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle AND mh.owner_id = ANY($1))));
@@ -174,8 +174,8 @@ BEGIN
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
-                OR (($10 IS NULL OR m.occurred_at >= $10)
-                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+                OR (($10 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $10)
+                    AND ($11 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
            AND (NOT $5::boolean
                 OR (NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
@@ -215,8 +215,8 @@ BEGIN
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
-                OR (($10 IS NULL OR m.occurred_at >= $10)
-                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+                OR (($10 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $10)
+                    AND ($11 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
            AND (NOT $5::boolean
                 OR (NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
@@ -292,8 +292,8 @@ BEGIN
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
-                OR (($10 IS NULL OR m.occurred_at >= $10)
-                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+                OR (($10 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $10)
+                    AND ($11 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
            AND (NOT $5::boolean
                 OR (NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
@@ -312,8 +312,8 @@ BEGIN
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
-                OR (($10 IS NULL OR m.occurred_at >= $10)
-                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+                OR (($10 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $10)
+                    AND ($11 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
            AND (NOT $5::boolean
                 OR EXISTS (SELECT 1 FROM proxiima_core.goal_head mh
                             WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle AND mh.owner_id = ANY($1)))
@@ -354,8 +354,8 @@ BEGIN
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
-                OR (($10 IS NULL OR m.occurred_at >= $10)
-                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+                OR (($10 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $10)
+                    AND ($11 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
            AND (NOT $5::boolean
                 OR (NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
@@ -374,8 +374,8 @@ BEGIN
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
-                OR (($10 IS NULL OR m.occurred_at >= $10)
-                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+                OR (($10 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $10)
+                    AND ($11 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
            AND (NOT $5::boolean
                 OR EXISTS (SELECT 1 FROM proxiima_core.goal_head mh
                             WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle AND mh.owner_id = ANY($1)))
@@ -512,8 +512,8 @@ BEGIN
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
-                OR (($10 IS NULL OR m.occurred_at >= $10)
-                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+                OR (($10 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $10)
+                    AND ($11 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
            AND (NOT $5::boolean
                 OR (NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
@@ -546,8 +546,8 @@ BEGIN
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
-                OR (($10 IS NULL OR m.occurred_at >= $10)
-                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+                OR (($10 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $10)
+                    AND ($11 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
            AND (NOT $5::boolean
                 OR EXISTS (SELECT 1 FROM proxiima_core.goal_head mh
                             WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle AND mh.owner_id = ANY($1))));
@@ -561,8 +561,8 @@ BEGIN
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
-                OR (($10 IS NULL OR m.occurred_at >= $10)
-                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+                OR (($10 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $10)
+                    AND ($11 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
            AND (NOT $5::boolean
                 OR (NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
@@ -602,8 +602,8 @@ BEGIN
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
-                OR (($10 IS NULL OR m.occurred_at >= $10)
-                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+                OR (($10 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $10)
+                    AND ($11 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
            AND (NOT $5::boolean
                 OR (NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
@@ -679,8 +679,8 @@ BEGIN
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
-                OR (($10 IS NULL OR m.occurred_at >= $10)
-                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+                OR (($10 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $10)
+                    AND ($11 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
            AND (NOT $5::boolean
                 OR (NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
@@ -699,8 +699,8 @@ BEGIN
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
-                OR (($10 IS NULL OR m.occurred_at >= $10)
-                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+                OR (($10 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $10)
+                    AND ($11 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
            AND (NOT $5::boolean
                 OR EXISTS (SELECT 1 FROM proxiima_core.goal_head mh
                             WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle AND mh.owner_id = ANY($1)))
@@ -741,8 +741,8 @@ BEGIN
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
-                OR (($10 IS NULL OR m.occurred_at >= $10)
-                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+                OR (($10 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $10)
+                    AND ($11 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
            AND (NOT $5::boolean
                 OR (NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
@@ -761,8 +761,8 @@ BEGIN
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
-                OR (($10 IS NULL OR m.occurred_at >= $10)
-                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+                OR (($10 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $10)
+                    AND ($11 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
            AND (NOT $5::boolean
                 OR EXISTS (SELECT 1 FROM proxiima_core.goal_head mh
                             WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle AND mh.owner_id = ANY($1)))
@@ -899,8 +899,8 @@ BEGIN
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
-                OR (($10 IS NULL OR m.occurred_at >= $10)
-                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+                OR (($10 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $10)
+                    AND ($11 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
            AND (NOT $5::boolean
                 OR (NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
@@ -933,8 +933,8 @@ BEGIN
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
-                OR (($10 IS NULL OR m.occurred_at >= $10)
-                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+                OR (($10 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $10)
+                    AND ($11 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
            AND (NOT $5::boolean
                 OR EXISTS (SELECT 1 FROM proxiima_core.goal_head mh
                             WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle AND mh.owner_id = ANY($1))));
@@ -948,8 +948,8 @@ BEGIN
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
-                OR (($10 IS NULL OR m.occurred_at >= $10)
-                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+                OR (($10 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $10)
+                    AND ($11 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
            AND (NOT $5::boolean
                 OR (NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
@@ -989,8 +989,8 @@ BEGIN
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
-                OR (($10 IS NULL OR m.occurred_at >= $10)
-                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+                OR (($10 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $10)
+                    AND ($11 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
            AND (NOT $5::boolean
                 OR (NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
@@ -1066,8 +1066,8 @@ BEGIN
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
-                OR (($10 IS NULL OR m.occurred_at >= $10)
-                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+                OR (($10 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $10)
+                    AND ($11 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
            AND (NOT $5::boolean
                 OR (NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
@@ -1086,8 +1086,8 @@ BEGIN
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
-                OR (($10 IS NULL OR m.occurred_at >= $10)
-                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+                OR (($10 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $10)
+                    AND ($11 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
            AND (NOT $5::boolean
                 OR EXISTS (SELECT 1 FROM proxiima_core.goal_head mh
                             WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle AND mh.owner_id = ANY($1)))
@@ -1128,8 +1128,8 @@ BEGIN
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
-                OR (($10 IS NULL OR m.occurred_at >= $10)
-                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+                OR (($10 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $10)
+                    AND ($11 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
            AND (NOT $5::boolean
                 OR (NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
@@ -1148,8 +1148,8 @@ BEGIN
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
-                OR (($10 IS NULL OR m.occurred_at >= $10)
-                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+                OR (($10 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $10)
+                    AND ($11 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
            AND (NOT $5::boolean
                 OR EXISTS (SELECT 1 FROM proxiima_core.goal_head mh
                             WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle AND mh.owner_id = ANY($1)))
@@ -1286,8 +1286,8 @@ BEGIN
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
-                OR (($10 IS NULL OR m.occurred_at >= $10)
-                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+                OR (($10 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $10)
+                    AND ($11 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
            AND (NOT $5::boolean
                 OR (NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
@@ -1320,8 +1320,8 @@ BEGIN
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
-                OR (($10 IS NULL OR m.occurred_at >= $10)
-                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+                OR (($10 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $10)
+                    AND ($11 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
            AND (NOT $5::boolean
                 OR EXISTS (SELECT 1 FROM proxiima_core.goal_head mh
                             WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle AND mh.owner_id = ANY($1))));
@@ -1335,8 +1335,8 @@ BEGIN
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
-                OR (($10 IS NULL OR m.occurred_at >= $10)
-                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+                OR (($10 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $10)
+                    AND ($11 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
            AND (NOT $5::boolean
                 OR (NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
@@ -1376,8 +1376,8 @@ BEGIN
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
-                OR (($10 IS NULL OR m.occurred_at >= $10)
-                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+                OR (($10 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $10)
+                    AND ($11 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
            AND (NOT $5::boolean
                 OR (NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
@@ -1453,8 +1453,8 @@ BEGIN
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
-                OR (($10 IS NULL OR m.occurred_at >= $10)
-                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+                OR (($10 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $10)
+                    AND ($11 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
            AND (NOT $5::boolean
                 OR (NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
@@ -1473,8 +1473,8 @@ BEGIN
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
-                OR (($10 IS NULL OR m.occurred_at >= $10)
-                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+                OR (($10 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $10)
+                    AND ($11 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
            AND (NOT $5::boolean
                 OR EXISTS (SELECT 1 FROM proxiima_core.goal_head mh
                             WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle AND mh.owner_id = ANY($1)))
@@ -1515,8 +1515,8 @@ BEGIN
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
-                OR (($10 IS NULL OR m.occurred_at >= $10)
-                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+                OR (($10 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $10)
+                    AND ($11 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
            AND (NOT $5::boolean
                 OR (NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
@@ -1535,8 +1535,8 @@ BEGIN
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
-                OR (($10 IS NULL OR m.occurred_at >= $10)
-                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+                OR (($10 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $10)
+                    AND ($11 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
            AND (NOT $5::boolean
                 OR EXISTS (SELECT 1 FROM proxiima_core.goal_head mh
                             WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle AND mh.owner_id = ANY($1)))
@@ -1673,8 +1673,8 @@ BEGIN
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
-                OR (($10 IS NULL OR m.occurred_at >= $10)
-                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+                OR (($10 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $10)
+                    AND ($11 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
            AND (NOT $5::boolean
                 OR (NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
@@ -1707,8 +1707,8 @@ BEGIN
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
-                OR (($10 IS NULL OR m.occurred_at >= $10)
-                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+                OR (($10 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $10)
+                    AND ($11 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
            AND (NOT $5::boolean
                 OR EXISTS (SELECT 1 FROM proxiima_core.goal_head mh
                             WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle AND mh.owner_id = ANY($1))));
@@ -1722,8 +1722,8 @@ BEGIN
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
-                OR (($10 IS NULL OR m.occurred_at >= $10)
-                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+                OR (($10 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $10)
+                    AND ($11 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
            AND (NOT $5::boolean
                 OR (NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
@@ -1763,8 +1763,8 @@ BEGIN
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
-                OR (($10 IS NULL OR m.occurred_at >= $10)
-                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+                OR (($10 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $10)
+                    AND ($11 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
            AND (NOT $5::boolean
                 OR (NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
@@ -1840,8 +1840,8 @@ BEGIN
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
-                OR (($10 IS NULL OR m.occurred_at >= $10)
-                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+                OR (($10 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $10)
+                    AND ($11 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
            AND (NOT $5::boolean
                 OR (NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
@@ -1860,8 +1860,8 @@ BEGIN
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
-                OR (($10 IS NULL OR m.occurred_at >= $10)
-                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+                OR (($10 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $10)
+                    AND ($11 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
            AND (NOT $5::boolean
                 OR EXISTS (SELECT 1 FROM proxiima_core.goal_head mh
                             WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle AND mh.owner_id = ANY($1)))
@@ -1902,8 +1902,8 @@ BEGIN
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
-                OR (($10 IS NULL OR m.occurred_at >= $10)
-                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+                OR (($10 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $10)
+                    AND ($11 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
            AND (NOT $5::boolean
                 OR (NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
@@ -1922,8 +1922,8 @@ BEGIN
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
-                OR (($10 IS NULL OR m.occurred_at >= $10)
-                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+                OR (($10 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $10)
+                    AND ($11 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
            AND (NOT $5::boolean
                 OR EXISTS (SELECT 1 FROM proxiima_core.goal_head mh
                             WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle AND mh.owner_id = ANY($1)))
@@ -2060,8 +2060,8 @@ BEGIN
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
-                OR (($10 IS NULL OR m.occurred_at >= $10)
-                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+                OR (($10 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $10)
+                    AND ($11 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
            AND (NOT $5::boolean
                 OR (NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
@@ -2094,8 +2094,8 @@ BEGIN
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
-                OR (($10 IS NULL OR m.occurred_at >= $10)
-                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+                OR (($10 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $10)
+                    AND ($11 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
            AND (NOT $5::boolean
                 OR EXISTS (SELECT 1 FROM proxiima_core.goal_head mh
                             WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle AND mh.owner_id = ANY($1))));
@@ -2109,8 +2109,8 @@ BEGIN
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
-                OR (($10 IS NULL OR m.occurred_at >= $10)
-                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+                OR (($10 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $10)
+                    AND ($11 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
            AND (NOT $5::boolean
                 OR (NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
@@ -2150,8 +2150,8 @@ BEGIN
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
-                OR (($10 IS NULL OR m.occurred_at >= $10)
-                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+                OR (($10 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $10)
+                    AND ($11 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
            AND (NOT $5::boolean
                 OR (NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
@@ -2227,8 +2227,8 @@ BEGIN
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
-                OR (($10 IS NULL OR m.occurred_at >= $10)
-                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+                OR (($10 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $10)
+                    AND ($11 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
            AND (NOT $5::boolean
                 OR (NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
@@ -2247,8 +2247,8 @@ BEGIN
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
-                OR (($10 IS NULL OR m.occurred_at >= $10)
-                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+                OR (($10 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $10)
+                    AND ($11 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
            AND (NOT $5::boolean
                 OR EXISTS (SELECT 1 FROM proxiima_core.goal_head mh
                             WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle AND mh.owner_id = ANY($1)))
@@ -2289,8 +2289,8 @@ BEGIN
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
-                OR (($10 IS NULL OR m.occurred_at >= $10)
-                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+                OR (($10 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $10)
+                    AND ($11 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
            AND (NOT $5::boolean
                 OR (NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
@@ -2309,8 +2309,8 @@ BEGIN
            AND ($8::uuid IS NULL OR m.t >= $8)
            AND ($9::uuid IS NULL OR m.t < $9)
            AND (num_nonnulls($10, $11) = 0
-                OR (($10 IS NULL OR m.occurred_at >= $10)
-                    AND ($11 IS NULL OR m.occurred_at <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
+                OR (($10 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) >= $10)
+                    AND ($11 IS NULL OR COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t)) <= $11) AND (m.schema_id <> 'core/utterance-v1' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))))
            AND (NOT $5::boolean
                 OR EXISTS (SELECT 1 FROM proxiima_core.goal_head mh
                             WHERE mh.owner_id=m.owner_id AND mh.t=m.t AND mh.handle=m.handle AND mh.owner_id = ANY($1)))

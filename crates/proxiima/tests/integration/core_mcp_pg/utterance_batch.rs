@@ -88,10 +88,10 @@ async fn historical_search_keeps_the_first_observation_across_retries() -> TestR
     let mut window = json!({
         "schema_id":"core/utterance-v1", "order":"recency", "since":EARLY, "until":EARLY
     });
-    let created = env.call(SEARCH, window.clone()).await?;
+    let observed = env.call(SEARCH, window.clone()).await?;
+    window["time_basis"] = json!("created");
+    let created = env.call(SEARCH, window).await?;
     assert_eq!(created["memories"], json!([]));
-    window["time_basis"] = json!("observed");
-    let observed = env.call(SEARCH, window).await?;
     let hits = observed["memories"].as_array().ok_or("missing memories")?;
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0]["memory"], handle);

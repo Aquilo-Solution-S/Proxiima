@@ -51,7 +51,7 @@ async fn listing_pages_heads_newest_first_with_owner_isolation()
             .expect("a continued page contains a row");
         req.after = Some(SearchCursor::Recency {
             time_basis: req.time_basis,
-            recency_at: last.created_at,
+            recency_at: req.time_basis.timestamp(last),
             memory_id: last.memory_id,
             seen: u32::try_from(actual.len())?,
         });
@@ -184,7 +184,7 @@ async fn listing_and_query_exclude_schemas_before_limit_and_share_tag_filters()
         req.until = Some(newer.created_at + time::Duration::hours(1));
         req.after = Some(SearchCursor::Recency {
             time_basis: req.time_basis,
-            recency_at: newer.created_at,
+            recency_at: req.time_basis.timestamp(newer),
             memory_id: newer.memory_id,
             seen: 1,
         });
@@ -253,7 +253,7 @@ async fn a_skipped_listing_starts_at_the_kth_row_it_would_list()
         req.skip = 0;
         req.after = Some(SearchCursor::Recency {
             time_basis: req.time_basis,
-            recency_at: last.created_at,
+            recency_at: req.time_basis.timestamp(last),
             memory_id: last.memory_id,
             seen: u32::try_from(actual.len())?,
         });

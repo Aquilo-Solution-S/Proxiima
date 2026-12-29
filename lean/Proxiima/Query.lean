@@ -143,30 +143,51 @@ def asksRemoteStores : (selectedRemote : Bool) → (continuation : Bool) → Boo
 inductive DescendingPageKey where
   | seriesHandle
   | createdAt
-  | occurredAt
+  | observedAt
   | admissionId
   deriving DecidableEq
 
 /-- The Goal keyset puts its stable series handle before the version ID. -/
 def goalPageKeys : List DescendingPageKey := [.seriesHandle, .admissionId]
 
-/-- Search windows and recency use creation time by default or observation time for local Facts. -/
+/-- The clock of a search's window and of its order of recency: the day a memory is about, which is the default, or the day it was stored. -/
 inductive SearchTimeBasis where
-  | created
   | observed
+  | created
   deriving DecidableEq
+
+/-- The time of a memory that a clock reads. -/
+inductive ClockTime where
+  /-- When a Fact happened or was said. -/
+  | occurrence
+  /-- When the memory was stored. -/
+  | storing
+  deriving DecidableEq
+
+/-- The time a clock reads of a memory with or without an occurrence, which Facts alone have (`Proxiima.Memory.occurrenceSource`). -/
+def clockTime : SearchTimeBasis → (occurs : Bool) → ClockTime
+  | .observed, true => .occurrence
+  | .observed, false | .created, true | .created, false => .storing
+
+/-- What happened in a week includes what was concluded in it: a memory that did not happen counts on the day it was stored, so no kind is outside every window. -/
+theorem every_memory_has_a_day : clockTime .observed false = .storing := rfl
+
+/-- A reader who takes up what was stored since it last read asks for that clock, and no backdated Fact escapes it. -/
+theorem the_storing_clock_reads_no_occurrence (occurs : Bool) :
+    clockTime .created occurs = .storing := by
+  cases occurs <;> rfl
 
 /-- A recency search resumes by the selected timestamp and then by admission ID. -/
 def searchRecencyKeys : SearchTimeBasis → List DescendingPageKey
+  | .observed => [.observedAt, .admissionId]
   | .created => [.createdAt, .admissionId]
-  | .observed => [.occurredAt, .admissionId]
 
 /-- Both clocks break timestamp ties by exact admission, including batched imports. -/
 theorem search_recency_breaks_ties (basis : SearchTimeBasis) :
     ∃ stamp : DescendingPageKey, searchRecencyKeys basis = [stamp, .admissionId] := by
   cases basis
+  · exact ⟨.observedAt, rfl⟩
   · exact ⟨.createdAt, rfl⟩
-  · exact ⟨.occurredAt, rfl⟩
 
 /-- A page's ordered keys are compared oldest first. -/
 inductive AscendingPageKey where

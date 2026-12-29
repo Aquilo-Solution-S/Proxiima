@@ -2519,6 +2519,7 @@ mod other_stores {
             tags: Vec::new(),
             tag_match: TagMatch::Any,
             mode: SearchMode::Lexical,
+            time_basis: super::super::SearchTimeBasis::Observed,
             since: None,
             until: None,
             order,
@@ -2587,8 +2588,37 @@ mod other_stores {
     }
 
     #[test]
+    fn a_turn_said_on_no_known_day_has_no_time_a_query_reads() {
+        let turn = remote_turn(1, 0);
+        let time_of = |query: Option<&str>, time_basis| {
+            RemoteSearch {
+                query: query.map(str::to_owned),
+                time_basis,
+                ..remote_request(1, SearchOrder::Recency)
+            }
+            .time_of(turn.turn.as_ref(), Some(turn.created_at), turn.created_at)
+        };
+        let observed = super::super::SearchTimeBasis::Observed;
+        let created = super::super::SearchTimeBasis::Created;
+        assert_eq!(time_of(Some("needle"), observed), None);
+        for (query, time_basis) in [(None, observed), (Some("needle"), created), (None, created)] {
+            assert_eq!(time_of(query, time_basis), Some(turn.created_at));
+        }
+    }
+
+    #[test]
     fn recency_orders_all_store_candidates_before_the_global_limit() {
+        for time_basis in [
+            super::super::SearchTimeBasis::Created,
+            super::super::SearchTimeBasis::Observed,
+        ] {
+            assert_recency_across_stores(time_basis);
+        }
+    }
+
+    fn assert_recency_across_stores(time_basis: super::super::SearchTimeBasis) {
         let mut local = vec![local_hit(), local_hit()];
+        let earlier = |seconds| Some(local_hit().created_at + time::Duration::seconds(seconds));
         local[0].created_at += time::Duration::seconds(100);
         local[1].created_at += time::Duration::seconds(50);
         let mut wiki = vec![remote_hit(1), remote_hit(1)];
@@ -2596,7 +2626,28 @@ mod other_stores {
         wiki[1].created_at += time::Duration::seconds(100);
         let mut crm = remote_hit(2);
         crm.created_at += time::Duration::seconds(200);
-        let expected = [wiki[0].handle, crm.handle, local[0].memory, wiki[1].handle];
+        // Stored late, about an earlier day. The local hits have no occurrence.
+        for hit in &mut local {
+            hit.occurred_at = None;
+        }
+        wiki[0].occurred_at = earlier(70);
+        crm.occurred_at = earlier(10);
+        wiki[1].occurred_at = earlier(5);
+        let expected = match time_basis {
+            super::super::SearchTimeBasis::Created => {
+                // At one time the newer version comes first, as within a store.
+                let mut tied = [local[0].memory, wiki[1].handle];
+                tied.sort();
+                [wiki[0].handle, crm.handle, tied[1], tied[0]]
+            }
+            super::super::SearchTimeBasis::Observed => {
+                [local[0].memory, wiki[0].handle, local[1].memory, crm.handle]
+            }
+        };
+        let request = RemoteSearch {
+            time_basis,
+            ..remote_request(4, SearchOrder::Recency)
+        };
         let mut page = page_of(SearchMemoriesOutput {
             mode: Some(SearchMode::Hybrid),
             degraded_to_lexical: true,
@@ -2610,38 +2661,20 @@ mod other_stores {
             inventory_unanswered: None,
             unsearched_spaces: Vec::new(),
         });
+        let answer = |hits| RemoteSearchResult {
+            hits,
+            degraded_to_lexical: false,
+            neighbor_edges: Vec::new(),
+        };
         merge_store_hits(
             &mut page,
-            vec![
-                (
-                    1,
-                    RemoteSearchResult {
-                        hits: wiki,
-                        degraded_to_lexical: false,
-                        neighbor_edges: Vec::new(),
-                    },
-                ),
-                (
-                    2,
-                    RemoteSearchResult {
-                        hits: vec![crm],
-                        degraded_to_lexical: false,
-                        neighbor_edges: Vec::new(),
-                    },
-                ),
-            ],
-            &remote_request(4, SearchOrder::Recency),
+            vec![(1, answer(wiki)), (2, answer(vec![crm]))],
+            &request,
             0,
         );
         let output = page.finish();
-        assert_eq!(
-            output
-                .memories
-                .iter()
-                .map(|hit| hit.memory)
-                .collect::<Vec<_>>(),
-            expected
-        );
+        let handles: Vec<_> = output.memories.iter().map(|hit| hit.memory).collect();
+        assert_eq!(handles, expected, "{time_basis:?}");
         assert!(output.memories.iter().all(|hit| hit.score > 0.0));
         assert_eq!(output.ranking, SearchRanking::Rank);
         assert_eq!(output.next_cursor.as_deref(), Some("opaque-local-cursor"));
@@ -2653,7 +2686,7 @@ mod other_stores {
     fn federated_recency_drops_edges_when_remote_hits_displace_every_local_endpoint() {
         let local = local_hit();
         let mut remote = remote_hit(1);
-        remote.created_at = local.created_at + time::Duration::seconds(1);
+        remote.occurred_at = Some(local.created_at + time::Duration::seconds(1));
         let remote_id = remote.handle;
         let mut page = page_of(SearchMemoriesOutput {
             mode: Some(SearchMode::Lexical),
@@ -2835,6 +2868,7 @@ mod other_stores {
                     .format(&time::format_description::well_known::Rfc3339)
                     .unwrap(),
             );
+            request.time_basis = super::super::SearchTimeBasis::Observed;
             request.order = SearchOrder::Recency;
             request.supersession = SearchMemoriesSupersession::All;
             request.min_score = Some(0.4);
@@ -2866,6 +2900,7 @@ mod other_stores {
                     tags: vec!["rust".into(), "zed".into()],
                     tag_match: TagMatch::All,
                     mode: SearchMode::from(mode),
+                    time_basis: super::super::SearchTimeBasis::Observed,
                     since: Some(since),
                     until: Some(until),
                     order: SearchOrder::Recency,

@@ -241,11 +241,6 @@
  [{"out": "participating", "in": ["memories"]},
   {"out": "excluded", "in": ["conversations"]},
   {"out": "excluded", "in": ["absent"]}],
- "Proxiima.Search.turnTimeBasis":
- [{"out": "observed", "in": [true, "created"]},
-  {"out": "observed", "in": [true, "observed"]},
-  {"out": "created", "in": [false, "created"]},
-  {"out": "observed", "in": [false, "observed"]}],
  "Proxiima.Search.storeHitOrder":
  [{"out": "lt", "in": ["lt", "lt", "lt"]},
   {"out": "lt", "in": ["lt", "lt", "eq"]},
@@ -546,8 +541,8 @@
   {"out": "ownerUuid", "in": ["remote"]},
   {"out": null, "in": ["unknown"]}],
  "Proxiima.Query.searchRecencyKeys":
- [{"out": ["createdAt", "admissionId"], "in": ["created"]},
-  {"out": ["occurredAt", "admissionId"], "in": ["observed"]}],
+ [{"out": ["observedAt", "admissionId"], "in": ["observed"]},
+  {"out": ["createdAt", "admissionId"], "in": ["created"]}],
  "Proxiima.Query.sameMessage":
  [{"out": true, "in": [true, true, true, true, true, true, true]},
   {"out": false, "in": [true, true, true, true, true, true, false]},
@@ -804,6 +799,11 @@
   {"out": false, "in": ["turn", true, false]},
   {"out": false, "in": ["turn", false, true]},
   {"out": false, "in": ["turn", false, false]}],
+ "Proxiima.Query.clockTime":
+ [{"out": "occurrence", "in": ["observed", true]},
+  {"out": "storing", "in": ["observed", false]},
+  {"out": "storing", "in": ["created", true]},
+  {"out": "storing", "in": ["created", false]}],
  "Proxiima.Query.batchAnswer":
  [{"out": "found", "in": ["found"]},
   {"out": "missing", "in": ["absent"]},

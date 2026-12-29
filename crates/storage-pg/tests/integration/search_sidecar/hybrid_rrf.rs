@@ -367,7 +367,7 @@ async fn hybrid_cursor_pages_end_at_fixed_window_in_both_orders() -> TestResult 
                 },
                 SearchOrder::Recency => SearchCursor::Recency {
                     time_basis: req.time_basis,
-                    recency_at: last.created_at,
+                    recency_at: req.time_basis.timestamp(last),
                     memory_id: last.memory_id,
                     seen: count,
                 },

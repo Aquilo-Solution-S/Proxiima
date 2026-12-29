@@ -1184,7 +1184,7 @@ fn lower_bound_past_the_last_whole_tick_is_refused() {
     req.time_basis = super::SearchTimeBasis::Observed;
     req.since = Some(time::PrimitiveDateTime::MAX.assume_utc());
     assert!(matches!(
-        super::align_observation_bounds(&mut req),
+        super::align_bounds(&mut req),
         Err(proxiima_core::StorageError::ConstraintViolation(_))
     ));
 }
@@ -1207,4 +1207,16 @@ fn window_holds_turn_matches_ledger_vectors() {
             "{row}"
         );
     }
+}
+
+/// A Fact admitted at the last instant its day may lie ahead is stored under an
+/// id that tells the millisecond alone. The narrowing by storing keeps it.
+#[test]
+fn a_fact_at_the_edge_of_the_future_is_stored_within_its_window() {
+    let millisecond = time::OffsetDateTime::UNIX_EPOCH + time::Duration::days(20_000);
+    let now = millisecond + time::Duration::microseconds(500);
+    let day = now + proxiima_core::OCCURRED_AT_FUTURE_BOUND;
+    let minted = super::since_floor(millisecond);
+    let first = super::stored_since(Some(day)).map(super::since_floor);
+    assert_eq!(first, Some(minted));
 }

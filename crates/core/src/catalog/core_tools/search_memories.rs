@@ -143,7 +143,7 @@ pub struct SearchMemoriesArgs {
     pub tag_match: TagMatch,
     #[serde(default)]
     #[schemars(
-        description = "Clock for since, until and recency. Observed selects local Facts only."
+        description = "Clock of since, until and recency. observed: the day it happened or was said, else the day stored; a query's window leaves out an untimed turn. created: the day stored."
     )]
     pub time_basis: SearchTimeBasis,
     #[serde(default)]
@@ -312,7 +312,7 @@ pub struct SearchMemoryOutput {
     pub created_at: time::OffsetDateTime,
     /// When the observation occurred (a backdated import's `observed_at`,
     /// else the write time). Present on every Fact of this store.
-    /// Used for recency when `time_basis=observed`.
+    /// Used for recency unless `time_basis=created`.
     #[serde(
         default,
         with = "time::serde::rfc3339::option",
@@ -392,7 +392,7 @@ impl Tool for SearchMemoriesTool {
         crate::ledger!(Proxiima.Search.pageSizeMax),
         ", or ",
         crate::ledger!(Proxiima.Search.listingPageSizeMax),
-        " in a listing. Hybrid score uses weighted RRF (k=20) over fixed candidate windows, comparable within its result list. With a query, conversation turns come apart in `conversations`; to page them pass schema_id core/utterance-v1. With a query, their since, until and recency mean when each was said, whatever time_basis; an untimed turn is in no window. `next_turn` is the first line said after it. `turn` names the tool and the day (`said_at`): say those known in an answer drawn from one. Read on from a turn with proxiima://conversation?from=<memory>."
+        " in a listing. Hybrid score uses weighted RRF (k=20) over fixed candidate windows, comparable within its result list. With a query, conversation turns come apart in `conversations`; to page them pass schema_id core/utterance-v1. `next_turn` is the first line said after it. `turn` names the tool and the day (`said_at`): say those known in an answer drawn from one. Read on from a turn with proxiima://conversation?from=<memory>."
     );
     const EFFECT: Option<ToolEffect> = Some(ToolEffect::ReadOnly);
     // `stores` is rendered per caller (see `caller_input_schema`).
@@ -421,23 +421,10 @@ impl Tool for SearchMemoriesTool {
             // the cursor fingerprint consume it, and a cursor must rebind to
             // the same query whichever spelling the caller sent.
             fold_tag_filter(&mut args.tags);
-            args.kind = args
-                .time_basis
-                .search_kind(args.kind.map(EntityKind::from))
-                .map_err(|why| ToolError::InvalidInput(why.into()))?
-                .and_then(MemoryKind::of);
-
             // Read before any store is asked, so that a bad bound reaches none.
             let place = conversations::turns_answered_in(&args, query.is_some());
-            // A bound is judged by the finest clock that reads it: the turns
-            // a query answers go by the time said, whatever the rest do.
-            let bounds_basis = if query.is_some() && place != TurnPlace::Absent {
-                conversations::clock_of_turns(&args)
-            } else {
-                args.time_basis
-            };
-            let since = parse_rfc3339(args.since.as_deref(), "since", bounds_basis)?;
-            let until = parse_rfc3339(args.until.as_deref(), "until", bounds_basis)?;
+            let since = parse_rfc3339(args.since.as_deref(), "since")?;
+            let until = parse_rfc3339(args.until.as_deref(), "until")?;
 
             let stores = search_stores(&ctx, &args).await?;
             if !stores.route.local && args.cursor.is_some() {
@@ -451,11 +438,6 @@ impl Tool for SearchMemoriesTool {
                 .as_deref()
                 .filter(|_| !stores.route.remotes.is_empty() && args.cursor.is_none());
             let (mut spaces, authorized) = resolve_search_spaces(&ctx, &args).await?;
-            // A search that names the turns' schema answers them here. The
-            // stores above were chosen by the clock the caller sent.
-            if query.is_some() && place == TurnPlace::Memories {
-                args.time_basis = conversations::clock_of_turns(&args);
-            }
             let turn_search = match place {
                 TurnPlace::Conversations => Some(conversations::TurnSearch::of(
                     &args,
@@ -545,6 +527,7 @@ fn remote_search(
         mode: query.as_ref().map_or(SearchMode::Lexical, |_| {
             args.mode.unwrap_or_else(default_mode).into()
         }),
+        time_basis: args.time_basis,
         since,
         until,
         order: args.order,
@@ -681,9 +664,7 @@ async fn search_stores(
     args: &SearchMemoriesArgs,
 ) -> Result<super::other_stores::SearchStores, ToolError> {
     let stores = args.stores.as_deref();
-    if args.time_basis == SearchTimeBasis::Observed {
-        super::other_stores::local_window(ctx, "time_basis=observed", stores)
-    } else if args.skip > 0 {
+    if args.skip > 0 {
         super::other_stores::local_window(ctx, "skip", stores)
     } else {
         super::other_stores::route_search(ctx, stores, args.schema_id.as_deref()).await
@@ -869,21 +850,10 @@ fn fuse_store_hits(
     match request.order {
         SearchOrder::Relevance => {}
         SearchOrder::Recency => {
-            // A question over the turns orders them by the time said
-            // (`Proxiima.Search.turnTimeBasis`).
-            let by_said = request.query.is_some()
-                && request
-                    .schema_id
-                    .as_deref()
-                    .is_some_and(conversations::is_turns);
-            // A turn sent without a time comes last.
             merged.sort_by_key(|(hit, _)| {
-                let shown = hit.shown();
-                std::cmp::Reverse(if by_said {
-                    shown.turn.as_ref().and_then(|turn| turn.said_at)
-                } else {
-                    Some(shown.created_at)
-                })
+                let hit = hit.shown();
+                let at = request.time_of(hit.turn.as_ref(), hit.occurred_at, hit.created_at);
+                std::cmp::Reverse((at, hit.memory))
             });
         }
     }
@@ -2607,14 +2577,7 @@ async fn search_statement(
                 })?;
             let memory_id = row.memory_id;
             let citation = citations.remove(&memory_id);
-            let recency_at = args
-                .time_basis
-                .recency_at(&row, args.query.is_some())
-                .ok_or_else(|| {
-                    ToolError::Storage(crate::StorageError::Internal(
-                        "observed search returned a memory without an occurrence".into(),
-                    ))
-                })?;
+            let recency_at = args.time_basis.recency_at(&row, args.query.is_some());
             let payload = payloads.get(&memory_id.into_inner());
             let mut hit = ranked_hit(
                 asker,
@@ -3471,20 +3434,18 @@ fn retain_surviving_neighbor_edges(
 fn parse_rfc3339(
     raw: Option<&str>,
     field: &str,
-    basis: SearchTimeBasis,
 ) -> Result<Option<time::OffsetDateTime>, ToolError> {
     raw.map(|value| {
         let at = time::OffsetDateTime::parse(value, &Rfc3339)
             .map_err(|err| not_a_timestamp(field, err))?;
-        // The RFC 3339 parser silently discards digits beyond nanoseconds.
+        // The RFC 3339 parser silently discards digits beyond nanoseconds. It
+        // takes a dot between date and time too, so the last dot tells them.
         // Losing a nonzero digit could move an inclusive bound onto a Fact.
-        if basis == SearchTimeBasis::Observed
-            && value.split_once('.').is_some_and(|(_, fraction)| {
-                fraction.bytes().take_while(u8::is_ascii_digit).count() > 9
-            })
-        {
+        if value.rsplit_once('.').is_some_and(|(_, fraction)| {
+            fraction.bytes().take_while(u8::is_ascii_digit).count() > 9
+        }) {
             return Err(ToolError::InvalidInput(format!(
-                "{field} accepts at most nine fractional second digits for observed searches"
+                "{field} accepts at most nine fractional second digits"
             )));
         }
         Ok(at)

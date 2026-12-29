@@ -6,6 +6,8 @@ use super::{
     storage,
 };
 use serde_json::{Value, json};
+use time::format_description::well_known::Rfc3339;
+use time::{Duration, OffsetDateTime};
 
 const EARLY: &str = "2021-03-02T11:00:00.123456Z";
 const LATE: &str = "2021-03-03T11:00:00Z";
@@ -68,10 +70,10 @@ async fn observation_time_search() -> Result<(), Box<dyn std::error::Error>> {
         assert!(hits[0]["created_at"].is_string() && hits[0]["occurred_at"].is_string());
         let written = &hits[1]["created_at"];
         assert!(written.is_string());
-        let mut default = args.clone();
-        default.as_object_mut().unwrap().remove("time_basis");
+        let mut stored = args.clone();
+        stored["time_basis"] = json!("created");
         assert_eq!(
-            ids(&search(default).await?),
+            ids(&search(stored).await?),
             [imported.clone(), live.clone()]
         );
         for (at, basis, expected) in [
@@ -160,17 +162,101 @@ async fn observation_time_search() -> Result<(), Box<dyn std::error::Error>> {
     bounds["until"] = json!("1999-12-31T23:59:59.999999001Z");
     assert_eq!(ids(&search(bounds).await?), [old]);
     for invalid in [
-        json!({"kind":"Abstraction"}),
         json!({"since":"2021-03-02T11:00:00.1234560001Z"}),
         json!({"until":"2021-03-02T11:00:00.1234560001+00:00"}),
-        json!({"stores":[0,1]}),
         json!({"spaces":[Uuid::now_v7()]}),
     ] {
         let mut args = invalid;
         args["order"] = json!("recency");
-        args["time_basis"] = json!("observed");
         assert!(search(args).await.is_err());
     }
     built.shutdown().await;
+    Ok(())
+}
+
+/// A window without a named clock holds what is about its days: the Facts that
+/// happened then, whenever they were stored, and what was concluded then.
+#[tokio::test]
+async fn a_window_holds_facts_by_their_day_and_conclusions_by_theirs()
+-> Result<(), Box<dyn std::error::Error>> {
+    let env = super::goal_evidence_kinds::Env::new("proxiima_day_clock").await?;
+    let remember = |body: &'static str, at: &'static str| {
+        env.call(
+            "core_remember",
+            json!({"title": body, "body": body, "observed_at": at}),
+        )
+    };
+    let early = remember("the ferry was late", EARLY).await?["handle"].clone();
+    let late = remember("the ferry broke down", LATE).await?["handle"].clone();
+    let concluded = env
+        .call(
+            "core_derive",
+            json!({"kind": "Abstraction", "title": "Ferry", "body": "the ferry is old",
+                   "source_handles": [early, late]}),
+        )
+        .await?["handle"]
+        .clone();
+    let assessed = env
+        .call(
+            "core_interpret",
+            json!({"subjects": [concluded], "claim": "the ferry will be sold", "confidence": 60}),
+        )
+        .await?["handle"]
+        .clone();
+    let that_day = json!({"since": "2021-03-02T00:00:00Z", "until": "2021-03-02T23:59:59Z"});
+    let since = json!({"since": LATE});
+    for asked in [
+        json!({"order": "recency"}),
+        json!({"order": "recency", "query": "ferry", "mode": "lexical"}),
+        json!({"order": "recency", "query": "ferr", "mode": "lexical"}),
+    ] {
+        let search = |more: Value| {
+            let mut args = asked.clone();
+            args.as_object_mut()
+                .expect("an object")
+                .extend(more.as_object().expect("an object").clone());
+            env.call("core_search_memories", args)
+        };
+        assert_eq!(
+            ids(&search(json!({})).await?),
+            [&assessed, &concluded, &late, &early].map(Value::clone),
+            "{asked}"
+        );
+        assert_eq!(
+            ids(&search(that_day.clone()).await?),
+            std::slice::from_ref(&early),
+            "{asked}"
+        );
+        assert_eq!(
+            ids(&search(since.clone()).await?),
+            [&assessed, &concluded, &late].map(Value::clone),
+            "{asked}"
+        );
+        // One row a page, so that each page resumes across the two clocks.
+        let mut pages = Vec::new();
+        let mut more = json!({"limit": 1});
+        while pages.len() < 5 {
+            let page = search(more.clone()).await?;
+            pages.extend(ids(&page));
+            if page["has_more"] == false {
+                break;
+            }
+            more["cursor"] = page["next_cursor"].clone();
+        }
+        assert_eq!(
+            pages,
+            [&assessed, &concluded, &late, &early].map(Value::clone),
+            "{asked}"
+        );
+        // The storing clock's bounds are finer than the milliseconds it tells.
+        let newest = &search(json!({"limit": 1})).await?["memories"][0];
+        let stored = newest["created_at"].as_str().expect("a time");
+        let stored = OffsetDateTime::parse(stored, &Rfc3339)?;
+        for (after, holds) in [(0, true), (1, false)] {
+            let since = (stored + Duration::nanoseconds(after)).format(&Rfc3339)?;
+            let page = search(json!({"since": since, "time_basis": "created"})).await?;
+            assert_eq!(ids(&page).contains(&assessed), holds, "{asked} {since}");
+        }
+    }
     Ok(())
 }

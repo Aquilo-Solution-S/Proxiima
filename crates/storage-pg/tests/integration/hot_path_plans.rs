@@ -3593,7 +3593,11 @@ async fn an_observed_listing_reads_the_rows_it_lists() {
                     .bind(vec![id])
                     .bind(vec!["core/agent-note-v1", "core/utterance-v1"]);
                 if windowed {
-                    run = run.bind(time::OffsetDateTime::UNIX_EPOCH).bind(twentieth);
+                    run = run
+                        .bind(uuid::Uuid::nil())
+                        .bind(uuid::Uuid::max())
+                        .bind(time::OffsetDateTime::UNIX_EPOCH)
+                        .bind(twentieth);
                 }
                 let plan: serde_json::Value = run.fetch_one(&mut *tx).await?;
                 let top = &plan[0]["Plan"];

@@ -703,10 +703,6 @@ fn validate_conversation_listing(search: &MemorySearchRequest) -> Result<(), Pro
 /// the modes each knob is meaningful in. Storage re-validates the
 /// cursor/order pairing as defense in depth for direct port callers.
 pub(super) fn validate_search_request(search: &MemorySearchRequest) -> Result<(), ProtocolError> {
-    search
-        .time_basis
-        .search_kind(search.kind)
-        .map_err(|why| ProtocolError::invalid_argument("kind", why))?;
     if search.kind == Some(crate::EntityKind::Goal) {
         return Err(ProtocolError::invalid_argument(
             "kind",

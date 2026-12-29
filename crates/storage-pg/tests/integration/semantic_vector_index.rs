@@ -5637,7 +5637,7 @@ async fn semantic_recency_keeps_the_same_candidate_set_across_pages() -> TestRes
                 let last = page.results.last().expect("nonempty page");
                 req.after = Some(SearchCursor::Recency {
                     time_basis: basis,
-                    recency_at: basis.timestamp(last).expect("Fact"),
+                    recency_at: basis.timestamp(last),
                     memory_id: last.memory_id,
                     seen: u32::try_from(end)?,
                 });

@@ -72,28 +72,13 @@ def copiesReadPerHit : Nat := 4
 /-!
 ## A turn answers for the day it was said
 
-A search with a query is the question of what was said. A listing is how a
-reader takes up what was stored since it last read, so it keeps the clock it
-is asked for.
+A search with a query is the question of what was said, so a turn whose time
+nobody sent stands apart from the days it can be asked for. This holds for the
+day a memory is about (`Proxiima.Query.SearchTimeBasis.observed`); by the day of
+storing every turn has one.
 -/
 
-/-- The clock a search bounds and orders conversation turns by: with a query the time each was said, whatever the request asks for its other memories. -/
-def turnTimeBasis : (ranked : Bool) → (asked : Proxiima.Query.SearchTimeBasis) → Proxiima.Query.SearchTimeBasis
-  | true, .created | true, .observed => .observed
-  | false, .created => .created
-  | false, .observed => .observed
-
-/-- A question for last week is about what was said last week, however late it was stored. -/
-theorem a_ranked_search_reads_turns_by_the_time_said (asked : Proxiima.Query.SearchTimeBasis) :
-    turnTimeBasis true asked = .observed := by
-  cases asked <;> rfl
-
-/-- A listing answers the clock it is asked for. -/
-theorem a_listing_keeps_its_clock (asked : Proxiima.Query.SearchTimeBasis) :
-    turnTimeBasis false asked = asked := by
-  cases asked <;> rfl
-
-/-- Whether a window can hold a turn. A turn sent without a time was said on no known day, so a search with a query and a window leaves it out rather than count the day it was stored. -/
+/-- Whether a window of observed time can hold a turn. A turn sent without a time was said on no known day, so a search with a query and a window leaves it out rather than count the day it was stored. -/
 def windowHoldsTurn : (ranked : Bool) → (windowed : Bool) → (timeSent : Bool) → Bool
   | true, true, false => false
   | true, true, true | true, false, true | true, false, false
@@ -104,7 +89,7 @@ theorem no_window_holds_every_turn (ranked timeSent : Bool) :
     windowHoldsTurn ranked false timeSent = true := by
   cases ranked <;> cases timeSent <;> rfl
 
-/-- Whether a turn stands after every dated one when turns are listed newest first. A search with a query puts a turn sent without a time there, as a recall does (`Proxiima.Query.standsBefore`); a listing keeps its own clock. -/
+/-- Whether a turn stands after every dated one when turns are listed newest first by observed time. A search with a query puts a turn sent without a time there, as a recall does (`Proxiima.Query.standsBefore`); a listing puts it on the day it was stored. -/
 def standsAfterDatedTurns : (ranked : Bool) → (timeSent : Bool) → Bool
   | true, false => true
   | true, true | false, true | false, false => false

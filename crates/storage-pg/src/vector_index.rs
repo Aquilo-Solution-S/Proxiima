@@ -58,9 +58,14 @@ pub(crate) enum TimeWindow {
     /// When a memory was stored, which its id says: the first id inside and the
     /// first one after.
     Stored(Option<uuid::Uuid>, Option<uuid::Uuid>),
-    /// When a Fact was observed. It holds no turn that was sent without a time
+    /// The day a memory is about. It holds no turn that was sent without a time
     /// (`Proxiima.Search.windowHoldsTurn`).
-    Observed(Option<time::OffsetDateTime>, Option<time::OffsetDateTime>),
+    Observed {
+        /// The first id a memory about a day of the window can have.
+        stored_since: Option<uuid::Uuid>,
+        since: Option<time::OffsetDateTime>,
+        until: Option<time::OffsetDateTime>,
+    },
 }
 
 /// Read up to `window` nearest memories on the caller's connection.
@@ -91,7 +96,11 @@ pub(crate) async fn local_nearest(
         .push("($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)");
     let (stored_from, stored_before, observed_since, observed_until) = match narrowing.window {
         TimeWindow::Stored(from, before) => (from, before, None, None),
-        TimeWindow::Observed(since, until) => (None, None, since, until),
+        TimeWindow::Observed {
+            stored_since,
+            since,
+            until,
+        } => (stored_since, None, since, until),
     };
     let rows: Vec<(uuid::Uuid, f32)> = sqlx::query_as(sql)
         .bind(owner_ids)
@@ -529,10 +538,16 @@ fn observed_sql() -> SqlText {
     let mut sql = SqlText::new(
         "
            AND (num_nonnulls($10, $11) = 0
-                OR (($10 IS NULL OR m.occurred_at >= $10)
-                    AND ($11 IS NULL OR m.occurred_at <= $11)",
+                OR (($10 IS NULL OR ",
     );
-    sql.push_text(&crate::verbs::query::dated_turns_sql())
+    sql.push(crate::verbs::query::OBSERVED)
+        .push(
+            " >= $10)
+                    AND ($11 IS NULL OR ",
+        )
+        .push(crate::verbs::query::OBSERVED)
+        .push(" <= $11)")
+        .push_text(&crate::verbs::query::dated_turns_sql())
         .push("))");
     sql
 }

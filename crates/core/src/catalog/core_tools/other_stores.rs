@@ -275,8 +275,8 @@ pub(crate) async fn route_search(
     })
 }
 
-/// Skipped windows and observation-time searches use this store alone.
-/// Neither capability is part of the other stores' search contract.
+/// A search that skips rows uses this store alone: the other stores' search
+/// contract has no such place to start.
 /// A named other store is refused, never dropped in silence.
 pub(crate) fn local_window(
     ctx: &ToolCtx,

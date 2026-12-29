@@ -14,7 +14,7 @@ use proxiima::host::{
 use proxiima::spiice::ResolvedMemorySpace;
 use proxiima::{Proxiima, SpiiceServices};
 use proxiima_core::verbs::query::{
-    EntityKind, SearchMode, SearchOrder, SupersessionStatus, TagMatch,
+    EntityKind, SearchMode, SearchOrder, SearchTimeBasis, SupersessionStatus, TagMatch,
 };
 use proxiima_core::{OwnerId, Role, UserId};
 use uuid::Uuid;
@@ -227,7 +227,7 @@ impl OtherStores for FakeStores {
                         }
                         _ => None,
                     })
-                    .filter(|(memory, ..)| remote_matches(memory, args))
+                    .filter(|(memory, turn, _)| remote_matches(memory, turn.as_ref(), args))
                     .map(|(memory, turn, copies)| RemoteHit {
                         owner: memory.owner,
                         writer: memory.writer,
@@ -254,7 +254,10 @@ impl OtherStores for FakeStores {
                 tokio::time::sleep(delay).await;
             }
             if matches!(args.order, SearchOrder::Recency) {
-                hits.sort_by_key(|hit| std::cmp::Reverse(hit.created_at));
+                hits.sort_by_key(|hit| {
+                    let at = args.time_of(hit.turn.as_ref(), hit.occurred_at, hit.created_at);
+                    std::cmp::Reverse((at, hit.handle))
+                });
             }
             Ok(RemoteSearchResult {
                 hits,
@@ -342,7 +345,8 @@ impl OtherStores for FakeStores {
     }
 }
 
-fn remote_matches(memory: &RemoteMemory, args: &RemoteSearch) -> bool {
+fn remote_matches(memory: &RemoteMemory, turn: Option<&Turn>, args: &RemoteSearch) -> bool {
+    let at = args.time_of(turn, memory.occurred_at, memory.created_at);
     args.query
         .as_ref()
         .is_none_or(|query| memory.body.contains(query))
@@ -355,8 +359,10 @@ fn remote_matches(memory: &RemoteMemory, args: &RemoteSearch) -> bool {
             .exclude_schema_ids
             .iter()
             .any(|schema| schema == &memory.schema_id)
-        && args.since.is_none_or(|since| memory.created_at >= since)
-        && args.until.is_none_or(|until| memory.created_at <= until)
+        && args.since.is_none_or(|since| at >= Some(since))
+        && args
+            .until
+            .is_none_or(|until| at.is_some_and(|at| at <= until))
         && (args.tags.is_empty()
             || match args.tag_match {
                 TagMatch::Any => args.tags.iter().any(|tag| memory.tags.contains(tag)),
@@ -1482,7 +1488,7 @@ async fn assert_remote_search_intent(
             "query":"zebra", "mode":"hybrid", "limit":1, "kind":"Fact", "include_body":true, "body_max_chars":64,
             "schema_id":"remote/note", "tags":[" ReMoTe ","remote"], "tag_match":"all",
             "since":"1970-01-02T00:00:00Z", "until":"1970-01-05T00:00:00Z",
-            "order":"recency", "supersession":"all", "min_score":0.2,
+            "time_basis":"created", "order":"recency", "supersession":"all", "min_score":0.2,
             "semantic_weight":0.7, "stores":[2,1]
         }),
     )
@@ -1508,6 +1514,7 @@ async fn assert_remote_search_intent(
         tags: vec!["remote".into()],
         tag_match: TagMatch::All,
         mode: SearchMode::Hybrid,
+        time_basis: SearchTimeBasis::Created,
         since: Some(time::OffsetDateTime::UNIX_EPOCH + time::Duration::days(1)),
         until: Some(time::OffsetDateTime::UNIX_EPOCH + time::Duration::days(4)),
         order: SearchOrder::Recency,
@@ -1522,6 +1529,23 @@ async fn assert_remote_search_intent(
     assert_eq!(requests.len() - before, 2);
     for (_, request) in &requests[before..] {
         assert_eq!(request, &expected);
+    }
+    // It happened the day before it was stored: each clock admits it on its day.
+    for (time_basis, admitted) in [("observed", 1), ("created", 0)] {
+        let found = call_test_model_tool(
+            tools,
+            authz.clone(),
+            owner,
+            "core_search_memories",
+            serde_json::json!({
+                "query":"zebra crossing in the wiki", "mode":"lexical", "stores":[1],
+                "since":"1969-12-30T00:00:00Z", "until":"1969-12-31T23:59:59Z",
+                "time_basis":time_basis
+            }),
+        )
+        .await?;
+        let found = found["memories"].as_array().expect("memories").len();
+        assert_eq!(found, admitted, "{time_basis}");
     }
     let empty = call_test_model_tool(
         tools,

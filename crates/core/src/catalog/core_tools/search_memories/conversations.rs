@@ -1,6 +1,6 @@
 //! The conversation turns a search answers beside the memories.
 
-use crate::verbs::query::{MAX_SEARCH_PAGE_LIMIT, SearchOrder, SearchTimeBasis};
+use crate::verbs::query::MAX_SEARCH_PAGE_LIMIT;
 use crate::{FactPayload, UtteranceV1};
 
 use super::super::turn::{TurnPlace, merge_copies, turn_place};
@@ -33,26 +33,6 @@ pub(super) fn turns_answered_in(args: &SearchMemoriesArgs, ranked: bool) -> Turn
     )
 }
 
-/// With a query the turns are read by the time said, whatever clock the
-/// request asks for; a listing keeps its own.
-/// `Proxiima.Search.turnTimeBasis`,
-/// `Proxiima.Search.a_ranked_search_reads_turns_by_the_time_said`,
-/// `Proxiima.Search.a_listing_keeps_its_clock`.
-const fn turn_time_basis(ranked: bool, asked: SearchTimeBasis) -> SearchTimeBasis {
-    match (ranked, asked) {
-        (true, SearchTimeBasis::Created | SearchTimeBasis::Observed) => SearchTimeBasis::Observed,
-        (false, asked) => asked,
-    }
-}
-
-/// The clock of a question over the turns alone. Where it bounds and orders
-/// nothing, the request's own stands, and with it its plan.
-pub(super) fn clock_of_turns(args: &SearchMemoriesArgs) -> SearchTimeBasis {
-    let clocked =
-        args.since.is_some() || args.until.is_some() || args.order == SearchOrder::Recency;
-    turn_time_basis(clocked && args.query.is_some(), args.time_basis)
-}
-
 /// The second question of one search: the same request over the turns alone.
 pub(super) struct TurnSearch {
     /// `limit` is the rows to read, several for each turn shown, so that
@@ -69,7 +49,6 @@ impl TurnSearch {
             args: SearchMemoriesArgs {
                 schema_id: Some(UtteranceV1::SCHEMA_ID.to_owned()),
                 limit: shown * TURNS_READ_PER_SHOWN,
-                time_basis: clock_of_turns(args),
                 ..args.clone()
             },
             shown,
@@ -139,30 +118,4 @@ pub(super) async fn only_page(
         has_more: more_rows,
     };
     Ok((page, degraded))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn turn_time_basis_matches_ledger_vectors() {
-        let vectors: serde_json::Value =
-            serde_json::from_str(include_str!("../../../../tests/ledger_vectors.json"))
-                .expect("ledger vectors are valid JSON");
-        let rows = vectors["Proxiima.Search.turnTimeBasis"]
-            .as_array()
-            .expect("ledger rows");
-        assert_eq!(rows.len(), 4);
-        for row in rows {
-            let ranked = row["in"][0].as_bool().expect("a flag");
-            let asked: SearchTimeBasis =
-                serde_json::from_value(row["in"][1].clone()).expect("a basis");
-            assert_eq!(
-                serde_json::json!(turn_time_basis(ranked, asked)),
-                row["out"],
-                "{row}"
-            );
-        }
-    }
 }
