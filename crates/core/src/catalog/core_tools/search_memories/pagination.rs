@@ -8,6 +8,7 @@ use super::{
     encode_cursor, sort_ranked_outputs,
 };
 use crate::OwnerId;
+use crate::verbs::query::MAX_RELEVANCE_SEARCH_DEPTH;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -29,7 +30,23 @@ pub(super) enum Positions {
     },
 }
 
+/// How many local rows can be emitted before the next relevance
+/// position would exceed the engine's limit. Zero leaves only a final page.
+#[derive(Debug)]
+pub(super) struct DepthLimit(pub usize);
+
 impl Positions {
+    /// `Proxiima.Search.relevanceDepthMax` bounds a cursor, not the rows
+    /// of the last page. For ranked merges it applies to each list's key.
+    pub(super) fn depth_limit(&self) -> Option<DepthLimit> {
+        let beyond = |key: &SearchCursor| matches!(key, SearchCursor::Relevance { seen, .. } if *seen > MAX_RELEVANCE_SEARCH_DEPTH);
+        match self {
+            Self::Keyset { keys, .. } => keys.iter().position(beyond),
+            Self::Ranked { keys, .. } => keys.iter().position(|(_, key)| beyond(key)),
+        }
+        .map(DepthLimit)
+    }
+
     /// A page of remote hits alone continues at this store's first hit.
     /// No later page asks the other stores again (`Proxiima.Query.asksRemoteStores`).
     fn resume(&self, emitted: usize, more: bool) -> Option<ResumePoint> {
@@ -85,13 +102,20 @@ impl Positions {
         more: bool,
         fingerprint: &str,
         plan: Option<Uuid>,
-    ) -> Option<String> {
-        let resume = self.resume(emitted, more)?;
+    ) -> Result<Option<String>, DepthLimit> {
+        let Some(resume) = self.resume(emitted, more) else {
+            return Ok(None);
+        };
+        if let Some(limit) = self.depth_limit()
+            && emitted > limit.0
+        {
+            return Err(limit);
+        }
         let cursor = match plan {
             Some(plan) => PageCursor::Routed(RoutedCursor { resume, plan }),
             None => PageCursor::Plain(resume),
         };
-        Some(encode_cursor(&cursor, fingerprint))
+        Ok(Some(encode_cursor(&cursor, fingerprint)))
     }
 }
 

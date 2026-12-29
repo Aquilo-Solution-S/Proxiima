@@ -541,6 +541,8 @@ page follows, not the count.
 list memories newest first without embedding or text matching. A listing
 accepts only recency order. Follow `next_cursor` for the next local page and
 check `omitted` for how to retrieve details left out of the answer.
+If `omitted` reports the relevance depth limit, restart without `cursor`
+and narrow the query or set `order=recency`.
 `exclude_schema_ids` removes schemas before the page limit for listings and
 query searches, including searches of other stores. See the
 [live catalog](#protocol) for arguments and defaults.

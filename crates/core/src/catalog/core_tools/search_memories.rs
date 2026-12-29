@@ -244,8 +244,9 @@ pub struct SearchMemoriesOutput {
     /// whose scanned window fell below `min_score` — callers should keep
     /// paging with `next_cursor` until `has_more` is `false`.
     pub next_cursor: Option<String>,
-    /// `true` when more local results or unscanned recency candidates remain inside
-    /// the ranking horizon. A bounded recency scan with `min_score` can return
+    /// `true` when a local continuation is available. If the relevance depth
+    /// limit prevents one, `omitted` explains how to restart.
+    /// A bounded recency scan with `min_score` can return
     /// an empty `memories` list with `has_more = true` and a `next_cursor` to
     /// advance past the scanned window.
     pub has_more: bool,

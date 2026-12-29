@@ -1,5 +1,6 @@
 //! Fit the complete JSON answer before publishing its continuation.
 
+use super::pagination::DepthLimit;
 use super::{
     Hit, Page, SearchMemoriesArgs, SearchMemoriesOutput, SearchMemoryOutput, Statement, ToolCtx,
     ToolError, freeze_plan, merge_copies, pagination,
@@ -159,7 +160,7 @@ pub(super) struct LocalPage {
 }
 
 impl LocalPage {
-    fn token(&self, emitted: usize) -> Option<String> {
+    fn token(&self, emitted: usize) -> Result<Option<String>, DepthLimit> {
         let plan = self.plan.as_ref().map(|plan| match plan {
             Plan::Existing(id) | Plan::New { id, .. } => *id,
         });
@@ -246,18 +247,37 @@ impl Page {
         let store = ctx.engine().store_number();
         let mut prefix = size.prefix(&self.memories)?;
         let mut cuts = Cuts::default();
-        self.cut_memories(prefix.len() - 1, store);
+        // At the last admissible cursor, try shorter bodies before giving
+        // up any rows. Elsewhere the next page can carry the rest.
+        let final_only = matches!(
+            self.local
+                .as_ref()
+                .and_then(|page| page.positions.depth_limit()),
+            Some(DepthLimit(0))
+        );
+        if !final_only {
+            self.cut_memories(prefix.len() - 1, store);
+        }
         loop {
-            self.project_edges(ctx);
-            let emitted = self
-                .memories
-                .iter()
-                .filter(|hit| hit.shown().store.is_none_or(|number| number == store))
-                .count();
-            self.output.next_cursor = self.local.as_ref().and_then(|page| page.token(emitted));
+            let (token, exhausted) = match self.continuation(store) {
+                Ok(token) => (token, false),
+                Err(DepthLimit(0)) => (None, true),
+                Err(DepthLimit(keep)) => {
+                    // Only local rows remain on a continuation. Stop at
+                    // the last admissible raw key before measuring again.
+                    self.cut_memories(keep, store);
+                    continue;
+                }
+            };
+            self.output.next_cursor = token;
             self.output.has_more = self.output.next_cursor.is_some();
-            self.describe_omissions(ctx, args, &cuts);
-            if size.measure(&self.output)? + prefix[self.memories.len()] <= ANSWER_BYTES {
+            self.project_edges(ctx);
+            self.describe_omissions(ctx, args, &cuts, exhausted);
+            let overhead = size.measure(&self.output)?;
+            if prefix
+                .get(self.memories.len())
+                .is_some_and(|bytes| overhead + bytes <= ANSWER_BYTES)
+            {
                 break;
             }
             if !cuts.reasons && self.shorten_reasons(&mut size)? {
@@ -267,7 +287,11 @@ impl Page {
             // Keep at least one match. A conversation preview has its own
             // search, so it never blocks progress through matching memories.
             if self.memories.len() > 1 {
-                let keep = self.memories.len() - 1;
+                if final_only && self.shorten_bodies() {
+                    prefix = size.prefix(&self.memories)?;
+                    continue;
+                }
+                let keep = (self.memories.len() - 1).min(prefix.len() - 1);
                 self.cut_memories(keep, store);
             } else if let Some(turns) = self.output.conversations.as_mut()
                 && turns.turns.len() > usize::from(self.memories.is_empty())
@@ -302,6 +326,26 @@ impl Page {
             local.publish(ctx).await?;
         }
         Ok(output)
+    }
+
+    fn continuation(&self, store: u16) -> Result<Option<String>, DepthLimit> {
+        let Some(local) = &self.local else {
+            return Ok(None);
+        };
+        let emitted = self
+            .memories
+            .iter()
+            .filter(|hit| hit.shown().store.is_none_or(|number| number == store))
+            .count();
+        local.token(emitted)
+    }
+
+    fn shorten_bodies(&mut self) -> bool {
+        let mut shortened = false;
+        for row in &mut self.memories {
+            shortened |= row.shown_mut().shorten_body();
+        }
+        shortened
     }
 
     /// Try the longest prefix of the admitted sample in its original
@@ -420,7 +464,13 @@ impl Page {
         Ok(())
     }
 
-    fn describe_omissions(&mut self, ctx: &ToolCtx, args: &SearchMemoriesArgs, cuts: &Cuts) {
+    fn describe_omissions(
+        &mut self,
+        ctx: &ToolCtx,
+        args: &SearchMemoriesArgs,
+        cuts: &Cuts,
+        exhausted: bool,
+    ) {
         let turns = self
             .output
             .conversations
@@ -432,6 +482,8 @@ impl Page {
         omitted.clear();
         if self.output.has_more {
             omitted.push("More local matches or candidates may remain. Pass next_cursor as cursor with the same filters.".into());
+        } else if exhausted {
+            omitted.push("More local matches omitted at the relevance depth limit. Restart without a cursor and narrow the query or set order=recency.".into());
         }
         if self.output.unanswered.is_some() && self.output.inventory_unanswered.is_none() {
             omitted.push("Other stores answer only on page one. Search each with stores=[number], include_body=false and a narrower time range or query.".into());
@@ -487,6 +539,17 @@ impl Page {
 }
 
 impl SearchMemoryOutput {
+    fn shorten_body(&mut self) -> bool {
+        if let Some(body) = &mut self.body
+            && body.len() > 1024
+        {
+            body.truncate(body.floor_char_boundary(body.len() / 2));
+            self.body_truncated = Some(true);
+            return true;
+        }
+        false
+    }
+
     /// Prefer a body prefix over dropping any metadata. A display field
     /// supplied by a schema or another store can itself exceed a whole page.
     fn shorten(
@@ -494,11 +557,7 @@ impl SearchMemoryOutput {
         size: &mut JsonSize,
         changed: &mut Vec<&'static str>,
     ) -> Result<bool, ToolError> {
-        if let Some(body) = &mut self.body
-            && body.len() > 1024
-        {
-            body.truncate(body.floor_char_boundary(body.len() / 2));
-            self.body_truncated = Some(true);
+        if self.shorten_body() {
             return Ok(true);
         }
         if !changed.is_empty() {
