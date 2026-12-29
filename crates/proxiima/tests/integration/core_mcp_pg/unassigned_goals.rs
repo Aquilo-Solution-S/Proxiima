@@ -61,7 +61,7 @@ async fn a_goal_with_only_words_survives_every_write_and_recall() {
         assert_eq!(recalled(&env).await?.as_slice(), std::slice::from_ref(&modified));
 
         let out = env.call("core_goal", json!({
-            "action": "decompose", "parent_goal": modified,
+            "action": "decompose", "goal": modified,
             "children": [words("Write the final paragraph")],
             "idempotency_key": "words-child",
         })).await?;
@@ -133,7 +133,7 @@ async fn caller_self_does_not_assign_goals_without_an_explicit_target() {
             .call_with_self(
                 "core_goal",
                 json!({
-                    "action": "decompose", "parent_goal": goal,
+                    "action": "decompose", "goal": goal,
                     "children": [words("Write the final paragraph")],
                     "idempotency_key": "caller-self-child",
                 }),

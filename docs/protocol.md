@@ -183,10 +183,12 @@ Goal read (`proxiima://goals`, `proxiima://goal/{id}`, its versions) names the
 version `goal` and the series `handle`. A `core_recall` sketch of a Goal and a
 Goal write name the version `handle`; the write names the series `goal_handle`.
 To change or split a Goal, `core_goal` takes its latest version. Every other
-field that names a Goal by its series (`goal_handle`, `prerequisites`,
-`follows`, `working_goal`) and `proxiima://goal/{id}` take the series or any
-version the caller reads; `core_goal` answers with the series. Head queries and exact-version reads are
-different operations. A Goal handle read returns its current head; explicit
+field that names a Goal by its series (`prerequisites`, `follows`,
+`working_goal`, and `goal` where `core_goal` shares, publishes or binds) and
+`proxiima://goal/{id}` take the series or any version the caller reads;
+`core_goal` answers with the series. Its `memory` is the exact version to
+publish, and for a working binding the series or any version of it. Head
+queries and exact-version reads are different operations. A Goal handle read returns its current head; explicit
 version selectors can retrieve historical rows. An explicit `space` on a
 `proxiima://memory/{id}` read must be readable, including when the memory comes from
 another store. When `space` is omitted, only the local route requires read
@@ -605,8 +607,15 @@ decompose child is open, with `InvalidArgument` on `goal` and the message
 prefix `goal has open children: ` followed by the open children's current
 version IDs in child series handle order. A Goal can close once none of its
 children are open, including when they are all Abandoned. `abandon` and
-`mark_achieved` take an optional `note`, 1-1000 trimmed characters, stored
-with the version they write; a note is never evidence.
+`mark_achieved` take an optional `reason`, 1-1000 trimmed characters, stored
+with the version they write as the `note` of its change; it is never evidence.
+
+`modify` writes a later version with what it names. An omitted `schema_id`,
+`title` or `text` is that of the exact version it edits, and a request that names
+no field is refused. A schema with a `body` of its own needs the whole `body`
+each time, since a Goal read does not show it, and a version from before versions
+stored their text needs a `text`. A `schema_version` left out is the one registered
+for the schema.
 
 Every Goal read, the `proxiima://goals` page included, says in
 `may_mark_achieved` whether its caller may mark that exact version achieved

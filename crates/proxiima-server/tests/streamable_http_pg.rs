@@ -840,7 +840,7 @@ async fn multi_space_goal_and_memory_lifecycle_uses_one_http_session()
             bearer,
             55,
             "core_goal",
-            json!({"action": "decompose", "space": shared_key, "parent_goal": parent["handle"], "children": [{"schema_id": "core/simple-text-v1", "title": "child one", "text": "child one body", "body": {}}, {"schema_id": "core/simple-text-v1", "title": "child two", "text": "child two body", "body": {}}], "idempotency_key": "issue-668-decompose"}),
+            json!({"action": "decompose", "space": shared_key, "goal": parent["handle"], "children": [{"schema_id": "core/simple-text-v1", "title": "child one", "text": "child one body", "body": {}}, {"schema_id": "core/simple-text-v1", "title": "child two", "text": "child two body", "body": {}}], "idempotency_key": "issue-668-decompose"}),
         )
         .await?,
     )?;
@@ -865,7 +865,7 @@ async fn multi_space_goal_and_memory_lifecycle_uses_one_http_session()
         (
             64,
             "decompose",
-            json!({"action": "decompose", "space": default_owner.to_string(), "parent_goal": parent["handle"], "children": [{"schema_id": "core/simple-text-v1", "title": "wrong child", "text": "wrong child body", "body": {}}], "idempotency_key": "issue-668-wrong-decompose"}),
+            json!({"action": "decompose", "space": default_owner.to_string(), "goal": parent["handle"], "children": [{"schema_id": "core/simple-text-v1", "title": "wrong child", "text": "wrong child body", "body": {}}], "idempotency_key": "issue-668-wrong-decompose"}),
         ),
     ] {
         let refused =

@@ -197,7 +197,7 @@ async fn a_goal_names_the_space_it_lives_in() {
             "core_goal",
             serde_json::json!({
                 "action": "grant_access",
-                "goal_handle": stranger_series,
+                "goal": stranger_series,
                 "subject": member.into_inner().to_string(),
                 "read_ceiling": "None",
                 "write_ceiling": "None",
@@ -230,7 +230,7 @@ async fn a_goal_names_the_space_it_lives_in() {
             "core_goal",
             serde_json::json!({
                 "action": "grant_access",
-                "goal_handle": group_active_series.as_str(),
+                "goal": group_active_series.as_str(),
                 "subject": fact_only_member.into_inner().to_string(),
                 "read_ceiling": "Perspective",
                 "write_ceiling": "None",
@@ -246,8 +246,8 @@ async fn a_goal_names_the_space_it_lives_in() {
             "core_goal",
             serde_json::json!({
                 "action": "publish",
-                "goal_handle": group_active_series.as_str(),
-                "memory_id": group_perspective_id.as_str(),
+                "goal": group_active_series.as_str(),
+                "memory": group_perspective_id.as_str(),
                 "permitted_use": "Read",
             }),
         )
@@ -259,7 +259,7 @@ async fn a_goal_names_the_space_it_lives_in() {
             "core_goal",
             serde_json::json!({
                 "action": "grant_access",
-                "goal_handle": stranger_series.as_str(),
+                "goal": stranger_series.as_str(),
                 "subject": fact_only_member.into_inner().to_string(),
                 "read_ceiling": "None",
                 "write_ceiling": "None",
@@ -507,7 +507,7 @@ async fn a_goal_granted_twice_takes_one_place_of_a_page() -> TestResult {
                 shop.call(
                     "core_goal",
                     serde_json::json!({
-                        "action": "grant_access", "goal_handle": goal,
+                        "action": "grant_access", "goal": goal,
                         "subject": subject.into_inner(),
                         "read_ceiling": "None", "write_ceiling": "None",
                     }),

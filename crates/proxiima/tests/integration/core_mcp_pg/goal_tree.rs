@@ -360,7 +360,7 @@ async fn series_of(env: &Env, version: &str) -> TestResult<String> {
 async fn bind_work(env: &Env, goal: &str, series: &str) -> TestResult<()> {
     env.call(
         "core_goal",
-        serde_json::json!({"action": "bind_work", "goal_handle": goal, "series": series}),
+        serde_json::json!({"action": "bind_work", "goal": goal, "memory": series}),
     )
     .await?;
     Ok(())
@@ -502,7 +502,7 @@ async fn a_goal_read_names_bound_work_a_goal_grant_reads() {
         env.call(
             "core_goal",
             serde_json::json!({
-                "action": "grant_access", "goal_handle": s.goal,
+                "action": "grant_access", "goal": s.goal,
                 "subject": guest.into_inner(), "read_ceiling": "Perspective",
                 "write_ceiling": "None", "manage": false,
             }),

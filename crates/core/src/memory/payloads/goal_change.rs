@@ -373,7 +373,7 @@ pub const MAX_GOAL_NOTE_CHARS: usize = crate::ledger!(Proxiima.Goals.changeNoteM
 
 /// Why a [`GoalNote`] could not be built (`Proxiima.Goals.displayAdmitted`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("{}", .0.reason("note"))]
+#[error("{}", .0.reason("reason"))]
 pub struct InvalidGoalNote(pub TrimmedLenViolation);
 
 /// What the person closing a Goal said about it: trimmed, non-blank and at

@@ -71,7 +71,7 @@ async fn goal_collaboration_roundtrip_uses_stable_goal_handle_and_typed_fork() {
         env.call(
             "core_goal",
             serde_json::json!({
-                "action": "grant_access", "goal_handle": goal_handle,
+                "action": "grant_access", "goal": goal_handle,
                 "subject": subject, "read_ceiling": "Perspective",
                 "write_ceiling": "Perspective", "manage": false,
             }),
@@ -80,7 +80,7 @@ async fn goal_collaboration_roundtrip_uses_stable_goal_handle_and_typed_fork() {
         env.call(
             "core_goal",
             serde_json::json!({
-                "action": "grant_access", "goal_handle": goal_handle,
+                "action": "grant_access", "goal": goal_handle,
                 "subject": subject, "read_ceiling": "Perspective",
                 "write_ceiling": "None", "manage": false,
             }),
@@ -96,8 +96,8 @@ async fn goal_collaboration_roundtrip_uses_stable_goal_handle_and_typed_fork() {
         env.call(
             "core_goal",
             serde_json::json!({
-                "action": "publish", "goal_handle": goal_handle,
-                "memory_id": perspective, "permitted_use": "Read",
+                "action": "publish", "goal": goal_handle,
+                "memory": perspective, "permitted_use": "Read",
             }),
         )
         .await?;
@@ -134,15 +134,15 @@ async fn goal_collaboration_roundtrip_uses_stable_goal_handle_and_typed_fork() {
         env.call(
             "core_goal",
             serde_json::json!({
-                "action": "unpublish", "goal_handle": goal_handle,
-                "memory_id": perspective,
+                "action": "unpublish", "goal": goal_handle,
+                "memory": perspective,
             }),
         )
         .await?;
         env.call(
             "core_goal",
             serde_json::json!({
-                "action": "revoke_access", "goal_handle": goal_handle,
+                "action": "revoke_access", "goal": goal_handle,
                 "subject": subject,
             }),
         )
@@ -476,7 +476,7 @@ async fn goal_guest_revises_forked_perspective_without_hidden_ancestors() {
         env.call(
             "core_goal",
             serde_json::json!({
-                "action": "grant_access", "goal_handle": goal_handle,
+                "action": "grant_access", "goal": goal_handle,
                 "subject": guest.into_inner(), "read_ceiling": "Perspective",
                 "write_ceiling": "Perspective", "manage": false,
             }),
@@ -485,16 +485,16 @@ async fn goal_guest_revises_forked_perspective_without_hidden_ancestors() {
         env.call(
             "core_goal",
             serde_json::json!({
-                "action": "publish", "goal_handle": goal_handle,
-                "memory_id": interpretation_source, "permitted_use": "Fork",
+                "action": "publish", "goal": goal_handle,
+                "memory": interpretation_source, "permitted_use": "Fork",
             }),
         )
         .await?;
         env.call(
             "core_goal",
             serde_json::json!({
-                "action": "publish", "goal_handle": goal_handle,
-                "memory_id": perspective_id, "permitted_use": "Fork",
+                "action": "publish", "goal": goal_handle,
+                "memory": perspective_id, "permitted_use": "Fork",
             }),
         )
         .await?;
@@ -644,7 +644,7 @@ async fn goal_guest_revises_forked_perspective_without_hidden_ancestors() {
         env.call(
             "core_goal",
             serde_json::json!({
-                "action": "grant_access", "goal_handle": goal_handle,
+                "action": "grant_access", "goal": goal_handle,
                 "subject": bob.into_inner(), "read_ceiling": "Perspective",
                 "write_ceiling": "Perspective", "manage": false,
             }),
@@ -762,7 +762,7 @@ async fn goal_g4_guest_can_edit_exact_readable_goal_without_source_membership() 
         env.call(
             "core_goal",
             serde_json::json!({
-                "action": "grant_access", "goal_handle": created["goal_handle"],
+                "action": "grant_access", "goal": created["goal_handle"],
                 "subject": guest.into_inner(), "read_ceiling": "Perspective",
                 "write_ceiling": "Perspective", "works_goals": true, "manage": false,
             }),
@@ -823,7 +823,7 @@ async fn goal_g4_guest_can_edit_exact_readable_goal_without_source_membership() 
         env.call(
             "core_goal",
             serde_json::json!({
-                "action": "grant_access", "goal_handle": created["goal_handle"],
+                "action": "grant_access", "goal": created["goal_handle"],
                 "subject": viewer.into_inner(), "read_ceiling": "Perspective",
                 "write_ceiling": "None", "manage": false,
             }),
@@ -922,7 +922,7 @@ async fn goal_g4_guest_can_edit_exact_readable_goal_without_source_membership() 
         env.call(
             "core_goal",
             serde_json::json!({
-                "action": "revoke_access", "goal_handle": created["goal_handle"],
+                "action": "revoke_access", "goal": created["goal_handle"],
                 "subject": guest.into_inner(),
             }),
         )

@@ -100,7 +100,7 @@ async fn a_removed_or_demoted_group_admin_is_offered_no_achievement() {
                 group,
                 "core_goal",
                 serde_json::json!({
-                    "action": "grant_access", "goal_handle": series,
+                    "action": "grant_access", "goal": series,
                     "subject": grantee.into_inner(), "read_ceiling": "Perspective",
                     "write_ceiling": "Perspective", "works_goals": true, "manage": false,
                 }),

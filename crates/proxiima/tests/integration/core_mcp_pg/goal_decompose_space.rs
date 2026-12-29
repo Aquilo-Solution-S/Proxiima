@@ -9,7 +9,7 @@ use super::{
 
 fn decompose(parent: &serde_json::Value, key: &str) -> serde_json::Value {
     serde_json::json!({
-        "action": "decompose", "parent_goal": parent,
+        "action": "decompose", "goal": parent,
         "children": [{
             "schema_id": "core/simple-text-v1", "title": "child", "text": "child", "body": {},
         }],

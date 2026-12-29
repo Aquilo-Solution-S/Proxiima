@@ -38,7 +38,9 @@ const _: () = {
 // One description per field every action shares, so the rendered schema
 // carries one line per field instead of one per action; the per-action
 // teaching is in `proxiima://how-to`.
-const GOAL_HANDLE_DOC: &str = "Latest: `goal` of a Goal read, else `handle`.";
+const GOAL_DOC: &str = "Latest: `goal` of a Goal read, else `handle`.";
+const WORK_MEMORY_DOC: &str =
+    "Memory UUID: publish takes that exact version, bind_work its series.";
 const EVIDENCE_DOC: &str =
     "Fact or Abstraction UUIDs; modify: omit keeps the links, `[]` removes them.";
 const MOTIVATED_BY_DOC: &str =
@@ -47,11 +49,23 @@ const SPACE_DOC: &str = "Space key; omit for the default.";
 const PREREQUISITES_DOC: &str =
     "Goal UUIDs to be Achieved before `start`. Modify keeps them if omitted and `[]` clears them.";
 const FOLLOWS_DOC: &str = "Achieved Goal UUID to follow up. Every version keeps it. It starts, grants or reopens nothing.";
-const NOTE_DOC: &str = "Why, stored trimmed with this change. Not evidence.";
+const REASON_DOC: &str = "Why, stored trimmed with this change; pause needs one. Not evidence.";
+
+const SCHEMA_ID_DOC: &str = "E.g. `core/simple-text-v1`.";
+const SCHEMA_VERSION_DOC: &str = "Default: the registered one.";
+const BODY_DOC: &str = "Payload; default `{}`; modify replaces it whole.";
+
+fn title_doc() -> String {
+    format!("1-{MAX_GOAL_TITLE_CHARS} trimmed chars.")
+}
+
+fn text_doc() -> String {
+    format!("1-{MAX_GOAL_TEXT_CHARS} trimmed chars.")
+}
 
 fn idempotency_key_doc() -> String {
     format!(
-        "1-{} chars; decompose: at most {DECOMPOSE_ROOT_KEY_MAX} chars.",
+        "1-{} chars; decompose needs one, at most {DECOMPOSE_ROOT_KEY_MAX} chars.",
         IdempotencyKey::MAX_CHARS
     )
 }
@@ -152,8 +166,8 @@ pub const CORE_GOAL_ACTIONS: &[CoreActionMeta] = &[
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct GoalAccessArgs {
-    /// Goal UUID: series or any version.
-    pub goal_handle: String,
+    #[schemars(description = GOAL_DOC)]
+    pub goal: String,
     /// Person or group UUID.
     pub subject: String,
     /// Memory kind the guest reads.
@@ -171,26 +185,26 @@ pub struct GoalAccessArgs {
 }
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct GoalSubjectArgs {
-    /// Goal UUID: series or any version.
-    pub goal_handle: String,
+    #[schemars(description = GOAL_DOC)]
+    pub goal: String,
     /// Person or group UUID.
     pub subject: String,
 }
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct GoalPublicationArgs {
-    /// Goal UUID: series or any version.
-    pub goal_handle: String,
-    /// Memory version UUID.
-    pub memory_id: String,
+    #[schemars(description = GOAL_DOC)]
+    pub goal: String,
+    #[schemars(description = WORK_MEMORY_DOC)]
+    pub memory: String,
     /// Read or Fork.
     pub permitted_use: crate::PublicationUse,
 }
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct GoalWorkArgs {
-    /// Goal UUID: series or any version.
-    pub goal_handle: String,
-    /// Working series UUID.
-    pub series: String,
+    #[schemars(description = GOAL_DOC)]
+    pub goal: String,
+    #[schemars(description = WORK_MEMORY_DOC)]
+    pub memory: String,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -204,30 +218,117 @@ pub struct GoalCollaborationOutput {
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct GoalPayloadArgs {
-    #[schemars(description = "E.g. `core/simple-text-v1`.")]
+    #[schemars(description = SCHEMA_ID_DOC)]
     pub schema_id: String,
-    #[schemars(description = "Default 1.")]
+    #[schemars(description = SCHEMA_VERSION_DOC)]
     pub schema_version: Option<u32>,
-    #[schemars(
-        length(max = MAX_GOAL_TITLE_CHARS),
-        description = format!("1-{MAX_GOAL_TITLE_CHARS} trimmed chars.")
-    )]
+    #[schemars(length(max = MAX_GOAL_TITLE_CHARS), description = title_doc())]
     pub title: String,
-    #[schemars(
-        length(max = MAX_GOAL_TEXT_CHARS),
-        description = format!("1-{MAX_GOAL_TEXT_CHARS} trimmed chars.")
-    )]
+    #[schemars(length(max = MAX_GOAL_TEXT_CHARS), description = text_doc())]
     pub text: String,
     #[serde(default = "default_empty_object")]
     #[schemars(
         with = "std::collections::BTreeMap<String, serde_json::Value>",
-        description = "Payload; default `{}`."
+        description = BODY_DOC
     )]
     pub body: serde_json::Value,
 }
 
 fn default_empty_object() -> serde_json::Value {
     serde_json::Value::Object(serde_json::Map::new())
+}
+
+/// The payload fields a modify names. The Goal keeps the others.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct GoalPayloadChange {
+    #[schemars(description = SCHEMA_ID_DOC)]
+    pub schema_id: Option<String>,
+    #[schemars(description = SCHEMA_VERSION_DOC)]
+    pub schema_version: Option<u32>,
+    #[schemars(length(max = MAX_GOAL_TITLE_CHARS), description = title_doc())]
+    pub title: Option<String>,
+    #[schemars(length(max = MAX_GOAL_TEXT_CHARS), description = text_doc())]
+    pub text: Option<String>,
+    #[schemars(
+        with = "Option<std::collections::BTreeMap<String, serde_json::Value>>",
+        description = BODY_DOC
+    )]
+    pub body: Option<serde_json::Value>,
+}
+
+impl GoalPayloadChange {
+    const fn names_none(&self) -> bool {
+        matches!(
+            self,
+            Self {
+                schema_id: None,
+                schema_version: None,
+                title: None,
+                text: None,
+                body: None,
+            }
+        )
+    }
+
+    /// The whole payload of the next version: what this names, and the rest
+    /// from the version it changes. A body is never kept in silence, because a
+    /// Goal read does not show it.
+    fn onto(
+        self,
+        ctx: &ToolCtx,
+        version: crate::verbs::query::GoalRow,
+    ) -> Result<GoalPayloadArgs, ToolError> {
+        let schema_id = self.schema_id.map_or(version.schema_id, SchemaId::new);
+        let schema_version = goal_schema_version(ctx.registry(), &schema_id, self.schema_version)?;
+        let has_body = ctx
+            .registry()
+            .lookup_payload(&schema_id, schema_version, PayloadKind::Goal)
+            .is_some_and(|schema| schema.sidecar_table.is_some());
+        if has_body && self.body.is_none() {
+            return Err(ToolError::InvalidInput(format!(
+                "a modify replaces the body of a {} Goal: send `body` whole",
+                schema_id.as_str()
+            )));
+        }
+        let text = self.text.or(version.text).ok_or_else(|| {
+            ToolError::InvalidInput("this version stored no text: send `text`".into())
+        })?;
+        Ok(GoalPayloadArgs {
+            schema_id: schema_id.as_str().to_owned(),
+            schema_version: Some(schema_version.into_inner()),
+            title: self.title.unwrap_or(version.title),
+            text,
+            body: self.body.unwrap_or_else(default_empty_object),
+        })
+    }
+}
+
+/// The version of a Goal schema a request means: the one it names, else the only
+/// one registered. A stored Goal names its schema without a version.
+fn goal_schema_version(
+    registry: &crate::SpiiceRegistryFrozen,
+    schema_id: &SchemaId,
+    named: Option<u32>,
+) -> Result<SchemaVersion, ToolError> {
+    if let Some(named) = named {
+        return Ok(SchemaVersion::new(named));
+    }
+    let mut registered = registry
+        .schemas()
+        .iter()
+        .filter(|schema| schema.kind == PayloadKind::Goal && schema.schema_id == *schema_id)
+        .map(|schema| schema.schema_version);
+    match (registered.next(), registered.next()) {
+        (Some(only), None) => Ok(only),
+        (None, _) => Err(ToolError::InvalidInput(format!(
+            "unregistered GoalPayload schema {}",
+            schema_id.as_str()
+        ))),
+        (Some(_), Some(_)) => Err(ToolError::InvalidInput(format!(
+            "GoalPayload schema {} is registered in several versions: send `schema_version`",
+            schema_id.as_str()
+        ))),
+    }
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -314,7 +415,7 @@ impl Tool for CoreGoalTool {
     const OPEN_WORLD: bool = true;
     const NAME: &'static str = protocol_tool::CORE_GOAL;
     const TITLE: &'static str = "Goals";
-    const DESCRIPTION: &'static str = "Write Goals: create, decompose, start, release, pause, resume, abandon, edit, achieve, share, publish, or bind work (pause needs pending and reason). Read via proxiima://goals or proxiima://goal/{id}.";
+    const DESCRIPTION: &'static str = "Write Goals: create, decompose, start, release, pause, resume, abandon, modify (send only what changes), achieve, share, publish, or bind work (pause needs pending and reason). Read via proxiima://goals or proxiima://goal/{id}.";
     const PRODUCES_SCHEMA_IDS: &'static [&'static str] = CORE_GOAL_PRODUCES_SCHEMA_IDS;
     // A Goal command's effect: `Proxiima.Goals.commandEffect`.
     const ACTION_ARG_SPECS: &'static [ActionArgSpec] = &[
@@ -344,7 +445,7 @@ impl Tool for CoreGoalTool {
             action: "grant_access",
             title: "Grant Goal access",
             allowed_fields: &[
-                "goal_handle",
+                "goal",
                 "subject",
                 "read_ceiling",
                 "write_ceiling",
@@ -352,7 +453,7 @@ impl Tool for CoreGoalTool {
                 "manage",
                 "expires_at",
             ],
-            required_fields: &["goal_handle", "subject", "read_ceiling", "write_ceiling"],
+            required_fields: &["goal", "subject", "read_ceiling", "write_ceiling"],
             effect: ToolEffect::Disclose(Replay::NonIdempotent),
             audience: ToolAudience::Shared,
             need: OwnerNeed::Memory,
@@ -361,8 +462,8 @@ impl Tool for CoreGoalTool {
         ActionArgSpec {
             action: "revoke_access",
             title: "Revoke Goal access",
-            allowed_fields: &["goal_handle", "subject"],
-            required_fields: &["goal_handle", "subject"],
+            allowed_fields: &["goal", "subject"],
+            required_fields: &["goal", "subject"],
             effect: ToolEffect::Destructive(Replay::NonIdempotent),
             audience: ToolAudience::Shared,
             need: OwnerNeed::Memory,
@@ -371,8 +472,8 @@ impl Tool for CoreGoalTool {
         ActionArgSpec {
             action: "publish",
             title: "Publish an exact memory version",
-            allowed_fields: &["goal_handle", "memory_id", "permitted_use"],
-            required_fields: &["goal_handle", "memory_id", "permitted_use"],
+            allowed_fields: &["goal", "memory", "permitted_use"],
+            required_fields: &["goal", "memory", "permitted_use"],
             effect: ToolEffect::Disclose(Replay::NonIdempotent),
             audience: ToolAudience::Shared,
             need: OwnerNeed::Memory,
@@ -381,8 +482,8 @@ impl Tool for CoreGoalTool {
         ActionArgSpec {
             action: "unpublish",
             title: "Withdraw an exact publication",
-            allowed_fields: &["goal_handle", "memory_id"],
-            required_fields: &["goal_handle", "memory_id"],
+            allowed_fields: &["goal", "memory"],
+            required_fields: &["goal", "memory"],
             effect: ToolEffect::Destructive(Replay::NonIdempotent),
             audience: ToolAudience::Shared,
             need: OwnerNeed::Memory,
@@ -391,8 +492,8 @@ impl Tool for CoreGoalTool {
         ActionArgSpec {
             action: "bind_work",
             title: "Bind a working series",
-            allowed_fields: &["goal_handle", "series"],
-            required_fields: &["goal_handle", "series"],
+            allowed_fields: &["goal", "memory"],
+            required_fields: &["goal", "memory"],
             effect: ToolEffect::Disclose(Replay::NonIdempotent),
             audience: ToolAudience::Shared,
             need: OwnerNeed::Memory,
@@ -401,8 +502,8 @@ impl Tool for CoreGoalTool {
         ActionArgSpec {
             action: "unbind_work",
             title: "Remove a working binding",
-            allowed_fields: &["goal_handle", "series"],
-            required_fields: &["goal_handle", "series"],
+            allowed_fields: &["goal", "memory"],
+            required_fields: &["goal", "memory"],
             effect: ToolEffect::Destructive(Replay::NonIdempotent),
             audience: ToolAudience::Shared,
             need: OwnerNeed::Memory,
@@ -451,7 +552,7 @@ impl Tool for CoreGoalTool {
         ActionArgSpec {
             action: "abandon",
             title: "Abandon a goal",
-            allowed_fields: &["goal", "note", "space", "idempotency_key"],
+            allowed_fields: &["goal", "reason", "space", "idempotency_key"],
             required_fields: &["goal"],
             effect: ToolEffect::Destructive(Replay::NonIdempotent),
             audience: ToolAudience::Shared,
@@ -474,7 +575,7 @@ impl Tool for CoreGoalTool {
                 "space",
                 "idempotency_key",
             ],
-            required_fields: &["goal", "schema_id", "title", "text"],
+            required_fields: &["goal"],
             effect: ToolEffect::Additive(Replay::NonIdempotent),
             audience: ToolAudience::Shared,
             need: OwnerNeed::GoalWork,
@@ -483,7 +584,7 @@ impl Tool for CoreGoalTool {
         ActionArgSpec {
             action: "mark_achieved",
             title: "Mark a goal achieved",
-            allowed_fields: &["goal", "evidence", "note", "space", "idempotency_key"],
+            allowed_fields: &["goal", "evidence", "reason", "space", "idempotency_key"],
             required_fields: &["goal"],
             effect: ToolEffect::Additive(Replay::NonIdempotent),
             audience: ToolAudience::Shared,
@@ -494,13 +595,13 @@ impl Tool for CoreGoalTool {
             action: "decompose",
             title: "Break a goal into subgoals",
             allowed_fields: &[
-                "parent_goal",
+                "goal",
                 "children",
                 "motivated_by",
                 "space",
                 "idempotency_key",
             ],
-            required_fields: &["parent_goal", "children", "idempotency_key"],
+            required_fields: &["goal", "children", "idempotency_key"],
             effect: ToolEffect::Additive(Replay::Idempotent),
             audience: ToolAudience::Shared,
             need: OwnerNeed::Memory,
@@ -560,7 +661,7 @@ impl Tool for CoreGoalTool {
                     ctx,
                     &args.goal,
                     args.space.as_deref(),
-                    GoalTransitionKind::Abandon { note: args.note },
+                    GoalTransitionKind::Abandon { note: args.reason },
                     args.idempotency_key,
                 )
                 .await
@@ -679,7 +780,7 @@ async fn goal_grant_access(
     a: GoalAccessArgs,
 ) -> Result<GoalCollaborationOutput, ToolError> {
     let role = collaboration_role(&a)?;
-    let goal = ctx.resolve_goal_series(&a.goal_handle).await?;
+    let goal = ctx.resolve_goal_series(&a.goal).await?;
     ctx.engine()
         .grant_goal_access(
             ctx.authz(),
@@ -705,7 +806,7 @@ async fn goal_revoke_access(
     ctx: ToolCtx,
     a: GoalSubjectArgs,
 ) -> Result<GoalCollaborationOutput, ToolError> {
-    let goal = ctx.resolve_goal_series(&a.goal_handle).await?;
+    let goal = ctx.resolve_goal_series(&a.goal).await?;
     ctx.engine()
         .revoke_goal_access(ctx.authz(), goal, collaboration_subject(&a.subject)?)
         .await
@@ -723,8 +824,8 @@ async fn goal_publish(
     ctx: ToolCtx,
     a: GoalPublicationArgs,
 ) -> Result<GoalCollaborationOutput, ToolError> {
-    let memory = ctx.resolve_memory(&a.memory_id)?;
-    let goal = ctx.resolve_goal_series(&a.goal_handle).await?;
+    let memory = ctx.resolve_memory(&a.memory)?;
+    let goal = ctx.resolve_goal_series(&a.goal).await?;
     ctx.engine()
         .publish_to_goal(
             ctx.authz(),
@@ -739,7 +840,7 @@ async fn goal_publish(
             action: "publish".into(),
             goal_handle: goal.into_inner().to_string(),
             subject: None,
-            memory_id: Some(a.memory_id),
+            memory_id: Some(a.memory),
             series: None,
         })
         .map_err(ToolError::from)
@@ -747,18 +848,18 @@ async fn goal_publish(
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct GoalUnpublishArgs {
-    /// Goal UUID: series or any version.
-    pub goal_handle: String,
-    /// Memory version UUID.
-    pub memory_id: String,
+    #[schemars(description = GOAL_DOC)]
+    pub goal: String,
+    #[schemars(description = WORK_MEMORY_DOC)]
+    pub memory: String,
 }
 
 async fn goal_unpublish(
     ctx: ToolCtx,
     a: GoalUnpublishArgs,
 ) -> Result<GoalCollaborationOutput, ToolError> {
-    let memory = ctx.resolve_memory(&a.memory_id)?;
-    let goal = ctx.resolve_goal_series(&a.goal_handle).await?;
+    let memory = ctx.resolve_memory(&a.memory)?;
+    let goal = ctx.resolve_goal_series(&a.goal).await?;
     ctx.engine()
         .unpublish_from_goal(ctx.authz(), goal, memory)
         .await
@@ -766,7 +867,7 @@ async fn goal_unpublish(
             action: "unpublish".into(),
             goal_handle: goal.into_inner().to_string(),
             subject: None,
-            memory_id: Some(a.memory_id),
+            memory_id: Some(a.memory),
             series: None,
         })
         .map_err(ToolError::from)
@@ -776,8 +877,8 @@ async fn goal_bind_work(
     ctx: ToolCtx,
     a: GoalWorkArgs,
 ) -> Result<GoalCollaborationOutput, ToolError> {
-    let series = crate::engine::SeriesHandle::new(crate::catalog::ids::parse_wire_uuid(&a.series)?);
-    let goal = ctx.resolve_goal_series(&a.goal_handle).await?;
+    let series = ctx.resolve_memory_series(&a.memory).await?;
+    let goal = ctx.resolve_goal_series(&a.goal).await?;
     ctx.engine()
         .bind_goal_work(ctx.authz(), &crate::GoalWorkBindingInput { goal, series })
         .await
@@ -786,7 +887,7 @@ async fn goal_bind_work(
             goal_handle: goal.into_inner().to_string(),
             subject: None,
             memory_id: None,
-            series: Some(a.series),
+            series: Some(series.into_inner().to_string()),
         })
         .map_err(ToolError::from)
 }
@@ -795,8 +896,8 @@ async fn goal_unbind_work(
     ctx: ToolCtx,
     a: GoalWorkArgs,
 ) -> Result<GoalCollaborationOutput, ToolError> {
-    let series = crate::engine::SeriesHandle::new(crate::catalog::ids::parse_wire_uuid(&a.series)?);
-    let goal = ctx.resolve_goal_series(&a.goal_handle).await?;
+    let series = ctx.resolve_memory_series(&a.memory).await?;
+    let goal = ctx.resolve_goal_series(&a.goal).await?;
     ctx.engine()
         .unbind_goal_work(ctx.authz(), &crate::GoalWorkBindingInput { goal, series })
         .await
@@ -805,23 +906,21 @@ async fn goal_unbind_work(
             goal_handle: goal.into_inner().to_string(),
             subject: None,
             memory_id: None,
-            series: Some(a.series),
+            series: Some(series.into_inner().to_string()),
         })
         .map_err(ToolError::from)
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct GoalPauseArgs {
-    #[schemars(description = GOAL_HANDLE_DOC)]
+    #[schemars(description = GOAL_DOC)]
     pub goal: String,
     #[schemars(description = "Hold (`keep`) or drop (`discard`) queued work.")]
     pub pending: PendingWork,
     #[schemars(
         with = "String",
         length(min = 1, max = MAX_GOAL_PAUSE_REASON_CHARS),
-        description = format!(
-            "Why the goal is paused; 1-{MAX_GOAL_PAUSE_REASON_CHARS} trimmed chars."
-        )
+        description = REASON_DOC
     )]
     pub reason: PauseReason,
     #[serde(default)]
@@ -833,15 +932,15 @@ pub struct GoalPauseArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct GoalAbandonArgs {
-    #[schemars(description = GOAL_HANDLE_DOC)]
+    #[schemars(description = GOAL_DOC)]
     pub goal: String,
     #[serde(default)]
     #[schemars(
         with = "Option<String>",
         length(min = 1, max = MAX_GOAL_NOTE_CHARS),
-        description = NOTE_DOC
+        description = REASON_DOC
     )]
-    pub note: Option<GoalNote>,
+    pub reason: Option<GoalNote>,
     #[serde(default)]
     #[schemars(description = SPACE_DOC)]
     pub space: Option<String>,
@@ -852,7 +951,7 @@ pub struct GoalAbandonArgs {
 /// Start, release or resume: a lifecycle step that carries nothing beside its Goal.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct GoalLifecycleArgs {
-    #[schemars(description = GOAL_HANDLE_DOC)]
+    #[schemars(description = GOAL_DOC)]
     pub goal: String,
     #[serde(default)]
     #[schemars(description = SPACE_DOC)]
@@ -927,7 +1026,7 @@ async fn goal_transition(
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct GoalMarkAchievedArgs {
-    #[schemars(description = GOAL_HANDLE_DOC)]
+    #[schemars(description = GOAL_DOC)]
     pub goal: String,
     #[serde(default)]
     #[schemars(description = EVIDENCE_DOC)]
@@ -936,9 +1035,9 @@ pub struct GoalMarkAchievedArgs {
     #[schemars(
         with = "Option<String>",
         length(min = 1, max = MAX_GOAL_NOTE_CHARS),
-        description = NOTE_DOC
+        description = REASON_DOC
     )]
-    pub note: Option<GoalNote>,
+    pub reason: Option<GoalNote>,
     #[serde(default)]
     #[schemars(description = SPACE_DOC)]
     pub space: Option<String>,
@@ -964,7 +1063,7 @@ async fn goal_mark_achieved(
         authorship: GoalAuthorship::System(SystemOrigin::Tool),
         request_id,
         evidence,
-        note: args.note,
+        note: args.reason,
         author_self_perspective_id: ctx.caller_self_perspective(),
     };
     let engine = ctx.engine();
@@ -988,10 +1087,10 @@ async fn goal_mark_achieved(
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct GoalModifyArgs {
-    #[schemars(description = GOAL_HANDLE_DOC)]
+    #[schemars(description = GOAL_DOC)]
     pub goal: String,
     #[serde(flatten)]
-    pub payload: GoalPayloadArgs,
+    pub payload: GoalPayloadChange,
     #[schemars(description = EVIDENCE_DOC)]
     pub evidence: Option<Vec<String>>,
     #[serde(default)]
@@ -1008,11 +1107,19 @@ pub struct GoalModifyArgs {
 }
 
 async fn goal_modify(ctx: ToolCtx, args: GoalModifyArgs) -> Result<GoalWriteOutput, ToolError> {
+    if args.payload.names_none()
+        && args.evidence.is_none()
+        && args.motivated_by.is_none()
+        && args.prerequisites.is_none()
+    {
+        return Err(ToolError::InvalidInput(
+            "modify names no field to change".into(),
+        ));
+    }
     let prior = ctx.resolve_goal(&args.goal)?;
-    let owner = existing_goal(&ctx, prior, args.space.as_deref())
-        .await?
-        .owner;
-    let payload = encode_goal_payload(&ctx, args.payload)?;
+    let version = existing_goal(&ctx, prior, args.space.as_deref()).await?;
+    let owner = version.owner;
+    let payload = encode_goal_payload(&ctx, args.payload.onto(&ctx, version)?)?;
     let named = match args.evidence.as_ref() {
         Some(handles) => Some(
             handles
@@ -1075,8 +1182,8 @@ async fn goal_modify(ctx: ToolCtx, args: GoalModifyArgs) -> Result<GoalWriteOutp
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct GoalDecomposeArgs {
-    #[schemars(description = "The parent's latest version.")]
-    pub parent_goal: String,
+    #[schemars(description = GOAL_DOC)]
+    pub goal: String,
     #[schemars(
         length(min = 1, max = MAX_CHILD_GOALS),
         description = format!("1-{MAX_CHILD_GOALS} child Goals.")
@@ -1125,7 +1232,7 @@ async fn goal_decompose(
     )
     .map_err(ToolError::InvalidInput)?;
     ChildGoalDrafts::admit_count(args.children.len()).map_err(ToolError::InvalidInput)?;
-    let parent = ctx.resolve_goal(&args.parent_goal)?;
+    let parent = ctx.resolve_goal(&args.goal)?;
     // The children join the parent's own owner, as every other edit of a Goal does.
     let owner = existing_goal(&ctx, parent, args.space.as_deref())
         .await?
@@ -1205,7 +1312,7 @@ pub(crate) fn encode_goal_payload(
     let title = validate_trimmed_len("goal title", &args.title, MAX_GOAL_TITLE_CHARS)?;
     let text = validate_trimmed_len("goal text", &args.text, MAX_GOAL_TEXT_CHARS)?;
     let schema_id = SchemaId::new(args.schema_id);
-    let schema_version = SchemaVersion::new(args.schema_version.unwrap_or(1));
+    let schema_version = goal_schema_version(ctx.registry(), &schema_id, args.schema_version)?;
     let schema = ctx
         .registry()
         .lookup_payload(&schema_id, schema_version, PayloadKind::Goal)
@@ -1341,6 +1448,54 @@ mod tests {
         )
     }
 
+    #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+    struct Versioned<const VERSION: u32>;
+
+    impl<const VERSION: u32> crate::GoalPayload for Versioned<VERSION> {
+        const SCHEMA_ID: &'static str = "test/versioned-goal";
+        const SCHEMA_VERSION: u32 = VERSION;
+
+        fn goal_key(&self) -> Vec<u8> {
+            crate::PayloadKeyBuilder::new(Self::SCHEMA_ID, Self::SCHEMA_VERSION).finish()
+        }
+    }
+
+    impl<const VERSION: u32> crate::PayloadProjection for Versioned<VERSION> {
+        const KEY_FIELDS: &'static [crate::KeyField<Self>] = &[];
+        fn display(&self) -> crate::PayloadDisplay {
+            crate::PayloadDisplay::default()
+        }
+        fn durable(&self) -> Result<crate::DurablePayload, String> {
+            Ok(crate::DurablePayloadBuilder::new().finish())
+        }
+    }
+
+    #[test]
+    fn a_schema_version_left_out_is_the_only_one_registered() {
+        let mut registry = SpiiceRegistry::new();
+        registry.add_goal_schema_or_panic_for_tests::<Versioned<2>>();
+        let one = registry.freeze_or_panic_for_tests();
+        let mut registry = SpiiceRegistry::new();
+        registry.add_goal_schema_or_panic_for_tests::<Versioned<2>>();
+        registry.add_goal_schema_or_panic_for_tests::<Versioned<3>>();
+        let two = registry.freeze_or_panic_for_tests();
+        let id = <Versioned<2> as crate::GoalPayload>::schema_id();
+
+        assert_eq!(
+            goal_schema_version(&one, &id, None).unwrap(),
+            SchemaVersion::new(2)
+        );
+        assert_eq!(
+            goal_schema_version(&two, &id, Some(3)).unwrap(),
+            SchemaVersion::new(3)
+        );
+        let several = goal_schema_version(&two, &id, None).expect_err("two are registered");
+        assert!(
+            several.to_string().contains("send `schema_version`"),
+            "{several}"
+        );
+    }
+
     fn valid_goal_payload_args() -> GoalPayloadArgs {
         GoalPayloadArgs {
             schema_id: "core/simple-text-v1".into(),
@@ -1360,7 +1515,7 @@ mod tests {
         target: MemoryId,
     ) -> GoalDecomposeArgs {
         GoalDecomposeArgs {
-            parent_goal: uuid::Uuid::now_v7().to_string(),
+            goal: uuid::Uuid::now_v7().to_string(),
             children: (0..children)
                 .map(|index| ChildGoalInput {
                     payload: valid_goal_payload_args(),

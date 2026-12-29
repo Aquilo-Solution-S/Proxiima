@@ -1102,7 +1102,7 @@ async fn retracted_grounds_surfaces_goal_published_heads_including_live_version_
             "core_goal",
             serde_json::json!({
                 "action": "grant_access",
-                "goal_handle": goal_handle,
+                "goal": goal_handle,
                 "subject": guest_user.into_inner().to_string(),
                 "read_ceiling": "Perspective",
                 "write_ceiling": "None",
@@ -1117,8 +1117,8 @@ async fn retracted_grounds_surfaces_goal_published_heads_including_live_version_
             "core_goal",
             serde_json::json!({
                 "action": "publish",
-                "goal_handle": goal_handle,
-                "memory_id": a_v1,
+                "goal": goal_handle,
+                "memory": a_v1,
                 "permitted_use": "Read"
             }),
         )

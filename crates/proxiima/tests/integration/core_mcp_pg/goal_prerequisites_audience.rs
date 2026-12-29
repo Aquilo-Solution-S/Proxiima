@@ -41,7 +41,7 @@ impl Env {
         self.call(
             "core_goal",
             serde_json::json!({
-                "action": "grant_access", "goal_handle": created["goal_handle"],
+                "action": "grant_access", "goal": created["goal_handle"],
                 "subject": guest.into_inner(), "read_ceiling": "Perspective",
                 "write_ceiling": if works { "Perspective" } else { "None" },
                 "works_goals": works, "manage": false,
@@ -677,7 +677,7 @@ async fn a_revoked_administrator_declares_no_relation() {
         };
         let decompose = |key: &str| {
             serde_json::json!({
-                "action": "decompose", "parent_goal": parent,
+                "action": "decompose", "goal": parent,
                 "children": [{
                     "schema_id": "core/simple-text-v1", "title": key, "text": key, "body": {},
                     "prerequisites": [hidden],

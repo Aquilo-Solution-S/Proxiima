@@ -363,15 +363,15 @@ impl Shop {
         let guest = someone();
         self.colleague_calls(
             "core_goal",
-            json!({"action": "grant_access", "goal_handle": goal["goal_handle"],
+            json!({"action": "grant_access", "goal": goal["goal_handle"],
                    "subject": guest.into_inner(), "read_ceiling": "Perspective",
                    "write_ceiling": "None", "works_goals": false, "manage": false}),
         )
         .await?;
         self.colleague_calls(
             "core_goal",
-            json!({"action": "publish", "goal_handle": goal["goal_handle"],
-                   "memory_id": decision, "permitted_use": "Read"}),
+            json!({"action": "publish", "goal": goal["goal_handle"],
+                   "memory": decision, "permitted_use": "Read"}),
         )
         .await?;
         Ok((handle_of(&goal)?, guest))

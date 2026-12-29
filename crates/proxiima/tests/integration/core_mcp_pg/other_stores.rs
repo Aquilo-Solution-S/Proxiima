@@ -501,7 +501,7 @@ async fn goal_surroundings_reads_both_ways_pages_and_hides_unreadable_leaves() {
         let decomposed = write(
             "core_goal",
             serde_json::json!({
-                "action": "decompose", "space": shared.to_string(), "parent_goal": goal,
+                "action": "decompose", "space": shared.to_string(), "goal": goal,
                 "children": [{"schema_id": "core/simple-text-v1", "title": "child Goal",
                     "text": "one part of the Goal", "body": {}}],
                 "idempotency_key": "surroundings-child",
@@ -3223,7 +3223,7 @@ async fn a_lifecycle_change_reads_no_evidence_another_store_erased() {
         }))
         .await?;
         let split = goal(serde_json::json!({
-            "action": "decompose", "parent_goal": parent["handle"],
+            "action": "decompose", "goal": parent["handle"],
             "children": [{"schema_id": "core/simple-text-v1", "title": "child",
                 "text": "child", "body": {}, "evidence": [basis.to_string()]}],
             "idempotency_key": "split",
@@ -3597,7 +3597,7 @@ async fn a_replayed_goal_write_reads_no_other_store() {
             (
                 "core_goal",
                 serde_json::json!({
-                    "action": "decompose", "parent_goal": parent,
+                    "action": "decompose", "goal": parent,
                     "children": [{"schema_id": "core/simple-text-v1", "title": "child",
                         "text": "child", "body": {}, "evidence": evidence}],
                     "idempotency_key": "decompose-once",

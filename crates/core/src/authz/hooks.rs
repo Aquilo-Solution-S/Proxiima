@@ -50,13 +50,13 @@ impl GoalCollaborationChange {
     pub fn goal_field(self) -> &'static str {
         match self {
             Self::AuthorWork | Self::Fork => "working_goal",
-            Self::Edit => "goal",
-            Self::GrantAccess
+            Self::Edit
+            | Self::GrantAccess
             | Self::RevokeAccess
             | Self::Publish
             | Self::Unpublish
             | Self::BindWork
-            | Self::UnbindWork => "goal_handle",
+            | Self::UnbindWork => "goal",
         }
     }
 }

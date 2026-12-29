@@ -256,7 +256,7 @@ async fn impact_pages_only_visible_links_and_refuses_a_private_root() {
         env.call(
             "core_goal",
             json!({
-                "action": "grant_access", "goal_handle": grant["goal_handle"],
+                "action": "grant_access", "goal": grant["goal_handle"],
                 "subject": guest.into_inner(), "read_ceiling": "Perspective",
                 "write_ceiling": "None", "manage": false,
             }),
@@ -266,8 +266,8 @@ async fn impact_pages_only_visible_links_and_refuses_a_private_root() {
             env.call(
                 "core_goal",
                 json!({
-                    "action": "publish", "goal_handle": grant["goal_handle"],
-                    "memory_id": memory, "permitted_use": "Read",
+                    "action": "publish", "goal": grant["goal_handle"],
+                    "memory": memory, "permitted_use": "Read",
                 }),
             )
             .await?;

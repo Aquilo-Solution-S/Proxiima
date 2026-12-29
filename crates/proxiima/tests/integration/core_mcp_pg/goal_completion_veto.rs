@@ -128,7 +128,7 @@ async fn a_guest_the_host_denies_goal_reads_is_offered_no_achievement() {
                 owner,
                 "core_goal",
                 serde_json::json!({
-                    "action": "grant_access", "goal_handle": series,
+                    "action": "grant_access", "goal": series,
                     "subject": guest.into_inner(), "read_ceiling": "Perspective",
                     "write_ceiling": "Perspective", "works_goals": true, "manage": false,
                 }),

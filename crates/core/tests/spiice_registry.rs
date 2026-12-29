@@ -133,7 +133,7 @@ fn core_goal_action_metadata_preserves_required_fields() {
         .expect("action guide");
     assert!(
         guide.contains("\n- decompose: ")
-            && guide.contains("Required: parent_goal, children, idempotency_key."),
+            && guide.contains("Required: goal, children, idempotency_key."),
         "the action guide must carry decompose's required fields: {guide}",
     );
 

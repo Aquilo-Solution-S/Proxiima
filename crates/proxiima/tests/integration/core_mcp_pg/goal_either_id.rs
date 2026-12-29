@@ -52,6 +52,16 @@ async fn sharing_a_goal_takes_its_series_or_any_version() {
         let fact = env.remember("ground").await?;
         let note = env.derive("work", &fact).await?;
         let work = env.read(&format!("proxiima://memory/{note}")).await?["series"].clone();
+        let revised = env
+            .call(
+                "core_derive",
+                json!({
+                    "kind": "Abstraction", "title": "work", "body": "more work",
+                    "source_handles": [fact], "supersedes": note, "idempotency_key": "revised",
+                }),
+            )
+            .await?;
+        let revised = handle_of(&revised)?;
 
         // Each pair opens with an outdated version and closes with the latest.
         for (rows_of, open, close) in [
@@ -62,17 +72,22 @@ async fn sharing_a_goal_takes_its_series_or_any_version() {
             ),
             (
                 "SELECT count(*) FROM proxiima_core.goal_memory_publication WHERE goal_handle = $1",
-                json!({"action": "publish", "memory_id": note, "permitted_use": "Read"}),
-                json!({"action": "unpublish", "memory_id": note}),
+                json!({"action": "publish", "memory": note, "permitted_use": "Read"}),
+                json!({"action": "unpublish", "memory": note}),
             ),
             (
                 WORK,
-                json!({"action": "bind_work", "series": work}),
-                json!({"action": "unbind_work", "series": work}),
+                json!({"action": "bind_work", "memory": work}),
+                json!({"action": "unbind_work", "memory": note}),
+            ),
+            (
+                WORK,
+                json!({"action": "bind_work", "memory": revised}),
+                json!({"action": "unbind_work", "memory": work}),
             ),
         ] {
             for (mut args, goal, rows) in [(open, &first, 1), (close, &latest, 0)] {
-                args["goal_handle"] = json!(goal);
+                args["goal"] = json!(goal);
                 let answer = env.call("core_goal", args.clone()).await?;
                 assert_eq!(answer["goal_handle"], json!(series), "{args}");
                 assert_eq!(env.count(rows_of, &series).await?, rows, "{args}");
@@ -164,7 +179,7 @@ async fn a_goal_waits_on_and_follows_the_series_a_version_names() {
             .call(
                 "core_goal",
                 json!({
-                    "action": "decompose", "parent_goal": handle_of(&edit)?, "idempotency_key": "split",
+                    "action": "decompose", "goal": handle_of(&edit)?, "idempotency_key": "split",
                     "children": [shelf(&[&paint_first, &fence_first]), shelf(&[]), shelf(&[&fence_first])],
                 }),
             )

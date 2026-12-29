@@ -628,15 +628,15 @@ async fn a_turn_a_goal_shows_to_a_guest_stands_in_none_of_their_lists() -> TestR
     let guest = OwnerId::from(UserId::new(Uuid::now_v7()));
     env.call(
         "core_goal",
-        json!({"action": "grant_access", "goal_handle": goal_handle,
+        json!({"action": "grant_access", "goal": goal_handle,
             "subject": guest.into_inner(), "read_ceiling": "Perspective",
             "write_ceiling": "None", "manage": false}),
     )
     .await?;
     env.call(
         "core_goal",
-        json!({"action": "publish", "goal_handle": goal_handle,
-            "memory_id": shown, "permitted_use": "Read"}),
+        json!({"action": "publish", "goal": goal_handle,
+            "memory": shown, "permitted_use": "Read"}),
     )
     .await?;
     let own = env

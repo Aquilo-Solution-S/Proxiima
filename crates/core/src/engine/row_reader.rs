@@ -14,9 +14,9 @@ use crate::read_models::{MemorySketch, RetractedGroundsSummary};
 use crate::verbs::query::{
     FactCitations, GoalLink, GoalLinks, MemoryLineageNode, MemoryLineageRequest,
     MemoryLineageResponse, MemorySearchRequest, MemorySearchScope, QueryRequest, QueryResponse,
-    UnreadTargets,
+    SupersessionStatus, UnreadTargets,
 };
-use crate::{GoalHandle, GoalId, MemoryId, MemoryKind, OwnerId};
+use crate::{GoalHandle, GoalId, MemoryId, MemoryKind, OwnerId, SeriesHandle};
 use std::collections::HashMap;
 
 /// The rows one context reads, for the length of one call.
@@ -86,6 +86,27 @@ impl RowReader<'_> {
             .into_iter()
             .map(|row| (row.id, GoalHandle::new(row.handle)))
             .collect())
+    }
+
+    /// The series of the memory version `version`: `None` when this reader reads
+    /// no such version.
+    ///
+    /// # Errors
+    /// Returns authorization or storage failures.
+    pub(crate) async fn memory_series(
+        &self,
+        version: MemoryId,
+    ) -> Result<Option<SeriesHandle>, ProtocolError> {
+        let mut req = QueryRequest::readable();
+        req.supersession = SupersessionStatus::IncludeSuperseded;
+        req.limit = 1;
+        req.memory_ids = vec![version];
+        req.include_payloads = false;
+        let read = self.query(&req).await?;
+        Ok(read
+            .memories
+            .first()
+            .map(|row| SeriesHandle::new(row.handle)))
     }
 
     /// The Goals of `req`, as [`Self::query`] reads them, but without looking

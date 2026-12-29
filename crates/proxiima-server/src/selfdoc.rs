@@ -797,7 +797,7 @@ fn goal_lifecycle_guide(s: Surface) -> Vec<(&'static str, String)> {
             a::CORE_GOAL_SET,
             format!(
                 "- **set** creates an Active goal from a Goal schema (`schema_id`, e.g. \
-                 `core/simple-text-v1`{schemas}; `schema_version` defaults to 1), a `title`, a \
+                 `core/simple-text-v1`{schemas}; an omitted `schema_version` is the registered one), a `title`, a \
                  `text` and an optional `body` payload (`{{}}` by default). `evidence` cites \
                  supporting Facts or Abstractions by UUID; `motivated_by` names the exact \
                  Perspective versions behind the goal. An omitted `space` is the session default."
@@ -805,7 +805,9 @@ fn goal_lifecycle_guide(s: Surface) -> Vec<(&'static str, String)> {
         ),
         (
             a::CORE_GOAL_MODIFY,
-            "- **modify** replaces an Active or InProgress goal's title, text and payload. An \
+            "- **modify** changes an Active or InProgress goal. Send only what changes: an omitted \
+             `title`, `text` or `schema_id` stays as it is, and a schema with a `body` of its own \
+             needs the whole `body` on every modify. An \
              omitted `evidence` or `motivated_by` keeps the links the goal has, and kept evidence \
              is not read again; a list replaces them and an empty list removes them. An omitted \
              `space` is the Goal's owner."
@@ -854,7 +856,7 @@ fn goal_lifecycle_guide(s: Surface) -> Vec<(&'static str, String)> {
         ),
         (
             a::CORE_GOAL_DECOMPOSE,
-            "- **decompose** creates Active child Goals under `parent_goal`, which must be an \
+            "- **decompose** creates Active child Goals under `goal`, which must be an \
              Active or InProgress goal named by its latest version (`goal` in a Goal read). A child \
              carries payload fields (`schema_id`, `schema_version`, `title`, `text`, `body`) and `evidence`; \
              `motivated_by`, `space` and the required `idempotency_key` belong to the call, and \
@@ -888,7 +890,7 @@ fn goal_collaboration_guide() -> Vec<(&'static str, String)> {
         ),
         (
             a::CORE_GOAL_PUBLISH,
-            "- **publish** makes one exact memory version (`memory_id`) readable, with \
+            "- **publish** makes one exact memory version (`memory`) readable, with \
              `permitted_use` `Read` or `Fork`."
                 .to_owned(),
         ),
@@ -898,7 +900,9 @@ fn goal_collaboration_guide() -> Vec<(&'static str, String)> {
         ),
         (
             a::CORE_GOAL_BIND_WORK,
-            "- **bind_work** attaches a working `series` UUID.".to_owned(),
+            "- **bind_work** attaches the series of a `memory`, named by its own UUID or by any \
+             version."
+                .to_owned(),
         ),
         (
             a::CORE_GOAL_UNBIND_WORK,
@@ -928,7 +932,7 @@ fn push_goals(out: &mut String, s: Surface, advertised: &BTreeSet<&str>) {
         if any(&collaboration) {
             out.push_str(
                 "\nSharing, publishing and binding take the series or any version of a Goal as \
-                 `goal_handle`, and return the series:\n\n",
+                 `goal`, and return the series:\n\n",
             );
             push_actions(out, advertised, &collaboration);
         }

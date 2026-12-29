@@ -110,23 +110,23 @@ An `idempotency_key` names one request: the same key with the same content repla
 
 `core_goal` writes a Goal and its lifecycle. Each `action` takes only the fields the schema lists for it, and every field's bounds are in the schema. A lifecycle action names the Goal by its latest version. A version's UUID is `goal` in a Goal read and `handle` in a recall and in the answer of a write, whose `goal_handle` is the series; a version that is not the latest is refused. `idempotency_key` is optional unless the schema requires it for the action; see Idempotency.
 
-- **set** creates an Active goal from a Goal schema (`schema_id`, e.g. `core/simple-text-v1`, listed at `proxiima://schemas?kind=Goal`; `schema_version` defaults to 1), a `title`, a `text` and an optional `body` payload (`{}` by default). `evidence` cites supporting Facts or Abstractions by UUID; `motivated_by` names the exact Perspective versions behind the goal. An omitted `space` is the session default.
-- **modify** replaces an Active or InProgress goal's title, text and payload. An omitted `evidence` or `motivated_by` keeps the links the goal has, and kept evidence is not read again; a list replaces them and an empty list removes them. An omitted `space` is the Goal's owner.
+- **set** creates an Active goal from a Goal schema (`schema_id`, e.g. `core/simple-text-v1`, listed at `proxiima://schemas?kind=Goal`; an omitted `schema_version` is the registered one), a `title`, a `text` and an optional `body` payload (`{}` by default). `evidence` cites supporting Facts or Abstractions by UUID; `motivated_by` names the exact Perspective versions behind the goal. An omitted `space` is the session default.
+- **modify** changes an Active or InProgress goal. Send only what changes: an omitted `title`, `text` or `schema_id` stays as it is, and a schema with a `body` of its own needs the whole `body` on every modify. An omitted `evidence` or `motivated_by` keeps the links the goal has, and kept evidence is not read again; a list replaces them and an empty list removes them. An omitted `space` is the Goal's owner.
 - **start** claims an Active goal as InProgress. The head-handle check enforces compare-and-swap so concurrent callers cannot both start the same head. An omitted `space` is the Goal's owner.
 - **release** returns an InProgress goal to Active. An omitted `space` is the Goal's owner.
 - **pause** holds an Active or InProgress goal with a non-blank `reason` saying why: `pending=keep` makes the scheduler hold the queued work and run it after a resume; `pending=discard` drops it, ready or waiting to retry. Running work finishes either way. An omitted `space` is the Goal's owner.
 - **resume** takes a Paused goal back. An omitted `space` is the Goal's owner.
 - **abandon** ends an Active, InProgress or Paused goal and is refused while a child goal is open. An omitted `space` is the Goal's owner.
 - **mark_achieved** closes an Active or InProgress goal and may cite completion `evidence` (Fact or Abstraction UUIDs), added after the evidence the goal has. A goal with child goals needs every child Achieved or Abandoned, so close children before the parent. An omitted `space` is the Goal's owner.
-- **decompose** creates Active child Goals under `parent_goal`, which must be an Active or InProgress goal named by its latest version (`goal` in a Goal read). A child carries payload fields (`schema_id`, `schema_version`, `title`, `text`, `body`) and `evidence`; `motivated_by`, `space` and the required `idempotency_key` belong to the call, and each child's key derives from that key. The parent keeps its head; the reply holds one head per child. A parent closes only after its children close. An omitted `space` is the parent's owner.
+- **decompose** creates Active child Goals under `goal`, which must be an Active or InProgress goal named by its latest version (`goal` in a Goal read). A child carries payload fields (`schema_id`, `schema_version`, `title`, `text`, `body`) and `evidence`; `motivated_by`, `space` and the required `idempotency_key` belong to the call, and each child's key derives from that key. The parent keeps its head; the reply holds one head per child. A parent closes only after its children close. An omitted `space` is the parent's owner.
 
-Sharing, publishing and binding take the series or any version of a Goal as `goal_handle`, and return the series:
+Sharing, publishing and binding take the series or any version of a Goal as `goal`, and return the series:
 
 - **grant_access** gives a `subject` (a person or group UUID) bounded access: `read_ceiling` is the published memory the guest reads, by kind (`None`, `Fact`, `Abstraction`, `Perspective`), and the guest reads the Goal itself whatever it is; `write_ceiling` is the Goal work memory the guest writes, by kind. `works_goals` lets the guest edit the Goal's title, text and progress, and `manage` lets it change the Goal's grants. A group's members hold the grant as their own role allows, and a group grant carries no `manage`: it is refused. `expires_at` ends the grant; omit it for one that does not expire.
 - **revoke_access** removes a subject's access.
-- **publish** makes one exact memory version (`memory_id`) readable, with `permitted_use` `Read` or `Fork`.
+- **publish** makes one exact memory version (`memory`) readable, with `permitted_use` `Read` or `Fork`.
 - **unpublish** withdraws that exact publication.
-- **bind_work** attaches a working `series` UUID.
+- **bind_work** attaches the series of a `memory`, named by its own UUID or by any version.
 - **unbind_work** removes that binding.
 
 Reading goals uses MCP resources, not `core_goal`:

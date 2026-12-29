@@ -28,7 +28,7 @@ async fn decompose_root_key_at_bound_with_max_children_is_accepted() {
             .call(
                 "core_goal",
                 serde_json::json!({
-                    "action": "decompose", "parent_goal": parent, "children": children,
+                    "action": "decompose", "goal": parent, "children": children,
                     "motivated_by": [target], "idempotency_key": "k".repeat(ROOT_KEY_MAX),
                 }),
             )

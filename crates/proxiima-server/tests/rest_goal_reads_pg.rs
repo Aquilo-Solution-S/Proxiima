@@ -101,7 +101,7 @@ async fn goal_reads_over_rest_carry_closure_and_follow_ups() -> TestResult {
             &ctx,
             "mark_achieved",
             serde_json::json!({
-                "goal": done["handle"], "note": "shipped", "idempotency_key": "done-achieve",
+                "goal": done["handle"], "reason": "shipped", "idempotency_key": "done-achieve",
             }),
         )
         .await?;

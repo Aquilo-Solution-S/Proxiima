@@ -57,14 +57,13 @@ fields, and the handles they take. This skill only puts them in order.
    open a goal or memory to collaborators. Confirm with the user who gets
    access, how much they may read and write, and which exact memory version is
    published; start with the narrowest ceilings that serve the purpose, and
-   revoke or unpublish when the need ends. Binding a memory `series` (the
-   `series` field of a `proxiima://memory/{id}` read) with `core_goal`
-   `bind_work` (`goal_handle` and `series`) lets the goal's collaborators read
-   and edit that series; confirm it like a grant, and `unbind_work` when the
+   revoke or unpublish when the need ends. Binding a memory with `core_goal`
+   `bind_work` (`goal` and `memory`) lets the goal's collaborators read and
+   edit its whole series; confirm it like a grant, and `unbind_work` when the
    shared editing ends. Why: granting, publishing and binding are outward
    facing, and the server treats all three as disclosure.
 7. **Close with evidence.** When the check from step 2 holds, `mark_achieved`
    and cite the Facts or Abstractions that show it. Judgment: close a goal
    only when its check holds, not when the work merely stopped. Example: cite
    the Fact "release 42 shipped on Thursday" for the goal in step 2, and when
-   the work stops without meeting it, abandon the goal and remember why.
+   the work stops without meeting it, abandon the goal with a `reason`.

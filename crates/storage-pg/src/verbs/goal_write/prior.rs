@@ -133,14 +133,14 @@ pub(super) async fn active_head_series(
     let (series, state, is_head) = row.ok_or(StorageError::NotFound)?;
     if !state.is_live() {
         return Err(StorageError::ConstraintViolation(
-            "parent_goal must be Active or InProgress".into(),
+            "the parent goal must be Active or InProgress".into(),
         ));
     }
     if is_head {
         Ok(series)
     } else {
         Err(StorageError::Conflict(
-            "parent_goal is not the latest version of its Goal; read the Goal for it".into(),
+            "the parent goal is not the latest version of its Goal; read the Goal for it".into(),
         ))
     }
 }

@@ -40,7 +40,7 @@ impl Env {
         self.call(
             "core_goal",
             serde_json::json!({
-                "action": "grant_access", "goal_handle": goal_series,
+                "action": "grant_access", "goal": goal_series,
                 "subject": guest.into_inner(), "read_ceiling": "Perspective",
                 "write_ceiling": if works { "Perspective" } else { "None" },
                 "works_goals": works, "manage": false,
@@ -80,7 +80,7 @@ impl Env {
             "action": action, "goal": goal, "idempotency_key": key,
         });
         if let Some(note) = note {
-            args["note"] = serde_json::json!(note);
+            args["reason"] = serde_json::json!(note);
         }
         self.call("core_goal", args).await
     }
@@ -254,7 +254,7 @@ async fn completion_is_offered_to_whom_the_write_admits() {
                 "core_goal",
                 serde_json::json!({
                     "action": "mark_achieved", "goal": handle_of(&resumed)?,
-                    "evidence": [], "note": "done", "idempotency_key": "worker-achieves",
+                    "evidence": [], "reason": "done", "idempotency_key": "worker-achieves",
                 }),
             )
             .await?;
@@ -468,7 +468,7 @@ async fn a_follow_up_names_an_achieved_goal_both_ways() {
         env.call(
             "core_goal",
             serde_json::json!({
-                "action": "revoke_access", "goal_handle": follow_series,
+                "action": "revoke_access", "goal": follow_series,
                 "subject": reader.into_inner(),
             }),
         )

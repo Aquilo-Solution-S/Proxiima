@@ -682,10 +682,8 @@ async fn a_host_read_veto_keeps_a_goal_version_from_naming_its_goal() {
             )
         };
         let share = |goal: &str| {
-            call(
-                serde_json::json!({"action": "grant_access", "goal_handle": goal,
-                "subject": Uuid::now_v7(), "read_ceiling": "None", "write_ceiling": "None"}),
-            )
+            call(serde_json::json!({"action": "grant_access", "goal": goal,
+                "subject": Uuid::now_v7(), "read_ceiling": "None", "write_ceiling": "None"}))
         };
         let goal = call(
             serde_json::json!({"action": "set", "schema_id": "core/simple-text-v1",

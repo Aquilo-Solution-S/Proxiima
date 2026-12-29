@@ -77,14 +77,14 @@ async fn a_shared_goal_counts_in_its_own_space() -> TestResult {
         set("Sweep the yard", &group, json!([])).await?;
         let elsewhere = set("Buy a van", "current", json!([])).await?;
         for goal in [&shared, &elsewhere] {
-            let access = json!({"action": "grant_access", "goal_handle": goal,
+            let access = json!({"action": "grant_access", "goal": goal,
                                 "subject": shop.colleague.into_inner().to_string(),
                                 "read_ceiling": "Perspective", "write_ceiling": "None",
                                 "works_goals": false, "manage": false});
             shop.call("core_goal", access).await?;
         }
-        let publish = json!({"action": "publish", "goal_handle": shared,
-                             "memory_id": stance["handle"], "permitted_use": "Read"});
+        let publish = json!({"action": "publish", "goal": shared,
+                             "memory": stance["handle"], "permitted_use": "Read"});
         shop.call("core_goal", publish).await?;
 
         for (query, expected) in [

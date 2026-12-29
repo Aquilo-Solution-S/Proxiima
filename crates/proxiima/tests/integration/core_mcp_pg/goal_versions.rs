@@ -237,7 +237,7 @@ async fn versions_of_an_erased_series_are_not_found() {
         env.call(
             "core_goal",
             serde_json::json!({
-                "action": "grant_access", "goal_handle": created["goal_handle"],
+                "action": "grant_access", "goal": created["goal_handle"],
                 "subject": guest.into_inner(), "read_ceiling": "Perspective",
                 "write_ceiling": "None", "manage": false,
             }),

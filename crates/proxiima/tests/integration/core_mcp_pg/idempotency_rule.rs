@@ -565,7 +565,7 @@ async fn idempotency_rule_table() -> TestResult {
         .await?,
     )?;
     let dec_args = serde_json::json!({
-        "action": "decompose", "parent_goal": parent,
+        "action": "decompose", "goal": parent,
         "children": [{
             "schema_id": "core/simple-text-v1", "title": "child0",
             "text": "child0", "body": {}, "evidence": [fact],

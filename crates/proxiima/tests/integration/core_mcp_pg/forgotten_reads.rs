@@ -859,7 +859,7 @@ async fn goal_evidence_naming_a_forgotten_fact_is_refused_as_absent() {
             call(
                 "core_goal",
                 serde_json::json!({
-                    "action": "decompose", "parent_goal": parent,
+                    "action": "decompose", "goal": parent,
                     "children": [{"schema_id": "core/simple-text-v1", "title": key,
                         "text": key, "body": {}, "evidence": [evidence]}],
                     "motivated_by": [target.clone()], "idempotency_key": key,

@@ -551,7 +551,7 @@ impl World {
                 };
                 tool(
                     "core_goal",
-                    serde_json::json!({"action": "decompose", "parent_goal": goal,
+                    serde_json::json!({"action": "decompose", "goal": goal,
                         "children": [{"schema_id": "core/simple-text-v1", "title": key,
                             "text": key, "body": {}, "evidence": [evidence]}],
                         "motivated_by": [motivation], "idempotency_key": key}),

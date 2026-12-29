@@ -1,5 +1,5 @@
 use crate::engine::row_reader::series_named;
-use crate::{GoalHandle, GoalId, MemoryId, MemoryKind, ToolCtx, ToolError};
+use crate::{GoalHandle, GoalId, MemoryId, MemoryKind, SeriesHandle, ToolCtx, ToolError};
 
 #[allow(clippy::unused_self)]
 impl ToolCtx {
@@ -53,6 +53,22 @@ impl ToolCtx {
             .iter()
             .map(|goal| series_named(&read, *goal))
             .collect())
+    }
+
+    /// The memory series `raw` names, by its own UUID or by that of any version
+    /// this call reads, as [`Self::resolve_goal_series`] does for a Goal.
+    ///
+    /// # Errors
+    ///
+    /// Returns invalid input for anything but a bare UUID, or an engine read
+    /// failure.
+    pub(crate) async fn resolve_memory_series(&self, raw: &str) -> Result<SeriesHandle, ToolError> {
+        let named = self.resolve_memory(raw)?;
+        let reader = self.engine().row_reader(self.authz()).await?;
+        Ok(reader
+            .memory_series(named)
+            .await?
+            .unwrap_or_else(|| SeriesHandle::new(named.into_inner())))
     }
 
     /// Resolve the layer of a readable stored memory, without trusting the caller.

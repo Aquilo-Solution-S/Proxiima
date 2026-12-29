@@ -85,7 +85,7 @@ async fn a_decompose_replay_covers_its_whole_child_list() {
             env.call(
                 "core_goal",
                 serde_json::json!({
-                    "action": "decompose", "parent_goal": parent["handle"],
+                    "action": "decompose", "goal": parent["handle"],
                     "children": children, "idempotency_key": "decompose-children",
                 }),
             )
@@ -287,7 +287,7 @@ async fn a_goal_edit_replays_across_authority_routes() {
             lead_call(
                 "core_goal",
                 serde_json::json!({
-                    "action": "grant_access", "goal_handle": set["goal_handle"],
+                    "action": "grant_access", "goal": set["goal_handle"],
                     "subject": member.into_inner(), "read_ceiling": "Fact",
                     "write_ceiling": "Fact", "works_goals": true, "manage": false,
                 }),

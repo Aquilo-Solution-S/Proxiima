@@ -331,7 +331,7 @@ impl Env {
         self.call(
             "core_goal",
             serde_json::json!({
-                "action": "decompose", "parent_goal": parent, "children": children,
+                "action": "decompose", "goal": parent, "children": children,
                 "motivated_by": [target], "idempotency_key": key,
             }),
         )
@@ -977,7 +977,7 @@ async fn guest_snapshot_labels_published_home_owner_and_reads_goal_work() {
         env.call(
             "core_goal",
             serde_json::json!({
-                "action": "grant_access", "goal_handle": goal_handle,
+                "action": "grant_access", "goal": goal_handle,
                 "subject": guest.into_inner(), "read_ceiling": "Perspective",
                 "write_ceiling": "Perspective", "manage": false,
             }),
@@ -986,8 +986,8 @@ async fn guest_snapshot_labels_published_home_owner_and_reads_goal_work() {
         env.call(
             "core_goal",
             serde_json::json!({
-                "action": "publish", "goal_handle": goal_handle,
-                "memory_id": perspective_id, "permitted_use": "Fork",
+                "action": "publish", "goal": goal_handle,
+                "memory": perspective_id, "permitted_use": "Fork",
             }),
         )
         .await?;
