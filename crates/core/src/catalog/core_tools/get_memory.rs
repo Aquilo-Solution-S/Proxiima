@@ -380,6 +380,7 @@ mod tests {
                 &ctx,
                 MemorySnapshot {
                     memory_id: MemoryId::new(crate::new_memory_uuid(0)),
+                    earlier: Vec::new(),
                     series: crate::SeriesHandle::new(crate::new_memory_uuid(0)),
                     kind: EntityKind::Fact,
                     schema_id: SchemaId::new("core/agent-note-v1".into()),
@@ -430,6 +431,7 @@ mod tests {
         let written = time::OffsetDateTime::UNIX_EPOCH + time::Duration::days(10);
         let snapshot = |kind, occurred_at| MemorySnapshot {
             memory_id: MemoryId::new(crate::new_memory_uuid(0)),
+            earlier: Vec::new(),
             series: crate::SeriesHandle::new(crate::new_memory_uuid(0)),
             kind,
             schema_id: SchemaId::new("core/agent-note-v1".into()),

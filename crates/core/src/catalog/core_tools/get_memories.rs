@@ -52,6 +52,23 @@ pub struct GetMemoriesOutput {
     pub unanswered: Vec<String>,
 }
 
+/// The read of `versions` in their order: `None` for none, and where the
+/// caller's token does not offer this resource.
+pub(super) fn memories_uri(ctx: &ToolCtx, versions: &[MemoryId]) -> Option<String> {
+    const MEMORIES: &crate::spiice::ResourceContract =
+        crate::spiice::spiice0::resource(crate::protocol::resource::MEMORIES);
+    let read = crate::ScopeKey::Resource(MEMORIES.key());
+    let ids: Vec<String> = versions
+        .iter()
+        .map(|version| version.into_inner().to_string())
+        .collect();
+    (!ids.is_empty() && ctx.authz().tool_scope().allows(&read)).then(|| {
+        MEMORIES
+            .uri_template
+            .replace("{?ids}", &format!("?ids={}", ids.join(",")))
+    })
+}
+
 /// # Errors
 ///
 /// Returns invalid memory references, an empty or over-cap id list,

@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::MemoryId;
 use crate::engine::GetMemoriesReadRequest;
 use crate::protocol::tool as protocol_tool;
-use crate::read_models::MemorySnapshot;
+use crate::read_models::{EARLIER_VERSIONS_MAX, MemorySnapshot};
 use crate::verbs::goal_write::GoalState;
 use crate::verbs::query::{
     EntityKind, GoalMotivationFilter, GoalRow, QueryRequest, SupersessionStatus,
@@ -20,6 +20,7 @@ use crate::verbs::query::{
 use crate::{GoalHandle, GoalId, MemoryKind, NextTurn, Tool, ToolCtx, ToolError};
 use uuid::Uuid;
 
+use super::get_memories::memories_uri;
 use super::memory_why::why_uri;
 use super::search_memories::SearchConversations;
 use super::search_memories::recall_question::{NamedGoals, RecallQuestion};
@@ -202,10 +203,41 @@ pub struct RecallSketch {
     /// rests on and the version it replaced. Absent on every other memory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
+    /// On a memory that was revised: what it said before. Absent where nothing
+    /// readable came before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub earlier: Option<Earlier>,
     /// The state of a Goal at its current version. Absent on every other
     /// kind and on a subject that names an earlier version of a Goal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<GoalState>,
+}
+
+/// What a revised memory said before.
+#[derive(Debug, Serialize, Deserialize, JsonSchema, Clone, PartialEq, Eq)]
+pub struct Earlier {
+    /// The start of the text of the version it replaced, `…` where it is cut.
+    pub text: String,
+    /// The resource that reads that version and those before it, newest first.
+    /// Absent where the caller's token does not offer it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read: Option<String>,
+}
+
+impl Earlier {
+    /// What `replaced` says of itself and of the versions before it, all from
+    /// its own read: one forgotten since is not named.
+    fn of(ctx: &ToolCtx, replaced: &MemorySnapshot) -> Option<Self> {
+        let before = replaced.earlier.iter().copied();
+        let versions: Vec<_> = std::iter::once(replaced.memory_id)
+            .chain(before)
+            .take(usize::try_from(EARLIER_VERSIONS_MAX).unwrap_or(usize::MAX))
+            .collect();
+        Some(Self {
+            text: start_of(replaced.text.as_deref()?),
+            read: memories_uri(ctx, &versions),
+        })
+    }
 }
 
 /// Why a sketch is in the packet, in packet order. `question` stands on the
@@ -373,34 +405,44 @@ async fn read_shown(
         let kept = shown.filter(move |entry| (entry.kind == EntityKind::Goal) == goals);
         kept.map(|entry| entry.handle)
     };
-    let memories = async {
-        let memory_ids: Vec<_> = ids(false).map(MemoryId::new).collect();
+    let read = async |memory_ids: Vec<MemoryId>| -> Result<Vec<MemorySnapshot>, ToolError> {
         if memory_ids.is_empty() {
             return Ok(Vec::new());
         }
         let read = GetMemoriesReadRequest { memory_ids };
-        reader.get_memories(&read).await.map(|read| read.memories)
+        Ok(reader.get_memories(&read).await?.memories)
+    };
+    let memories = async {
+        let memories = read(ids(false).map(MemoryId::new).collect()).await?;
+        let last = |memory: &MemorySnapshot| memory.earlier.first().copied();
+        let replaced = read(memories.iter().filter_map(last).collect()).await?;
+        let replaced: HashMap<_, _> = replaced
+            .into_iter()
+            .map(|memory| (memory.memory_id, memory))
+            .collect();
+        Ok((memories, replaced))
     };
     let goals = async {
         let versions: Vec<_> = ids(true).map(GoalId::new).collect();
         if versions.is_empty() {
-            return Ok(Vec::new());
+            return Ok::<_, ToolError>(Vec::new());
         }
-        let read = goal_versions(versions);
-        reader.goals(&read).await.map(|read| read.goals)
+        Ok(reader.goals(&goal_versions(versions)).await?.goals)
     };
-    let (memories, goals) = futures::future::try_join(memories, goals).await?;
-    Ok(told(ctx, shown, memories, goals))
+    let ((memories, replaced), goals) = futures::future::try_join(memories, goals).await?;
+    Ok(told(ctx, shown, memories, &replaced, goals))
 }
 
-/// `shown` with what `read` says of its memories and `goals` of its Goals: the
-/// start of their text, who said a turn and when, and where a decision's reasons
-/// are. A memory that was forgotten or handed to another space since it was found
-/// is left out, and so is a Goal the caller can read no more.
+/// `shown` with what `read` says of its memories, `replaced` of the versions
+/// they replaced and `goals` of its Goals: the start of their text, who said a
+/// turn and when, where a decision's reasons are and what a revised memory said
+/// before. A memory that was forgotten or handed to another space since it was
+/// found is left out, and so is a Goal the caller can read no more.
 fn told(
     ctx: &ToolCtx,
     mut shown: Vec<Entry>,
     read: Vec<MemorySnapshot>,
+    replaced: &HashMap<MemoryId, MemorySnapshot>,
     goals: Vec<GoalRow>,
 ) -> Vec<Entry> {
     let mut goals: HashMap<Uuid, GoalRow> = goals
@@ -423,6 +465,10 @@ fn told(
             return false;
         };
         entry.why = why_uri(ctx, memory.schema_id.as_str(), entry.handle);
+        entry.earlier = memory
+            .earlier
+            .first()
+            .and_then(|last| Earlier::of(ctx, replaced.get(last)?));
         entry.turn = memory
             .payload
             .as_ref()
@@ -764,6 +810,7 @@ struct Entry {
     text: Option<String>,
     turn: Option<SaidBy>,
     why: Option<String>,
+    earlier: Option<Earlier>,
     state: Option<GoalState>,
 }
 
@@ -781,6 +828,7 @@ impl Entry {
             reason: self.reason,
             turn: self.turn,
             why: self.why,
+            earlier: self.earlier,
             state: self.state,
         }
     }
@@ -921,6 +969,7 @@ impl Packet {
             text: None,
             turn: None,
             why: None,
+            earlier: None,
             state: None,
         });
         self.by_id.insert(key, idx);
@@ -1180,6 +1229,7 @@ mod tests {
         let owner = crate::UserId::new(Uuid::from_u128(owner)).into();
         MemorySnapshot {
             memory_id: MemoryId::new(Uuid::from_u128(n)),
+            earlier: Vec::new(),
             series: crate::SeriesHandle::new(Uuid::from_u128(n)),
             kind: EntityKind::Fact,
             schema_id: crate::SchemaId::new("test/note-v1".into()),
@@ -1213,10 +1263,16 @@ mod tests {
         }
 
         let now = vec![read(10, 1, "its body"), read(25, 2, "in another space")];
-        let shown: Vec<_> = told(&ctx, packet.finish(None, 4), now, Vec::new())
-            .into_iter()
-            .map(|entry| (entry.sketch, entry.text))
-            .collect();
+        let shown: Vec<_> = told(
+            &ctx,
+            packet.finish(None, 4),
+            now,
+            &HashMap::new(),
+            Vec::new(),
+        )
+        .into_iter()
+        .map(|entry| (entry.sketch, entry.text))
+        .collect();
 
         assert_eq!(shown, [("kept".into(), Some("its body".into()))]);
     }
@@ -1391,6 +1447,7 @@ mod wire_tests {
             reason: RecallReason::CueTouch,
             turn: None,
             why: None,
+            earlier: None,
             state: None,
         };
         assert_eq!(

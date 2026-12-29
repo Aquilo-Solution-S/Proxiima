@@ -496,6 +496,9 @@ def sketchChars : Nat := 160
 /-- Maximum characters of a memory's own text beside its sketch in a recall. -/
 def recallTextChars : Nat := 240
 
+/-- The most earlier versions a memory read names beside the version it reads, the newest ones. -/
+def earlierVersionsMax : Nat := 4
+
 /-- Recall requires a nonblank question or at least one subject. -/
 def recallHasCue : (hasQuestion : Bool) → (hasSubjects : Bool) → Bool
   | true, true | true, false | false, true => true

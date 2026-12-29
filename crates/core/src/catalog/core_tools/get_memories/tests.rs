@@ -147,6 +147,7 @@ fn fixture() -> Fixture {
     let local = Arc::new(LocalStore {
         memory: MemorySnapshot {
             memory_id: MemoryId::new(crate::new_memory_uuid(0)),
+            earlier: Vec::new(),
             series: crate::SeriesHandle::new(crate::new_memory_uuid(0)),
             kind: EntityKind::Fact,
             schema_id: crate::SchemaId::new("test/local-note".into()),

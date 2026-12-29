@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 
-use proxiima_core::read_models::{MemorySchemaSpec, MemorySnapshot, resolve_memory_schema};
+use proxiima_core::read_models::{
+    EARLIER_VERSIONS_MAX, MemorySchemaSpec, MemorySnapshot, resolve_memory_schema,
+};
 use proxiima_core::storage::{MemoryGraphIdentity, MemoryGraphPayloadRow};
 use proxiima_core::verbs::query::FactCitationReadback;
 use proxiima_core::{
@@ -12,6 +14,27 @@ use crate::error::map_err;
 use crate::pg_enums::{PgMemoryKind, memory_payload_kind};
 use crate::sidecars::{PgSidecarKey, PgSidecarReadCtx, PgSidecarRegistryFrozen};
 
+/// The live memories `$which` selects, each with the versions before it in the
+/// same snapshot, at most `$1` of them. An earlier version lies with the owner
+/// of the one that is read, and the reader's own row rules decide on both.
+macro_rules! stored_memory {
+    ($which:literal) => {
+        concat!(
+            "SELECT m.t, m.handle, m.kind AS kind, m.schema_id, m.owner_id, m.sidecar_tables,
+                    proxiima_core.memory_created_at(m.t) AS created_at, m.occurred_at,
+                    m.\"by\", m.via, m.guided_by,
+                    ARRAY(SELECT e.t
+                            FROM proxiima_core.live_memory e
+                           WHERE e.owner_id = m.owner_id AND e.handle = m.handle AND e.t < m.t
+                           ORDER BY e.t DESC
+                           LIMIT $1) AS earlier
+               FROM proxiima_core.live_memory m
+              WHERE ",
+            $which
+        )
+    };
+}
+
 /// # Errors
 /// Returns storage errors from query execution or invalid stored data.
 pub(crate) async fn load_memory_by_id_on_connection(
@@ -20,9 +43,12 @@ pub(crate) async fn load_memory_by_id_on_connection(
     memory_id: MemoryId,
     schemas: &[MemorySchemaSpec],
 ) -> Result<Option<MemorySnapshot>, StorageError> {
-    let raw: Option<StoredMemoryRow> = sqlx::query_as(
-        "SELECT m.t, m.handle, m.kind AS kind, m.schema_id, m.owner_id, m.sidecar_tables, proxiima_core.memory_created_at(m.t) AS created_at, m.occurred_at, m.\"by\", m.via, m.guided_by FROM proxiima_core.live_memory m WHERE m.t = $1",
-    ).bind(memory_id.into_inner()).fetch_optional(&mut *connection).await.map_err(map_err)?;
+    let raw: Option<StoredMemoryRow> = sqlx::query_as(stored_memory!("m.t = $2"))
+        .bind(i64::from(EARLIER_VERSIONS_MAX))
+        .bind(memory_id.into_inner())
+        .fetch_optional(&mut *connection)
+        .await
+        .map_err(map_err)?;
     let Some(row) = raw.map(StoredMemoryRow::into_hydration) else {
         return Ok(None);
     };
@@ -51,9 +77,15 @@ pub(crate) async fn load_memories_by_ids_on_connection(
         .map(proxiima_core::OwnerId::into_inner)
         .collect();
     let ids: Vec<uuid::Uuid> = memory_ids.iter().map(|id| id.into_inner()).collect();
-    let raw: Vec<StoredMemoryRow> = sqlx::query_as(
-        "SELECT m.t, m.handle, m.kind AS kind, m.schema_id, m.owner_id, m.sidecar_tables, proxiima_core.memory_created_at(m.t) AS created_at, m.occurred_at, m.\"by\", m.via, m.guided_by FROM proxiima_core.live_memory m WHERE m.owner_id = ANY($1::uuid[]) AND m.t = ANY($2::uuid[]) ORDER BY m.t",
-    ).bind(&owner_ids).bind(&ids).fetch_all(&mut *connection).await.map_err(map_err)?;
+    let raw: Vec<StoredMemoryRow> = sqlx::query_as(stored_memory!(
+        "m.owner_id = ANY($2::uuid[]) AND m.t = ANY($3::uuid[]) ORDER BY m.t"
+    ))
+    .bind(i64::from(EARLIER_VERSIONS_MAX))
+    .bind(&owner_ids)
+    .bind(&ids)
+    .fetch_all(&mut *connection)
+    .await
+    .map_err(map_err)?;
     let mut rows = raw
         .into_iter()
         .map(StoredMemoryRow::into_hydration)
@@ -285,6 +317,7 @@ struct StoredMemoryRow {
     by: uuid::Uuid,
     via: Option<uuid::Uuid>,
     guided_by: Vec<uuid::Uuid>,
+    earlier: Vec<uuid::Uuid>,
     sidecar_tables: Vec<String>,
     created_at: time::OffsetDateTime,
     occurred_at: Option<time::OffsetDateTime>,
@@ -303,6 +336,7 @@ impl StoredMemoryRow {
                 via: self.via,
             },
             guided_by: self.guided_by,
+            earlier: self.earlier,
             sidecar_tables: self.sidecar_tables,
             created_at: self.created_at,
             occurred_at: self.occurred_at,
@@ -322,6 +356,7 @@ struct MemoryHydrationRow {
     created_at: time::OffsetDateTime,
     occurred_at: Option<time::OffsetDateTime>,
     guided_by: Vec<uuid::Uuid>,
+    earlier: Vec<uuid::Uuid>,
 }
 
 async fn snapshots_from_rows_on_connection(
@@ -364,6 +399,7 @@ async fn snapshots_from_rows_on_connection(
         snapshots.push(MemorySnapshot {
             memory_id: id,
             series: row.series,
+            earlier: row.earlier.iter().copied().map(MemoryId::new).collect(),
             kind: row.kind,
             schema_id: spec.schema_id.clone(),
             schema_version: spec.schema_version,
@@ -474,6 +510,7 @@ mod tests {
                 created_at: time::OffsetDateTime::UNIX_EPOCH,
                 occurred_at: None,
                 guided_by: Vec::new(),
+                earlier: Vec::new(),
             },
             MemoryHydrationRow {
                 writer: crate::test_fixtures::writer(),
@@ -486,6 +523,7 @@ mod tests {
                 created_at: time::OffsetDateTime::UNIX_EPOCH,
                 occurred_at: None,
                 guided_by: Vec::new(),
+                earlier: Vec::new(),
             },
         ];
         let schemas = [fact_spec::<UploadV1>(), fact_spec::<AgentNoteV1>()];

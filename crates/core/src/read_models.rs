@@ -334,11 +334,18 @@ pub struct RetractedGroundsPage {
     pub next_cursor: Option<MemoryId>,
 }
 
+/// The most earlier versions [`MemorySnapshot::earlier`] names.
+pub const EARLIER_VERSIONS_MAX: u32 = crate::ledger!(Proxiima.Query.earlierVersionsMax);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemorySnapshot {
     pub memory_id: MemoryId,
     /// The series this version belongs to; the same on every version of it.
     pub series: crate::SeriesHandle,
+    /// The live versions of the series before this one that the caller reads,
+    /// newest first and at most [`EARLIER_VERSIONS_MAX`]. Empty on a memory of
+    /// another store.
+    pub earlier: Vec<MemoryId>,
     pub kind: EntityKind,
     pub schema_id: SchemaId,
     pub schema_version: SchemaVersion,

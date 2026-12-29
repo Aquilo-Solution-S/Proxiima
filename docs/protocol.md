@@ -439,6 +439,13 @@ is cut. A Goal's `text` is the start of what it asks for. `text` is absent where
 `sketch` says all of it. A memory that was forgotten before a recall reads the
 memories it shows is left out.
 
+A memory that was revised carries `earlier`: in `text` the start of what the
+version before it said, cut like `text`, and in `read` the address that reads
+that version and those before it, newest first, at most
+[`Proxiima.Query.earlierVersionsMax`](ledger.md#query) versions. Only live
+versions the caller reads count, and without one `earlier` is absent. `read` is
+absent where the caller's token does not offer that resource.
+
 A turn's `since`, `until` and recency are the time it was said, unless
 `time_basis` is `created`. One sent without a time was said on no known day: a
 search with a `query` finds it only

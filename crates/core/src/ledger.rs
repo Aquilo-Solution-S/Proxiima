@@ -1117,6 +1117,10 @@ macro_rules! ledger {
     (Proxiima.Query.recallTextChars) => {
         240
     };
+    // The most earlier versions a memory read names beside the version it reads, the newest ones.
+    (Proxiima.Query.earlierVersionsMax) => {
+        4
+    };
     // The most Goals a recall that also answers memories shows for its question, the best ones as the search of the memories finds and ranks them. Where the limit is full they stand beyond it: the memories nearest to a question fill it however far they are, so a Goal waiting for a free place would never be shown. A recall of Goals alone shows as many as its limit.
     (Proxiima.Query.recallNamedGoalsMax) => {
         4
