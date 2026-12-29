@@ -58,6 +58,9 @@ pub struct ListGoalsOutput {
     pub has_more: bool,
 }
 
+/// A page of complete or compact Goal rows. Both variants serialize an empty
+/// page as `[]`, so decoding it cannot recover the requested projection.
+/// Treat an empty vector in either variant as an empty page.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum GoalRows {

@@ -421,7 +421,7 @@ async fn project(
         goal: endpoint_id(root),
         structure,
         omitted: (depth < MAX_DEPTH).then(|| format!(
-            "Pins beyond depth {depth} omitted. Restart with depth={} for another hop (maximum {MAX_DEPTH}).",
+            "This walk is limited to depth {depth}. For a wider walk, restart with depth={} (maximum {MAX_DEPTH}).",
             depth + 1
         )),
         prerequisites: head.prerequisites.into_iter().map(|handle| handle.into_inner().to_string()).collect(),
