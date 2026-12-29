@@ -38,7 +38,13 @@ impl StoreRecall {
         asked: &RemoteRecall,
     ) -> Result<Self, OtherStoresError> {
         let turns = recalled.conversations.iter().flat_map(|found| &found.turns);
-        let of_turns = turns.flat_map(|turn| std::iter::once(&turn.handle).chain(&turn.copies));
+        let of_turns = turns.flat_map(|turn| {
+            std::iter::once(&turn.handle).chain(&turn.copies).chain(
+                turn.said_later_near_this
+                    .as_ref()
+                    .and_then(|later| later.handle.as_ref()),
+            )
+        });
         let mut handles = recalled.sketches.iter().map(|sketch| &sketch.handle);
         let own = |handle: &String| {
             crate::catalog::parse_wire_uuid(handle)
@@ -621,5 +627,82 @@ mod tests {
         let text = cut[0].text.as_deref().expect("a text");
         assert_eq!(text, cut_there(&"x".repeat(9_000)));
         assert!(text.len() < 1_000);
+    }
+
+    #[test]
+    fn remote_later_turn_handle_must_belong_to_issuing_store() {
+        let ctx = test_ctx();
+        let own_turn = crate::new_memory_uuid(1).to_string();
+        let own_later = crate::new_memory_uuid(1).to_string();
+        let local_id = crate::new_memory_uuid(0).to_string();
+        let third_store_id = crate::new_memory_uuid(2).to_string();
+
+        let run = |later_handle: Option<String>| {
+            let turn = RecallTurn {
+                handle: own_turn.clone(),
+                uri: None,
+                kind: EntityKind::Fact,
+                store: None,
+                space: "current".into(),
+                written_by: None,
+                sketch: "said there".into(),
+                turn: super::super::SaidBy {
+                    speaker: crate::Speaker::User,
+                    said_at: None,
+                    tool: None,
+                },
+                next_turn: None,
+                person_reply: None,
+                replies_to: None,
+                said_later_near_this: Some(SaidLater {
+                    handle: later_handle,
+                    said_at: time::OffsetDateTime::UNIX_EPOCH,
+                    line: "later line\nsecond line".into(),
+                }),
+                copies: Vec::new(),
+            };
+            StoreRecall::of(
+                &ctx,
+                1,
+                RecallOutput {
+                    conversations: Some(RecallConversations {
+                        turns: vec![turn],
+                        has_more: false,
+                    }),
+                    ..RecallOutput::empty("current".into())
+                },
+                &ASKED,
+            )
+        };
+
+        for (case, handle) in [
+            ("issuing store uuid", Some(own_later)),
+            ("absent later handle", None),
+        ] {
+            let ok = run(handle.clone()).expect("valid remote later turn should pass");
+            let later = ok
+                .conversations
+                .expect("conversations")
+                .turns
+                .into_iter()
+                .next()
+                .expect("turn")
+                .said_later_near_this
+                .expect("later");
+            assert!(later.handle == handle, "unexpected later handle: {case}");
+            assert_eq!(later.line, "later line", "{case}");
+        }
+
+        for (case, bad) in [
+            ("local store uuid", local_id),
+            ("third store uuid", third_store_id),
+            ("free text", "not-a-uuid: arbitrary text".into()),
+        ] {
+            let err = run(Some(bad));
+            assert!(
+                matches!(err, Err(OtherStoresError::Unavailable(ref msg)) if msg.contains("another store")),
+                "invalid later handle must be refused: {case}"
+            );
+        }
     }
 }
