@@ -373,6 +373,16 @@ async fn assert_reads_as(
     let readable = |kind: EntityKind| role.may_read_entry(kind);
     let ids = seeded.ids()?;
 
+    let check_kinds = |hits: &[Value], mode: &str| -> TestResult {
+        for hit in hits {
+            let kind = hit["kind"].as_str().ok_or("kind")?;
+            assert!(
+                KINDS.iter().any(|k| k.as_str() == kind && readable(*k)),
+                "{name} {mode} returned a {kind}"
+            );
+        }
+        Ok(())
+    };
     for mode in ["lexical", "semantic", "hybrid"] {
         let out = call(
             tools,
@@ -385,13 +395,7 @@ async fn assert_reads_as(
         .await?;
         assert_eq!(out["degraded_to_lexical"], false, "{name} {mode}");
         let hits = out["memories"].as_array().ok_or("memories")?;
-        for hit in hits {
-            let kind = hit["kind"].as_str().ok_or("kind")?;
-            assert!(
-                KINDS.iter().any(|k| k.as_str() == kind && readable(*k)),
-                "{name} {mode} returned a {kind}"
-            );
-        }
+        check_kinds(hits, mode)?;
         for (kind, t) in ids {
             let found = hits.iter().any(|hit| hit["memory"] == t.to_string());
             assert_eq!(found, readable(kind), "{name} {mode} finds the {kind:?}");
@@ -407,39 +411,32 @@ async fn assert_reads_as(
         }
     }
 
-    // A listing's window counts only rows the role reads: the kinds above
-    // its limit, newer than the Fact, move nothing. The window asks one row
-    // less, so it ends where the unskipped page does even when more rows exist.
-    let listed = |out: &Value| -> TestResult<Vec<Value>> {
-        Ok(out["memories"]
-            .as_array()
-            .ok_or("memories")?
-            .iter()
-            .map(|hit| hit["memory"].clone())
-            .collect())
+    // A recency window counts only rows the role reads. A page may hit the
+    // answer byte limit first, so follow its cursor up to the same logical end.
+    let listed = async |skip: usize, limit: usize| -> TestResult<Vec<Value>> {
+        let mut args = json!({"order": "recency"});
+        if skip > 0 {
+            args["skip"] = json!(skip);
+        }
+        let mut memories = Vec::new();
+        while memories.len() < limit {
+            args["limit"] = json!(limit - memories.len());
+            let page = call(tools, &authz, group, "core_search_memories", args.clone()).await?;
+            let hits = page["memories"].as_array().ok_or("memories")?;
+            check_kinds(hits, "recency")?;
+            memories.extend(hits.iter().map(|hit| hit["memory"].clone()));
+            assert!(memories.len() <= limit, "{name} recency limit");
+            let Some(cursor) = page["next_cursor"].as_str() else {
+                break;
+            };
+            assert!(!hits.is_empty(), "{name} recency made no progress");
+            args["cursor"] = json!(cursor);
+        }
+        Ok(memories)
     };
-    let whole = call(
-        tools,
-        &authz,
-        group,
-        "core_search_memories",
-        json!({"order": "recency", "limit": 50}),
-    )
-    .await?;
-    let whole = listed(&whole)?;
-    let window = call(
-        tools,
-        &authz,
-        group,
-        "core_search_memories",
-        json!({"order": "recency", "limit": 49, "skip": 1}),
-    )
-    .await?;
-    assert_eq!(
-        listed(&window)?,
-        whole.get(1..).unwrap_or_default(),
-        "{name} window"
-    );
+    let whole = listed(0, 50).await?;
+    let window = listed(1, 49).await?;
+    assert_eq!(window, whole.get(1..).unwrap_or_default(), "{name} window");
 
     for (kind, t) in ids {
         let read = engine
