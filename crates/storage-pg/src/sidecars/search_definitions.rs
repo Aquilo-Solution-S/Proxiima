@@ -43,9 +43,10 @@ impl SearchDefinitions {
     }
 
     /// Apply the current generated candidate functions on the held migration
-    /// connection. The caller owns the transaction and migration lock.
+    /// connection, each of which drops its retired overload. The caller owns
+    /// the transaction and migration lock, and an overload nobody retired
+    /// refuses the whole of it.
     pub async fn apply_on(&self, connection: &mut PgConnection) -> Result<(), StorageError> {
-        self.ensure_no_unexpected_functions(connection).await?;
         for definition in self.definitions() {
             sqlx::raw_sql(definition.artifact.forward.clone())
                 .execute(&mut *connection)
@@ -56,9 +57,11 @@ impl SearchDefinitions {
     }
 
     /// Verify that every generated candidate function exists with its current
-    /// stable signature and security-definer property. This issues no DDL.
+    /// stable signature and security-definer property, then that no other one
+    /// does: a database of an earlier release holds the retired overload in
+    /// place of the current one, and the migrate step repairs that. This issues
+    /// no DDL.
     pub async fn ensure_on(&self, connection: &mut PgConnection) -> Result<(), StorageError> {
-        self.ensure_no_unexpected_functions(connection).await?;
         for definition in self.definitions() {
             let row = sqlx::query(
                 "SELECT p.prosrc, p.prosecdef, l.lanname, p.proconfig,
@@ -126,7 +129,7 @@ impl SearchDefinitions {
                 });
             }
         }
-        Ok(())
+        self.ensure_no_unexpected_functions(connection).await
     }
 
     async fn ensure_no_unexpected_functions(

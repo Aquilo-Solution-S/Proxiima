@@ -62,12 +62,12 @@ pub(crate) use retracted_grounds::{
 };
 pub(crate) use search::Searched;
 pub(crate) use search::load_turns_around_on_connection;
+pub(crate) use search::observed_window_sql;
 pub(crate) use search::search_memories;
 pub(crate) use search::{
     LexicalCandidates, RankedCandidates, StagedCandidates, SubstringCandidates, probe_limit_sql,
     projection_ranked_candidates, projection_substring_candidates,
 };
-pub(crate) use search::{OBSERVED, dated_turns_sql};
 #[cfg(any(test, feature = "testkit"))]
 pub use search::{
     conversation_listing_sql_for_tests, goal_visible_memories_sql_for_tests,

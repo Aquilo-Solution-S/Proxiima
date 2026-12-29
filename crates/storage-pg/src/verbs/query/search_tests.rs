@@ -277,10 +277,7 @@ fn every_bind_is_where_the_scan_binds_it() {
         ranked.contains("p.schema_id = ANY($8::text[])"),
         "$8 is the participating schema set, a row predicate now"
     );
-    assert!(
-        !ranked.contains("$9"),
-        "the ranked arm binds eight parameters; a ninth is a shift"
-    );
+    assert_binds_the_observed_window(ranked);
     assert!(
         !ranked.contains("length("),
         "the unused-parameter guard went with the LIKE bind it kept alive"
@@ -329,10 +326,7 @@ fn every_bind_is_where_the_scan_binds_it() {
         substring.contains("source.schema_id = ANY($8::text[])"),
         "$8 is the MISSING schema set"
     );
-    assert!(
-        !substring.contains("$9"),
-        "the substring arm binds eight parameters; a ninth is a shift"
-    );
+    assert_binds_the_observed_window(substring);
     assert!(
         !substring.contains("websearch_to_tsquery"),
         "the substring arm referenced a query-side CTE it never read"
@@ -345,6 +339,23 @@ fn every_bind_is_where_the_scan_binds_it() {
     let untagged = untagged.as_str();
     assert!(!untagged.contains("p.tag"));
     assert!(untagged.contains("p.owner_id = ANY($7::uuid[])"));
+}
+
+/// `$13` and `$14` are when a row happened, from and to. `$9` to `$12` are the
+/// function's own switches, which neither arm reads; past `$14` is a shift.
+#[track_caller]
+fn assert_binds_the_observed_window(sql: &str) {
+    assert!(
+        sql.contains(">= $13") && !sql.contains("<= $13"),
+        "$13 is `observed_since`, a lower bound: {sql}"
+    );
+    assert!(
+        sql.contains("<= $14") && !sql.contains(">= $14"),
+        "$14 is `observed_until`, an upper bound: {sql}"
+    );
+    for unbound in ["$9", "$10", "$11", "$12", "$15"] {
+        assert!(!sql.contains(unbound), "{unbound} is a shift: {sql}");
+    }
 }
 
 /// One `EXISTS` probe per participating spiice, against THAT spiice's
@@ -486,12 +497,14 @@ fn the_candidate_window_is_not_spent_on_rows_admit_will_drop() {
     req.kind = None;
     let ranked = super::ranked_projection_sql(&spiice, &req, true).expect("ranked");
     let ranked = ranked.as_str();
-    assert!(
-        !ranked
+    assert_eq!(
+        ranked
             .split_whitespace()
-            .any(|token| token == "proxiima_core.live_memory"),
-        "with neither filter the ranked arm reads the projection ALONE, \
-             as it always did"
+            .filter(|token| *token == "proxiima_core.live_memory")
+            .count(),
+        1,
+        "with neither filter the ranked arm reads the memory of a match only \
+             for a window on when it happened"
     );
 
     // ONE schema id registered under TWO kinds: `schema_id` cannot

@@ -17,9 +17,15 @@ use crate::verbs::query::{
 const GOAL_PROJECTION_TABLE: &str = proxiima_core::spiice::GOAL_PROJECTION.table;
 
 /// The fixed `PostgreSQL` identity arguments of both candidate functions.
-pub const ARGUMENT_TYPES: &str = "text, bigint, text[], timestamp with time zone, timestamp with time zone, uuid, uuid[], text[], boolean, boolean, boolean, text, boolean";
+pub const ARGUMENT_TYPES: &str = "text, bigint, text[], timestamp with time zone, timestamp with time zone, uuid, uuid[], text[], boolean, boolean, boolean, text, boolean, timestamp with time zone, timestamp with time zone";
 
-const PARAMETERS: &str = "query_text text, candidate_limit bigint, requested_tags text[], since_time timestamptz, until_time timestamptz, before_id uuid, requested_owners uuid[], requested_schemas text[], rescue boolean, recency boolean, heads_only boolean, requested_kind text, tag_all boolean";
+/// `since_time` and `until_time` bound when a row was stored, `observed_since`
+/// and `observed_until` when it happened.
+const PARAMETERS: &str = "query_text text, candidate_limit bigint, requested_tags text[], since_time timestamptz, until_time timestamptz, before_id uuid, requested_owners uuid[], requested_schemas text[], rescue boolean, recency boolean, heads_only boolean, requested_kind text, tag_all boolean, observed_since timestamptz DEFAULT NULL, observed_until timestamptz DEFAULT NULL";
+
+/// The arguments before a call could ask when a row happened. The installation
+/// drops that function, or a shorter call would be ambiguous.
+const RETIRED_ARGUMENT_TYPES: &str = "text, bigint, text[], timestamp with time zone, timestamp with time zone, uuid, uuid[], text[], boolean, boolean, boolean, text, boolean";
 
 /// One generated function and the exact SQL body installed for it.
 ///
@@ -116,7 +122,8 @@ pub(crate) fn call_sql(table: &str, substring: bool) -> Result<SqlText, StorageE
 /// Bind order: `$1` query, `$2` per-owner candidate limit, `$3` tags,
 /// `$4` since, `$5` until, `$6` per-owner `before_id` cursors (`uuid[]`),
 /// `$7` active `owner_id`s (`uuid[]`), `$8` schema ids, `$9` rescue,
-/// `$10` recency, `$11` `heads_only`, `$12` kind, `$13` `tag_all`.
+/// `$10` recency, `$11` `heads_only`, `$12` kind, `$13` `tag_all`, `$14`
+/// observed since, `$15` observed until.
 ///
 /// # Errors
 /// As [`function_name`].
@@ -131,7 +138,7 @@ pub(crate) fn per_owner_call_sql(table: &str) -> Result<SqlText, StorageError> {
     sql.push_ident(&name).push(
         "($1::text, $2::bigint, $3::text[], $4::timestamptz, $5::timestamptz, \
          u.before_id, ARRAY[u.owner_id], $8::text[], $9::boolean, $10::boolean, \
-         $11::boolean, $12::text, $13::boolean) AS c",
+         $11::boolean, $12::text, $13::boolean, $14::timestamptz, $15::timestamptz) AS c",
     );
     Ok(sql)
 }
@@ -147,7 +154,8 @@ pub(crate) fn per_owner_call_sql(table: &str) -> Result<SqlText, StorageError> {
 ///
 /// Bind order: `$1` query, `$2` tags, `$3` since, `$4` until, `$5`
 /// `owner_id`s (`uuid[]`), `$6` `schema_id`s (`text[]`), `$7` rescue, `$8`
-/// `heads_only`, `$9` kind, `$10` `tag_all`.
+/// `heads_only`, `$9` kind, `$10` `tag_all`, `$11` observed since, `$12`
+/// observed until.
 ///
 /// # Errors
 /// As [`function_name`].
@@ -173,7 +181,8 @@ pub(crate) fn substring_owed_sql(
             .push(
                 "($1::text, 1::bigint, $2::text[], $3::timestamptz, $4::timestamptz, \
                  NULL::uuid, ARRAY[held.owner_id], ARRAY[held.schema_id], $7::boolean, \
-                 true, $8::boolean, $9::text, $10::boolean))",
+                 true, $8::boolean, $9::text, $10::boolean, $11::timestamptz, \
+                 $12::timestamptz))",
             );
     }
     Ok(sql)
@@ -327,8 +336,12 @@ fn candidate_definitions_for_projection(
                 "\n\
              END\n",
             );
-        let mut function_ddl = SqlText::new("CREATE OR REPLACE FUNCTION ");
+        let mut function_ddl = SqlText::new("DROP FUNCTION IF EXISTS ");
         function_ddl
+            .push_ident(&name)
+            .push("(")
+            .push(RETIRED_ARGUMENT_TYPES)
+            .push(");\nCREATE OR REPLACE FUNCTION ")
             .push_ident(&name)
             .push("(")
             .push(PARAMETERS)
@@ -410,7 +423,7 @@ fn candidate_definitions_for_projection(
 }
 
 /// The `USING` clause of one candidate statement: `$1` the query, `$2` the
-/// limit, `$3`..`$12` the request's filters in parameter order, then `extra`.
+/// limit, `$3`..`$14` the request's filters in parameter order, then `extra`.
 fn using(query: &'static str, limit: &'static str, extra: &'static str) -> SqlText {
     let mut sql = using_list(query, limit, extra);
     sql.push(";");
@@ -422,7 +435,7 @@ fn using_list(query: &'static str, limit: &'static str, extra: &'static str) -> 
     SqlText::fill(
         "USING {query}, {limit}, requested_tags, since_time, until_time, before_id, \
          requested_owners, requested_schemas, rescue, heads_only, requested_kind, \
-         tag_all{extra}",
+         tag_all, observed_since, observed_until{extra}",
         &[
             ("{query}", &SqlText::new(query)),
             ("{limit}", &SqlText::new(limit)),
@@ -724,13 +737,13 @@ mod tests {
             call_sql("proxiima_fixture.note_projection", false)
                 .unwrap()
                 .as_str(),
-            "SELECT t, schema_id, lexical_score FROM proxiima_fixture.search_lexical_candidates($1::text, $2::bigint, $3::text[], $4::timestamptz, $5::timestamptz, $6::uuid, $7::uuid[], $8::text[], $9::boolean, $10::boolean, $11::boolean, $12::text, $13::boolean)"
+            "SELECT t, schema_id, lexical_score FROM proxiima_fixture.search_lexical_candidates($1::text, $2::bigint, $3::text[], $4::timestamptz, $5::timestamptz, $6::uuid, $7::uuid[], $8::text[], $9::boolean, $10::boolean, $11::boolean, $12::text, $13::boolean, $14::timestamptz, $15::timestamptz)"
         );
         assert_eq!(
             call_sql("proxiima_fixture.note_projection", true)
                 .unwrap()
                 .as_str(),
-            "SELECT t, lexical_score FROM proxiima_fixture.search_substring_candidates($1::text, $2::bigint, $3::text[], $4::timestamptz, $5::timestamptz, $6::uuid, $7::uuid[], $8::text[], $9::boolean, $10::boolean, $11::boolean, $12::text, $13::boolean)"
+            "SELECT t, lexical_score FROM proxiima_fixture.search_substring_candidates($1::text, $2::bigint, $3::text[], $4::timestamptz, $5::timestamptz, $6::uuid, $7::uuid[], $8::text[], $9::boolean, $10::boolean, $11::boolean, $12::text, $13::boolean, $14::timestamptz, $15::timestamptz)"
         );
         assert!(call_sql("unqualified", false).is_err());
         assert!(call_sql("a.b; DROP TABLE x", false).is_err());
@@ -864,18 +877,18 @@ mod tests {
             exact.as_str()
         );
         assert!(
-            !rescue.as_str().contains("CASE WHEN $14"),
+            !rescue.as_str().contains("CASE WHEN $16"),
             "{}",
             rescue.as_str()
         );
         // Its words are looked up one by one; the whole query is not.
-        assert_eq!(rescue.as_str().matches("@@ $14::tsquery").count(), 1);
+        assert_eq!(rescue.as_str().matches("@@ $16::tsquery").count(), 1);
         assert!(
             merged
                 .as_str()
-                .contains("CASE WHEN p.search_tsv @@ $13::tsquery")
+                .contains("CASE WHEN p.search_tsv @@ $15::tsquery")
                 && merged.as_str().contains(
-                    "CASE WHEN $14::tsquery IS NOT NULL AND p.search_tsv @@ $14::tsquery"
+                    "CASE WHEN $16::tsquery IS NOT NULL AND p.search_tsv @@ $16::tsquery"
                 ),
             "{}",
             merged.as_str()

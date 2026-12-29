@@ -516,6 +516,8 @@ pub(super) struct LexicalCall {
     pub(super) heads_only: bool,
     pub(super) kind: Option<&'static str>,
     pub(super) tag_all: bool,
+    /// The window on when a memory happened.
+    pub(super) happened: (Option<time::OffsetDateTime>, Option<time::OffsetDateTime>),
 }
 
 impl LexicalCall {
@@ -541,6 +543,7 @@ impl LexicalCall {
             heads_only: true,
             kind: Some(kind),
             tag_all: false,
+            happened: (None, None),
         }
     }
 }
@@ -563,7 +566,8 @@ pub(super) async fn lexical_and_single_pass(
     let mut function_call = SqlText::new("SELECT t, schema_id, lexical_score FROM ");
     function_call.push_ident(&function).push(
         "($1::text, $2::bigint, $3::text[], $4::timestamptz, $5::timestamptz, $6::uuid, \
-         $7::uuid[], $8::text[], $9::boolean, $10::boolean, $11::boolean, $12::text, $13::boolean)",
+         $7::uuid[], $8::text[], $9::boolean, $10::boolean, $11::boolean, $12::text, $13::boolean, \
+         $14::timestamptz, $15::timestamptz)",
     );
     let single_pass = ranked_candidate_sql_for_tests(projections, call.recency.unwrap_or(false))?;
     let mut tx = begin_owner_transaction(pg.pool_for_tests(), scope).await?;
@@ -584,6 +588,8 @@ pub(super) async fn lexical_and_single_pass(
         .bind(call.heads_only)
         .bind(call.kind)
         .bind(call.tag_all)
+        .bind(call.happened.0)
+        .bind(call.happened.1)
         .fetch_all(tx.as_mut())
         .await?;
     let single_pass_rows: Vec<(Uuid, String, f32)> = sqlx::query_as(single_pass)
@@ -599,6 +605,8 @@ pub(super) async fn lexical_and_single_pass(
         .bind(call.heads_only)
         .bind(call.kind)
         .bind(call.tag_all)
+        .bind(call.happened.0)
+        .bind(call.happened.1)
         .fetch_all(tx.as_mut())
         .await?;
     tx.rollback().await?;
@@ -776,6 +784,18 @@ async fn the_staged_lexical_function_returns_the_single_pass_rows() -> TestResul
         },
         LexicalCall {
             before: Some(middle),
+            ..base.clone()
+        },
+        LexicalCall {
+            happened: (Some(now - hour), Some(now + hour)),
+            ..base.clone()
+        },
+        LexicalCall {
+            happened: (Some(now + hour), None),
+            ..base.clone()
+        },
+        LexicalCall {
+            happened: (None, Some(now - hour)),
             ..base.clone()
         },
         LexicalCall {
@@ -1075,7 +1095,8 @@ async fn the_lexical_stages_read_their_callers_snapshot() -> TestResult {
     let scope = owner_scope_for_tests(&[owner]);
     let initial_exact = seed_note(&pg, owner, "harbor lantern", "harbor lantern").await?;
     let signature = "proxiima_core.search_lexical_candidates(text, bigint, text[], timestamptz, \
-                     timestamptz, uuid, uuid[], text[], boolean, boolean, boolean, text, boolean)";
+                     timestamptz, uuid, uuid[], text[], boolean, boolean, boolean, text, boolean, \
+                     timestamptz, timestamptz)";
     let volatility: String =
         sqlx::query_scalar("SELECT provolatile::text FROM pg_proc WHERE oid = to_regprocedure($1)")
             .bind(signature)
@@ -1088,7 +1109,7 @@ async fn the_lexical_stages_read_their_callers_snapshot() -> TestResult {
             Some(
                 "ALTER FUNCTION proxiima_core.search_lexical_candidates(text, bigint, text[], \
                  timestamptz, timestamptz, uuid, uuid[], text[], boolean, boolean, boolean, \
-                 text, boolean) VOLATILE",
+                 text, boolean, timestamptz, timestamptz) VOLATILE",
             ),
             true,
         ),

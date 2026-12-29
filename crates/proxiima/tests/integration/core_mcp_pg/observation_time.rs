@@ -1,5 +1,6 @@
 //! Search the time of a reading independently of its import time.
 
+use super::goal_evidence_kinds::{Env, handle_of};
 use super::{
     AgentMemoryApp, GroupId, OwnerId, Proxiima, Relation, Role, UserId, Uuid, call_test_model_tool,
     clone_split_core_db, seed_group_membership, server_issued_group_space_selector, space_authz,
@@ -259,4 +260,42 @@ async fn a_window_holds_facts_by_their_day_and_conclusions_by_theirs()
         }
     }
     Ok(())
+}
+
+/// A question about a period ranks what happened in it as any other question
+/// does: a word that few of those memories hold counts more
+/// (`Proxiima.Search.rescueWordsMax`), however many hold it outside the period.
+#[tokio::test]
+async fn a_rare_word_counts_more_in_a_period_too() {
+    let env = Env::new("proxiima_period_rare_word")
+        .await
+        .expect("PG required for tests");
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let note = async |title: String, body: &str, day: &str| {
+            let note =
+                json!({"title": title, "body": body, "observed_at": format!("{day}T09:00:00Z")});
+            handle_of(&env.call("core_remember", note).await?)
+        };
+        let named = note("card".into(), "Ibarra takes three bar", "2026-09-02").await?;
+        for n in 0..12 {
+            let body =
+                ["the bike has its pressure", "another bike came in"][usize::from(n % 3 > 0)];
+            note(format!("card {n}"), body, "2026-09-20").await?;
+            note(format!("visit {n}"), "Ibarra came by", "2026-10-05").await?;
+        }
+        let found = env
+            .call(
+                "core_search_memories",
+                json!({
+                    "query": "Ibarra bike tyre pressure", "mode": "lexical", "limit": 2,
+                    "since": "2026-09-01T00:00:00Z", "until": "2026-09-30T23:59:59Z",
+                }),
+            )
+            .await?;
+        assert_eq!(ids(&found)[0], named, "{found}");
+        Ok(())
+    }
+    .await;
+    env.shutdown().await;
+    result.expect("a period ranks its own");
 }

@@ -322,6 +322,12 @@ async fn hot_path_plans_use_expected_indexes() {
             .bind(None::<Uuid>)
             .bind(&owner_ids)
             .bind(&schema_ids)
+            .bind(true)
+            .bind(true)
+            .bind(None::<&str>)
+            .bind(false)
+            .bind(None::<time::OffsetDateTime>)
+            .bind(None::<time::OffsetDateTime>)
             .fetch_one(&mut *tx)
             .await?;
         let lexical_plan = plan.to_string();
@@ -374,6 +380,8 @@ async fn hot_path_plans_use_expected_indexes() {
                 .bind(true)
                 .bind(Some("fact"))
                 .bind(false)
+                .bind(None::<time::OffsetDateTime>)
+                .bind(None::<time::OffsetDateTime>)
                 .bind("compass & harbor")
                 .bind("compass | harbor")
                 .bind("{compass,harbor}")
@@ -459,6 +467,12 @@ async fn hot_path_plans_use_expected_indexes() {
             .bind(None::<Uuid>)
             .bind(&owner_ids)
             .bind(&schema_ids)
+            .bind(true)
+            .bind(true)
+            .bind(None::<&str>)
+            .bind(false)
+            .bind(None::<time::OffsetDateTime>)
+            .bind(None::<time::OffsetDateTime>)
             .fetch_one(&mut *tx)
             .await?;
         let substring_plan = plan.to_string();
@@ -950,6 +964,8 @@ async fn candidate_head_checks_read_the_owners_heads() {
                 .bind(true)
                 .bind(Some("fact"))
                 .bind(false)
+                .bind(None::<time::OffsetDateTime>)
+                .bind(None::<time::OffsetDateTime>)
                 .bind("needl & 12")
                 .bind("needl | 12")
                 .bind("{needl,12}")
@@ -982,6 +998,8 @@ async fn candidate_head_checks_read_the_owners_heads() {
                 .bind(true)
                 .bind(Some("fact"))
                 .bind(false)
+                .bind(None::<time::OffsetDateTime>)
+                .bind(None::<time::OffsetDateTime>)
                 .fetch_one(&mut *tx)
                 .await?;
             plans.push((label, plan));
@@ -1138,6 +1156,8 @@ async fn exact_matches_that_fill_the_window_end_the_lexical_search() {
             .bind(true)
             .bind(Some("fact"))
             .bind(false)
+            .bind(None::<time::OffsetDateTime>)
+            .bind(None::<time::OffsetDateTime>)
             .fetch_all(&mut *tx)
             .await?;
         let single_pass_read = core_tuples_read(&mut tx).await? - before;
@@ -1255,6 +1275,8 @@ async fn a_large_owner_authorizes_only_its_window() {
                         .bind(true)
                         .bind(Some("fact"))
                         .bind(false)
+                        .bind(None::<time::OffsetDateTime>)
+                        .bind(None::<time::OffsetDateTime>)
                         .fetch_all(&mut *tx)
                         .await?;
                 let bits = |rows: &[(Uuid, String, f32)]| {
@@ -1312,6 +1334,8 @@ async fn a_large_owner_authorizes_only_its_window() {
                 .bind(true)
                 .bind(Some("fact"))
                 .bind(false)
+                .bind(None::<time::OffsetDateTime>)
+                .bind(None::<time::OffsetDateTime>)
                 .bind(exact_tsq)
                 .bind("needl | omega")
                 .bind("{needl,omega}")

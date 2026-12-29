@@ -538,17 +538,10 @@ fn observed_sql() -> SqlText {
     let mut sql = SqlText::new(
         "
            AND (num_nonnulls($10, $11) = 0
-                OR (($10 IS NULL OR ",
+                OR ",
     );
-    sql.push(crate::verbs::query::OBSERVED)
-        .push(
-            " >= $10)
-                    AND ($11 IS NULL OR ",
-        )
-        .push(crate::verbs::query::OBSERVED)
-        .push(" <= $11)")
-        .push_text(&crate::verbs::query::dated_turns_sql())
-        .push("))");
+    sql.push_text(&crate::verbs::query::observed_window_sql("$10", "$11"))
+        .push(")");
     sql
 }
 

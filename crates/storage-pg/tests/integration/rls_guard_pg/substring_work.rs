@@ -223,6 +223,8 @@ async fn run_candidates_on(
         .bind(true)
         .bind(None::<&str>)
         .bind(false)
+        .bind(None::<time::OffsetDateTime>)
+        .bind(None::<time::OffsetDateTime>)
         .fetch_all(tx)
         .await
         .unwrap()

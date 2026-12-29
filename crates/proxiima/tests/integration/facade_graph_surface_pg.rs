@@ -1577,7 +1577,7 @@ async fn migrate_facade(db: &proxiima_pg_testkit::SplitRoleDb) {
     pg.clone_pool_for_backend().close().await;
 }
 
-const FACADE_LEXICAL_SIGNATURE: &str = "facade_surface.search_lexical_candidates(text,bigint,text[],timestamp with time zone,timestamp with time zone,uuid,uuid[],text[],boolean,boolean,boolean,text,boolean)";
+const FACADE_LEXICAL_SIGNATURE: &str = "facade_surface.search_lexical_candidates(text,bigint,text[],timestamp with time zone,timestamp with time zone,uuid,uuid[],text[],boolean,boolean,boolean,text,boolean,timestamp with time zone,timestamp with time zone)";
 
 async fn lexical_body(pool: &sqlx::PgPool) -> String {
     sqlx::query_scalar(
@@ -1606,7 +1606,9 @@ async fn corrupt_lexical_body(pool: &sqlx::PgPool) {
                     query_text text, candidate_limit bigint, requested_tags text[],
                     since_time timestamptz, until_time timestamptz, before_id uuid,
                     requested_owners uuid[], requested_schemas text[], rescue boolean,
-                    recency boolean, heads_only boolean, requested_kind text, tag_all boolean)
+                    recency boolean, heads_only boolean, requested_kind text, tag_all boolean,
+                    observed_since timestamptz DEFAULT NULL,
+                    observed_until timestamptz DEFAULT NULL)
                 RETURNS TABLE(t uuid, schema_id text, lexical_score real)
                 LANGUAGE plpgsql SECURITY DEFINER
                 SET search_path TO pg_catalog, pg_temp
@@ -1869,6 +1871,57 @@ async fn composed_search_migration_refuses_unexpected_candidate_overload() {
         !message.contains("migrate") && !message.contains("run the"),
         "{message}"
     );
+}
+
+/// A spiice migrated by an earlier release holds its candidate function with
+/// the arguments of that release alone. Boot names the migrate step, which puts
+/// the current one in its place: both side by side would make a shorter call
+/// ambiguous.
+#[tokio::test]
+async fn composed_search_migration_replaces_the_retired_candidate_overload() {
+    const RETIRED: &str = "facade_surface.search_lexical_candidates(text,bigint,text[],timestamptz,timestamptz,uuid,uuid[],text[],boolean,boolean,boolean,text,boolean)";
+    let split_db = clone_split_core_db("facade_search_definition_retired")
+        .await
+        .expect("PG required");
+    migrate_facade(&split_db).await;
+    let admin = sqlx::PgPool::connect(&split_db.admin_url())
+        .await
+        .expect("admin connection");
+    let mut retired = proxiima_core::SqlText::new("DROP FUNCTION ");
+    retired
+        .push(FACADE_LEXICAL_SIGNATURE)
+        .push("; CREATE FUNCTION ")
+        .push(RETIRED)
+        .push(" RETURNS uuid LANGUAGE sql AS $$ SELECT NULL::uuid $$; ALTER FUNCTION ")
+        .push(RETIRED)
+        .push(" OWNER TO proxiima_search");
+    sqlx::raw_sql(retired)
+        .execute(&admin)
+        .await
+        .expect("put the retired candidate function in place");
+    let preflight = facade_preflight(&split_db).await;
+    assert!(
+        matches!(
+            preflight,
+            Err(proxiima::MigrationError::SearchDefinitions(
+                proxiima_core::StorageError::MigrationRequired { .. }
+            ))
+        ),
+        "{preflight:?}"
+    );
+
+    migrate_facade(&split_db).await;
+
+    let retired: Option<String> = sqlx::query_scalar("SELECT to_regprocedure($1)::text")
+        .bind(RETIRED)
+        .fetch_one(&admin)
+        .await
+        .expect("look the function up");
+    assert_eq!(retired, None);
+    admin.close().await;
+    facade_preflight(&split_db)
+        .await
+        .expect("current definitions");
 }
 
 #[tokio::test]

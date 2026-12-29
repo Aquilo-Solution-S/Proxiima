@@ -360,12 +360,6 @@ fn candidate_overfetch(req: &MemorySearchRequest, limit: u32, cap: u32) -> u32 {
     }
 }
 
-/// Whether the candidates a search takes depend on its clock: through a window
-/// or their order.
-fn clock_picks_candidates(req: &MemorySearchRequest) -> bool {
-    req.since.is_some() || req.until.is_some() || candidate_order(req) == SearchOrder::Recency
-}
-
 fn candidate_order(req: &MemorySearchRequest) -> SearchOrder {
     if uses_hybrid_fusion(req) {
         SearchOrder::Relevance
@@ -486,7 +480,7 @@ const STORED: &str = "proxiima_core.memory_created_at(m.t)";
 /// The day `m` is about: when a Fact happened or was said, and [`STORED`] for
 /// every other memory, which has no such time (`Proxiima.Query.clockTime`,
 /// `Proxiima.Memory.occurrenceSource`).
-pub(crate) const OBSERVED: &str = "COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t))";
+const OBSERVED: &str = "COALESCE(m.occurred_at, proxiima_core.memory_created_at(m.t))";
 
 /// The ids stored within a window: the first inside, and the first after it.
 /// An id tells whole milliseconds, so that one is the first at or past the next
@@ -512,6 +506,60 @@ fn stored_since(since: Option<time::OffsetDateTime>) -> Option<time::OffsetDateT
             .replace_millisecond(earliest.millisecond())
             .unwrap_or(earliest)
     })
+}
+
+/// The window of a search as its candidate functions take it: when a row was
+/// stored, and when it happened. A window on when it happened also says since
+/// when its rows can have been stored.
+#[derive(Clone, Copy)]
+struct CandidateWindow {
+    stored_since: Option<time::OffsetDateTime>,
+    stored_until: Option<time::OffsetDateTime>,
+    observed_since: Option<time::OffsetDateTime>,
+    observed_until: Option<time::OffsetDateTime>,
+}
+
+impl CandidateWindow {
+    fn of(req: &MemorySearchRequest) -> Self {
+        match req.time_basis {
+            SearchTimeBasis::Created => Self {
+                stored_since: req.since,
+                stored_until: req.until,
+                observed_since: None,
+                observed_until: None,
+            },
+            SearchTimeBasis::Observed => Self {
+                stored_since: stored_since(req.since),
+                stored_until: None,
+                observed_since: req.since,
+                observed_until: req.until,
+            },
+        }
+    }
+}
+
+/// Whether `m` happened in the window of a query from `since` to `until`, two
+/// parameters of which one may be null (`Proxiima.Search.windowHoldsTurn`).
+pub(crate) fn observed_window_sql(since: &'static str, until: &'static str) -> SqlText {
+    let mut sql = SqlText::new("((");
+    sql.push(since)
+        .push(" IS NULL OR ")
+        .push(OBSERVED)
+        .push(" >= ")
+        .push(since)
+        .push(
+            ")
+                    AND (",
+        )
+        .push(until)
+        .push(" IS NULL OR ")
+        .push(OBSERVED)
+        .push(" <= ")
+        .push(until)
+        .push(")")
+        .push_text(&dated_turns_sql())
+        .push(")");
+    sql
 }
 
 /// How one stream of a listing reads its rows' time.
@@ -1144,9 +1192,10 @@ async fn scan_one_spiice_on_connection(
     let query_text = req.query.as_deref().ok_or_else(|| {
         StorageError::ConstraintViolation("lexical search requires a query".into())
     })?;
-    if req.time_basis == SearchTimeBasis::Observed && clock_picks_candidates(req) {
+    if req.time_basis == SearchTimeBasis::Observed && candidate_order(req) == SearchOrder::Recency {
         return observed::scan(connection, req, spiice, query_text, limit, rescue).await;
     }
+    let window = CandidateWindow::of(req);
     let budget = candidate_overfetch(req, limit, spiice.head().overfetch_k);
     let owner_ids = search_owner_ids(req);
     let schema_ids = spiice.schema_ids();
@@ -1191,8 +1240,8 @@ async fn scan_one_spiice_on_connection(
                 .bind(like_pattern(query_text))
                 .bind(overfetch)
                 .bind(tags)
-                .bind(req.since)
-                .bind(req.until)
+                .bind(window.stored_since)
+                .bind(window.stored_until)
                 .bind(recency_t)
                 .bind(&group_owners)
                 .bind(&missing_ids)
@@ -1201,6 +1250,8 @@ async fn scan_one_spiice_on_connection(
                 .bind(matches!(req.supersession, SupersessionStatus::HeadsOnly))
                 .bind(kind_literal(req.kind))
                 .bind(matches!(req.tag_match, TagMatch::All))
+                .bind(window.observed_since)
+                .bind(window.observed_until)
                 .fetch_all(&mut *connection)
                 .await
                 .map_err(map_err)?;
@@ -1325,6 +1376,7 @@ async fn scan_ranked_candidates_on_connection(
     ),
     StorageError,
 > {
+    let window = CandidateWindow::of(req);
     let is_recency_floored = matches!(candidate_order(req), SearchOrder::Recency)
         && !uses_hybrid_fusion(req)
         && req.min_score.is_some();
@@ -1410,8 +1462,8 @@ async fn scan_ranked_candidates_on_connection(
             .bind(&req.query)
             .bind(i64::from(round_limit))
             .bind(tags)
-            .bind(req.since)
-            .bind(req.until)
+            .bind(window.stored_since)
+            .bind(window.stored_until)
             .bind(&next_cursors)
             .bind(&next_owners)
             .bind(schema_ids)
@@ -1420,6 +1472,8 @@ async fn scan_ranked_candidates_on_connection(
             .bind(matches!(req.supersession, SupersessionStatus::HeadsOnly))
             .bind(kind_literal(req.kind))
             .bind(matches!(req.tag_match, TagMatch::All))
+            .bind(window.observed_since)
+            .bind(window.observed_until)
             .fetch_all(&mut *connection)
             .await
             .map_err(map_err)?;
@@ -1520,12 +1574,13 @@ async fn run_ranked_candidates(
     schema_ids: &[&str],
     rescue: bool,
 ) -> Result<Vec<RankedRow>, StorageError> {
+    let window = CandidateWindow::of(req);
     sqlx::query_as(sql.clone())
         .bind(&req.query)
         .bind(limit)
         .bind(tags)
-        .bind(req.since)
-        .bind(req.until)
+        .bind(window.stored_since)
+        .bind(window.stored_until)
         .bind(recency_t)
         .bind(owner_ids)
         .bind(schema_ids)
@@ -1534,6 +1589,8 @@ async fn run_ranked_candidates(
         .bind(matches!(req.supersession, SupersessionStatus::HeadsOnly))
         .bind(kind_literal(req.kind))
         .bind(matches!(req.tag_match, TagMatch::All))
+        .bind(window.observed_since)
+        .bind(window.observed_until)
         .fetch_all(&mut *connection)
         .await
         .map_err(map_err)
@@ -1614,17 +1671,20 @@ async fn substring_fallback_groups<'a>(
         &spiice.head().projection_table,
         recency_t.is_some() || ranked_saturated,
     )?;
+    let window = CandidateWindow::of(req);
     let owed: BTreeSet<(uuid::Uuid, String)> = sqlx::query_as(owed_sql)
         .bind(&req.query)
         .bind(tags)
-        .bind(req.since)
-        .bind(req.until)
+        .bind(window.stored_since)
+        .bind(window.stored_until)
         .bind(&missing_owners)
         .bind(&missing_schemas)
         .bind(rescue)
         .bind(matches!(req.supersession, SupersessionStatus::HeadsOnly))
         .bind(kind_literal(req.kind))
         .bind(matches!(req.tag_match, TagMatch::All))
+        .bind(window.observed_since)
+        .bind(window.observed_until)
         .fetch_all(&mut *connection)
         .await
         .map_err(map_err)?
@@ -1811,7 +1871,8 @@ fn substring_leg_sql_parts(
     let mut sql = SqlText::new(
         "SELECT * FROM (
          WITH eligible_memory AS MATERIALIZED (
-             SELECT source.t, source.handle, source.kind, source.owner_id, source.schema_id
+             SELECT source.t, source.handle, source.kind, source.owner_id, source.schema_id,
+                    source.occurred_at
                FROM proxiima_core.live_memory source
               WHERE source.owner_id = ANY($7::uuid[])
                 AND source.schema_id = ANY($8::text[])
@@ -1859,6 +1920,11 @@ fn substring_leg_sql_parts(
             AND ($5::timestamptz IS NULL
                  OR proxiima_core.memory_created_at(m.t) <= $5)
             AND ($6::uuid IS NULL OR m.t < $6)
+            AND (num_nonnulls($13::timestamptz, $14::timestamptz) = 0 OR ",
+        )
+        .push_text(&observed_window_sql("$13", "$14"))
+        .push(
+            ")
          ) leg",
         );
     Ok(sql)
@@ -1969,7 +2035,7 @@ pub(crate) enum LexicalCandidates {
 /// The stages of a spiice whose exact band renders above its rescue band.
 ///
 /// Each reads the query its function analyzed once: `$1` is the analyzed
-/// text, `$13` the exact tsquery, `$14` the rescue tsquery and `$15` the
+/// text, `$15` the exact tsquery, `$16` the rescue tsquery and `$17` the
 /// rescue tsquery of each of its words.
 pub(crate) struct StagedCandidates {
     multilingual: bool,
@@ -1986,10 +2052,11 @@ pub(crate) struct StagedCandidates {
 ///
 /// The probe ranks the projection alone and checks each of its first
 /// [`probe_limit_sql`] rows' authorization in the stage's order, so a stage
-/// whose window fills from them never reads the memories of the rows it does
-/// not return. The full statement authorizes every matching row; the function
-/// runs it only when the probe saw its whole budget and still had rows left
-/// to fill, where the probe cannot know which rows lie beyond it.
+/// whose window fills from them authorizes no row beyond them. When a row
+/// happened stands on its memory alone, so a period reads that of every
+/// matching row first. The full statement authorizes every matching row; the
+/// function runs it only when the probe saw its whole budget and still had rows
+/// left to fill, where the probe cannot know which rows lie beyond it.
 pub(crate) struct StagedStatement {
     parts: RankedParts,
 }
@@ -2062,7 +2129,7 @@ enum QuerySide {
     /// The statement analyzes the raw query `$1` itself, in its `q` CTE.
     Analyzed,
     /// The function analyzed it before the statement: `$1` is the analyzed
-    /// text, `$13` the exact tsquery, `$14` the rescue tsquery and `$15` the
+    /// text, `$15` the exact tsquery, `$16` the rescue tsquery and `$17` the
     /// rescue tsquery of each of its words.
     Bound,
 }
@@ -2101,7 +2168,7 @@ impl QuerySide {
     fn operands(self) -> (&'static str, &'static str, &'static str) {
         match self {
             Self::Analyzed => ("q.analyzed", "q.tsq", "q.any_tsq"),
-            Self::Bound => ("$1", "$13::tsquery", "$14::tsquery"),
+            Self::Bound => ("$1", "$15::tsquery", "$16::tsquery"),
         }
     }
 
@@ -2114,7 +2181,7 @@ impl QuerySide {
             sql.push(" + CASE WHEN p.search_tsv @@ ")
                 .push(match self {
                     Self::Analyzed => "q.word_tsqs",
-                    Self::Bound => "($15::tsquery[])",
+                    Self::Bound => "($17::tsquery[])",
                 })
                 .push("[")
                 .push_u64(place + 1)
@@ -2130,7 +2197,7 @@ impl QuerySide {
     fn word_count(self) -> &'static str {
         match self {
             Self::Analyzed => "cardinality((SELECT q.word_tsqs FROM q))",
-            Self::Bound => "cardinality($15::tsquery[])",
+            Self::Bound => "cardinality($17::tsquery[])",
         }
     }
 }
@@ -2332,8 +2399,14 @@ fn ranked_projection_sql_parts(
                  OR proxiima_core.memory_created_at(p.memory_id) >= $4)
             AND ($5::timestamptz IS NULL
                  OR proxiima_core.memory_created_at(p.memory_id) <= $5)
-            AND ($6::uuid IS NULL OR p.memory_id < $6)",
-        );
+            AND ($6::uuid IS NULL OR p.memory_id < $6)
+            AND (num_nonnulls($13::timestamptz, $14::timestamptz) = 0
+                 OR EXISTS (SELECT 1 FROM ",
+        )
+        .push(spiice.searched().versions())
+        .push(" m WHERE m.t = p.memory_id AND ")
+        .push_text(&observed_window_sql("$13", "$14"))
+        .push("))");
     Ok(RankedParts {
         searched: spiice.searched(),
         ctes,
@@ -3064,7 +3137,7 @@ const fn window_holds_turn(ranked: bool, windowed: bool, time_sent: bool) -> boo
 }
 
 /// Keeps `m` unless it is a turn sent without a time.
-pub(crate) fn dated_turns_sql() -> SqlText {
+fn dated_turns_sql() -> SqlText {
     let mut sql = SqlText::new(" AND (m.schema_id <> '");
     sql.push(UtteranceV1::SCHEMA_ID)
         .push("' OR m.occurred_at <> proxiima_core.memory_created_at(m.t))");
@@ -4406,7 +4479,7 @@ pub fn ranked_candidate_sql_for_tests(
 /// plan pins: the exact and the rescue stage in relevance order, and the
 /// statement over both in recency order. They bind the function's
 /// parameters in order, except that `$1` is the analyzed query, and they add
-/// `$13`, the exact tsquery, `$14`, the rescue tsquery, and `$15`, that of each
+/// `$15`, the exact tsquery, `$16`, the rescue tsquery, and `$17`, that of each
 /// of its words.
 ///
 /// # Errors
