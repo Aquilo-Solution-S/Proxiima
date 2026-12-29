@@ -283,7 +283,8 @@ pub struct SearchConversations {
 pub struct UnansweredStore {
     /// Store number.
     pub store: u16,
-    /// The remote port's error, or the deadline error on timeout.
+    /// The remote port's error, or the deadline error on timeout. Search
+    /// reports in `omitted` when a long reason had to be shortened.
     pub why: String,
 }
 
@@ -500,7 +501,7 @@ impl Tool for SearchMemoriesTool {
                 Page {
                     asker: Asker::of(&ctx),
                     local: None,
-                    omitted_remote: std::collections::BTreeMap::new(),
+                    omitted_remote: answer::RemoteOmissions::default(),
                     memories: Vec::new(),
                     turns: turn_search.as_ref().map(|_| OnlyPage::default()),
                     output: remote_only_output(&args, query.is_some()),
@@ -637,8 +638,7 @@ impl OnlyPage {
 struct Page {
     asker: Asker,
     local: Option<answer::LocalPage>,
-    /// Count and first omitted version per connected store.
-    omitted_remote: std::collections::BTreeMap<u16, (usize, uuid::Uuid)>,
+    omitted_remote: answer::RemoteOmissions,
     memories: Vec<Hit>,
     turns: Option<OnlyPage>,
     output: SearchMemoriesOutput,
@@ -686,13 +686,8 @@ impl Page {
 
     fn cut_memories(&mut self, keep: usize, local: u16) {
         let keep = keep.min(self.memories.len());
-        for row in self.memories.drain(keep..).rev() {
-            let hit = row.shown();
-            if let Some(store) = hit.store.filter(|store| *store != local) {
-                let omitted = self.omitted_remote.entry(store).or_insert((0, hit.memory));
-                omitted.0 += 1;
-                omitted.1 = hit.memory;
-            }
+        for row in self.memories.drain(keep..) {
+            self.omitted_remote.dropped(row.shown(), local);
         }
     }
 
@@ -820,6 +815,13 @@ fn merge_store_turns(
     });
     let (hits, edges) = fuse_store_hits(page, turns.hits, answered, request, local_number);
     turns.hits = hits;
+    for hit in turns
+        .hits
+        .iter()
+        .skip(usize::try_from(shown).unwrap_or(usize::MAX))
+    {
+        page.omitted_remote.dropped(hit.shown(), local_number);
+    }
     turns.cut(shown);
     keep_touching_edges(&mut page.output, &turns.hits, edges);
     page.turns = Some(turns);
@@ -1166,7 +1168,7 @@ async fn search_local(
                 },
             }),
         }),
-        omitted_remote: std::collections::BTreeMap::new(),
+        omitted_remote: answer::RemoteOmissions::default(),
         memories: window.hits,
         turns,
         output: SearchMemoriesOutput {

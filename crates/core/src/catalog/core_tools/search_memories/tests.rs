@@ -2723,7 +2723,7 @@ mod other_stores {
         Page {
             asker: crate::catalog::core_tools::written_by::Asker::person(1),
             local: None,
-            omitted_remote: std::collections::BTreeMap::new(),
+            omitted_remote: super::super::answer::RemoteOmissions::default(),
             memories: memories.into_iter().map(super::super::Hit::new).collect(),
             turns: None,
             output,
@@ -3167,7 +3167,8 @@ mod other_stores {
             let uri = |id| format!("proxiima://memory/{id}");
             if read {
                 assert_eq!(answer.memories[0].uri, Some(uri(ids[0])));
-                assert!(advice.contains(&uri(ids[1])));
+                assert!(advice.contains("proxiima://memories?ids="));
+                assert!(ids[1..].iter().all(|id| advice.contains(&id.to_string())));
                 let read = crate::catalog::core_tools::get_memory::remote_memory_output(
                     &ctx,
                     ids[1],
@@ -3197,6 +3198,139 @@ mod other_stores {
                 ids
             );
             assert!(shorter.memories.iter().all(|hit| hit.body.is_none()));
+        }
+    }
+
+    #[tokio::test]
+    async fn tied_remote_facts_are_recoverable_by_exact_version_or_at_the_issuing_store() {
+        for limit in [100, 200, 1000] {
+            let hits: Vec<_> = (0..limit)
+                .map(|_| RemoteHit {
+                    snippet: "a".repeat(512),
+                    ..remote_hit(1)
+                })
+                .collect();
+            let ids: std::collections::BTreeSet<_> =
+                hits.iter().map(|hit| hit.handle.to_string()).collect();
+            let port = Arc::new(CapturingStore::new(Ok(RemoteSearchResult {
+                hits,
+                degraded_to_lexical: false,
+                neighbor_edges: Vec::new(),
+            })));
+            let mut ctx = scoped_ctx(true);
+            let authz = crate::test_fixtures::authenticated_context(ctx.authz().clone());
+            ctx = ctx.with_authz(authz);
+            ctx.try_insert_service(OtherStoresService::new(port.clone()))
+                .unwrap();
+            let mut args = remote_args(SearchMemoriesMode::Lexical);
+            args.query = None;
+            args.mode = None;
+            args.order = None;
+            args.limit = limit;
+            let answer = SearchMemoriesTool::call(ctx.clone(), args).await.unwrap();
+            assert_bounded(&answer);
+            assert!(!answer.has_more);
+            assert!(!answer.memories.is_empty() && answer.memories.len() < ids.len());
+            let advice = answer.omitted.join(" ");
+            assert!(advice.contains("proxiima://memories?ids="));
+            if limit == 1000 {
+                assert!(advice.contains("directly at store 1"));
+                assert!(advice.contains("stores=[1]") && advice.contains("cursor"));
+                continue;
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            for hit in &answer.memories {
+                assert!(seen.insert(hit.memory.to_string()));
+            }
+            for row in read_recovery(&ctx, &advice).await {
+                assert!(seen.insert(row.memory));
+            }
+            assert_eq!(seen, ids);
+        }
+    }
+
+    fn citing_fact(length: usize) -> RemoteHit {
+        RemoteHit {
+            snippet: "x".repeat(31000),
+            citation: Some(crate::verbs::query::FactCitationReadback {
+                cited_object_id: uuid::Uuid::now_v7(),
+                cited_object_schema_id: crate::SchemaId::new(format!(
+                    "remote/{}",
+                    "a".repeat(length)
+                )),
+            }),
+            ..remote_hit(1)
+        }
+    }
+
+    #[tokio::test]
+    async fn shortening_display_text_can_save_the_fact_citation() {
+        let hit = citing_fact(3000);
+        let cited = hit.citation.clone().unwrap();
+        let port = Arc::new(CapturingStore::new(Ok(RemoteSearchResult {
+            hits: vec![hit],
+            degraded_to_lexical: false,
+            neighbor_edges: Vec::new(),
+        })));
+        let args = remote_args(SearchMemoriesMode::Lexical);
+        let answer = SearchMemoriesTool::call(remote_ctx(&port), args)
+            .await
+            .unwrap();
+        assert_bounded(&answer);
+        let shown = &answer.memories[0];
+        let citation = shown.citation.as_ref().unwrap();
+        assert_eq!(citation.cited_object_id, cited.cited_object_id.to_string());
+        assert_eq!(
+            citation.cited_object_schema_id,
+            cited.cited_object_schema_id.as_str()
+        );
+        let advice = answer.omitted.join(" ");
+        assert!(advice.contains("snippet") && !advice.contains("citation"));
+    }
+
+    #[tokio::test]
+    async fn oversized_citations_name_the_issuing_store_and_only_the_authorized_action() {
+        for allowed in [true, false] {
+            let leaf = if allowed {
+                "core_fact:citation_of_fact"
+            } else {
+                "core_fact:facts_citing_object"
+            };
+            let keys = ["core_search_memories", "resource:memory", leaf]
+                .map(|key| crate::ScopeKey::parse(key).unwrap());
+            let ctx = context_with(crate::ToolScope::Palette(keys.into()));
+            let args = super::args(SearchMemoriesMode::Lexical);
+            for remote in [true, false] {
+                let mut page = page_of(super::super::remote_only_output(&args, true));
+                let mut hit =
+                    super::super::remote_hit_output(page.asker, 1, citing_fact(33000), false, 1);
+                if !remote {
+                    hit = SearchMemoryOutput {
+                        citation: hit.citation,
+                        ..local_hit()
+                    };
+                }
+                let store = hit.store.unwrap_or_else(|| ctx.engine().store_number());
+                let id = hit.memory;
+                page.memories.push(Listed::new(hit));
+                // Only the citation is too large. Once omitted, there is
+                // space again to recover the displaced remote version.
+                let extra = super::super::remote_hit_output(page.asker, 1, remote_hit(1), false, 1);
+                let displaced = extra.memory;
+                page.memories.push(Listed::new(extra));
+                let answer = page.answer(&ctx, &args).await.unwrap();
+                assert_bounded(&answer);
+                assert!(answer.memories[0].citation.is_none());
+                let advice = answer.omitted.join(" ");
+                assert!(advice.contains("citation") && advice.contains(&format!("store {store}")));
+                assert!(advice.contains(&id.to_string()));
+                assert!(advice.contains(&format!("proxiima://memory/{displaced}")));
+                assert_eq!(advice.contains("core_fact"), allowed);
+                assert_eq!(advice.contains("citation_of_fact"), allowed);
+                if allowed {
+                    assert!(advice.contains(&format!("fact={id}")));
+                }
+            }
         }
     }
 
@@ -3468,27 +3602,45 @@ mod other_stores {
 
     #[tokio::test]
     async fn an_oversized_conversation_id_is_not_presented_as_a_different_id() {
-        let ctx = scoped_ctx(true);
         let args = super::args(SearchMemoriesMode::Lexical);
-        let mut page = page_of(super::super::remote_only_output(&args, true));
-        let mut turn = remote_turn(1, 0);
-        turn.turn.as_mut().unwrap().conversation_id = "🍏".repeat(10000);
-        turn.next_turn = Some(crate::NextTurn::of(crate::Speaker::Agent, "A reply"));
-        let hit = super::super::remote_hit_output(page.asker, 1, turn, false, 1);
-        page.turns = Some(OnlyPage {
-            hits: vec![Listed::new(hit)],
-            has_more: false,
-        });
-        let answer = page.answer(&ctx, &args).await.unwrap();
-        assert_bounded(&answer);
-        let hit = &answer.conversations.as_ref().unwrap().turns[0];
-        assert_eq!(hit.uri, Some(format!("proxiima://memory/{}", hit.memory)));
-        assert!(hit.turn.is_none());
-        assert!(hit.next_turn.is_none());
-        let advice = answer.omitted.join(" ");
-        assert!(advice.contains("conversation_id") && advice.contains("next_turn"));
-        assert!(advice.contains("store 1"));
-        assert!(!advice.contains("proxiima://conversation"));
+        let expected = crate::NextTurn {
+            speaker: crate::Speaker::Agent,
+            line: "💡".repeat(160),
+        };
+        for read in [true, false] {
+            let mut page = page_of(super::super::remote_only_output(&args, true));
+            let mut turn = remote_turn(1, 0);
+            turn.turn.as_mut().unwrap().conversation_id = "🍏".repeat(10000);
+            turn.next_turn = Some(crate::NextTurn {
+                speaker: crate::Speaker::Agent,
+                line: format!("{}extra", expected.line),
+            });
+            let hit = super::super::remote_hit_output(page.asker, 1, turn, false, 1);
+            page.turns = Some(OnlyPage {
+                hits: vec![Listed::new(hit)],
+                has_more: false,
+            });
+            let answer = page.answer(&scoped_ctx(read), &args).await.unwrap();
+            assert_bounded(&answer);
+            let hit = &answer.conversations.as_ref().unwrap().turns[0];
+            assert_eq!(
+                hit.uri,
+                read.then(|| format!("proxiima://memory/{}", hit.memory))
+            );
+            assert!(hit.turn.is_none());
+            assert_eq!(hit.next_turn.as_ref(), Some(&expected));
+            let advice = answer.omitted.join(" ");
+            assert!(advice.contains("conversation_id"));
+            assert!(!advice.contains("next_turn"));
+            assert!(!advice.contains("proxiima://conversation"));
+            if !read {
+                assert!(
+                    !serde_json::to_string(&answer)
+                        .unwrap()
+                        .contains("proxiima://")
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -3936,22 +4088,25 @@ mod other_stores {
         hit
     }
 
-    async fn read_remote_turn(ctx: &crate::ToolCtx, uri: &str) -> (String, String) {
+    async fn read_recovery(
+        ctx: &crate::ToolCtx,
+        advice: &str,
+    ) -> Vec<crate::catalog::core_tools::get_memory::GetMemoryOutput> {
         use crate::catalog::core_tools::{get_memories, get_memory};
-        let row = if let Some(id) = uri.strip_prefix("proxiima://memory/") {
-            let args = serde_json::from_value(serde_json::json!({"memory":id})).unwrap();
-            get_memory::get_memory(ctx.clone(), args).await.unwrap()
-        } else {
-            let id = uri.strip_prefix("proxiima://memories?ids=").unwrap();
-            let args = serde_json::from_value(serde_json::json!({"memories":[id]})).unwrap();
-            get_memories::get_memories(ctx.clone(), args)
-                .await
-                .unwrap()
-                .memories
-                .remove(0)
-        };
-        assert_eq!(row.body.as_deref(), Some("moonstone"));
-        (row.memory, row.turn.unwrap().conversation_id)
+        let mut rows = Vec::new();
+        for uri in advice.split_whitespace() {
+            if let Some(id) = uri.strip_prefix("proxiima://memory/") {
+                let args = serde_json::from_value(serde_json::json!({"memory":id})).unwrap();
+                rows.push(get_memory::get_memory(ctx.clone(), args).await.unwrap());
+            } else if let Some(ids) = uri.strip_prefix("proxiima://memories?ids=") {
+                let ids: Vec<_> = ids.split(',').collect();
+                let args = serde_json::from_value(serde_json::json!({"memories":ids})).unwrap();
+                let batch = get_memories::get_memories(ctx.clone(), args).await.unwrap();
+                assert!(batch.missing.is_empty() && batch.unanswered.is_empty());
+                rows.extend(batch.memories);
+            }
+        }
+        rows
     }
 
     #[tokio::test]
@@ -3995,13 +4150,22 @@ mod other_stores {
                     assert!(!advice.contains("next_cursor"), "no remote continuation");
                     assert!(!advice.contains("limit=1"));
                     let uri = shown.uri.as_deref().unwrap();
-                    assert_eq!(read_remote_turn(&ctx, uri).await.0, hit.handle.to_string());
+                    let found = read_recovery(&ctx, uri).await;
+                    assert_eq!(found[0].memory, hit.handle.to_string());
+                    assert_eq!(found[0].body.as_deref(), Some("moonstone"));
+                    assert!(advice.contains(prefix));
+                    let recovered = read_recovery(&ctx, &advice).await;
+                    assert_eq!(recovered.len(), hit.copies.len());
                     for copy in &hit.copies {
-                        let address = format!("{prefix}{}", copy.memory);
-                        assert!(advice.contains(&address), "missing version {}", copy.memory);
-                        let (memory, conversation) = read_remote_turn(&ctx, &address).await;
-                        assert_eq!(memory, copy.memory.to_string());
-                        assert_eq!(conversation, copy.conversation_id);
+                        let row = recovered
+                            .iter()
+                            .find(|row| row.memory == copy.memory.to_string())
+                            .unwrap();
+                        assert_eq!(row.body.as_deref(), Some("moonstone"));
+                        assert_eq!(
+                            row.turn.as_ref().unwrap().conversation_id,
+                            copy.conversation_id
+                        );
                     }
                 }
             }
@@ -4029,7 +4193,9 @@ mod other_stores {
             assert!(advice.contains("store 1") && advice.contains("directly"));
             assert!(!advice.contains("next_cursor"));
             if read {
-                assert!(advice.contains(&format!("proxiima://memory/{}", hit.copies[0].memory)));
+                assert!(
+                    advice.contains(&format!("proxiima://memories?ids={}", hit.copies[0].memory))
+                );
                 assert!(advice.contains("1000"));
             } else {
                 assert!(
@@ -4067,8 +4233,9 @@ mod other_stores {
         assert_bounded(&answer);
         assert!(answer.conversations.as_ref().unwrap().turns.is_empty());
         let advice = answer.omitted.join(" ");
+        assert!(advice.contains("proxiima://memories?ids="));
         for id in [version, copy] {
-            assert!(advice.contains(&format!("proxiima://memory/{id}")));
+            assert!(advice.contains(&id.to_string()));
         }
         let next = super::decode_cursor(answer.next_cursor.as_deref().unwrap(), "binding").unwrap();
         assert_eq!(next.keyset().unwrap().seen(), 1);
@@ -4265,22 +4432,22 @@ mod other_stores {
         assert_eq!(requests[0].tags, ["guide", "rust"]);
     }
 
-    struct TwoStores;
+    struct TwoStores(String);
 
-    #[tokio::test]
-    async fn unsupported_body_or_edges_leave_one_store_unanswered() {
-        let ctx = super::super::super::memory_spaces::test_ctx::ctx_for(
-            crate::UserId::new(uuid::Uuid::now_v7()),
-            Vec::new(),
-        );
-        let mut ctx = ctx;
-        ctx.try_insert_service(OtherStoresService::new(Arc::new(TwoStores)))
+    async fn partial_search(reason: &str) -> SearchMemoriesOutput {
+        let mut ctx = scoped_ctx(true);
+        ctx.try_insert_service(OtherStoresService::new(Arc::new(TwoStores(reason.into()))))
             .expect("service slot is empty");
         let mut request = remote_args(SearchMemoriesMode::Lexical);
         request.stores = Some(vec![1, 2]);
         request.include_body = true;
         request.neighbor_edges = crate::NeighborEdges::Structural;
-        let output = SearchMemoriesTool::call(ctx, request).await.unwrap();
+        SearchMemoriesTool::call(ctx, request).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn unsupported_body_or_edges_leave_one_store_unanswered() {
+        let output = partial_search("body and edges").await;
         assert_eq!(output.memories.len(), 1);
         assert_eq!(output.memories[0].store, Some(2));
         assert_eq!(
@@ -4290,6 +4457,63 @@ mod other_stores {
                 why: "store cannot honor search: body and edges".into(),
             }])
         );
+    }
+
+    #[tokio::test]
+    async fn oversized_store_errors_keep_the_healthy_hit_and_failed_store() {
+        for reason in ["x".repeat(33000), "💡\u{1}".repeat(3500)] {
+            let output = partial_search(&reason).await;
+            assert_bounded(&output);
+            assert_eq!(output.memories.len(), 1);
+            let hit = &output.memories[0];
+            assert_eq!(hit.store, Some(2));
+            assert_eq!(hit.uri, Some(format!("proxiima://memory/{}", hit.memory)));
+            let failed = output.unanswered.unwrap();
+            assert_eq!(failed.len(), 1);
+            assert_eq!(failed[0].store, 1);
+            assert!(failed[0].why.starts_with("store cannot honor search: "));
+            assert!(failed[0].why.ends_with('…'));
+            assert!(serde_json::to_vec(&failed[0].why).unwrap().len() <= 512);
+            let advice = output.omitted.join(" ");
+            assert!(advice.contains("unanswered") && advice.contains("shortened"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_long_reason_is_preserved_when_the_page_fits() {
+        let reason = "💡".repeat(1000);
+        let answer = partial_search(&reason).await;
+        assert_bounded(&answer);
+        let failures = answer.unanswered.unwrap();
+        assert_eq!(
+            failures[0].why,
+            format!("store cannot honor search: {reason}")
+        );
+        assert!(!answer.omitted.join(" ").contains("shortened"));
+    }
+
+    #[tokio::test]
+    async fn oversized_store_errors_spare_short_reasons_and_local_answers() {
+        let args = super::args(SearchMemoriesMode::Lexical);
+        let mut page = page_of(super::super::remote_only_output(&args, true));
+        let local = local_hit();
+        let id = local.memory;
+        page.memories.push(Listed::new(local));
+        page.name_unanswered(1, "deadline exceeded".into());
+        for store in 2..=128 {
+            page.name_unanswered(store, "⚠".repeat(170));
+        }
+        let answer = page.answer(&scoped_ctx(false), &args).await.unwrap();
+        assert_bounded(&answer);
+        assert_eq!(answer.memories[0].memory, id);
+        let failed = answer.unanswered.unwrap();
+        assert_eq!(failed.len(), 128);
+        assert_eq!(failed[0].store, 1);
+        assert_eq!(failed[0].why, "deadline exceeded");
+        for (store, failure) in (2..=128).zip(&failed[1..]) {
+            assert_eq!(failure.store, store);
+            assert!(failure.why.starts_with('⚠') && failure.why.ends_with('…'));
+        }
     }
 
     impl OtherStores for TwoStores {
@@ -4322,7 +4546,7 @@ mod other_stores {
         ) -> BoxFuture<'a, Result<RemoteSearchResult, OtherStoresError>> {
             Box::pin(async move {
                 if store == 1 {
-                    return Err(OtherStoresError::UnsupportedSearch("body and edges".into()));
+                    return Err(OtherStoresError::UnsupportedSearch(self.0.clone()));
                 }
                 Ok(RemoteSearchResult {
                     hits: vec![remote_hit(2)],
@@ -4374,7 +4598,7 @@ mod other_stores {
             crate::UserId::new(uuid::Uuid::now_v7()),
             Vec::new(),
         );
-        ctx.try_insert_service(OtherStoresService::new(Arc::new(TwoStores)))
+        ctx.try_insert_service(OtherStoresService::new(Arc::new(TwoStores(String::new()))))
             .expect("the fixture context holds no service");
         let schema = caller_input_schema(&ctx, SearchMemoriesTool::NAME).await;
         let stores = &schema["properties"]["stores"];

@@ -4,53 +4,56 @@ use super::{
     Hit, Page, SearchMemoriesArgs, SearchMemoriesOutput, SearchMemoryOutput, Statement, ToolCtx,
     ToolError, freeze_plan, merge_copies, pagination,
 };
+use crate::MemoryId;
 use crate::catalog::core_tools::get_memories::{MAX_BATCH_GET_MEMORIES, memories_uri};
 use crate::catalog::core_tools::get_memory::memory_uri;
+use crate::catalog::core_tools::list_substrate_tools::substrate_tool_actions;
 use uuid::Uuid;
 
 /// `Proxiima.Search.unescaped_ascii_fits` leaves room for an ordinary body.
 /// Measure JSON itself for multibyte text, escaping and all other fields.
 const ANSWER_BYTES: usize = crate::ledger!(Proxiima.Search.answerBytesMax);
+const DISPLAY_BYTES: usize = 512;
 
 /// A one-version batch is also an exact read. Only a single-memory resource
 /// accepts a neighbor selector.
 fn full_text_uri(ctx: &ToolCtx, memory: Uuid) -> Option<String> {
-    memory_uri(ctx, memory).or_else(|| memories_uri(ctx, &[crate::MemoryId::new(memory)]))
+    memory_uri(ctx, memory).or_else(|| memories_uri(ctx, &[MemoryId::new(memory)]))
 }
 
 #[derive(Default)]
 struct Cuts {
     edges: bool,
     local_copies: bool,
-    remote_turns: RemoteTurns,
-    next_turn: Option<String>,
+    reasons: bool,
+    remote_ids: Option<usize>,
+    citation: Option<String>,
     fields: Vec<&'static str>,
 }
 
-/// Only local matches have a cursor. Save addresses before discarding a
-/// remote turn or its copies, bounded to one batch of versions per answer.
+/// Only local matches have a cursor. Save addresses before cutting a
+/// connected store's results, whether the cut is by count or by bytes.
 #[derive(Default)]
-struct RemoteTurns {
+pub(super) struct RemoteOmissions {
     stores: std::collections::BTreeSet<u16>,
-    versions: Vec<Uuid>,
+    versions: Vec<MemoryId>,
     count: usize,
 }
 
-impl RemoteTurns {
+impl RemoteOmissions {
     fn record(&mut self, store: u16, versions: impl Iterator<Item = Uuid>) {
         self.stores.insert(store);
         for id in versions {
             self.count += 1;
-            if self.versions.len() < MAX_BATCH_GET_MEMORIES {
-                self.versions.push(id);
+            // Even bare UUIDs cannot fit more than this on the wire.
+            if self.versions.len() < ANSWER_BYTES / uuid::fmt::Hyphenated::LENGTH {
+                self.versions.push(MemoryId::new(id));
             }
         }
     }
 
-    fn dropped(&mut self, hit: &SearchMemoryOutput, local: u16) {
-        if let Some(store) = hit.store.filter(|store| *store != local)
-            && hit.turn.is_some()
-        {
+    pub(super) fn dropped(&mut self, hit: &SearchMemoryOutput, local: u16) {
+        if let Some(store) = hit.store.filter(|store| *store != local) {
             self.record(
                 store,
                 std::iter::once(hit.memory).chain(hit.copies.iter().map(|copy| copy.memory)),
@@ -58,54 +61,63 @@ impl RemoteTurns {
         }
     }
 
-    fn advice(&self, ctx: &ToolCtx) -> String {
+    fn advice(&self, ctx: &ToolCtx, limit: Option<usize>) -> String {
+        let versions = &self.versions[..limit.unwrap_or(self.versions.len())];
         let sources = self
             .stores
             .iter()
-            .map(|store| format!("store {store}"))
+            .map(u16::to_string)
             .collect::<Vec<_>>()
-            .join(", ");
+            .join(",");
+        let where_to_page = if self.stores.len() == 1 {
+            format!("directly at store {sources} with stores=[{sources}]")
+        } else {
+            format!("directly at each issuing store [{sources}], selecting only that store")
+        };
         let mut advice = format!(
-            "{} remote turn versions omitted, including copies. Read any versions without links directly from {sources}.",
+            "{} hits omitted (counting copies). Repeat the search {where_to_page} and follow its local cursor. For conversation previews use schema_id=core/utterance-v1.",
             self.count
         );
-        for &id in &self.versions {
-            advice.push(' ');
-            advice.push_str(&full_text_uri(ctx, id).unwrap_or_else(|| id.to_string()));
+        if versions.len() < self.count {
+            advice.push_str(" Some version IDs could not fit.");
+        }
+        for batch in versions.chunks(MAX_BATCH_GET_MEMORIES) {
+            if batch.len() > 1
+                && let Some(uri) = memories_uri(ctx, batch)
+            {
+                advice.push(' ');
+                advice.push_str(&uri);
+            } else {
+                for &version in batch {
+                    let id = version.into_inner();
+                    advice.push(' ');
+                    advice.push_str(&full_text_uri(ctx, id).unwrap_or_else(|| id.to_string()));
+                }
+            }
         }
         advice
     }
 }
 
-impl Cuts {
-    fn cut_memories(&mut self, page: &mut Page, keep: usize, local: u16) {
-        for hit in &page.memories[keep..] {
-            self.remote_turns.dropped(hit.shown(), local);
-        }
-        page.cut_memories(keep, local);
-    }
-
-    fn omit_turn(&mut self, ctx: &ToolCtx, hit: &mut SearchMemoryOutput) {
-        const CONVERSATION: &crate::spiice::ResourceContract =
-            crate::spiice::spiice0::resource(crate::protocol::resource::CONVERSATION);
-        // A partial conversation id would identify a different conversation.
-        self.fields.push("turn (including conversation_id)");
-        if hit.next_turn.take().is_none() {
-            return;
-        }
-        let local = ctx.engine().store_number();
-        let store = hit.store.unwrap_or(local);
-        self.next_turn = Some(if store == local && ctx.may_read_resource(CONVERSATION) {
-            format!(
-                "next_turn omitted. Read the following turn at proxiima://{}?from={}",
-                CONVERSATION.path, hit.memory
-            )
-        } else {
-            format!(
-                "next_turn omitted. Read the conversation directly at store {store} starting from turn {}.",
-                hit.memory
-            )
+/// The memory resource has no citation. The Fact action reads its own
+/// store only, with the caller's access there.
+fn citation_advice(ctx: &ToolCtx, hit: &SearchMemoryOutput) -> String {
+    let store = hit.store.unwrap_or_else(|| ctx.engine().store_number());
+    let fact = hit.memory;
+    let visible = ctx
+        .registry()
+        .mcp_tool(crate::protocol::tool::CORE_FACT)
+        .is_some_and(|tool| {
+            substrate_tool_actions(ctx, tool).iter().any(|action| {
+                action.scope_key == crate::protocol::action::CORE_FACT_CITATION_OF_FACT
+            })
         });
+    if visible {
+        format!(
+            "Fact citation omitted. At store {store}, if authorized there, call core_fact with action=citation_of_fact and fact={fact}."
+        )
+    } else {
+        format!("Fact citation omitted. Request citation access for Fact {fact} at store {store}.")
     }
 }
 
@@ -215,7 +227,7 @@ impl Page {
         let store = ctx.engine().store_number();
         let mut prefix = size.prefix(&self.memories)?;
         let mut cuts = Cuts::default();
-        cuts.cut_memories(&mut self, prefix.len() - 1, store);
+        self.cut_memories(prefix.len() - 1, store);
         loop {
             self.retain_edges();
             let emitted = self
@@ -229,16 +241,20 @@ impl Page {
             if size.measure(&self.output)? + prefix[self.memories.len()] <= ANSWER_BYTES {
                 break;
             }
+            if !cuts.reasons && self.shorten_reasons(&mut size)? {
+                cuts.reasons = true;
+                continue;
+            }
             // Keep at least one match. A conversation preview has its own
             // search, so it never blocks progress through matching memories.
             if self.memories.len() > 1 {
                 let keep = self.memories.len() - 1;
-                cuts.cut_memories(&mut self, keep, store);
+                self.cut_memories(keep, store);
             } else if let Some(turns) = self.output.conversations.as_mut()
                 && turns.turns.len() > usize::from(self.memories.is_empty())
             {
                 if let Some(hit) = turns.turns.pop() {
-                    cuts.remote_turns.dropped(&hit, store);
+                    self.omitted_remote.dropped(&hit, store);
                 }
                 turns.has_more = true;
             } else if !self.output.neighbor_edges.is_empty() {
@@ -246,31 +262,9 @@ impl Page {
                     .neighbor_edges
                     .truncate(self.output.neighbor_edges.len() / 2);
                 cuts.edges = true;
-            } else if let Some(hit) = self.first_hit() {
-                if !hit.shorten(&mut size, &mut cuts.fields)? {
-                    if size.measure(&hit.copies)? > 2048 {
-                        if let Some(remote) = hit.store.filter(|number| *number != store) {
-                            cuts.remote_turns
-                                .record(remote, hit.copies.iter().map(|copy| copy.memory));
-                        } else {
-                            cuts.local_copies = true;
-                        }
-                        hit.copies.clear();
-                        if let Some(turns) = &mut self.output.conversations {
-                            turns.has_more = true;
-                        }
-                    } else if hit.turn.take().is_some() {
-                        cuts.omit_turn(ctx, hit);
-                    } else if !cuts.remote_turns.versions.is_empty() {
-                        let keep = cuts.remote_turns.versions.len() / 2;
-                        cuts.remote_turns.versions.truncate(keep);
-                    } else {
-                        return Err(too_wide(hit.uri.as_deref()));
-                    }
-                }
-                prefix = size.prefix(&self.memories)?;
             } else {
-                return Err(too_wide(None));
+                self.shorten_first(ctx, &mut size, &mut cuts)?;
+                prefix = size.prefix(&self.memories)?;
             }
         }
         let local = self.local.take();
@@ -289,11 +283,80 @@ impl Page {
         Ok(output)
     }
 
-    fn first_hit(&mut self) -> Option<&mut SearchMemoryOutput> {
-        self.memories
+    /// Shorten diagnostics before displacing healthy rows. Keep every
+    /// failed store number and leave ordinary reasons alone.
+    fn shorten_reasons(&mut self, size: &mut JsonSize) -> Result<bool, ToolError> {
+        let Some(failures) = &mut self.output.unanswered else {
+            return Ok(false);
+        };
+        let mut changed = false;
+        // Even many failures share at most half a page of reason text.
+        let budget = DISPLAY_BYTES.min(ANSWER_BYTES / 2 / failures.len().max(1));
+        for failure in failures {
+            let why = &mut failure.why;
+            if size.measure(why)? > budget {
+                loop {
+                    let end = budget.min(why.len() / 2);
+                    why.truncate(why.floor_char_boundary(end));
+                    if why.is_empty() || size.measure(why)? + '…'.len_utf8() <= budget {
+                        break;
+                    }
+                }
+                why.push('…');
+                changed = true;
+            }
+        }
+        Ok(changed)
+    }
+
+    fn shorten_first(
+        &mut self,
+        ctx: &ToolCtx,
+        size: &mut JsonSize,
+        cuts: &mut Cuts,
+    ) -> Result<(), ToolError> {
+        let hit = self
+            .memories
             .first_mut()
             .map(Hit::shown_mut)
             .or_else(|| self.output.conversations.as_mut()?.turns.first_mut())
+            .ok_or_else(|| too_wide(None))?;
+        // Remeasure after shortening display text. A citation or turn
+        // too large beside the original snippet may now fit intact.
+        if hit.shorten(size, &mut cuts.fields)? {
+            return Ok(());
+        }
+        let store = ctx.engine().store_number();
+        // Try fewer addresses before dropping metadata. If even zero
+        // cannot fit, retry all the addresses after removing that field.
+        let addresses = cuts
+            .remote_ids
+            .take()
+            .unwrap_or(self.omitted_remote.versions.len());
+        if size.measure(&hit.copies)? > 2048 {
+            if let Some(remote) = hit.store.filter(|number| *number != store) {
+                self.omitted_remote
+                    .record(remote, hit.copies.iter().map(|copy| copy.memory));
+            } else {
+                cuts.local_copies = true;
+            }
+            hit.copies.clear();
+            if let Some(turns) = &mut self.output.conversations {
+                turns.has_more = true;
+            }
+        } else if addresses > 0 {
+            cuts.remote_ids = Some(addresses / 2);
+        } else if size.measure(&hit.citation)? > 2048 {
+            hit.citation = None;
+            cuts.citation = Some(citation_advice(ctx, hit));
+        } else if hit.turn.take().is_some() {
+            // An abbreviated ID names a different conversation.
+            // The adjacent lines are already bounded independently.
+            cuts.fields.push("turn (including conversation_id)");
+        } else {
+            return Err(too_wide(hit.uri.as_deref()));
+        }
+        Ok(())
     }
 
     fn describe_omissions(&mut self, ctx: &ToolCtx, args: &SearchMemoriesArgs, cuts: &Cuts) {
@@ -312,23 +375,16 @@ impl Page {
         if self.output.unanswered.is_some() && self.output.inventory_unanswered.is_none() {
             omitted.push("Other stores answer only on page one. Search each with stores=[number], include_body=false and a narrower time range or query.".into());
         }
-        // Keep the guidance itself bounded even when many stores answered.
-        if self.omitted_remote.len() > 8 {
-            let count: usize = self.omitted_remote.values().map(|(count, _)| count).sum();
-            omitted.push(format!(
-                "{count} hits omitted across {} other stores.",
-                self.omitted_remote.len()
-            ));
-        } else {
-            for (&store, &(count, first)) in &self.omitted_remote {
-                let read = full_text_uri(ctx, first).map_or_else(String::new, |uri| {
-                    format!(" First omitted version at {uri}.")
-                });
-                omitted.push(format!("{count} hits omitted from stores=[{store}].{read}"));
-            }
+        if cuts.reasons {
+            omitted.push(
+                "Long unanswered store reasons shortened. Retry those stores separately.".into(),
+            );
         }
-        if cuts.remote_turns.count > 0 {
-            omitted.push(cuts.remote_turns.advice(ctx));
+        if self.omitted_remote.count > 0 {
+            omitted.push(self.omitted_remote.advice(ctx, cuts.remote_ids));
+        }
+        if let Some(advice) = &cuts.citation {
+            omitted.push(advice.clone());
         }
         if cuts.local_copies {
             omitted.push("Local turn copies omitted. Repeat the search without cursor, with schema_id=core/utterance-v1 and limit=1. Follow next_cursor to read each local copy separately.".into());
@@ -343,9 +399,6 @@ impl Page {
                 "More turns may match. Search with schema_id core/utterance-v1 to page local turns."
                     .into(),
             );
-        }
-        if let Some(advice) = &cuts.next_turn {
-            omitted.push(advice.clone());
         }
         if cuts.edges {
             let how = if hits
@@ -410,9 +463,9 @@ impl SearchMemoryOutput {
             ("title", self.title.as_mut()),
         ] {
             if let Some(text) = text
-                && text.len() > 512
+                && text.len() > DISPLAY_BYTES
             {
-                text.truncate(text.floor_char_boundary(512));
+                text.truncate(text.floor_char_boundary(DISPLAY_BYTES));
                 changed.push(field);
             }
         }
@@ -425,10 +478,6 @@ impl SearchMemoryOutput {
         {
             turn.tool = None;
             changed.push("turn.tool");
-        }
-        if size.measure(&self.citation)? > 2048 {
-            self.citation = None;
-            changed.push("citation");
         }
         Ok(!changed.is_empty())
     }

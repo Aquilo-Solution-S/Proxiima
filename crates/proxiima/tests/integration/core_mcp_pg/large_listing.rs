@@ -457,7 +457,7 @@ async fn a_batch_only_reader_recovers_the_whole_search_body()
 }
 
 #[tokio::test]
-async fn oversized_conversation_keeps_both_reply_lines_and_recovers_the_following_turn()
+async fn oversized_conversation_keeps_both_reply_lines_and_the_following_turn()
 -> Result<(), Box<dyn std::error::Error>> {
     let env = Env::new("proxiima_search_around").await?;
     let conversation = format!("codex/{}", "x".repeat(40000));
@@ -481,28 +481,26 @@ async fn oversized_conversation_keeps_both_reply_lines_and_recovers_the_followin
     let args = json!({"query":"moonstone","mode":"lexical","schema_id":"core/utterance-v1"});
     let answer = env.call("core_search_memories", args.clone()).await?;
     assert_page(&answer);
-    let hit = &answer["memories"][0];
-    assert_eq!(hit["replies_to"], before);
-    assert_eq!(hit["person_reply"], after);
-    assert!(hit.get("turn").is_none());
-    assert!(hit.get("next_turn").is_none());
-    let advice = answer["omitted"].to_string();
-    assert!(advice.contains("next_turn"));
-    let from = format!(
-        "proxiima://conversation?from={}",
-        hit["memory"].as_str().unwrap()
-    );
-    assert!(advice.contains(&from));
-    let full = env.read(&from).await?;
-    assert_eq!(full["turns"][0]["memory"], hit["memory"]);
-    assert_eq!(full["turns"][1]["text"], "Choose the green one.");
     let limited = super::host_authz(&env.owner, super::palette_of(&["core_search_memories"]));
     let restricted = env
         .call_as_member(env.owner, &limited, "core_search_memories", args)
         .await?;
     assert!(!restricted.to_string().contains("proxiima://"));
-    assert!(restricted["omitted"].to_string().contains("next_turn"));
-    assert!(restricted["memories"][0].get("next_turn").is_none());
+    assert!(serde_json::to_vec(&restricted)?.len() <= 32 * 1024);
+    for page in [&answer, &restricted] {
+        let hit = &page["memories"][0];
+        assert_eq!(hit["replies_to"], before);
+        assert_eq!(hit["person_reply"], after);
+        assert!(hit.get("turn").is_none());
+        assert_eq!(
+            hit["next_turn"],
+            json!({"speaker":"agent","line":"Choose the green one."})
+        );
+        let advice = page["omitted"].to_string();
+        assert!(advice.contains("conversation_id"));
+        assert!(!advice.contains("next_turn"));
+        assert!(!advice.contains("proxiima://conversation"));
+    }
     env.shutdown().await;
     Ok(())
 }

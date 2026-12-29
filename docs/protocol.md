@@ -570,22 +570,24 @@ An other-store search carries the caller's filters and requested mode through
 `RemoteSearch`. Each store resolves its own embedding availability and returns
 `RemoteSearchResult`, including whether it fell back to lexical even when it
 found no hits. The merged answer reports a fallback if any answer did.
-A search that answers `conversations` asks each store twice: once without the
-turns' schema, and once for it alone. Each turn comes with its `turn` and the
-`copies` its store joined; copies are not joined across stores. The turns of a
-store that sends no `turn`, as an older server does, are left out, and the store
-stands in `unanswered` beside the memories it found. So does a store whose
-turns took places of its memories because the request's own
-`exclude_schema_ids` left no room to leave the turns out.
+A search that answers `conversations` asks each store twice, once without the
+turns' schema and once for it alone. Each store must supply `turn` for every
+conversation turn in `RemoteSearchResult`, along with any `copies` it joined.
+Copies are joined only within a store. If a store omits `turn`, the search
+drops that hit and lists the store in `unanswered`.
+It also lists a store whose turns took places of its memories because the
+request's own `exclude_schema_ids` left no room to leave the turns out.
+To fit the merged page, the search may omit `turn` while keeping an
+authorized `next_turn`.
 Requested bodies and one-hop edges are returned for other stores' hits as for
 local hits; a store that cannot serve them is listed in `unanswered`. Another
 store's edges stay only while they touch one of its own hits on the merged page,
 or a copy that hit names.
 
-A store that cannot honor the request returns `UnsupportedSearch`; it is
-reported in `unanswered` as `{store, why}`, where `why` is that error,
-without a retry that drops filters. A store that does not answer in time
-carries the deadline error the same way. Recency orders the
+A store that cannot honor the request returns `UnsupportedSearch`. The search
+reports it in `unanswered` as `{store, why}` without a retry that drops filters.
+A timeout appears there as a deadline error. The search shortens the error
+text in `why` only when needed to fit the page. Recency orders the
 combined candidates newest first before the result limit. Other stores answer
 only on the first page. Follow `next_cursor` for local hits displaced by
 other stores, even when the first page contains only remote hits. A listing
