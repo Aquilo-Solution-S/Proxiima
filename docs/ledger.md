@@ -498,7 +498,7 @@
 - ingest
 - editor
 
-**Forwarding check**: A forwarded request keeps its subject, verifies owner agreement and resolves only the claim's registered personal or group owner at the configured capped role, read no higher than its claimed ceiling and its claimed Goal access. The owner erase and content routes alone also take an owner the registry does not hold, at no role: `ownerEraseForwardingChecks`.
+**Forwarding check**: A forwarded request keeps its subject, verifies owner agreement and resolves only the claim's registered personal or group owner at the configured capped role, read no higher than its claimed ceiling and its claimed Goal access. A call for an owner the registry does not hold registers them first where the credential says what they are (`Proxiima.OwnerAuthority.forwardedRegistration`). The owner erase and content routes register nobody, and they alone also take an owner the registry does not hold, at no role: `ownerEraseForwardingChecks`.
 
 - verifiedIdentityAndWriter
 - exactOwner
@@ -9640,6 +9640,12 @@ stateDiagram-v2
 - unregistered
 - registered
 
+**Claimed kind**: What a forwarding credential says its owner is.
+
+- person
+- group
+- unstated: The credential names the owner's id alone.
+
 **Group forest invariant**: The invariants checked when an edge is written to the group forest.
 
 - singleParent: A subgroup has at most one parent.
@@ -9954,6 +9960,20 @@ stateDiagram-v2
 
 - register owner: The first owner registration fixes the kind. Explicit group creation refuses a personal ID.
 
+| registration state | claimed kind | forwarded registration |
+| --- | --- | --- |
+| unregistered | person | admit |
+| unregistered | group | createGroup |
+| unregistered | unstated | — |
+| registered (personal) | person | — |
+| registered (personal) | group | — |
+| registered (personal) | unstated | — |
+| registered (group) | person | — |
+| registered (group) | group | — |
+| registered (group) | unstated | — |
+
+- forwarded registration: What a forwarded call registers before it is bound to its owner. An owner the store holds is what the store holds them as, whatever the credential says. An owner it does not hold is registered as what the credential says, so a new person or group needs no visit of their own first. An owner nobody describes is not registered, and the call is refused.
+
 | membership change | owner kind | membership consent |
 | --- | --- | --- |
 | bootstrapFirstAdmin | personal | hostBootstrap |
@@ -10082,6 +10102,14 @@ stateDiagram-v2
 ✓ **a request for a group has no own space**: A request for a group has no own space, and neither has a sign-in confined to a group, although its principal is a person. So neither writes to one.
 
 `∀ (acts : Proxiima.OwnerAuthority.ActsFor) (inScope writesFacts : Bool), acts = Proxiima.OwnerAuthority.ActsFor.forwardedGroup ∨ inScope = false → Proxiima.OwnerAuthority.writesOwnSpace (Proxiima.OwnerAuthority.ownSpace acts inScope) writesFacts = false`
+
+✓ **a new owner is registered as the credential says**: A forwarded call registers a new owner as exactly what its credential says.
+
+`(∃ registration, Proxiima.OwnerAuthority.forwardedRegistration Proxiima.OwnerAuthority.RegistrationState.unregistered Proxiima.OwnerAuthority.ClaimedKind.person = some registration ∧ Proxiima.OwnerAuthority.registerOwner Proxiima.OwnerAuthority.RegistrationState.unregistered registration = some Proxiima.OwnerAuthority.OwnerKind.personal) ∧ ∃ registration, Proxiima.OwnerAuthority.forwardedRegistration Proxiima.OwnerAuthority.RegistrationState.unregistered Proxiima.OwnerAuthority.ClaimedKind.group = some registration ∧ Proxiima.OwnerAuthority.registerOwner Proxiima.OwnerAuthority.RegistrationState.unregistered registration = some Proxiima.OwnerAuthority.OwnerKind.group`
+
+✓ **a credential never changes a registered owner**: A credential never changes what a registered owner is: the call registers nothing.
+
+`∀ (kind : Proxiima.OwnerAuthority.OwnerKind) (claim : Proxiima.OwnerAuthority.ClaimedKind), Proxiima.OwnerAuthority.forwardedRegistration (Proxiima.OwnerAuthority.RegistrationState.registered kind) claim = none`
 
 ✓ **an editor forgets a goal and a viewer does not**: An editor of a group forgets its closed Goals, and a viewer works them and forgets none.
 

@@ -702,6 +702,22 @@ impl ForwarderRole {
     }
 }
 
+/// An owner with what the registry holds, or shall hold, them as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegisteredOwner {
+    Personal(UserId),
+    Group(GroupId),
+}
+
+impl From<RegisteredOwner> for OwnerId {
+    fn from(owner: RegisteredOwner) -> Self {
+        match owner {
+            RegisteredOwner::Personal(user) => user.into(),
+            RegisteredOwner::Group(group) => group.into(),
+        }
+    }
+}
+
 /// What the owner registry answers for a verified forwarded owner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ForwardedOwner {
@@ -710,7 +726,8 @@ pub enum ForwardedOwner {
     Person(ForwarderRole),
     /// The store holds the owner as a group, at the same role.
     Group(ForwarderRole),
-    /// The store holds no such owner. Only the owner erase acts on it.
+    /// The store holds no such owner. A call at its owner registers them when
+    /// the credential says what they are; the owner erase acts on it as it is.
     Unregistered,
 }
 
@@ -745,6 +762,25 @@ pub trait OwnerAccessPort: Send + Sync {
         _owner: OwnerId,
     ) -> Result<Option<ForwardedOwner>, AccessError> {
         Ok(None)
+    }
+
+    /// Register `owner`, whom the store does not hold, as what the verified
+    /// credential of the forwarder `subject` says they are. An id the store
+    /// holds by now stays what it is, and a removed person stays removed: the
+    /// caller resolves the owner again for the outcome.
+    ///
+    /// The default registers nobody, so the call is refused as before: a host
+    /// that keeps its own registry decides who enters it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AccessError`] when the registry cannot be written.
+    async fn register_forwarded_owner(
+        &self,
+        _subject: UserId,
+        _owner: RegisteredOwner,
+    ) -> Result<(), AccessError> {
+        Ok(())
     }
 
     /// Resolve only the role `subject` holds in `group`, on demand.

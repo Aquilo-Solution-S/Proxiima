@@ -106,7 +106,7 @@ impl ResolvedAuth {
     }
 
     /// The mandatory owner carried by a verified forwarding credential.
-    pub(crate) const fn verified_forwarded_owner(&self) -> Option<OwnerId> {
+    pub(crate) fn verified_forwarded_owner(&self) -> Option<OwnerId> {
         self.authz.verified_forwarded_owner()
     }
 
@@ -196,22 +196,30 @@ impl EdgeAuth {
         resolved: ResolvedAuth,
         owner: OwnerId,
     ) -> Result<AuthContext, AuthError> {
-        match self.bind_erase_caller(resolved, owner).await? {
-            EraseCaller::Bound(auth) => Ok(auth),
-            EraseCaller::Unregistered(_) => Err(AuthError::InvalidCredentials),
+        if resolved.verified_forwarded_owner().is_some() {
+            let port = self
+                .owner_access
+                .as_deref()
+                .ok_or(AuthError::InvalidCredentials)?;
+            let authz = resolved.authz.admit_forwarded_owner(port, owner).await?;
+            return Ok(AuthContext::bound(authz, owner));
         }
+        self.bind_ordinary(resolved, owner).await
     }
 
-    /// [`Self::bind_to_owner`], keeping a verified forwarded credential for
-    /// an owner the store does not hold: the owner erase route's binding.
+    /// The owner erase route's binding: as [`Self::bind_to_owner`], but it
+    /// registers nobody and keeps a verified forwarded credential for an owner
+    /// the store does not hold.
     pub(crate) async fn bind_erase_caller(
         &self,
         resolved: ResolvedAuth,
         owner: OwnerId,
     ) -> Result<EraseCaller, AuthError> {
-        let port = self.owner_access.as_deref();
         if resolved.verified_forwarded_owner().is_some() {
-            let port = port.ok_or(AuthError::InvalidCredentials)?;
+            let port = self
+                .owner_access
+                .as_deref()
+                .ok_or(AuthError::InvalidCredentials)?;
             return match resolved.authz.bind_forwarded_owner(port, owner).await? {
                 ForwardedBinding::Registered(authz) => {
                     Ok(EraseCaller::Bound(AuthContext::bound(authz, owner)))
@@ -224,6 +232,18 @@ impl EdgeAuth {
                 }
             };
         }
+        self.bind_ordinary(resolved, owner)
+            .await
+            .map(EraseCaller::Bound)
+    }
+
+    /// Bind a request without a forwarding claim to the owner it selects.
+    async fn bind_ordinary(
+        &self,
+        resolved: ResolvedAuth,
+        owner: OwnerId,
+    ) -> Result<AuthContext, AuthError> {
+        let port = self.owner_access.as_deref();
         let mut authz = resolved.authz;
         if let Some(port) = port
             && port.is_forwarder(authz.subject()).inspect_err(|error| {
@@ -238,7 +258,7 @@ impl EdgeAuth {
                 .with_authenticated_group_role(port, owner.as_group())
                 .await?;
         }
-        Ok(EraseCaller::Bound(AuthContext::bound(authz, owner)))
+        Ok(AuthContext::bound(authz, owner))
     }
 
     /// Authenticate `raw_bearer` on an accepted path without narrowing to

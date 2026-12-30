@@ -668,26 +668,38 @@ owner, read, goals or writer claims refuse authentication. The forwarder
 remains the authenticated subject; its `PROXIIMA_FORWARDER_ROLE`, met with
 that reach ([`forwardedReadLimit`](ledger.md#authentication) and
 [`forwardedGoalLimit`](ledger.md#authentication)), applies only to that
-registered personal or group owner. A Goal the party does not read is named
+one owner. A Goal the party does not read is named
 nowhere: an edge to it is redacted. Search, reads, neighbor edges, lineage and
 their cursors, and citations then hold to that role exactly as to a member's:
 an edge to a memory above it is redacted, and no page ends on one, so no
 cursor names it. An absent owner header uses the claim. A present
 `X-Proxiima-Owner` header and any live session must agree with it before the
 target is resolved.
-An unknown owner grants no role. For an ordinary subject the claim selects nothing and grants nothing, but the token gets no default owner.
+For an ordinary subject the claim selects nothing and grants nothing, but the token gets no default owner.
 
-With the PostgreSQL registry, a personal owner is registered by its first
-ordinary authenticated write. Complete that write before forwarding to a new
-person, or supply an authoritative `OwnerRegistry` for provisioned owners.
-Forwarding does not register an unknown owner.
+The store must hold the owner before a call works for them. An optional
+`owner_kind` claim says what the owner is, `person` or `group`; any other value
+refuses authentication. Sign it for every owner: the first call for a new one
+then registers them as that, in a transaction of its own before the call's work
+([`forwardedRegistration`](ledger.md#owner-authority)), so a host needs no
+registration of its own and a spiice's row can [reference the
+owner](#core-references) from the first call on. The kind the store holds an
+owner as always counts over the claim. Without the claim an owner the store does
+not hold is refused, and so is a person the owner erase removed before the store
+ever held them. A removed person the store held reads nothing, and a write for
+them is refused. The owner erase and content routes register nobody.
 
 Forwarding never unions ordinary memberships into the request, grants group
 management, or permits delegation. `ForwarderRole` is the closed choice
 `Viewer`, `Ingest`, or `Editor`; none writes Goals or manages groups.
-`OwnerRegistry` probes both owner kinds. Custom authenticators use
+`OwnerRegistry` probes both owner kinds and takes new owners through
+`register_owner`; one that leaves it at its default takes none. Under a
+`ForwarderPolicy` the runtime's own PostgreSQL registry does both, whatever port
+resolves the memberships. An `OwnerAccessPort` that answers for its forwarders
+itself takes new owners through `register_forwarded_owner`. Custom authenticators use
 `AuthzContext::from_verified_forwarded_owner` only after verifying the
-credential. That pending context grants no roles until the edge resolves its
+credential, with the `UserId` or `GroupId` the credential says the owner is, or
+an `OwnerId` where it does not say it. That pending context grants no roles until the edge resolves its
 claim through the configured policy and registry. Host role shaping must
 preserve the owner, reach and writer bindings. Replace implementations of the retired `GroupRegistry`
 with `OwnerRegistry::registered_owner`, which also says whether the owner is a
@@ -1169,7 +1181,7 @@ actions state different things about an erase:
 |---|---|---|
 | `memory` | `no_action` | The row holds its memory. An erase removes the row with or before the memory, or is refused whole: a [spiice-scoped erase](data-and-erasure.md#spiice-scoped-erase-and-retention) takes the series of a referencing sidecar row along when it may erase that row's schema, and refuses when it may not, or while a row of a table without a memory key names the memory. A conversation turn is therefore never erased while a row of another schema references it |
 | `memory` | `cascade` | The row goes with its memory. Declare the surface `EraseRule::Cascade` with this constraint as its `via`. Refused on a memory sidecar, whichever call comes first: `install_reference` refuses it on a table `install_sidecar` has registered, and `install_sidecar` refuses a table that already cascades from a memory on a column other than its memory key, naming the constraint. A sidecar row goes with its own memory only; reference the other memory with `no_action` |
-| `owner` | `no_action` | The row names a registered owner. A person is registered by their first core write or by the host's `ensure_owner_row`; a group when it is created. No erase deletes the registration, so the reference never blocks one |
+| `owner` | `no_action` | The row names a registered owner. A person is registered by their first core write or by the host's `ensure_owner_row`, a group when it is created or by the host's `register_group`, and either by the first [forwarded call](#forwarded-owner-access) whose credential says what they are. No erase deletes the registration, so the reference never blocks one |
 | `owner` | `cascade` | Refused: the table's declared erase rule removes an owner's rows, not a cascade that never runs |
 | `lexical_language` | `no_action` | The row is stamped in a registered text-search configuration. `lexical_language_forget` refuses a language while a row holds it |
 | `lexical_language` | `cascade` | Refused: forgetting a language never deletes a row that holds it, so the cascade would never run |

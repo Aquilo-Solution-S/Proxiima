@@ -1193,6 +1193,16 @@
   {"out": false, "in": ["abstraction", false]},
   {"out": true, "in": ["perspective", true]},
   {"out": false, "in": ["perspective", false]}],
+ "Proxiima.OwnerAuthority.forwardedRegistration":
+ [{"out": "admit", "in": ["unregistered", "person"]},
+  {"out": "createGroup", "in": ["unregistered", "group"]},
+  {"out": null, "in": ["unregistered", "unstated"]},
+  {"out": null, "in": [{"registered": ["personal"]}, "person"]},
+  {"out": null, "in": [{"registered": ["personal"]}, "group"]},
+  {"out": null, "in": [{"registered": ["personal"]}, "unstated"]},
+  {"out": null, "in": [{"registered": ["group"]}, "person"]},
+  {"out": null, "in": [{"registered": ["group"]}, "group"]},
+  {"out": null, "in": [{"registered": ["group"]}, "unstated"]}],
  "Proxiima.OwnerAuthority.destinationRoute":
  [{"out": "requestRole", "in": ["rolePresent"]},
   {"out": "storedMembership", "in": ["eligibleSubjectWithoutRole"]},

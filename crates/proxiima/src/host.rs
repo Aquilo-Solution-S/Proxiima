@@ -356,8 +356,8 @@ pub use proxiima_core::verbs::query::{
 pub use proxiima_core::verbs::schema::{PayloadKind, SchemaRequest, SchemaResponse};
 pub use proxiima_core::{
     AccessCeiling, AccessError, ActionName, AuthPath, AuthProvenance, Authenticator, AuthzContext,
-    CapabilitySet, DelegatedAuthorityError, DelegatedAuthorityService, DelegatedCommand,
-    DelegatedPhase, DelegationId, DelegationIssued, DelegationRevocation,
+    CapabilitySet, ClaimedOwner, DelegatedAuthorityError, DelegatedAuthorityService,
+    DelegatedCommand, DelegatedPhase, DelegationId, DelegationIssued, DelegationRevocation,
     EmbeddingAnnObservability, EmbeddingJobBacklog, EmbeddingOrphanCounts,
     EmbeddingOrphanSweepOutcome, EmbeddingRecallCanary, EmbeddingRuntimePolicy, Engine,
     EngineAuthority, ForwardedReach, ForwarderRole, GoalAccess, GroupId, MemoryId, MemoryKind,

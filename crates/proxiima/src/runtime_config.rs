@@ -622,8 +622,8 @@ impl RuntimeBuilder {
         self
     }
 
-    /// Trusted forwarder subjects and their fixed role for a verified,
-    /// registered owner; wraps the owner-access port. Env equivalent:
+    /// Trusted forwarder subjects and their fixed role for a verified owner;
+    /// wraps the owner-access port. Env equivalent:
     /// `PROXIIMA_FORWARDER_SUBJECTS` + `PROXIIMA_FORWARDER_ROLE`.
     #[must_use]
     pub fn forwarder(mut self, policy: ForwarderPolicy) -> Self {

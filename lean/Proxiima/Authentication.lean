@@ -243,7 +243,7 @@ def forwardedGoalLimit :
   | .reads => ⟨.perspective, .perspective, .reads, true, true, rfl⟩
   | .works => ⟨.perspective, .perspective, .works, true, true, rfl⟩
 
-/-- A forwarded request keeps its subject, verifies owner agreement and resolves only the claim's registered personal or group owner at the configured capped role, read no higher than its claimed ceiling and its claimed Goal access. The owner erase and content routes alone also take an owner the registry does not hold, at no role: `ownerEraseForwardingChecks`. -/
+/-- A forwarded request keeps its subject, verifies owner agreement and resolves only the claim's registered personal or group owner at the configured capped role, read no higher than its claimed ceiling and its claimed Goal access. A call for an owner the registry does not hold registers them first where the credential says what they are (`Proxiima.OwnerAuthority.forwardedRegistration`). The owner erase and content routes register nobody, and they alone also take an owner the registry does not hold, at no role: `ownerEraseForwardingChecks`. -/
 inductive ForwardingCheck where
   | verifiedIdentityAndWriter | exactOwner | liveCredential | configuredCeiling | claimedReadCeiling
   | claimedGoalAccess | registeredOwner

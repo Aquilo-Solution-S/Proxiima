@@ -490,6 +490,165 @@ async fn own_space_matches_ledger_vectors() {
     assert_eq!(seen, 16);
 }
 
+/// A registry that holds no owner or one, and remembers whom a call registered.
+struct GrowingRegistry {
+    held: std::sync::Mutex<Option<crate::ForwardedOwner>>,
+    registered: std::sync::Mutex<Vec<crate::RegisteredOwner>>,
+    /// Whether it takes the owners it is given.
+    takes: bool,
+    /// How long it looks for an owner.
+    lookup: Duration,
+}
+
+impl GrowingRegistry {
+    fn new(held: Option<crate::ForwardedOwner>, takes: bool) -> Self {
+        Self {
+            held: held.into(),
+            registered: std::sync::Mutex::default(),
+            takes,
+            lookup: Duration::ZERO,
+        }
+    }
+}
+
+#[async_trait]
+impl OwnerAccessPort for GrowingRegistry {
+    async fn resolve_roles_for_subject(
+        &self,
+        subject: UserId,
+    ) -> Result<OwnerRoles, crate::AccessError> {
+        OwnerRoles::for_subject(subject, [])
+    }
+
+    fn is_forwarder(&self, _subject: UserId) -> Result<bool, crate::AccessError> {
+        Ok(true)
+    }
+
+    async fn resolve_forwarded_owner_role(
+        &self,
+        _subject: UserId,
+        _owner: OwnerId,
+    ) -> Result<Option<crate::ForwardedOwner>, crate::AccessError> {
+        tokio::time::sleep(self.lookup).await;
+        let held = *self.held.lock().unwrap();
+        Ok(Some(held.unwrap_or(crate::ForwardedOwner::Unregistered)))
+    }
+
+    async fn register_forwarded_owner(
+        &self,
+        _subject: UserId,
+        owner: crate::RegisteredOwner,
+    ) -> Result<(), crate::AccessError> {
+        self.registered.lock().unwrap().push(owner);
+        if self.takes {
+            let editor = crate::ForwarderRole::Editor;
+            *self.held.lock().unwrap() = Some(match owner {
+                crate::RegisteredOwner::Personal(_) => crate::ForwardedOwner::Person(editor),
+                crate::RegisteredOwner::Group(_) => crate::ForwardedOwner::Group(editor),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Replays `Proxiima.OwnerAuthority.forwardedRegistration`: a call registers
+/// an owner nobody holds as what the credential says, and works for what the
+/// registry holds then.
+#[tokio::test]
+async fn forwarded_registration_matches_ledger_vectors() {
+    let vectors: serde_json::Value =
+        serde_json::from_str(include_str!("../tests/ledger_vectors.json")).unwrap();
+    let rows = vectors["Proxiima.OwnerAuthority.forwardedRegistration"]
+        .as_array()
+        .unwrap();
+    assert_eq!(rows.len(), 9);
+    let editor = crate::ForwarderRole::Editor;
+    for row in rows {
+        let held = match &row["in"][0] {
+            state if state == "unregistered" => None,
+            state if state["registered"][0] == "personal" => {
+                Some(crate::ForwardedOwner::Person(editor))
+            }
+            state if state["registered"][0] == "group" => {
+                Some(crate::ForwardedOwner::Group(editor))
+            }
+            state => panic!("unknown state {state}"),
+        };
+        let owner = OwnerId::new(uuid::Uuid::now_v7());
+        let claimed: ClaimedOwner = match row["in"][1].as_str().unwrap() {
+            "person" => owner.as_user().into(),
+            "group" => owner.as_group().into(),
+            "unstated" => owner.into(),
+            kind => panic!("unknown kind {kind}"),
+        };
+        let expected = match row["out"].as_str() {
+            Some("admit") => vec![crate::RegisteredOwner::Personal(owner.as_user())],
+            Some("createGroup") => vec![crate::RegisteredOwner::Group(owner.as_group())],
+            None => Vec::new(),
+            Some(registration) => panic!("unknown registration {registration}"),
+        };
+        let pending = AuthzContext::from_verified_forwarded_owner(
+            UserId::new(uuid::Uuid::now_v7()),
+            claimed,
+            crate::ForwardedReach::WHOLE,
+            forwarded_writer(),
+        )
+        .seal_verified_scope();
+        for takes in [true, false] {
+            let port = GrowingRegistry::new(held, takes);
+            let bound = pending.admit_forwarded_owner(&port, owner).await;
+            assert_eq!(*port.registered.lock().unwrap(), expected, "{row}");
+            let Some(now) = *port.held.lock().unwrap() else {
+                assert_eq!(bound, Err(AuthError::InvalidCredentials), "{row}");
+                continue;
+            };
+            let bound = bound.unwrap();
+            assert!(bound.same_forwarding_claim(&pending), "{row}");
+            assert_eq!(bound.role_for_owner(&owner), Some(editor.role()), "{row}");
+            assert_eq!(
+                bound.own_space().map(OwnSpace::owner),
+                matches!(now, crate::ForwardedOwner::Person(_)).then_some(owner),
+                "{row}"
+            );
+        }
+        // A binding alone, as the owner erase makes it, registers nobody.
+        let port = GrowingRegistry::new(held, true);
+        pending.bind_forwarded_owner(&port, owner).await.unwrap();
+        assert_eq!(*port.registered.lock().unwrap(), [], "{row}");
+    }
+}
+
+/// Another owner than the claim's, and a credential that has expired or expires
+/// while the registry looks, register nobody.
+#[tokio::test]
+async fn a_refused_forwarded_call_registers_nobody() {
+    let person = UserId::new(uuid::Uuid::now_v7());
+    let pending = AuthzContext::from_verified_forwarded_owner(
+        UserId::new(uuid::Uuid::now_v7()),
+        person,
+        crate::ForwardedReach::WHOLE,
+        forwarded_writer(),
+    )
+    .seal_verified_scope();
+    let expired = pending
+        .clone()
+        .with_expires_at(Some(SystemTime::UNIX_EPOCH));
+    let expiring = pending
+        .clone()
+        .with_expires_at(Some(SystemTime::now() + Duration::from_millis(100)));
+    let elsewhere = OwnerId::new(uuid::Uuid::now_v7());
+    for (context, owner, lookup) in [
+        (&pending, elsewhere, Duration::ZERO),
+        (&expired, person.into(), Duration::ZERO),
+        (&expiring, person.into(), Duration::from_millis(150)),
+    ] {
+        let mut port = GrowingRegistry::new(None, true);
+        port.lookup = lookup;
+        assert!(context.admit_forwarded_owner(&port, owner).await.is_err());
+        assert_eq!(*port.registered.lock().unwrap(), []);
+    }
+}
+
 /// Replays `Proxiima.OwnerAuthority.handsOver` for a request of each kind that
 /// writes in the space it acts for.
 #[tokio::test]

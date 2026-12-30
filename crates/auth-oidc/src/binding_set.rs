@@ -10,8 +10,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use proxiima_core::{
-    AccessCeiling, AuthError, AuthPath, AuthProvenance, Authenticator, AuthzContext, Credentials,
-    ForwardedReach, GoalAccess, OwnerAccessPort, OwnerId, ToolScope, UserId, WriterAttribution,
+    AccessCeiling, AuthError, AuthPath, AuthProvenance, Authenticator, AuthzContext, ClaimedOwner,
+    Credentials, ForwardedReach, GoalAccess, OwnerAccessPort, OwnerId, ToolScope, UserId,
+    WriterAttribution,
 };
 
 use crate::{
@@ -31,7 +32,8 @@ pub type OidcClaimMap = serde_json::Map<String, serde_json::Value>;
 /// owner or [`AuthzContext::without_default_owner`], publication extensions,
 /// fewer owners or rights) or refuse. A
 /// returned context with another subject, attested writer, auth path,
-/// trusted model id or mandatory forwarded owner, or any owner right the resolved roles lack,
+/// trusted model id or mandatory forwarding claim (the owner, what the token
+/// says they are, and the reach), or any owner right the resolved roles lack,
 /// refuses the token; its tool scope is intersected with the given one and
 /// its expiry clamped to the token's.
 pub trait OidcRoleShaper: Send + Sync + std::fmt::Debug {
@@ -98,7 +100,7 @@ impl OidcRoleShape {
 
 /// Accept a host shaper's context only when it narrows the one it was given:
 /// the same `HostBearer` subject, attested writer, trusted model id and
-/// mandatory forwarded owner and reach, with roles narrowed across memory kinds, Goal
+/// mandatory forwarding claim, with roles narrowed across memory kinds, Goal
 /// access, owner administration and group management. The tool scope is
 /// intersected with the given one and the expiry clamped to the token's.
 fn narrowed_by_host(
@@ -111,8 +113,7 @@ fn narrowed_by_host(
         || shaped.subject() != resolved.subject()
         || shaped.writer() != resolved.writer()
         || shaped.trusted_model_id() != resolved.trusted_model_id()
-        || shaped.verified_forwarded_owner() != resolved.verified_forwarded_owner()
-        || shaped.verified_forwarded_reach() != resolved.verified_forwarded_reach()
+        || !shaped.same_forwarding_claim(resolved)
         || !resolved.owner_roles_include(&shaped)
     {
         tracing::warn!("oidc binding set: host role shape widened the resolved context; refused");
@@ -150,6 +151,26 @@ fn apply_default_owner(
     ctx.clone().with_default_owner(personal).unwrap_or(ctx)
 }
 
+/// The owner a forwarder's token names, and what its optional `owner_kind`
+/// says they are. A call registers a new owner as exactly that
+/// (`Proxiima.OwnerAuthority.forwardedRegistration`).
+fn claimed_owner(token: &ValidatedOidcToken<OidcClaimMap>) -> Result<ClaimedOwner, AuthError> {
+    let owner = OwnerId::new(signed_uuid_claim(
+        token
+            .custom
+            .get("owner")
+            .ok_or(AuthError::InvalidCredentials)?,
+    )?);
+    match token.custom.get("owner_kind") {
+        None => Ok(owner.into()),
+        Some(kind) => match kind.as_str() {
+            Some("person") => Ok(owner.as_user().into()),
+            Some("group") => Ok(owner.as_group().into()),
+            _ => Err(AuthError::InvalidCredentials),
+        },
+    }
+}
+
 fn signed_uuid_claim(value: &serde_json::Value) -> Result<uuid::Uuid, AuthError> {
     value
         .as_str()
@@ -170,12 +191,7 @@ async fn context_for_verified_token(
 ) -> Result<AuthzContext, AuthError> {
     // Ordinary requests use membership. Forwarders carry verified owner, reach and writer claims to the edge.
     let context = if is_forwarder {
-        let owner = OwnerId::new(signed_uuid_claim(
-            token
-                .custom
-                .get("owner")
-                .ok_or(AuthError::InvalidCredentials)?,
-        )?);
+        let owner = claimed_owner(token)?;
         let by = signed_uuid_claim(
             token
                 .custom

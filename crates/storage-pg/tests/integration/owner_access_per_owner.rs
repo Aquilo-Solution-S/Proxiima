@@ -99,3 +99,66 @@ async fn per_group_probe_matches_the_eager_map_for_every_group_shape() {
     let _ = drop_db(&db_name).await;
     result.expect("per-group probe matches the eager map");
 }
+
+/// `Proxiima.OwnerAuthority.registerOwner`: an owner is registered as what
+/// they are, once, and an id the store holds stays what it is.
+#[tokio::test]
+async fn an_owner_is_registered_once_as_what_they_are() {
+    let db_name = format!("proxiima_test_{}", Uuid::now_v7().simple());
+    if let Err(error) = create_core_db(&db_name).await {
+        panic!("PG required for tests but admin connect failed: {error}");
+    }
+    let result = async {
+        let pg = PgStorage::connect_for_tests(db_url(&db_name)).await?;
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&db_url(&db_name))
+            .await?;
+        let member = UserId::new(Uuid::now_v7());
+        let team = GroupId::new(Uuid::now_v7());
+        add_member(&pool, team, member, Relation::Viewer).await?;
+        let port = PgOwnerAccessResolver::new(pool, pg.platform_scope_for_host());
+        let as_person = |id: Uuid| RegisteredOwner::Personal(UserId::new(id));
+        let as_group = |id: Uuid| RegisteredOwner::Group(GroupId::new(id));
+        let (person, group) = (Uuid::now_v7(), Uuid::now_v7());
+        for (given, held) in [
+            (as_person(person), as_person(person)),
+            (as_group(group), as_group(group)),
+            (as_person(person), as_person(person)),
+            (as_group(group), as_group(group)),
+            (as_group(person), as_person(person)),
+            (as_person(group), as_group(group)),
+        ] {
+            port.register_owner(given).await?;
+            assert_eq!(
+                port.registered_owner(given.into()).await?,
+                Some(held),
+                "{given:?}"
+            );
+        }
+
+        // A member nobody registered yet is a person, whatever is said of them.
+        let member = member.into_inner();
+        port.register_owner(as_group(member)).await?;
+        assert_eq!(port.registered_owner(OwnerId::new(member)).await?, None);
+        port.register_owner(as_person(member)).await?;
+        assert_eq!(
+            port.registered_owner(OwnerId::new(member)).await?,
+            Some(as_person(member))
+        );
+
+        let together = as_person(Uuid::now_v7());
+        let (first, second) =
+            tokio::join!(port.register_owner(together), port.register_owner(together));
+        first?;
+        second?;
+        assert_eq!(
+            port.registered_owner(together.into()).await?,
+            Some(together)
+        );
+        Ok::<(), Box<dyn std::error::Error>>(())
+    }
+    .await;
+    let _ = drop_db(&db_name).await;
+    result.expect("owners are registered once");
+}

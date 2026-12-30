@@ -190,6 +190,37 @@ def registerOwner : RegistrationState → Registration → Option OwnerKind
   | .registered .group, .createGroup => some .group
   | .registered .personal, .createGroup => none
 
+/-- What a forwarding credential says its owner is. -/
+inductive ClaimedKind where
+  | person
+  | group
+  /-- The credential names the owner's id alone. -/
+  | unstated
+  deriving DecidableEq
+
+/-- What a forwarded call registers before it is bound to its owner. An owner the store holds is what the store holds them as, whatever the credential says. An owner it does not hold is registered as what the credential says, so a new person or group needs no visit of their own first. An owner nobody describes is not registered, and the call is refused. -/
+def forwardedRegistration : RegistrationState → ClaimedKind → Option Registration
+  | .unregistered, .person => some .admit
+  | .unregistered, .group => some .createGroup
+  | .unregistered, .unstated
+  | .registered .personal, .person | .registered .personal, .group
+  | .registered .personal, .unstated
+  | .registered .group, .person | .registered .group, .group
+  | .registered .group, .unstated => none
+
+/-- A forwarded call registers a new owner as exactly what its credential says. -/
+theorem a_new_owner_is_registered_as_the_credential_says :
+    (∃ registration, forwardedRegistration .unregistered .person = some registration
+        ∧ registerOwner .unregistered registration = some .personal)
+      ∧ (∃ registration, forwardedRegistration .unregistered .group = some registration
+        ∧ registerOwner .unregistered registration = some .group) :=
+  ⟨⟨_, rfl, rfl⟩, ⟨_, rfl, rfl⟩⟩
+
+/-- A credential never changes what a registered owner is: the call registers nothing. -/
+theorem a_credential_never_changes_a_registered_owner (kind : OwnerKind) (claim : ClaimedKind) :
+    forwardedRegistration (.registered kind) claim = none := by
+  cases kind <;> cases claim <;> rfl
+
 /-- The invariants checked when an edge is written to the group forest. -/
 inductive GroupForestInvariant where
   /-- A subgroup has at most one parent. -/

@@ -228,6 +228,50 @@ impl SpiiceApp for ShadowsMcp {
     }
 }
 
+const OWN_ROW_PATH: &str = "/own-row";
+
+/// The database the row spiice writes in, set by the test that boots it.
+static OWN_ROWS: std::sync::OnceLock<sqlx::PgPool> = std::sync::OnceLock::new();
+
+/// A spiice whose route stores a row that references the call's owner.
+struct KeepsOwnRows;
+
+impl SpiiceBundle for KeepsOwnRows {
+    fn register(_registry: &mut SpiiceRegistry) -> Result<(), SpiiceRegistryError> {
+        Ok(())
+    }
+
+    fn migrators() -> Vec<NamedMigrator> {
+        Vec::new()
+    }
+}
+
+impl SpiiceApp for KeepsOwnRows {
+    fn app_info() -> AppInfo {
+        AppInfo {
+            id: "keeps-own-rows-test",
+            title: "Keeps Own Rows Test",
+            version: "1",
+        }
+    }
+
+    fn mount_http(router: Router, _ctx: AppContext) -> Router {
+        router.route(OWN_ROW_PATH, axum::routing::post(keep_own_row))
+    }
+}
+
+async fn keep_own_row(Authz(authz): Authz) -> StatusCode {
+    let owner = authz.verified_forwarded_owner().expect("a forwarded call");
+    let kept = sqlx::query("INSERT INTO own_rows.note (owner_id) VALUES ($1)")
+        .bind(owner.into_inner())
+        .execute(OWN_ROWS.get().expect("the test set the database"))
+        .await;
+    match kept {
+        Ok(_) => StatusCode::CREATED,
+        Err(_) => StatusCode::CONFLICT,
+    }
+}
+
 /// An authenticated host route that takes long enough to still be running
 /// when the shutdown signal lands.
 async fn slow(Authz(_authz): Authz) -> (StatusCode, &'static str) {
@@ -339,6 +383,17 @@ impl Idp {
         }
         claims.extend(extra.iter().cloned());
         self.bearer_with_claims(FORWARDER_SUB, Some((owner, writer)), &claims)
+    }
+
+    /// A forwarder's credential that says what `owner` is.
+    fn bearer_of_kind(
+        &self,
+        owner: Uuid,
+        kind: &str,
+        writer: proxiima_core::WriterAttribution,
+    ) -> TestResult<String> {
+        let kind = [("owner_kind", json!(kind))];
+        self.bearer_with_claims(FORWARDER_SUB, Some((owner, writer)), &kind)
     }
 
     /// A forwarder's credential for `owner` that also carries `vouch`.
@@ -1056,6 +1111,164 @@ async fn forwarded_owner_claim_reaches_personal_memory_and_isolates_every_reques
     .await;
     stack.cleanup();
     result.expect("personal forwarding must remain exactly claim-bound");
+}
+
+/// What the store holds `owner` as.
+async fn registered_kind(stack: &Stack, owner: Uuid) -> TestResult<Option<String>> {
+    let pool = sqlx::PgPool::connect(&stack.database.admin_url()).await?;
+    let kind =
+        sqlx::query_scalar("SELECT kind::text FROM proxiima_core.owners WHERE owner_id = $1")
+            .bind(owner)
+            .fetch_optional(&pool)
+            .await?;
+    pool.close().await;
+    Ok(kind)
+}
+
+/// `Proxiima.OwnerAuthority.forwardedRegistration`: the first forwarded call
+/// for a new person or group registers them as what the token says, before its
+/// work, and an owner the store holds stays what they are.
+#[tokio::test]
+async fn a_first_forwarded_call_registers_its_owner() {
+    let stack = Stack::new().await;
+    let result: TestResult = async {
+        let (running, base) = stack.boot(&[]).await?;
+        let client = reqwest::Client::new();
+        let writer = proxiima_core::WriterAttribution {
+            by: Uuid::now_v7(),
+            via: None,
+        };
+        let (person, group) = (Uuid::now_v7(), Uuid::now_v7());
+        for (owner, said, held) in [
+            (person, "person", "personal"),
+            (group, "group", "group"),
+            (person, "group", "personal"),
+            (group, "person", "group"),
+        ] {
+            let token = stack.idp.bearer_of_kind(owner, said, writer)?;
+            let session = open_session(&client, &base, &token, None).await?;
+            let probe = call_probe(&client, &base, &token, &session, &[]).await?;
+            assert_eq!(probe["readable_owners"], json!([owner.to_string()]));
+            assert_eq!(probe["role"], format!("{:?}", ForwarderRole::Editor.role()));
+            assert_eq!(probe["may_manage"], false);
+            assert_eq!(
+                registered_kind(&stack, owner).await?.as_deref(),
+                Some(held),
+                "a {held} called a {said}"
+            );
+        }
+        for (owner, said) in [(person, "person"), (group, "group")] {
+            let token = stack.idp.bearer_of_kind(owner, said, writer)?;
+            let session = open_session(&client, &base, &token, None).await?;
+            let body = format!("the private memory of a new {said}");
+            remember_and_read_writer(&client, &base, &token, &session, owner, &body, writer)
+                .await?;
+        }
+        running.shutdown().await;
+        Ok(())
+    }
+    .await;
+    stack.cleanup();
+    result.expect("a first forwarded call");
+}
+
+/// A spiice's row that references its owner is accepted in the very first call
+/// for a new person or group.
+#[tokio::test]
+async fn a_spiice_row_references_its_owner_in_the_first_call() {
+    let stack = Stack::new().await;
+    let result: TestResult = async {
+        let (running, base) = stack.boot_app::<(SpiiceHost, KeepsOwnRows)>(&[]).await?;
+        let pool = sqlx::PgPool::connect(&stack.database.admin_url()).await?;
+        for statement in [
+            "CREATE SCHEMA own_rows",
+            "CREATE TABLE own_rows.note (owner_id uuid NOT NULL \
+             REFERENCES proxiima_core.owners (owner_id))",
+        ] {
+            sqlx::query(statement).execute(&pool).await?;
+        }
+        let stranger = sqlx::query("INSERT INTO own_rows.note (owner_id) VALUES ($1)")
+            .bind(Uuid::now_v7())
+            .execute(&pool)
+            .await;
+        assert!(stranger.is_err(), "the reference holds");
+        OWN_ROWS.set(pool.clone()).expect("one test sets it");
+
+        let client = reqwest::Client::new();
+        for (kind, held) in [("person", "personal"), ("group", "group")] {
+            let owner = Uuid::now_v7();
+            let writer = proxiima_core::WriterAttribution {
+                by: owner,
+                via: None,
+            };
+            let first = client
+                .post(format!("{base}{OWN_ROW_PATH}"))
+                .header(
+                    "Authorization",
+                    stack.idp.bearer_of_kind(owner, kind, writer)?,
+                )
+                .send()
+                .await?;
+            assert_eq!(first.status(), StatusCode::CREATED, "a new {kind}");
+            assert_eq!(registered_kind(&stack, owner).await?.as_deref(), Some(held));
+        }
+        pool.close().await;
+        running.shutdown().await;
+        Ok(())
+    }
+    .await;
+    stack.cleanup();
+    result.expect("a spiice's row in the first call");
+}
+
+/// A person the owner erase removed stays removed: no later call registers
+/// them, whether or not the store ever held them, and none writes for them.
+#[tokio::test]
+async fn a_removed_person_is_not_registered_again() {
+    let stack = Stack::new().await;
+    let result: TestResult = async {
+        let (running, base) = stack.boot(&[]).await?;
+        let client = reqwest::Client::new();
+        let writer = proxiima_core::WriterAttribution {
+            by: Uuid::now_v7(),
+            via: None,
+        };
+        let (held, never_held) = (Uuid::now_v7(), Uuid::now_v7());
+        let token = stack.idp.bearer_of_kind(held, "person", writer)?;
+        let session = open_session(&client, &base, &token, None).await?;
+        let body = "a memory that goes with its person";
+        let memory =
+            remember_and_read_writer(&client, &base, &token, &session, held, body, writer).await?;
+        for removed in [held, never_held] {
+            let kind = [("owner_kind", json!("person"))];
+            let removal = stack.idp.bearer_removal(removed, Some("drop-1"), &kind)?;
+            let (status, receipt) = owner_erase(&client, &base, &removal, json!({}), None).await?;
+            assert_eq!(status, StatusCode::OK, "{receipt}");
+        }
+
+        let session = open_session(&client, &base, &token, None).await?;
+        let read = read_memory(&client, &base, &token, &session, &memory).await?;
+        assert_eq!(read["memories"], json!([]), "{read}");
+        let again = json!({"name": "core_remember", "arguments": {
+            "title": "Again", "body": "after the removal", "idempotency_key": "again"
+        }});
+        let refused = call_tool(&client, &base, &token, &session, &again, &[]).await?;
+        assert_eq!(refused["result"]["isError"], true, "{refused}");
+        assert!(refused.to_string().contains("is removed"), "{refused}");
+
+        let token = stack.idp.bearer_of_kind(never_held, "person", writer)?;
+        let refused = mcp_post(&client, &base, &token)
+            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}))
+            .send()
+            .await?;
+        assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(registered_kind(&stack, never_held).await?, None);
+        running.shutdown().await;
+        Ok(())
+    }
+    .await;
+    stack.cleanup();
+    result.expect("a removed person stays removed");
 }
 
 // --- 2. health probes ------------------------------------------------------
@@ -1807,10 +2020,12 @@ async fn the_owner_erase_route_refuses_every_call_but_the_vouched_removal() {
     result.expect("the owner erase refusals");
 }
 
-/// Only the owner erase route takes a credential for an owner the store does
-/// not hold: the MCP edge, the retention route and a spiice route refuse it.
+/// A credential for an owner the store does not hold and the token says no more
+/// of is refused at the MCP edge, the retention route and a spiice route. The
+/// owner erase takes it, as the owner content routes do
+/// (`the_owner_content_read_handles_unseen_owners_goals_only_and_pending_purge_debt`).
 #[tokio::test]
-async fn an_unregistered_owner_reaches_no_route_but_the_owner_erase() {
+async fn an_unregistered_owner_reaches_no_route_but_the_owner_routes() {
     let stack = Stack::new().await;
     let result: TestResult = async {
         let (running, base) = stack.boot(&[]).await?;

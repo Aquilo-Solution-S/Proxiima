@@ -608,6 +608,63 @@ async fn forwarded_owner_requires_a_plain_uuid_claim() {
     }
 }
 
+/// `owner_kind` says what the owner is, and a word it does not know
+/// authenticates nobody.
+#[tokio::test]
+async fn a_forwarded_owner_is_what_the_token_says() {
+    let keys = test_keys();
+    let owner = Uuid::now_v7();
+    let with_kind = |kind: Option<serde_json::Value>| {
+        let mut claims = forwarding_claims(Some(serde_json::json!(owner)));
+        if let Some(kind) = kind {
+            claims["owner_kind"] = kind;
+        }
+        Credentials::Bearer(signed_claims(&keys, &claims, "JWT"))
+    };
+    let context = |owner: proxiima_core::ClaimedOwner| {
+        AuthzContext::from_verified_forwarded_owner(
+            forwarding_subject(),
+            owner,
+            proxiima_core::ForwardedReach::WHOLE,
+            forwarded_writer(),
+        )
+    };
+    let person = context(UserId::new(owner).into());
+    let group = context(GroupId::new(owner).into());
+    let unstated = context(OwnerId::new(owner).into());
+    assert!(!person.same_forwarding_claim(&group));
+    assert!(!person.same_forwarding_claim(&unstated));
+    assert!(!group.same_forwarding_claim(&unstated));
+    for (path, authenticator) in forwarding_authenticators(&keys) {
+        for (kind, claimed) in [
+            (Some("person"), &person),
+            (Some("group"), &group),
+            (None, &unstated),
+        ] {
+            let got = authenticator
+                .authenticate(&with_kind(kind.map(Into::into)))
+                .await
+                .expect("a signed owner");
+            assert!(got.same_forwarding_claim(claimed), "{path}: {kind:?}");
+        }
+        for kind in [
+            serde_json::Value::Null,
+            serde_json::json!("Person"),
+            serde_json::json!("robot"),
+            serde_json::json!(true),
+            serde_json::json!(["person"]),
+        ] {
+            assert_eq!(
+                authenticator
+                    .authenticate(&with_kind(Some(kind.clone())))
+                    .await,
+                Err(AuthError::InvalidCredentials),
+                "{path}: {kind}"
+            );
+        }
+    }
+}
+
 /// `Proxiima.Authentication.forwardedReadLimit` and
 /// `Proxiima.Authentication.forwardedGoalLimit`: the read ceiling and the
 /// Goal access are required claims, each naming one word; nothing else
@@ -879,6 +936,8 @@ enum ForwardingShape {
     Preserve,
     Clear,
     Change,
+    /// Keeps everything and calls the owner a person, which the token does not.
+    CallPerson,
     ChangeWriter,
     /// Keeps the owner, the writer and the roles, and claims the whole reach.
     WidenReach,
@@ -908,6 +967,12 @@ impl OidcRoleShaper for ForwardingShape {
                 subject,
                 owner,
                 proxiima_core::ForwardedReach::WHOLE,
+                context.writer(),
+            ),
+            Self::CallPerson => AuthzContext::from_verified_forwarded_owner(
+                subject,
+                owner.as_user(),
+                context.verified_forwarded_reach().expect("verified reach"),
                 context.writer(),
             ),
             Self::ChangeWriter => context
@@ -968,6 +1033,7 @@ async fn forwarded_owner_host_shaping_preserves_the_pending_binding() {
     for shape in [
         ForwardingShape::Clear,
         ForwardingShape::Change,
+        ForwardingShape::CallPerson,
         ForwardingShape::ChangeWriter,
         ForwardingShape::Grant,
     ] {
