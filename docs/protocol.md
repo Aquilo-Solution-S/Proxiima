@@ -57,6 +57,15 @@ space when the caller writes it. A memory outside the caller's write reach
 answers as an absent one does. The key grants no write authority. Both also take
 the UUID of a [closed Goal](data-and-erasure.md#a-forgotten-goal).
 
+`memory` is one UUID or a list of up to
+[`Proxiima.Query.maxBatchMemoryIds`](ledger.md#query). A list that is too long,
+empty or holds something else is refused before anything changes. Then each entry
+is forgotten or restored in the order named, in a transaction of its own.
+`refused` names those left as they were, each with `why`, and the others are
+done. A call that names one UUID fails where that one is refused. After an
+internal error some of a list may be done: the same call goes on with the rest and
+names the others in `refused`, or for a restore in `already_live`.
+
 `core_decide` takes no `space`: every row it writes belongs to the caller's
 own space ([`Proxiima.OwnerAuthority.ownSpace`](ledger.md#owner-authority)). A
 sign-in without one it may write to, as one for a group, is not offered the

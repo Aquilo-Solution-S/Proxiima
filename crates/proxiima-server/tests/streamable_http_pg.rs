@@ -902,7 +902,7 @@ async fn multi_space_goal_and_memory_lifecycle_uses_one_http_session()
         )
         .await?,
     )?;
-    assert_eq!(forgotten["ok"], true);
+    assert_eq!(forgotten, json!({"forgotten": [shared_memory_id]}));
     let forgotten_read = read_resource_without_owner(
         &client,
         &url,
@@ -926,7 +926,7 @@ async fn multi_space_goal_and_memory_lifecycle_uses_one_http_session()
         )
         .await?,
     )?;
-    assert_eq!(restored["ok"], true);
+    assert_eq!(restored, json!({"restored": [shared_memory_id]}));
     let restored_read = read_resource_without_owner(
         &client,
         &url,

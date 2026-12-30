@@ -4,13 +4,14 @@
 use std::sync::{Arc, Mutex};
 
 use proxiima::spiice::{
-    AuthorizationHook, AuthzInput, AuthzOperation, AuthzOutcome, AuthzVeto, Next, Replay,
-    RequestBehavior, ToolCall, ToolDescriptorView, ToolEffect, ToolReply,
+    AuthorizationHook, AuthzInput, AuthzOperation, AuthzOutcome, AuthzVeto, Next, RequestBehavior,
+    ToolCall, ToolDescriptorView, ToolReply,
 };
 use proxiima::{AppInfo, InvokingTool, NamedMigrator, SpiiceApp, SpiiceBundle};
+use proxiima_core::catalog::core_tools::RestoreTool;
 use proxiima_core::{
     AuthPath, AuthzContext, GroupId, OwnerId, Relation, Role, SpiiceRegistry, SpiiceRegistryError,
-    ToolCtx, ToolError, UserId,
+    Tool, ToolCtx, ToolError, UserId,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -97,8 +98,8 @@ fn keeps(space: OwnerId, what: Kept) -> bool {
 }
 
 const RESTORE: InvokingTool = InvokingTool {
-    name: "core_restore",
-    effect: Some(ToolEffect::Additive(Replay::Idempotent)),
+    name: RestoreTool::NAME,
+    effect: RestoreTool::EFFECT,
 };
 
 #[derive(Debug)]
@@ -202,7 +203,8 @@ async fn what_was_forgotten_is_found_again_and_comes_back() -> TestResult {
 
     for entry in listed {
         let back = json!({"memory": entry["memory"]});
-        assert_eq!(env.call("core_restore", back).await?["restored"], true);
+        let restored = env.call("core_restore", back).await?;
+        assert_eq!(restored, json!({"restored": [entry["memory"]]}));
     }
     assert_eq!(titles(&env.read(LIST).await?), Vec::<&str>::new());
     for (id, holds) in [(&walnut, "walnut"), (&oak, "oak"), (&plan, "table")] {

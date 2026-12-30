@@ -270,7 +270,7 @@ async fn a_forgotten_goal_is_in_no_read_and_comes_back_whole() -> TestResult {
     assert!(!listed("Achieved").await?.contains(&kin.goal));
 
     let restored = home.restore(&kin.goal).await?;
-    assert_eq!(restored["restored"], true, "{restored}");
+    assert_eq!(restored["restored"].as_array().map(Vec::len), Some(1));
     let after = home.everything(&kin.cue).await?;
     for (reader, answers) in &before {
         for (request, answer) in answers {
@@ -497,9 +497,9 @@ async fn repeats_answer_as_for_a_forgotten_memory() -> TestResult {
     }
 
     for id in [&memory, &version] {
-        assert_eq!(home.restore(id).await?["restored"], true);
+        assert_eq!(home.restore(id).await?, json!({"restored": [id]}));
         let live = home.restore(id).await?;
-        assert_eq!(live["restored"], false, "{live}");
+        assert_eq!(live, json!({"restored": [], "already_live": [id]}));
     }
     assert!(set("trees").await?["forgotten"].is_null());
     home.env.shutdown().await;

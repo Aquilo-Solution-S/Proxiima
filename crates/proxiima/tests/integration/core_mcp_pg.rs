@@ -3287,7 +3287,7 @@ async fn core_forget_marks_a_remembered_fact() {
             serde_json::json!({ "memory": handle }),
         )
         .await?;
-        assert_eq!(forgotten["ok"], serde_json::json!(true));
+        assert_eq!(forgotten, serde_json::json!({"forgotten": [handle]}));
 
         let (rows, forgotten): (i64, i64) = sqlx::query_as(
             "SELECT count(*)::bigint, count(forgotten_at)::bigint

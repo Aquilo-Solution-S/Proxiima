@@ -3,8 +3,10 @@
 //! beside it. Outside the caller's write reach, a host write veto included,
 //! it answers as an absent memory does.
 
+use super::goal_evidence_kinds::{Env, handle_of};
 use super::*;
 use proxiima::spiice::{AuthorizationHook, AuthzInput, AuthzOperation, AuthzVeto};
+use serde_json::json;
 use std::sync::Mutex;
 
 /// Owners the hook vetoes every write on. Each test uses fresh owners.
@@ -125,7 +127,7 @@ async fn a_group_memory_is_forgotten_and_restored_by_its_handle_alone() {
         // The editor's session is bound to its personal owner; the handle
         // alone forgets and restores the memory in the group.
         let forgotten = call(editor.clone(), writer, "core_forget", &memory).await?;
-        assert_eq!(forgotten["ok"], true);
+        assert_eq!(forgotten, serde_json::json!({"forgotten": [memory]}));
         let refused = call(viewer.clone(), reader, "core_restore", &memory)
             .await
             .expect_err("a forgotten memory outside write reach");
@@ -134,7 +136,7 @@ async fn a_group_memory_is_forgotten_and_restored_by_its_handle_alone() {
             .expect_err("absent memory");
         assert_eq!(observed(&refused, &memory), observed(&missing, &absent));
         let restored = call(editor, writer, "core_restore", &memory).await?;
-        assert_eq!(restored["restored"], true, "{restored}");
+        assert_eq!(restored, serde_json::json!({"restored": [memory]}));
 
         built.shutdown().await;
         Ok(())
@@ -190,10 +192,10 @@ async fn a_viewer_session_forgets_by_handle_a_memory_its_caller_edits_elsewhere(
         let forgotten =
             call_test_model_tool(&tools, authz.clone(), viewed, "core_forget", by_handle.clone())
                 .await?;
-        assert_eq!(forgotten["ok"], true);
+        assert_eq!(forgotten, serde_json::json!({"forgotten": [memory]}));
         let restored =
             call_test_model_tool(&tools, authz, viewed, "core_restore", by_handle.clone()).await?;
-        assert_eq!(restored["restored"], true, "{restored}");
+        assert_eq!(restored, serde_json::json!({"restored": [memory]}));
 
         let palette = verified(
             AuthzContext::for_subject_with_role(person.as_user(), roles, AuthPath::HostBearer)
@@ -376,4 +378,87 @@ async fn a_memory_above_the_write_ceiling_reads_as_absent_before_routing() {
     }
     .await;
     result.expect("write ceiling test failed");
+}
+
+/// One call forgets and restores a list, each entry in its own space. What is refused is
+/// left as it was, with the reason a call of its own gives, and keeps none of the others
+/// back.
+#[tokio::test]
+async fn one_call_forgets_a_list_and_names_what_it_left() -> Result<(), Box<dyn std::error::Error>>
+{
+    let env = Env::new("proxiima_forget_a_list").await?;
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let group = OwnerId::from(GroupId::new(Uuid::now_v7()));
+        let authz = env.stored_in(env.owner, group, Role::editor()).await?;
+        let call = |tool: &'static str, args: serde_json::Value| {
+            let (env, authz) = (&env, &authz);
+            async move { env.call_as_member(env.owner, authz, tool, args).await }
+        };
+        let read = |id: &str| {
+            let (env, authz, uri) = (&env, &authz, format!("proxiima://memory/{id}"));
+            async move { env.read_as_member(env.owner, authz, &uri).await }
+        };
+        // What a list says of one that a call of its own is refused.
+        let alone = async |tool: &'static str, id: &str| {
+            let refused = call(tool, json!({"memory": id})).await;
+            let Err(CoreMcpError::Tool { message, .. }) = refused else {
+                panic!("{tool} of {id} alone: {refused:?}");
+            };
+            json!({"memory": id, "why": message})
+        };
+        let note = async |title: &str, space: &str| {
+            let body = json!({"title": title, "body": title, "space": space});
+            handle_of(&call("core_remember", body).await?)
+        };
+        let first = note("one", "current").await?;
+        let second = note("two", &group.to_string()).await?;
+        let third = note("three", "current").await?;
+        let goal = json!({"action": "set", "schema_id": "core/simple-text-v1", "title": "open",
+            "text": "still to do"});
+        let open = handle_of(&call("core_goal", goal).await?)?;
+        let absent = absent_local_id(&first);
+        call("core_forget", json!({"memory": third})).await?;
+
+        // A list with one that is no UUID, too many or none changes nothing.
+        let too_many: Vec<_> = (0..=100).map(|_| first.clone()).collect();
+        for list in [json!([first, "three"]), json!(too_many), json!([])] {
+            let refused = call("core_forget", json!({"memory": list})).await;
+            assert_eq!(
+                refused.expect_err("a list it cannot take").kind(),
+                proxiima::CoreMcpErrorKind::InvalidInput
+            );
+        }
+        read(&first).await?;
+
+        let ask = json!({"memory": [first, open, absent, second, third, first]});
+        let answer = call("core_forget", ask).await?;
+        assert_eq!(answer["forgotten"], json!([first, second]));
+        let refused = answer["refused"].as_array().ok_or("refused")?;
+        assert_eq!(refused.len(), 3, "{answer}");
+        for (left, id) in refused.iter().zip([&open, &absent, &third]) {
+            assert_eq!(*left, alone("core_forget", id).await);
+        }
+        let why = |at: usize| refused[at]["why"].as_str().unwrap_or_default();
+        assert!(why(0).contains("abandon it"), "{answer}");
+        assert_eq!(why(1), why(2), "forgotten and absent look the same");
+        for gone in [&first, &second] {
+            assert!(read(gone).await.is_err());
+        }
+        env.read(&format!("proxiima://goal/{open}")).await?;
+
+        call("core_restore", json!({"memory": second})).await?;
+        let ask = json!({"memory": [first, second, absent, third]});
+        let answer = call("core_restore", ask).await?;
+        assert_eq!(answer["restored"], json!([first, third]));
+        assert_eq!(answer["already_live"], json!([second]));
+        let missing = alone("core_restore", &absent).await;
+        assert_eq!(answer["refused"], json!([missing]));
+        for back in [&first, &second, &third] {
+            read(back).await?;
+        }
+        Ok(())
+    }
+    .await;
+    env.shutdown().await;
+    result
 }

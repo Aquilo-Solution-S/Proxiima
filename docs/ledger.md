@@ -11239,7 +11239,7 @@ stateDiagram-v2
 
 **max page limit** = 200: Ceiling for the common ordered-page limit.
 
-**max batch memory ids** = 100: Maximum input UUIDs in one batch read, before deduplication.
+**max batch memory ids** = 100: Maximum input UUIDs in one batch read, forget or restore, before deduplication.
 
 **max query chars** = 512: Maximum accepted query length in characters after trimming.
 

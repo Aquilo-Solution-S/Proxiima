@@ -1494,8 +1494,9 @@ fn push_forgetting(out: &mut String, s: Surface) {
     }
     out.push_str(").\n");
     out.push_str(
-        "4. **Forget them.** `core_forget` each selected memory that lives in the requested \
-         writable spaces, one per call, with the `space` it lives in. A match in another store, \
+        "4. **Forget them.** For each requested writable space make one `core_forget` with \
+         that `space` and the list of every selected memory that lives in it, or one for every \
+         100. `refused` names those it left and why. A match in another store, \
          outside the requested spaces, or in a space you cannot write is not yours to forget: \
          report it apart from what you forgot.\n",
     );
@@ -1523,7 +1524,8 @@ fn push_undo_forget(out: &mut String, s: Surface) {
         "## Undoing a forget\n\n\
          To bring back what was forgotten, also in an earlier session, find it in \
          `proxiima://memories/forgotten` (last forgotten first; page with `cursor`) by title, \
-         kind and time, since not every entry has a title, and `core_restore` its `memory`. \
+         kind and time, since not every entry has a title, and name the `memory` of each in one \
+         `core_restore`, or one for every 100. \
          Read that list only when the user asks what was forgotten or wants it back.\n\n",
     );
 }

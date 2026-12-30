@@ -9,7 +9,9 @@ use futures::future::BoxFuture;
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
-use super::{GetMemoriesArgs, GetMemoriesOutput, MAX_BATCH_GET_MEMORIES, get_memories};
+use super::{
+    GetMemoriesArgs, GetMemoriesOutput, MAX_BATCH_GET_MEMORIES, distinct_ids, get_memories,
+};
 use crate::catalog::core_tools::get_memory::{GetMemoryOutput, VersionSelector};
 use crate::catalog::core_tools::memory_spaces::test_ctx::ctx_for;
 use crate::read_models::{MemorySchemaSpec, MemorySnapshot};
@@ -250,7 +252,7 @@ fn batch_validates_the_selector_and_counts_ids_before_deduplication() {
             version: VersionSelector::Head,
         };
         assert!(matches!(
-            args.requested(&ctx),
+            distinct_ids(&ctx, &args.memories),
             Err(ToolError::InvalidInput(_))
         ));
     }
