@@ -91,7 +91,7 @@ pub(super) fn substrate_tool_actions(
     desc: &ToolDescriptor,
 ) -> Vec<SubstrateToolActionItem> {
     desc.actions()
-        .filter(|(action, _)| action_visible(ctx, desc, action))
+        .filter(|(action, _)| ctx.may_take(desc.name, action, &ctx.owner()))
         .map(|(action, effect)| {
             let spec = desc.action_arg_spec(action);
             let (description, argument_schema) = match spec {
@@ -133,16 +133,6 @@ pub(super) fn substrate_tool_actions(
         .collect()
 }
 
-/// Palette, owner role, then every request behavior's `visible`, which only
-/// narrows.
-fn action_visible(ctx: &ToolCtx, tool: &ToolDescriptor, action: &str) -> bool {
-    tool.action_advertised_by(ctx.authz().capabilities(), action)
-        && ctx
-            .authz()
-            .may_run_tool(&ctx.owner(), tool.declaration(Some(action)).owner_access())
-        && ctx.behaviors_show(&ToolDescriptorView::registry(tool, Some(action)))
-}
-
 /// A dispatcher is visible when at least one of its actions is, whichever
 /// vocabulary keys them: an argv dispatcher advertises `tool:action` leaves
 /// exactly like an `action`-tagged one, so classifying it whole would hide a
@@ -155,11 +145,11 @@ fn tool_visible(ctx: &ToolCtx, tool: &ToolDescriptor) -> bool {
     if !tool.action_arg_specs.is_empty() {
         tool.action_arg_specs
             .iter()
-            .any(|spec| action_visible(ctx, tool, spec.action))
+            .any(|spec| ctx.may_take(tool.name, spec.action, &ctx.owner()))
     } else if !tool.argv_action_specs.is_empty() {
         tool.argv_action_specs
             .iter()
-            .any(|spec| action_visible(ctx, tool, spec.action))
+            .any(|spec| ctx.may_take(tool.name, spec.action, &ctx.owner()))
     } else {
         ctx.authz()
             .may_run_tool(&ctx.owner(), tool.declaration(None).owner_access())

@@ -160,6 +160,98 @@ async fn an_answered_question_asks_for_what_is_not_stored_yet() {
     result.expect("a recall asks for what is not stored yet");
 }
 
+/// What `answer` asks the agent to do before it answers.
+fn left(answer: &serde_json::Value) -> Option<&str> {
+    answer
+        .get("before_you_answer")
+        .and_then(|left| left.as_str())
+}
+
+/// A remark in passing often ends a Goal: "the fence is painted". Whoever is shown
+/// that Goal and can end or change it is asked to, as long as it is open.
+#[tokio::test]
+async fn a_recall_that_shows_an_open_goal_asks_to_keep_it_current() {
+    const LEFT: &str = "A Goal above that the user's message finishes, drops, puts off or changes \
+        is out of date: set it right with core_goal before you answer.";
+    let group = OwnerId::from(GroupId::new(Uuid::now_v7()));
+    let admin = OwnerId::from(UserId::new(Uuid::now_v7()));
+    let env = Env::in_owner("proxiima_recall_goal_current", group, admin)
+        .await
+        .expect("PG required for tests");
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let asked = serde_json::json!({"query": "The fence is painted."});
+        let goals = serde_json::json!({"query": "fence", "kind": "Goal"});
+        let before = env.call("core_recall", asked.clone()).await?;
+        let news = left(&before).ok_or("nothing left")?;
+        assert!(!news.contains("Goal"), "{before}");
+        assert_eq!(left(&env.call("core_recall", goals.clone()).await?), None);
+
+        let fence = serde_json::json!({"action": "set", "schema_id": "core/simple-text-v1",
+            "title": "Paint the fence", "text": "Two coats of green."});
+        let goal = handle_of(&env.call("core_goal", fence).await?)?;
+        let shown = env.call("core_recall", asked).await?;
+        assert_eq!(left(&shown), Some(format!("{news} {LEFT}").as_str()));
+        let subject = serde_json::json!({"subjects": [goal]});
+        let named = env.call("core_recall", subject).await?;
+        assert_eq!(named["sketches"][0]["state"], "Active", "{named}");
+        assert_eq!(left(&named), None, "no message brought it: {named}");
+
+        // Who is offered an action that ends or changes it. A viewer of the group
+        // works its Goals; achieving one takes writing its memory.
+        let recall = async |role: Role, palette: ToolScope| {
+            let user = OwnerId::from(UserId::new(Uuid::now_v7())).as_user();
+            let at_group =
+                AuthzContext::for_subject_with_role(user, [(group, role)], AuthPath::HostBearer)
+                    .narrowed_to_owner(group)
+                    .ok_or("a member's session")?;
+            let member = verified(at_group.with_tool_scope(palette));
+            let answer = env
+                .call_as_member(group, &member, "core_recall", goals.clone())
+                .await?;
+            assert_eq!(answer["sketches"][0]["state"], "Active", "{answer}");
+            Ok::<_, Box<dyn std::error::Error>>(left(&answer).map(str::to_owned))
+        };
+        for (role, action, asks) in [
+            (Role::admin(), "core_goal:mark_achieved", true),
+            (Role::viewer(), "core_goal:abandon", true),
+            (Role::viewer(), "core_goal:pause", true),
+            (Role::viewer(), "core_goal:modify", true),
+            (Role::viewer(), "core_goal:mark_achieved", false),
+            (Role::admin(), "core_goal:set", false),
+            (Role::admin(), "core_remember", false),
+        ] {
+            let asked = recall(role, palette_of(&["core_recall", action])).await?;
+            assert_eq!(asked.as_deref(), asks.then_some(LEFT), "{role:?} {action}");
+        }
+
+        // Somebody who only reads the one Goal cannot.
+        let guest = OwnerId::from(UserId::new(Uuid::now_v7()));
+        let grant = serde_json::json!({"action": "grant_access", "goal": goal,
+            "subject": guest.into_inner(), "read_ceiling": "Fact", "write_ceiling": "None"});
+        env.call("core_goal", grant).await?;
+        let read = env.call_as(guest, "core_recall", goals.clone()).await?;
+        assert_eq!(read["sketches"][0]["state"], "Active", "{read}");
+        assert_eq!(left(&read), None, "{read}");
+
+        let mut current = goal;
+        for (action, state, asks) in [("pause", "Paused", true), ("abandon", "Abandoned", false)] {
+            let mut step =
+                serde_json::json!({"action": action, "goal": current, "reason": "Rain."});
+            if action == "pause" {
+                step["pending"] = "keep".into();
+            }
+            current = handle_of(&env.call("core_goal", step).await?)?;
+            let answer = env.call("core_recall", goals.clone()).await?;
+            assert_eq!(answer["sketches"][0]["state"], state, "{answer}");
+            assert_eq!(left(&answer), asks.then_some(LEFT), "{answer}");
+        }
+        Ok(())
+    }
+    .await;
+    env.shutdown().await;
+    result.expect("a recall asks to keep an open Goal current");
+}
+
 #[tokio::test]
 async fn recall_preserves_question_rank_order_when_capped() {
     let split_db = clone_split_core_db("proxiima_recall_question_rank")

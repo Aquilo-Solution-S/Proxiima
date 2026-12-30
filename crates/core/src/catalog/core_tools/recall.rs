@@ -135,10 +135,14 @@ pub struct RecallOutput {
     /// question asked this store only. Absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inventory_unanswered: Option<bool>,
-    /// What is left to do with the message that brought the question: store what
-    /// it tells and no hit holds. A small agent asks first and, when it finds
-    /// nothing, answers and lets the news go. Absent without a question, where
-    /// `kind` asks for no Facts, and for a caller who may not store a note.
+    /// What is left to do with the message that brought the question. Store what
+    /// it tells and no hit holds: a small agent asks first and, when it finds
+    /// nothing, answers and lets the news go. That part is absent where `kind`
+    /// asks for no Facts and for a caller who may not store a note. Bring a Goal
+    /// shown here up to date where the message ends or changes it: that part
+    /// stands where an open Goal of this store is shown and the caller is offered
+    /// `mark_achieved`, `abandon`, `pause` or `modify` of `core_goal` for its
+    /// owner. Absent without a question.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before_you_answer: Option<String>,
 }
@@ -430,7 +434,8 @@ async fn recall(ctx: ToolCtx, args: RecallArgs) -> Result<RecallOutput, ToolErro
         if stores.route.local || !args.subjects.is_empty() {
             recall_here(&ctx, &args, question, limit, stores.route.local).await
         } else {
-            Ok(RecallOutput::empty(space_of(&ctx, &args)?.key))
+            let nothing = RecallOutput::empty(space_of(&ctx, &args)?.key);
+            Ok((nothing, OpenGoal::NotShown))
         }
     };
     let there = async {
@@ -446,11 +451,11 @@ async fn recall(ctx: ToolCtx, args: RecallArgs) -> Result<RecallOutput, ToolErro
         };
         Some(recall_remotes(&ctx, service, &stores.route.remotes, &asked).await)
     };
-    let (mut answer, there) = futures::future::try_join(here, async { Ok(there.await) }).await?;
+    let ((mut answer, open_goal), there) =
+        futures::future::try_join(here, async { Ok(there.await) }).await?;
     answer.inventory_unanswered = stores.inventory_unanswered.then_some(true);
-    let of_facts = matches!(args.kind, None | Some(EntityKind::Fact));
-    if question.is_some() && of_facts {
-        answer.before_you_answer = store_what_is_new(&ctx);
+    if question.is_some() {
+        answer.before_you_answer = what_is_left(&ctx, args.kind, open_goal);
     }
     if let Some((answered, unanswered)) = there {
         answer.add(answered.into_iter().map(|(_, found)| found).collect());
@@ -461,9 +466,36 @@ async fn recall(ctx: ToolCtx, args: RecallArgs) -> Result<RecallOutput, ToolErro
     Ok(answer)
 }
 
-/// `RecallOutput::before_you_answer` for `ctx`, which names a tool where the
-/// caller's listing does: one that writes to a space the call names needs any
-/// that takes a write, `core_decide` the caller's own.
+/// Whether a recall shows an open Goal that the caller can end or change.
+#[derive(Clone, Copy)]
+enum OpenGoal {
+    Shown,
+    NotShown,
+}
+
+/// `RecallOutput::before_you_answer` of a recall of `kind`.
+fn what_is_left(ctx: &ToolCtx, kind: Option<EntityKind>, open_goal: OpenGoal) -> Option<String> {
+    let news = match kind {
+        None | Some(EntityKind::Fact) => store_what_is_new(ctx),
+        Some(EntityKind::Abstraction | EntityKind::Perspective | EntityKind::Goal) => None,
+    };
+    let goal = match open_goal {
+        OpenGoal::Shown => Some(
+            "A Goal above that the user's message finishes, drops, puts off or changes is out of \
+             date: set it right with core_goal before you answer."
+                .to_owned(),
+        ),
+        OpenGoal::NotShown => None,
+    };
+    match (news, goal) {
+        (Some(news), Some(goal)) => Some(format!("{news} {goal}")),
+        (one, other) => one.or(other),
+    }
+}
+
+/// The request to store what no hit holds. It names a tool where the caller's
+/// listing does: one that writes to a space the call names needs any that takes
+/// a write, `core_decide` the caller's own.
 fn store_what_is_new(ctx: &ToolCtx) -> Option<String> {
     let authz = ctx.authz();
     let decides = ctx.may_call(protocol_tool::CORE_DECIDE)
@@ -536,7 +568,7 @@ async fn recall_here(
     question: Option<Question<'_>>,
     limit: u32,
     asked_here: bool,
-) -> Result<RecallOutput, ToolError> {
+) -> Result<(RecallOutput, OpenGoal), ToolError> {
     let space = space_of(ctx, args)?;
     let engine = ctx.engine();
     let mut subjects = Vec::new();
@@ -601,12 +633,25 @@ async fn recall_here(
         .map(|found| recalled_turns(ctx, found, &passages, asked.said_later))
         .transpose()?;
     let shown = told(ctx, shown, read, &passages);
-    Ok(RecallOutput {
+    let can_set_right = |entry: &Entry| {
+        let may = |action| ctx.may_take(protocol_tool::CORE_GOAL, action, &entry.owner);
+        entry.state.is_some_and(GoalState::is_open)
+            && ["mark_achieved", "abandon", "pause", "modify"]
+                .into_iter()
+                .any(may)
+    };
+    let open_goal = if shown.iter().any(can_set_right) {
+        OpenGoal::Shown
+    } else {
+        OpenGoal::NotShown
+    };
+    let answer = RecallOutput {
         sketches: shown.into_iter().map(Entry::into_sketch).collect(),
         conversations,
         degraded_to_lexical: asked.degraded_to_lexical,
         ..RecallOutput::empty(space.key)
-    })
+    };
+    Ok((answer, open_goal))
 }
 
 /// The space the Goals and Perspectives of a recall come from.

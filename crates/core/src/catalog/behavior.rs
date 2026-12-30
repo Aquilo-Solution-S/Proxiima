@@ -218,6 +218,19 @@ impl ToolCtx {
         })
     }
 
+    /// Whether a listing shows this caller `action` of `tool`, a dispatcher,
+    /// for `owner`: palette, owner role, then every behavior, which only
+    /// narrows.
+    #[must_use]
+    pub(crate) fn may_take(&self, tool: &str, action: &str, owner: &crate::OwnerId) -> bool {
+        self.registry().mcp_tool(tool).is_some_and(|tool| {
+            let access = tool.declaration(Some(action)).owner_access();
+            tool.action_advertised_by(self.authz().capabilities(), action)
+                && self.authz().may_run_tool(owner, access)
+                && self.behaviors_show(&ToolDescriptorView::registry(tool, Some(action)))
+        })
+    }
+
     /// Whether every request behavior of this context's registry lets the
     /// caller see `tool` ([`RequestBehavior::visible`]).
     #[must_use]
