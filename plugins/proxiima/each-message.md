@@ -1,0 +1,1 @@
+Before you answer, ask Proxiima (core_recall) when this message is about a person, customer, project, thing or habit of ours: use what it holds. When the message brings news that will last, or something is finished, dropped or changed, even in passing, bring what it holds up to date.
