@@ -92,7 +92,13 @@ async fn abandon_on_a_parent_waits_for_its_children() {
                 "{child} not named: {refused}"
             );
         }
-        abandon(children[0].clone(), "abandon-child-0").await?;
+        // A pause must say what happens to queued work, so agents say it here too.
+        let saying_so = serde_json::json!({"action": "abandon", "goal": children[0],
+            "pending": "discard", "idempotency_key": "abandon-child-0"});
+        let ended = env.call("core_goal", saying_so).await?;
+        let replay = abandon(children[0].clone(), "abandon-child-0").await?;
+        assert_eq!(replay["idempotent_replay"], true, "{replay}");
+        assert_eq!(replay["handle"], ended["handle"]);
         abandon(children[1].clone(), "abandon-child-1").await?;
         abandon(parent, "abandon-parent-done").await?;
         Ok(())
