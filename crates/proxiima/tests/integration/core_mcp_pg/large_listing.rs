@@ -119,7 +119,7 @@ async fn a_group_listing_pages_past_the_search_page_size() {
 
         let mut args = json!({
             "order": "recency", "spaces": [group_key], "limit": rows,
-            "include_body": true, "neighbor_edges": "structural",
+            "neighbor_edges": "structural",
         });
         let mut listed = Vec::new();
         let mut edges = HashSet::new();
@@ -189,7 +189,7 @@ async fn a_group_listing_pages_past_the_search_page_size() {
         assert_eq!(engine_page.neighbor_edges.len(), EPISODES * SOURCES);
 
         let mut window_args = serde_json::json!({
-            "spaces": [group_key], "limit": WINDOW_PAGE, "skip": SKIP,
+            "spaces": [group_key], "limit": WINDOW_PAGE, "skip": SKIP, "include_body": false,
         });
         let mut windowed = Vec::new();
         let mut pages = Vec::new();

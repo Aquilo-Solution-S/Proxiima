@@ -49,7 +49,7 @@ server does not offer.
 3. **Derive one Abstraction per conclusion, superseding contradicted ones.**
    For each conclusion from step 1, first search with `core_search_memories`
    (`kind: "Abstraction"`, `schema_id: "core/agent-derivation-v1"`,
-   `include_body: true`, `spaces: [<destination space>]`, and when advertised
+   `spaces: [<destination space>]`, and when advertised
    `stores: [<current store>]`) for an earlier head on the same subject,
    reading `proxiima://memory/{id}` if a body is truncated. Then take one of
    three actions: if an existing Abstraction already states the same

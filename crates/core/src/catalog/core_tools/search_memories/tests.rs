@@ -1882,6 +1882,23 @@ fn truncate_body_respects_smaller_caller_cap() {
     assert_eq!(truncate_body("abcdef", 3), ("abc".to_string(), true));
 }
 
+/// A search gives the text of what it finds. `include_body` is no longer
+/// taught, and a store of an older release that sends it is still answered.
+#[test]
+fn a_search_gives_bodies_and_teaches_no_switch_for_them() {
+    let asked = |args: serde_json::Value| {
+        serde_json::from_value::<SearchMemoriesArgs>(args)
+            .expect("arguments")
+            .include_body
+    };
+    assert!(asked(serde_json::json!({})));
+    assert!(!asked(serde_json::json!({"include_body": false})));
+    let schema = serde_json::to_value(schemars::schema_for!(SearchMemoriesArgs)).expect("schema");
+    assert!(schema["properties"].get("body_max_chars").is_some());
+    assert!(schema["properties"].get("include_body").is_none());
+    assert!(<super::SearchMemoriesTool as Tool>::CALLER_RENDERED_FIELDS.contains(&"include_body"));
+}
+
 #[test]
 fn zero_body_max_chars_is_rejected_not_hydrated_empty() {
     assert!(validate_body_max_chars(Some(0)).is_err());
@@ -3599,7 +3616,7 @@ mod other_stores {
             assert_eq!(answer.memories.len(), 1);
             let advice = answer.omitted.join(" ");
             assert!(advice.contains("2 hits omitted") && advice.contains("stores=[1]"));
-            assert!(advice.contains("include_body=false"));
+            assert!(advice.contains("a small body_max_chars"));
             let uri = |id| format!("proxiima://memory/{id}");
             if read {
                 assert_eq!(answer.memories[0].uri, Some(uri(ids[0])));
@@ -3622,18 +3639,20 @@ mod other_stores {
                         .contains("proxiima://memory/")
                 );
             }
+            // The advised cap shows them all, and so does a search without bodies.
+            args.body_max_chars = Some(300);
+            let capped = SearchMemoriesTool::call(ctx.clone(), args.clone()).await;
             args.include_body = false;
-            let shorter = SearchMemoriesTool::call(ctx, args).await.unwrap();
-            assert_bounded(&shorter);
-            assert_eq!(
-                shorter
-                    .memories
-                    .iter()
-                    .map(|hit| hit.memory)
-                    .collect::<Vec<_>>(),
-                ids
-            );
-            assert!(shorter.memories.iter().all(|hit| hit.body.is_none()));
+            let bare = SearchMemoriesTool::call(ctx, args).await;
+            for (shorter, body) in [
+                (capped.unwrap(), Some("🪸".repeat(300))),
+                (bare.unwrap(), None),
+            ] {
+                assert_bounded(&shorter);
+                let shown: Vec<_> = shorter.memories.iter().map(|hit| hit.memory).collect();
+                assert_eq!(shown, ids);
+                assert!(shorter.memories.iter().all(|hit| hit.body == body));
+            }
         }
     }
 

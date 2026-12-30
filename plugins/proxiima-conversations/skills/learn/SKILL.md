@@ -21,7 +21,7 @@ is not yours.
 
 1. **Find the marker** of earlier runs: `core_search_memories` with
    `tags: ["learn-marker"]`, `order: "recency"`, `limit: 1`,
-   `spaces: ["current"]`, `include_body: true`. Read the full marker body
+   `spaces: ["current"]`. Read the full marker body
    (step 6). `done up to` is the latest `created_at` covered by a finished
    pass. `pass top` means a pass is still in progress. No marker means
    nothing was read yet. If a marker exists but you cannot read it in full,
@@ -49,14 +49,14 @@ is not yours.
    Check `omitted` on every page, even when `has_more` is false. A hit with
    `schema_id: "core/utterance-v1"` is a turn. If its `turn` object is missing,
    follow the hit's `uri` to read that exact version before grouping or
-   attributing it, even if the snippet looks complete.
+   attributing it, even if its text looks complete.
    For a batch read, use the row with the matching `memory` UUID.
    In `turn`, `speaker` distinguishes the user from the agent,
    `conversation_id` groups the turns, and `tool` and `said_at` tell where
    and when it was said. A `null` value is unknown.
 
-   Also read the full text through the hit's `uri` when a snippet shows
-   something to keep or cuts off before the outcome. If a required read
+   Also read the full text through the hit's `uri` where `body_truncated` is
+   `true` and the body shows something to keep or ends before the outcome. If a required read
    has no `uri`, fails or leaves `turn` unavailable, stop before writing
    this page. Report the gap and ask for exact read access if needed.
    Leave the marker unchanged so the next run retries the page.

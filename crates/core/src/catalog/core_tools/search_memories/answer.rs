@@ -541,7 +541,7 @@ impl SaidPage {
             omitted.push("More local matches omitted at the relevance depth limit. Restart without a cursor and narrow the query or set order=recency.".into());
         }
         if self.output.unanswered.is_some() && self.output.inventory_unanswered.is_none() {
-            omitted.push("Other stores answer only on page one. Search each with stores=[number], include_body=false and a narrower time range or query.".into());
+            omitted.push("Other stores answer only on page one. Search each with stores=[number], a small body_max_chars and a narrower time range or query.".into());
         }
         if cuts.reasons {
             omitted.push(

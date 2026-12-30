@@ -68,6 +68,10 @@ fn default_mode() -> SearchMemoriesMode {
     SearchMemoriesMode::Hybrid
 }
 
+fn bodies() -> bool {
+    true
+}
+
 fn default_limit() -> u32 {
     crate::ledger!(Proxiima.Search.defaultPageSize)
 }
@@ -168,10 +172,14 @@ pub struct SearchMemoriesArgs {
     #[serde(default)]
     #[schemars(description = "One hop. All includes reads.")]
     pub neighbor_edges: crate::NeighborEdges,
-    #[serde(default)]
+    /// Whether the hits carry their bodies. A store of an older release
+    /// sends it. The schema leaves it out: agents who read of it there send
+    /// it to `core_recall` too, which refuses it.
+    #[serde(default = "bodies")]
+    #[schemars(skip)]
     pub include_body: bool,
     #[serde(default)]
-    #[schemars(range(min = 1), description = "Default and maximum 8000.")]
+    #[schemars(range(min = 1), description = "Of each hit. Default and maximum 8000.")]
     pub body_max_chars: Option<usize>,
     #[serde(default)]
     #[schemars(
@@ -556,8 +564,9 @@ impl Tool for SearchMemoriesTool {
         " JSON bytes. Pass next_cursor as cursor. Read each uri for full text. Counts at proxiima://memories/counts?space=<key>. Compare scores within this list (ranking=rank within each space). A query previews conversations separately. Page them with schema_id core/utterance-v1. Cite the tool and day (said_at) where known. Read on at proxiima://conversation?from=<memory>."
     );
     const EFFECT: Option<ToolEffect> = Some(ToolEffect::ReadOnly);
-    // `stores` is rendered per caller (see `core_tools::render_stores`).
-    const CALLER_RENDERED_FIELDS: &'static [&'static str] = &["stores"];
+    // `stores` is rendered per caller (see `core_tools::render_stores`),
+    // `include_body` for none.
+    const CALLER_RENDERED_FIELDS: &'static [&'static str] = &["include_body", "stores"];
     type Args = SearchMemoriesArgs;
     type Output = SearchMemoriesOutput;
 
@@ -3249,12 +3258,11 @@ pub(super) fn truncate_body(body: &str, max_chars: usize) -> (String, bool) {
 /// Reject `body_max_chars: 0` explicitly. Letting it through would hydrate
 /// every body to `""` with `body_truncated=true` — a well-formed page that
 /// carries no text, which reads as data loss rather than the caller's own
-/// cap. A caller who wants no bodies has `include_body=false` for that.
+/// cap.
 fn validate_body_max_chars(requested: Option<usize>) -> Result<(), ToolError> {
     if requested == Some(0) {
         return Err(ToolError::InvalidInput(
-            "body_max_chars must be >= 1 when provided; use include_body=false to skip bodies"
-                .into(),
+            "body_max_chars must be >= 1 when provided".into(),
         ));
     }
     Ok(())

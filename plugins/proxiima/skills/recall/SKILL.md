@@ -46,9 +46,8 @@ order.
    Judgment: start with `core_recall`, and search when it names the subject
    but not the detail you need. Example: "how do we deploy" starts with a
    recall; "which release moved to Thursdays" is a search over Facts.
-3. **Read what you will rely on whole.** A recall cuts a long `text` (`…`), a
-   search body is cut at its cap, and a search without `include_body` shows a
-   short snippet. Read the few of these you will act on
+3. **Read what you will rely on whole.** A recall cuts a long `text` (`…`), and a
+   search body is cut at its cap. Read the few of these you will act on
    through `proxiima://memories?ids=…` (or `proxiima://memory/{id}`
    where only the single read exists), a Goal through `proxiima://goal/{id}`,
    which answers its current version, or an earlier one through its

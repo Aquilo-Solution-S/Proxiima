@@ -1065,8 +1065,8 @@ fn push_search_arguments(out: &mut String, s: Surface) {
         out,
         "`neighbor_edges` adds one-hop pins (source, target, kind) touching the exact \
          result versions: `none` (default), `structural` (`origin` and `reference` pins), or \
-         `all` (structural first, then session `read` pins). `include_body` adds each body, \
-         cut at `body_max_chars` (default {}, larger values clamped): a cut body sets \
+         `all` (structural first, then session `read` pins). Each body is cut at \
+         `body_max_chars` (default {}, larger values clamped): a cut body sets \
          `body_truncated=true`",
         proxiima_core::MAX_TEXT_CAP_CHARS
     );
@@ -1085,7 +1085,7 @@ fn push_search_arguments(out: &mut String, s: Surface) {
          session's space). `all_spaces: true`, `spaces` empty, searches all you may \
          read. Pass `next_cursor` as `cursor` for the next local page, even after an empty \
          page. Keep query, mode, filters, order, spaces, score arguments and `skip` unchanged. \
-         `limit`, `include_body` and `neighbor_edges` may vary. Other stores answer only on \
+         `limit`, `body_max_chars` and `neighbor_edges` may vary. Other stores answer only on \
          the first page.\n\n\
          Check `omitted` on every page, even when `has_more` is `false`. At the relevance \
          depth limit, restart without `cursor` and narrow the query or set `order: \"recency\"`. \
@@ -1415,7 +1415,7 @@ fn push_forgetting(out: &mut String, s: Surface) {
     out.push_str(
         "1. **Find every version that holds the subject.** In each requested space \
          (`spaces`), list each `kind` (`Fact`, `Abstraction`, `Perspective`) with \
-         `supersession: \"all\"`, `include_body: true` and `order: \"recency\"`. Omit `query` and \
+         `supersession: \"all\"` and `order: \"recency\"`. Omit `query` and \
          `mode` to cover alternate wordings and avoid the relevance depth limit. Where \
          `stores` is offered, select this store alone. Follow every `next_cursor`, even after \
          an empty page. Check `omitted` even when `has_more` is `false` and recover missing \
