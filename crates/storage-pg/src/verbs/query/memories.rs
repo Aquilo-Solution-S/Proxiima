@@ -97,14 +97,13 @@ async fn fetch_memory_page_on_connection(
     let filters = memory_filters(req, schemas, sidecars)?;
     let heads_only = matches!(req.supersession, SupersessionStatus::HeadsOnly);
     let owner_sql = memory_page_sql(heads_only, &filters, page_fetch_limit(req));
-    let goal_routes: bool = if heads_only {
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM proxiima_core.goal_visible_memory_ids())")
-            .fetch_one(&mut *connection)
-            .await
-            .map_err(map_err)?
-    } else {
-        false
-    };
+    let goal_routes = heads_only
+        && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM proxiima_core.goal_visible_memory_ids())",
+        )
+        .fetch_one(&mut *connection)
+        .await
+        .map_err(map_err)?;
     let sql = if goal_routes {
         merge_goal_heads_sql(&owner_sql, &filters, page_fetch_limit(req))
     } else {

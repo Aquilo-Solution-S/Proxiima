@@ -537,6 +537,16 @@ pub fn resolve_memory_schema<'a>(
     Ok(first)
 }
 
+/// Triage-level summary of one active Goal. Detail is reachable through
+/// the Goal read/query surface.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveGoalSummary {
+    pub goal_id: GoalId,
+    pub writer: WriterAttribution,
+    pub goal_activated_memory_id: Option<MemoryId>,
+    pub title: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -802,14 +812,4 @@ mod tests {
             Some(PageLimit::MAX)
         );
     }
-}
-
-/// Triage-level summary of one active Goal. Detail is reachable through
-/// the Goal read/query surface.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ActiveGoalSummary {
-    pub goal_id: GoalId,
-    pub writer: WriterAttribution,
-    pub goal_activated_memory_id: Option<MemoryId>,
-    pub title: String,
 }

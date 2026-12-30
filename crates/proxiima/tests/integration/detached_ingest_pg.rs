@@ -115,8 +115,9 @@ async fn a_dropped_request_still_records_its_fact() {
     // when its client disconnects, rolls back.
     let plain = note("plain");
     {
-        let mut request =
-            Box::pin(engine.ingest_fact(&authz, FactWrite::new(owner, "test/detached", &plain)));
+        let mut request = std::pin::pin!(
+            engine.ingest_fact(&authz, FactWrite::new(owner, "test/detached", &plain))
+        );
         assert!(futures::poll!(request.as_mut()).is_pending());
     }
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -129,7 +130,7 @@ async fn a_dropped_request_still_records_its_fact() {
     // The same drop after `ingest_fact_detached` has been polled once.
     let detached = note("detached");
     {
-        let mut request = Box::pin(engine.ingest_fact_detached(
+        let mut request = std::pin::pin!(engine.ingest_fact_detached(
             &authz,
             FactWrite::new(owner, "test/detached", &detached),
             Duration::from_secs(30),

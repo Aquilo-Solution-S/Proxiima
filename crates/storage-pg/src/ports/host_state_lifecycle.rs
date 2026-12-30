@@ -296,7 +296,7 @@ mod tests {
         let mut writer = sink.begin_table(table).expect("table opens");
         let row = json!({"id": 1});
         {
-            let mut write = Box::pin(writer.write_row(&row));
+            let mut write = std::pin::pin!(writer.write_row(&row));
             let waker = std::task::Waker::noop();
             let mut cx = Context::from_waker(waker);
             assert!(matches!(write.as_mut().poll(&mut cx), Poll::Pending));

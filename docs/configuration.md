@@ -67,7 +67,7 @@ See [`Proxiima.Transport`](ledger.md#transport) for listener and MCP defaults.
 | PROXIIMA_OIDC_HTTP_TIMEOUT_SECONDS | OIDC discovery and JWKS request timeout, 1 to 300 seconds | tune issuer requests | seconds | `10` |
 | PROXIIMA_OIDC_ALLOWED_SUBJECTS | subject allowlist, in addition to the subject map | restrict principals | comma-separated list |  |
 | PROXIIMA_OIDC_SUBJECT_MAP_JSON | issuer-aware subject map: a JSON array of `{iss, sub, user_id}` objects | required with `PROXIIMA_OIDC_ISSUER` | JSON |  |
-| PROXIIMA_PUBLICATION_SOURCE | CloudEvent source identity: an absolute URI or URN | listenable Fact publication | text |  |
+| PROXIIMA_PUBLICATION_SOURCE | `CloudEvent` source identity: an absolute URI or URN | listenable Fact publication | text |  |
 | PROXIIMA_OUTBOX_MAX_PENDING | pending outbox ceiling, at least 1 | outbox backpressure tuning | integer | `100000` |
 | PROXIIMA_OUTBOX_MAX_PAYLOAD_BYTES | captured payload ceiling in bytes, at least 1 | outbox export sizing | integer | `524288` |
 | PROXIIMA_OUTBOX_PUBLISHED_RETENTION_SECS | published-record retention, at least 60 seconds; `0` keeps published records forever | reclaim delivered records | seconds | `604800` |

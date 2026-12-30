@@ -150,7 +150,7 @@ crate::settings! {
         when_needed: "required with `PROXIIMA_OIDC_ISSUER`",
     }
     PROXIIMA_PUBLICATION_SOURCE: Text {
-        purpose: "CloudEvent source identity: an absolute URI or URN",
+        purpose: "`CloudEvent` source identity: an absolute URI or URN",
         when_needed: "listenable Fact publication",
     }
     PROXIIMA_OUTBOX_MAX_PENDING: Integer {
