@@ -2761,10 +2761,10 @@ mod relevance_depth {
             assert_eq!(row.body_truncated, Some(true));
             let body = row.body.as_deref().unwrap();
             assert!(!body.is_empty() && "🌊".repeat(6000).starts_with(body));
-            assert_eq!(row.uri, Some(format!("proxiima://memory/{}", row.memory)));
         }
         let advice = answer.omitted.join(" ");
-        assert!(advice.contains("body_truncated") && advice.contains("uri"));
+        assert!(advice.contains("body_truncated"));
+        assert!(advice.contains("Read proxiima://memory/{memory} for the full version."));
         assert!(!advice.contains("depth") && !advice.contains("next_cursor"));
     }
 
@@ -2867,7 +2867,6 @@ mod relevance_depth {
                 assert_eq!(hit.memory.as_u128(), id);
                 assert_eq!(hit.body.as_ref(), Some(&text(id)));
                 assert_eq!(hit.body_truncated, None);
-                assert!(hit.uri.is_none());
             }
             let advice = answer.omitted.join(" ");
             assert!(advice.contains("depth") && !advice.contains("body_truncated"));
@@ -2914,6 +2913,7 @@ mod other_stores {
         SearchMemoriesSupersession, SearchMemoriesTool, SearchRanking, StoredTurn, Turn,
         UnansweredStore, merge_copies, merge_store_hits,
     };
+    use crate::catalog::core_tools::get_memory::GetMemoryOutput;
     use crate::catalog::core_tools::memory_spaces::ResolvedMemorySpace;
     use crate::storage_ports::other_stores::{
         OtherStores, OtherStoresError, OtherStoresService, RemoteBody, RemoteEdge,
@@ -3678,9 +3678,7 @@ mod other_stores {
             let advice = answer.omitted.join(" ");
             assert!(advice.contains("2 hits omitted") && advice.contains("stores=[1]"));
             assert!(advice.contains("a small body_max_chars"));
-            let uri = |id| format!("proxiima://memory/{id}");
             if read {
-                assert_eq!(answer.memories[0].uri, Some(uri(ids[0])));
                 assert!(advice.contains("proxiima://memories?ids="));
                 assert!(ids[1..].iter().all(|id| advice.contains(&id.to_string())));
                 let read = crate::catalog::core_tools::get_memory::remote_memory_output(
@@ -3691,7 +3689,6 @@ mod other_stores {
                 )
                 .await
                 .unwrap();
-                assert_eq!(read.uri, Some(uri(ids[1])));
                 assert_eq!(read.body, Some("🪸".repeat(7800)));
             } else {
                 assert!(
@@ -3754,8 +3751,11 @@ mod other_stores {
                 assert!(advice.contains("stores=[1]") && advice.contains("cursor"));
                 continue;
             }
+            // The first hit shown is read as the advice says of any.
+            let (first, shown) = answer.memories.split_first().unwrap();
+            let advice = advice.replace("{memory}", &first.memory.to_string());
             let mut seen = std::collections::BTreeSet::new();
-            for hit in &answer.memories {
+            for hit in shown {
                 assert!(seen.insert(hit.memory.to_string()));
             }
             for row in read_recovery(&ctx, &advice).await {
@@ -3786,7 +3786,7 @@ mod other_stores {
         );
         assert_eq!(advice.matches("batch read access").count(), 1);
         assert!(advice.contains("memory UUID") && advice.contains("exact version"));
-        assert!(!advice.contains("uri"));
+        assert!(!advice.contains("proxiima://"));
     }
 
     #[tokio::test]
@@ -4300,7 +4300,7 @@ mod other_stores {
             "snippet",
             "include_body",
             "next_cursor",
-            "uri",
+            &format!("proxiima://memory/{} ", hit.memory),
         ] {
             assert!(advice.contains(field), "{field}");
         }
@@ -4355,16 +4355,7 @@ mod other_stores {
                 .push(last);
             assert!(serde_json::to_vec(&extended).unwrap().len() > 32 * 1024);
             assert_eq!(advice.contains("?neighbor_edges=all"), single);
-            if !single {
-                assert!(
-                    answer.memories[0]
-                        .uri
-                        .as_ref()
-                        .unwrap()
-                        .starts_with("proxiima://memories?ids=")
-                );
-                assert!(!advice.contains("?neighbor_edges="));
-            }
+            assert!(single || advice.contains("proxiima://memories?ids={memory}"));
         }
     }
 
@@ -4423,7 +4414,7 @@ mod other_stores {
                 .find(|line| line.contains("conversation_id"))
                 .unwrap();
             assert!(recovery.contains("exact version"));
-            assert_eq!(recovery.contains("uri"), resource.is_some());
+            assert_eq!(recovery.contains("proxiima://memor"), resource.is_some());
             assert_eq!(recovery.contains("batch read access"), resource.is_none());
             assert!(!advice.contains("fewer hits"));
             let wire = serde_json::to_string(&answer).unwrap();
@@ -4517,16 +4508,13 @@ mod other_stores {
             let answer = page.answer(&scoped_ctx(read), &args).await.unwrap();
             assert_bounded(&answer);
             let hit = &answer.conversations.as_ref().unwrap().turns[0];
-            assert_eq!(
-                hit.uri,
-                read.then(|| format!("proxiima://memory/{}", hit.memory))
-            );
             assert!(hit.turn.is_none());
             assert_eq!(hit.next_turn.as_ref(), Some(&expected));
             let advice = answer.omitted.join(" ");
             assert!(advice.contains("conversation_id"));
             assert!(advice.contains("exact version"));
-            assert_eq!(advice.contains("uri"), read);
+            let address = format!("proxiima://memory/{} ", hit.memory);
+            assert_eq!(advice.contains(&address), read);
             assert_eq!(advice.contains("batch read access"), !read);
             assert!(!advice.contains("next_turn"));
             assert!(!advice.contains("proxiima://conversation"));
@@ -5031,10 +5019,7 @@ mod other_stores {
         hit
     }
 
-    async fn read_recovery(
-        ctx: &crate::ToolCtx,
-        advice: &str,
-    ) -> Vec<crate::catalog::core_tools::get_memory::GetMemoryOutput> {
+    async fn read_recovery(ctx: &crate::ToolCtx, advice: &str) -> Vec<GetMemoryOutput> {
         use crate::catalog::core_tools::{get_memories, get_memory};
         let mut rows = Vec::new();
         for uri in advice.split_whitespace() {
@@ -5092,13 +5077,14 @@ mod other_stores {
                     let advice = answer.omitted.join(" ");
                     assert!(!advice.contains("next_cursor"), "no remote continuation");
                     assert!(!advice.contains("limit=1"));
-                    let uri = shown.uri.as_deref().unwrap();
-                    let found = read_recovery(&ctx, uri).await;
-                    assert_eq!(found[0].memory, hit.handle.to_string());
-                    assert_eq!(found[0].body.as_deref(), Some("moonstone"));
                     assert!(advice.contains(prefix));
+                    // The advice says once how any hit shown is read.
+                    let advice = advice.replace("{memory}", &shown.memory.to_string());
                     let recovered = read_recovery(&ctx, &advice).await;
-                    assert_eq!(recovered.len(), hit.copies.len());
+                    assert_eq!(recovered.len(), 1 + hit.copies.len());
+                    let itself = |row: &&GetMemoryOutput| row.memory == hit.handle.to_string();
+                    let itself = recovered.iter().find(itself).unwrap();
+                    assert_eq!(itself.body.as_deref(), Some("moonstone"));
                     for copy in &hit.copies {
                         let row = recovered
                             .iter()
@@ -5615,7 +5601,6 @@ mod other_stores {
             assert_eq!(output.memories.len(), 1);
             let hit = &output.memories[0];
             assert_eq!(hit.store, Some(2));
-            assert_eq!(hit.uri, Some(format!("proxiima://memory/{}", hit.memory)));
             let failed = output.unanswered.unwrap();
             assert_eq!(failed.len(), 1);
             assert_eq!(failed[0].store, 1);

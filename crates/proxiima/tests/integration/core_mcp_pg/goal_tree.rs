@@ -381,14 +381,7 @@ fn assert_links(read: &serde_json::Value, children: &[Link], work: &[Link]) {
     let entries = |links: &[Link], kind: &str| {
         links
             .iter()
-            .map(|(handle, head)| {
-                let uri = if kind == "Goal" {
-                    format!("proxiima://goal/{handle}")
-                } else {
-                    format!("proxiima://memory/{head}")
-                };
-                serde_json::json!({"handle": handle, "head": head, "uri": uri, "kind": kind})
-            })
+            .map(|(handle, head)| serde_json::json!({"handle": handle, "head": head, "kind": kind}))
             .collect::<Vec<_>>()
     };
     assert_eq!(

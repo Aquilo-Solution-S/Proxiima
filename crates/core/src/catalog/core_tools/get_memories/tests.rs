@@ -9,7 +9,9 @@ use futures::future::BoxFuture;
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
-use super::{GetMemoriesArgs, GetMemoriesOutput, MAX_BATCH_GET_MEMORIES, get_memories};
+use super::{
+    GetMemoriesArgs, GetMemoriesOutput, MAX_BATCH_GET_MEMORIES, distinct_ids, get_memories,
+};
 use crate::catalog::core_tools::get_memory::{GetMemoryOutput, VersionSelector};
 use crate::catalog::core_tools::memory_spaces::test_ctx::ctx_for;
 use crate::read_models::{MemorySchemaSpec, MemorySnapshot};
@@ -250,7 +252,7 @@ fn batch_validates_the_selector_and_counts_ids_before_deduplication() {
             version: VersionSelector::Head,
         };
         assert!(matches!(
-            args.requested(&ctx),
+            distinct_ids(&ctx, &args.memories),
             Err(ToolError::InvalidInput(_))
         ));
     }
@@ -417,7 +419,6 @@ async fn batch_preserves_request_order_with_erased_missing_and_mismatched_unansw
 
 fn assert_read_projection(row: &GetMemoryOutput, local: &MemorySnapshot) {
     assert_eq!(row.kind, crate::EntityKind::Fact);
-    assert_eq!(row.uri, Some(format!("proxiima://memory/{}", row.memory)));
     let writer = if row.memory == local.memory_id.into_inner().to_string() {
         assert_eq!(row.owner, local.owner.into_inner());
         assert_eq!(row.body.as_deref(), Some("local body"));

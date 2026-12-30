@@ -424,7 +424,10 @@ async fn oidc_e2e_discovery_public_and_core_tools_behind_bearer()
         "a JSON-RPC result must not conceal a tool failure: {forgotten:?}"
     );
     let forgotten_output: serde_json::Value = serde_json::from_str(&mcp_text(&forgotten))?;
-    assert_eq!(forgotten_output["ok"], json!(true));
+    assert_eq!(
+        forgotten_output["forgotten"].as_array().map(Vec::len),
+        Some(1)
+    );
     // Forget keeps the row in place (#488); nothing is written to the bucket.
 
     running.shutdown().await;

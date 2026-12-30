@@ -308,10 +308,11 @@ async fn a_revised_neighbour_goal_stays_the_version_that_was_named() {
             } else {
                 "memory"
             };
-            assert_eq!(node["uri"], format!("proxiima://{resource}/{id}"));
-            let detail = env.read(node["uri"].as_str().ok_or("node URI")?).await?;
+            let detail = env.read(&format!("proxiima://{resource}/{id}")).await?;
             assert_eq!(detail[resource], id);
-            assert_eq!(detail["kind"], node["kind"]);
+            if resource == "memory" {
+                assert_eq!(detail["kind"], node["kind"]);
+            }
         }
         let two = around(&env, &asked, "?depth=2").await?;
         assert_eq!(node(&two, &first)["distance"], 2);

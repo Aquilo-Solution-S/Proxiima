@@ -75,7 +75,6 @@ async fn batch_memory_heads_require_a_readable_input_and_name_each_answer() {
             let mut expected = env.read(&single).await?;
             assert_eq!(expected["memory"], *returned);
             assert_eq!(expected["kind"], "Fact");
-            assert_eq!(expected["uri"], format!("proxiima://memory/{returned}"));
             expected["requested_memory"] = json!(input);
             assert_eq!(*row, expected);
         }
@@ -85,7 +84,6 @@ async fn batch_memory_heads_require_a_readable_input_and_name_each_answer() {
         assert_eq!(limited["missing"], json!([gone, goal, absent]));
         assert!(limited.get("goals").is_none());
         assert_eq!(limited["memories"][0]["memory"], newest);
-        assert!(limited["memories"][0].get("uri").is_none());
         // A Goal guest sees only the published admission. Knowing a
         // different, private version's id cannot open even that admission.
         let published = env.read_as(guest, &heads).await?;
@@ -532,7 +530,6 @@ async fn a_forgotten_memory_reads_as_absent_everywhere_and_redacted_from_another
         assert_eq!(newest["missing"], serde_json::json!([gone]));
         assert_eq!(handles(&newest, "memories", "requested_memory"), [kept, local.clone()]);
         assert_eq!(handles(&newest, "memories", "memory"), [revised.clone(), local]);
-        assert_eq!(newest["memories"][0]["uri"], format!("proxiima://memory/{revised}"));
 
         first.shutdown().await;
         second.shutdown().await;

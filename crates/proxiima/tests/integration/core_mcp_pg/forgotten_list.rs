@@ -4,13 +4,14 @@
 use std::sync::{Arc, Mutex};
 
 use proxiima::spiice::{
-    AuthorizationHook, AuthzInput, AuthzOperation, AuthzOutcome, AuthzVeto, Next, Replay,
-    RequestBehavior, ToolCall, ToolDescriptorView, ToolEffect, ToolReply,
+    AuthorizationHook, AuthzInput, AuthzOperation, AuthzOutcome, AuthzVeto, Next, RequestBehavior,
+    ToolCall, ToolDescriptorView, ToolReply,
 };
 use proxiima::{AppInfo, InvokingTool, NamedMigrator, SpiiceApp, SpiiceBundle};
+use proxiima_core::catalog::core_tools::RestoreTool;
 use proxiima_core::{
     AuthPath, AuthzContext, GroupId, OwnerId, Relation, Role, SpiiceRegistry, SpiiceRegistryError,
-    ToolCtx, ToolError, UserId,
+    Tool, ToolCtx, ToolError, UserId,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -97,8 +98,8 @@ fn keeps(space: OwnerId, what: Kept) -> bool {
 }
 
 const RESTORE: InvokingTool = InvokingTool {
-    name: "core_restore",
-    effect: Some(ToolEffect::Additive(Replay::Idempotent)),
+    name: RestoreTool::NAME,
+    effect: RestoreTool::EFFECT,
 };
 
 #[derive(Debug)]
@@ -202,7 +203,8 @@ async fn what_was_forgotten_is_found_again_and_comes_back() -> TestResult {
 
     for entry in listed {
         let back = json!({"memory": entry["memory"]});
-        assert_eq!(env.call("core_restore", back).await?["restored"], true);
+        let restored = env.call("core_restore", back).await?;
+        assert_eq!(restored, json!({"restored": [entry["memory"]]}));
     }
     assert_eq!(titles(&env.read(LIST).await?), Vec::<&str>::new());
     for (id, holds) in [(&walnut, "walnut"), (&oak, "oak"), (&plan, "table")] {
@@ -380,7 +382,8 @@ async fn only_who_may_restore_it_sees_what_was_forgotten() -> TestResult {
     Ok(())
 }
 
-/// What the host keeps a caller from restoring is not listed for them, whether it keeps
+/// What the host keeps a caller from forgetting stays, and what it keeps them from
+/// restoring is not listed for them, whether it keeps
 /// the memories, the Goals, the writes of the restore or the restore itself, and the host
 /// is told of no restore nobody asked for.
 #[tokio::test]
@@ -390,7 +393,16 @@ async fn what_the_host_keeps_from_a_restore_is_not_listed() -> TestResult {
     let env = Env::telling_in::<KeepingApp>(prefix, person, person, test_embedding()).await?;
     let fact = env.remember("walnut order").await?;
     let (version, series) = env.finished_goal("repair the stove").await?;
-    for id in [&fact, &version] {
+    let keep = |kept: &[Kept]| {
+        let mut all = KEPT.lock().expect("what is kept");
+        all.retain(|(space, _)| *space != person);
+        all.extend(kept.iter().map(|what| (person, *what)));
+    };
+    for (id, kept) in [(&fact, Kept::MemoryWrites), (&version, Kept::GoalWrites)] {
+        keep(&[kept]);
+        let refused = env.call("core_forget", json!({"memory": id})).await;
+        assert!(refused.is_err(), "{kept:?}: {refused:?}");
+        keep(&[]);
         env.forget(id).await?;
     }
     for kept in [
@@ -401,11 +413,6 @@ async fn what_the_host_keeps_from_a_restore_is_not_listed() -> TestResult {
         &[Kept::WritesOfRestore],
         &[Kept::RestoreTool],
     ] {
-        let keep = |kept: &[Kept]| {
-            let mut all = KEPT.lock().expect("what is kept");
-            all.retain(|(space, _)| *space != person);
-            all.extend(kept.iter().map(|what| (person, *what)));
-        };
         keep(kept);
         let told = || {
             let told = TOLD.lock().expect("what is told");

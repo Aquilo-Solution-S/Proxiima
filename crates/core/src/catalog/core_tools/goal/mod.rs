@@ -1037,11 +1037,7 @@ async fn goal_version(
             title: row.title,
             text: row.text,
         }),
-        None if may_repeat => engine
-            .worked_goal(ctx.authz(), prior)
-            .await?
-            .map(crate::engine::WorkedGoal::into_stored)
-            .filter(|goal| goal.version == prior),
+        None if may_repeat => engine.goal_to_repeat(ctx.authz(), prior).await?,
         None => None,
     })
 }

@@ -1033,8 +1033,8 @@ no schema also excludes the conversation turns' schema (`exclude_schema_ids`),
 and a second question asks for the turns alone. An adapter passes the exclusion
 on and returns what the store answers of a turn: `RemoteHit::turn`, `copies`,
 `title` and `occurred_at`. A turn whose metadata does not fit the store's answer
-comes without `turn`: read it at the hit's `uri` and fill it in, or leave the hit
-out, since a turn without it makes the whole store count as unanswered. The
+comes without `turn`: read it at the address `omitted` names and fill it in, or
+leave the hit out, since a turn without it makes the whole store count as unanswered. The
 extra-store transaction is separate from a Proxiima `UnitOfWork`; use host-state
 participation when the change must be atomic with a Fact write.
 

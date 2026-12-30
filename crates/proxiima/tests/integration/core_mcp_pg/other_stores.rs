@@ -575,8 +575,6 @@ async fn goal_surroundings_reads_both_ways_pages_and_hides_unreadable_leaves() {
             let expected_owner = if id == &remote_text { remote_owner } else { shared };
             assert_eq!(node["owner"], expected_owner.to_string(), "{node}");
         }
-        assert!(nodes.values().all(|node| node.get("uri").is_none()), "surroundings alone cannot open detail resources");
-        assert!(whole["children"][0].get("uri").is_none());
         assert_eq!(nodes[&goal]["kind"], "Goal");
         assert_eq!(nodes[&child]["kind"], "Goal");
         assert_eq!(nodes[&remote_text]["kind"], "Fact");
@@ -599,9 +597,8 @@ async fn goal_surroundings_reads_both_ways_pages_and_hides_unreadable_leaves() {
         let detail_authz = space_authz(viewer, vec![viewer, shared], Role::viewer());
         let linked = read_test_model_resource(&tools, detail_authz.clone(), viewer, &format!("proxiima://goal/{goal}/surroundings?depth=2")).await?;
         let linked_nodes = surroundings_nodes(&linked);
-        let uri = linked_nodes[&remote_text]["uri"].as_str().ok_or("remote URI")?;
-        assert_eq!(uri, format!("proxiima://memory/{remote_text}"));
-        let detail = read_test_model_resource(&tools, detail_authz, viewer, uri).await?;
+        assert!(linked_nodes.contains_key(&remote_text));
+        let detail = read_test_model_resource(&tools, detail_authz, viewer, &format!("proxiima://memory/{remote_text}")).await?;
         assert_eq!(detail["memory"], remote_text);
         assert_eq!(detail["kind"], "Fact");
         assert_eq!(fake.take_reads(), [(viewer, viewer.as_user(), remote); 2]);

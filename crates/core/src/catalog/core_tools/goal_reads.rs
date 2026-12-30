@@ -70,10 +70,6 @@ pub enum GoalRows {
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct GoalSummary {
-    pub kind: EntityKind,
-    /// Read the current head where the caller has the Goal resource.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub uri: Option<String>,
     /// Stable series handle, retained across head changes.
     pub handle: String,
     pub title: String,
@@ -81,22 +77,13 @@ pub struct GoalSummary {
 }
 
 impl GoalSummary {
-    fn new(ctx: &ToolCtx, handle: uuid::Uuid, title: String, state: GoalState) -> Self {
+    fn new(handle: uuid::Uuid, title: String, state: GoalState) -> Self {
         Self {
-            kind: EntityKind::Goal,
-            uri: readable_goal_uri(ctx, handle),
             handle: handle.to_string(),
             title,
             state: state.list_label().to_owned(),
         }
     }
-}
-
-pub(super) fn readable_goal_uri(ctx: &ToolCtx, id: uuid::Uuid) -> Option<String> {
-    const GOAL: &crate::spiice::ResourceContract =
-        crate::spiice::spiice0::resource(crate::protocol::resource::GOAL);
-    ctx.may_read_resource(GOAL)
-        .then(|| super::get_memory::goal_uri(id))
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -201,25 +188,17 @@ pub struct GoalStructure {
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct GoalLinkItem {
     pub kind: EntityKind,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub uri: Option<String>,
     pub handle: String,
     pub head: String,
 }
 
 impl GoalStructure {
-    fn project(ctx: &ToolCtx, links: crate::verbs::query::GoalLinks) -> Self {
+    fn project(links: crate::verbs::query::GoalLinks) -> Self {
         let items = |links: Vec<crate::verbs::query::GoalLink>| {
             links
                 .into_iter()
                 .map(|link| GoalLinkItem {
                     kind: link.kind,
-                    uri: match link.kind {
-                        EntityKind::Goal => readable_goal_uri(ctx, link.handle),
-                        EntityKind::Fact | EntityKind::Abstraction | EntityKind::Perspective => {
-                            super::get_memory::memory_uri(ctx, link.head)
-                        }
-                    },
                     handle: link.handle.to_string(),
                     head: link.head.to_string(),
                 })
@@ -409,7 +388,7 @@ pub async fn list_goals(ctx: ToolCtx, args: ListGoalsArgs) -> Result<ListGoalsOu
 pub async fn get_goal(ctx: ToolCtx, raw: &str) -> Result<GoalRead, ToolError> {
     let named = ctx.resolve_goal(raw)?;
     let reader = ctx.engine().row_reader(ctx.authz()).await?;
-    let (row, structure) = head_of(&ctx, &reader, named).await?;
+    let (row, structure) = head_of(&reader, named).await?;
     let before = reader.earlier_goal_words(&[row.id]).await?;
     let before = before.get(&row.id);
     Ok(GoalRead {
@@ -422,7 +401,6 @@ pub async fn get_goal(ctx: ToolCtx, raw: &str) -> Result<GoalRead, ToolError> {
 /// The current version of the series `named` belongs to, and what it is linked
 /// with.
 pub(super) async fn head_of(
-    ctx: &ToolCtx,
     reader: &RowReader<'_>,
     named: GoalId,
 ) -> Result<(GoalRow, GoalStructure), ToolError> {
@@ -440,7 +418,7 @@ pub(super) async fn head_of(
         .next()
         .ok_or_else(|| ToolError::NotFound(format!("goal {id} not found")))?;
     let links = reader.goal_links(row.handle).await?;
-    Ok((row, GoalStructure::project(ctx, links)))
+    Ok((row, GoalStructure::project(links)))
 }
 
 /// Read a Goal series' versions, newest first, each as at that version.
@@ -537,7 +515,7 @@ fn project_goals(ctx: &ToolCtx, rows: Vec<GoalRow>, include_text: bool) -> GoalR
     } else {
         GoalRows::Compact(
             rows.into_iter()
-                .map(|row| GoalSummary::new(ctx, row.handle, row.title, row.state))
+                .map(|row| GoalSummary::new(row.handle, row.title, row.state))
                 .collect(),
         )
     }
@@ -546,7 +524,7 @@ fn project_goals(ctx: &ToolCtx, rows: Vec<GoalRow>, include_text: bool) -> GoalR
 fn project_goal(ctx: &ToolCtx, row: GoalRow) -> GoalItem {
     GoalItem {
         goal: row.id.into_inner().to_string(),
-        summary: GoalSummary::new(ctx, row.handle, row.title, row.state),
+        summary: GoalSummary::new(row.handle, row.title, row.state),
         space: super::memory_spaces::space_key_for_owner(ctx, row.owner),
         by: row.writer.by,
         via: row.writer.via,
@@ -758,26 +736,18 @@ mod tests {
                     ..stored_goal()
                 },
             ),
-            structure: super::GoalStructure::project(
-                &ctx(),
-                crate::verbs::query::GoalLinks {
-                    children: vec![link(crate::EntityKind::Goal, 5, 7)],
-                    work: vec![link(crate::EntityKind::Fact, 6, 8)],
-                    dependents: vec![link(crate::EntityKind::Goal, 9, 10)],
-                    follow_ups: vec![link(crate::EntityKind::Goal, 11, 12)],
-                },
-            ),
+            structure: super::GoalStructure::project(crate::verbs::query::GoalLinks {
+                children: vec![link(crate::EntityKind::Goal, 5, 7)],
+                work: vec![link(crate::EntityKind::Fact, 6, 8)],
+                dependents: vec![link(crate::EntityKind::Goal, 9, 10)],
+                follow_ups: vec![link(crate::EntityKind::Goal, 11, 12)],
+            }),
         };
         let wire = serde_json::to_value(&read).expect("goal read output");
         assert_eq!(wire["title"], "stored goal");
         let entry = |kind: &str, handle, head| {
-            let uri = if kind == "Goal" {
-                format!("proxiima://goal/{}", uuid::Uuid::from_u128(handle))
-            } else {
-                format!("proxiima://memory/{}", uuid::Uuid::from_u128(head))
-            };
             serde_json::json!([{
-                "kind": kind, "uri": uri,
+                "kind": kind,
                 "handle": uuid::Uuid::from_u128(handle).to_string(),
                 "head": uuid::Uuid::from_u128(head).to_string(),
             }])

@@ -57,6 +57,15 @@ space when the caller writes it. A memory outside the caller's write reach
 answers as an absent one does. The key grants no write authority. Both also take
 the UUID of a [closed Goal](data-and-erasure.md#a-forgotten-goal).
 
+`memory` is one UUID or a list of up to
+[`Proxiima.Query.maxBatchMemoryIds`](ledger.md#query). A list that is too long,
+empty or holds something else is refused before anything changes. Then each entry
+is forgotten or restored in the order named, in a transaction of its own.
+`refused` names those left as they were, each with `why`, and the others are
+done. A call that names one UUID fails where that one is refused. After an
+internal error some of a list may be done: the same call goes on with the rest and
+names the others in `refused`, or for a restore in `already_live`.
+
 `core_decide` takes no `space`: every row it writes belongs to the caller's
 own space ([`Proxiima.OwnerAuthority.ownSpace`](ledger.md#owner-authority)). A
 sign-in without one it may write to, as one for a group, is not offered the
@@ -213,9 +222,11 @@ for earlier versions. An explicit `space` on a
 another store. When `space` is omitted, only the local route requires read
 access to the session's own space.
 
-Where a result includes `uri`, use it to open the item. A memory URI names
-the exact version returned. A Goal URI opens its current head. For a tool
-argument that takes an ID, copy the full hyphenated UUID.
+An answer names an item by its ID alone. `proxiima://memory/{id}` opens a memory,
+also one of another store, at exactly that version, and `proxiima://goal/{id}` a
+Goal at its current head. A recalled Goal of another store is read there: for a
+token that offers Goal reads `read_at_store` says so. For a tool argument that
+takes an ID, copy the full hyphenated UUID.
 
 To see why a decision was made, read `proxiima://memory/{id}/why` with the
 handle `core_decide` returned. It answers the sentences the decision rests
@@ -286,7 +297,6 @@ is a field with nothing to say:
 
 | Field | Present where |
 |---|---|
-| `uri` | the caller may read memories |
 | `by` | the writer is not the owner of `space` |
 | `via` | the memory was written through a session that has an ID |
 | `series`, `is_current` | the search asked for older versions too (`supersession: all`) |
@@ -440,8 +450,8 @@ with no readable turn answers an empty `turns`. The read covers this store.
 
 In a search hit, `schema_id: "core/utterance-v1"` identifies a conversation
 turn even when the page size limit leaves out `turn`. Check the page's
-`omitted` for details. If the caller's token permits a memory read, follow
-the hit's `uri` to read the exact version with its full `turn` metadata.
+`omitted` for details: for a token that permits a single or a batch memory read
+it names the address of the exact version with its full `turn` metadata.
 
 Conversation reads include this `turn` object, as do reads by handle and
 batch reads of turns from this or another store.

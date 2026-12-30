@@ -13,8 +13,7 @@ use crate::verbs::query::{GoalRow, PinStar, QueryRequest, SurroundingPin};
 use crate::{EntityKind, EntityRef, GoalId, ToolCtx, ToolError};
 
 use super::ancestry::{self, Unread};
-use super::get_memory::memory_uri;
-use super::goal_reads::{GoalStructure, head_of, readable_goal_uri};
+use super::goal_reads::{GoalStructure, head_of};
 
 const MAX_DEPTH: u8 = crate::ledger!(Proxiima.Edges.maxWalkDepth);
 
@@ -46,9 +45,6 @@ fn default_limit() -> u32 {
 pub struct SurroundingsNode {
     pub id: Uuid,
     pub kind: String,
-    /// Read the named memory version or the Goal's current head.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub uri: Option<String>,
     pub store: u16,
     pub owner: String,
     /// Pins between this node and the Goal; 0 for every version of the Goal.
@@ -174,7 +170,6 @@ async fn load_nodes(
                 Some(SurroundingsNode {
                     id: row.id.into_inner(),
                     kind: row.kind.as_str().into(),
-                    uri: memory_uri(ctx, row.id.into_inner()),
                     store: ctx.engine().store_number(),
                     owner: row.owner.to_string(),
                     distance: 0,
@@ -190,7 +185,6 @@ async fn load_nodes(
                 Some(SurroundingsNode {
                     id: row.id.into_inner(),
                     kind: EntityKind::Goal.as_str().into(),
-                    uri: readable_goal_uri(ctx, row.id.into_inner()),
                     store: ctx.engine().store_number(),
                     owner: row.owner.to_string(),
                     distance: 0,
@@ -309,7 +303,7 @@ async fn surroundings(
     let limit = super::resolve_page_limit(Some(args.limit))?.min(remote_limit);
     let named = ctx.resolve_goal(&args.goal)?;
     let reader = ctx.engine().row_reader(ctx.authz()).await?;
-    let (head, structure) = head_of(ctx, &reader, named).await?;
+    let (head, structure) = head_of(&reader, named).await?;
     let (root, series) = (head.id, head.handle);
     let root_id = root.into_inner();
     let fingerprint = wire_cursor::fingerprint(&format!("{root_id}:{}", args.depth));
@@ -368,7 +362,6 @@ async fn project(
                 None => read.space.map(|owner| SurroundingsNode {
                     id,
                     kind: read.kind,
-                    uri: memory_uri(ctx, id),
                     owner,
                     store: crate::memory_store_number(id),
                     distance,

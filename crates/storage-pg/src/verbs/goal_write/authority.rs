@@ -153,7 +153,7 @@ pub(crate) async fn begin_goal_work(
     let owners: Vec<_> = sources.owners().chain([owner]).collect();
     // Re-read membership under the owner fence in the transaction that commits the write.
     let roles = membership_roles(&storage.platform_scope, &mut tx, scope, &owners, &[]).await?;
-    if !current_role(scope, &roles, owner).is_some_and(Role::works_goals) {
+    if !current_role(scope, &roles, owner).is_some_and(|role| permit.authority().given_by(role)) {
         return Err(StorageError::Forbidden(
             "Goal work requires membership".into(),
         ));

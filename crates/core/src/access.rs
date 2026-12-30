@@ -389,6 +389,15 @@ impl Role {
         self.goals.rank() >= GoalAccess::Works.rank()
     }
 
+    /// Forgets and restores the owner's Goals. The Facts that tell of a Goal go and come back
+    /// with it, so the role also writes the owner's Facts: a viewer works Goals and forgets none.
+    /// `Proxiima.OwnerAuthority.goalForgetAdmitted`,
+    /// `Proxiima.OwnerAuthority.an_editor_forgets_a_goal_and_a_viewer_does_not`.
+    #[must_use]
+    pub const fn forgets_goals(self) -> bool {
+        self.works_goals() && self.may_write(MemoryKind::Fact)
+    }
+
     /// Owner-level administration: transfer, erase, the graph overview, and
     /// achieving, decomposing and sharing the owner's Goals. Membership
     /// changes and group transfers also need [`Self::manages`].

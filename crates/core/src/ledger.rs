@@ -1105,7 +1105,7 @@ macro_rules! ledger {
     (Proxiima.Query.maxPageLimit) => {
         200
     };
-    // Maximum input UUIDs in one batch read, before deduplication.
+    // Maximum input UUIDs in one batch read, forget or restore, before deduplication.
     (Proxiima.Query.maxBatchMemoryIds) => {
         100
     };

@@ -86,6 +86,23 @@ fn goal_access_matches_ledger_vectors() {
 }
 
 #[test]
+fn goal_forget_matches_ledger_vectors() {
+    for row in vectors::<(String, bool), bool>("Proxiima.OwnerAuthority.goalForgetAdmitted") {
+        let (write, works) = row.input;
+        let role = Role::new(AccessCeiling::Perspective, ceiling(&write)).unwrap();
+        let role = role.with_goals(if works {
+            GoalAccess::Works
+        } else {
+            GoalAccess::Reads
+        });
+        // Neither administration nor management changes the answer.
+        for role in [role, role.administering().managing()] {
+            assert_eq!(role.forgets_goals(), row.out, "{role:?}");
+        }
+    }
+}
+
+#[test]
 fn membership_presets_match_ledger_vectors() {
     #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq)]
     #[serde(rename_all = "camelCase")]

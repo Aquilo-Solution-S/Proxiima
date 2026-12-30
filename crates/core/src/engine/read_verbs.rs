@@ -474,7 +474,10 @@ impl Engine {
                 let authority = WriteAuthority::Memory(write_limit(&own, &space));
                 admitted(&own, space, authority)
             });
-            [memories, admitted(&authz, space, WriteAuthority::GoalWork)]
+            [
+                memories,
+                admitted(&authz, space, WriteAuthority::GoalForget),
+            ]
         };
         Restorable(spaces.into_iter().flat_map(of_space).flatten().collect())
     }

@@ -211,7 +211,43 @@ impl Engine {
     where
         A: EngineAuthority + ?Sized,
     {
-        self.write_permit(authority, owner, WriteAuthority::GoalWork, naming)
+        self.goal_permit(authority, owner, WriteAuthority::GoalWork, naming)
+    }
+
+    /// Goal forget gate ([`Role::forgets_goals`]), on a permit as
+    /// [`Self::authorize_goal_work`] mints. A host judges it as Goal work.
+    #[allow(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "keeps the Goal forget gate on the async Engine authorization seam"
+    )]
+    pub(in crate::engine) async fn authorize_goal_forget<A>(
+        &self,
+        authority: &A,
+        owner: &OwnerId,
+    ) -> Result<WritePermit, ProtocolError>
+    where
+        A: EngineAuthority + ?Sized,
+    {
+        self.goal_permit(
+            authority,
+            owner,
+            WriteAuthority::GoalForget,
+            Naming::Committed,
+        )
+    }
+
+    fn goal_permit<A>(
+        &self,
+        authority: &A,
+        owner: &OwnerId,
+        need: WriteAuthority,
+        naming: Naming,
+    ) -> Result<WritePermit, ProtocolError>
+    where
+        A: EngineAuthority + ?Sized,
+    {
+        self.write_permit(authority, owner, need, naming)
             .map(|permit| WritePermit {
                 owner_write: permit.owner_write.for_goal_work(),
                 key_space: permit.key_space,
@@ -286,7 +322,7 @@ impl Engine {
             owner,
             (operation_of(need), naming),
             authority.redeemed_phase(),
-            allows,
+            admits(need),
         )?;
         self.mint_permit(&authority, resolved, need)
     }
@@ -512,7 +548,7 @@ impl Engine {
             return None;
         }
         let gated = (operation_of(need), Naming::Committed);
-        self.gate_decision(authz, owner, gated, redeemed, allows)
+        self.gate_decision(authz, owner, gated, redeemed, admits(need))
             .ok()
     }
 
@@ -882,8 +918,19 @@ pub(in crate::engine) fn write_limit(authz: &AuthzContext, owner: &OwnerId) -> M
 const fn operation_of(need: WriteAuthority) -> AuthzOperation {
     match need {
         WriteAuthority::Memory(kind) => AuthzOperation::Write { kind },
-        WriteAuthority::GoalWork => AuthzOperation::GoalWork,
+        WriteAuthority::GoalWork | WriteAuthority::GoalForget => AuthzOperation::GoalWork,
         WriteAuthority::Administration => AuthzOperation::OwnerAdmin,
+    }
+}
+
+/// What the gate asks of the caller for a write that needs `need`: more than
+/// its operation says where that names a wider need.
+fn admits(need: WriteAuthority) -> Admits {
+    match need {
+        WriteAuthority::GoalForget => |authz, owner, _| authz.may_forget_goals(owner),
+        WriteAuthority::Memory(_) | WriteAuthority::GoalWork | WriteAuthority::Administration => {
+            allows
+        }
     }
 }
 

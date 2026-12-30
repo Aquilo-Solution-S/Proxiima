@@ -475,7 +475,7 @@ def defaultPageLimit : Nat := 50
 /-- Ceiling for the common ordered-page limit. -/
 def maxPageLimit : Nat := 200
 
-/-- Maximum input UUIDs in one batch read, before deduplication. -/
+/-- Maximum input UUIDs in one batch read, forget or restore, before deduplication. -/
 def maxBatchMemoryIds : Nat := 100
 
 /-- Maximum accepted query length in characters after trimming. -/

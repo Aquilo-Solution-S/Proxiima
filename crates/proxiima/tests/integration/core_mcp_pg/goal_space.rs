@@ -299,10 +299,6 @@ async fn a_goal_names_the_space_it_lives_in() {
         )
         .await?;
         assert_eq!(handles_of(&restricted), all_handles);
-        for row in restricted["goals"].as_array().ok_or("goals")? {
-            assert_eq!(row["kind"], "Goal");
-            assert!(row.get("uri").is_none(), "{row}");
-        }
 
         for expected in [
             own_series,
@@ -450,7 +446,10 @@ async fn a_goal_names_the_space_it_lives_in() {
                 &tools,
                 fact_only_authz.clone(),
                 fact_only_member,
-                row["uri"].as_str().ok_or("guest detail URI")?,
+                &format!(
+                    "proxiima://goal/{}",
+                    row["handle"].as_str().ok_or("handle")?
+                ),
             )
             .await?;
             assert_eq!(single["handle"], row["handle"]);

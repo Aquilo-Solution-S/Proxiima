@@ -37,31 +37,32 @@ pub struct GetMemoriesArgs {
     pub version: VersionSelector,
 }
 
-impl GetMemoriesArgs {
-    /// Validate the whole request before any reads. Count the supplied ids
-    /// before deduplication and keep the first spelling of each UUID.
-    fn requested(&self, ctx: &ToolCtx) -> Result<Vec<(MemoryId, &str)>, ToolError> {
-        if self.memories.is_empty() {
-            return Err(ToolError::InvalidInput(
-                "provide at least one memory id".into(),
-            ));
-        }
-        if self.memories.len() > MAX_BATCH_GET_MEMORIES {
-            return Err(ToolError::InvalidInput(format!(
-                "at most {MAX_BATCH_GET_MEMORIES} memory ids per call; got {}",
-                self.memories.len()
-            )));
-        }
-        let mut requested = Vec::with_capacity(self.memories.len());
-        let mut seen = BTreeSet::new();
-        for raw in &self.memories {
-            let id = ctx.resolve_memory(raw)?;
-            if seen.insert(id) {
-                requested.push((id, raw.as_str()));
-            }
-        }
-        Ok(requested)
+/// Validate the ids of one call before it reads or changes anything. Count the
+/// supplied ids before deduplication and keep the first spelling of each UUID.
+pub(super) fn distinct_ids<'a>(
+    ctx: &ToolCtx,
+    named: &'a [String],
+) -> Result<Vec<(MemoryId, &'a str)>, ToolError> {
+    if named.is_empty() {
+        return Err(ToolError::InvalidInput(
+            "provide at least one memory id".into(),
+        ));
     }
+    if named.len() > MAX_BATCH_GET_MEMORIES {
+        return Err(ToolError::InvalidInput(format!(
+            "at most {MAX_BATCH_GET_MEMORIES} memory ids per call; got {}",
+            named.len()
+        )));
+    }
+    let mut requested = Vec::with_capacity(named.len());
+    let mut seen = BTreeSet::new();
+    for raw in named {
+        let id = ctx.resolve_memory(raw)?;
+        if seen.insert(id) {
+            requested.push((id, raw.as_str()));
+        }
+    }
+    Ok(requested)
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -108,7 +109,7 @@ pub async fn get_memories(
     ctx: ToolCtx,
     args: GetMemoriesArgs,
 ) -> Result<GetMemoriesOutput, ToolError> {
-    let requested = args.requested(&ctx)?;
+    let requested = distinct_ids(&ctx, &args.memories)?;
     let at = args.version.read_at();
     let engine = ctx.engine();
     let reader = engine.row_reader(ctx.authz()).await?;

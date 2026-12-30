@@ -103,8 +103,7 @@ async fn assert_compact_list(router: &Router, ctx: &AuthContext, next_series: &s
             .as_array()
             .ok_or("goals")?
             .contains(&serde_json::json!({
-                "handle": next_series, "title": "next", "state": "Active",
-                "kind": "Goal", "uri": format!("proxiima://goal/{next_series}")
+                "handle": next_series, "title": "next", "state": "Active"
             }))
     );
     let decoded: ListGoalsOutput = serde_json::from_value(compact)?;

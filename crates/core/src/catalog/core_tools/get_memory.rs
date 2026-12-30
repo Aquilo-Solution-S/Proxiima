@@ -62,9 +62,6 @@ pub struct GetMemoryOutput {
     /// On a batch head read, the requested version whose series this row answers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_memory: Option<String>,
-    /// Read this exact version when the caller can use the memory resource.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub uri: Option<String>,
     /// The series every version of this memory shares.
     pub series: String,
     pub space: String,
@@ -280,7 +277,6 @@ pub(super) fn project_remote_memory(
     GetMemoryOutput {
         memory: memory.handle.to_string(),
         requested_memory: None,
-        uri: memory_uri(ctx, memory.handle),
         series: memory.series.to_string(),
         // `Proxiima.Query.spaceLabel`.
         space: memory.owner.to_string(),
@@ -337,7 +333,6 @@ pub(super) fn project_memory_snapshot(
     Ok(GetMemoryOutput {
         memory: snapshot.memory_id.into_inner().to_string(),
         requested_memory: None,
-        uri: memory_uri(ctx, snapshot.memory_id.into_inner()),
         series: snapshot.series.into_inner().to_string(),
         space,
         owner: snapshot.owner.into_inner(),
@@ -441,10 +436,6 @@ mod tests {
             assert_eq!(local.written_by, None, "it is in the reader's own space");
             assert_eq!(remote.written_by, Some(WrittenBy::AnotherMember));
             for output in [local, remote] {
-                assert_eq!(
-                    output.uri,
-                    Some(format!("proxiima://memory/{}", output.memory))
-                );
                 let wire = serde_json::to_value(output).expect("wire output");
                 assert_eq!(wire["by"], serde_json::json!(writer.by));
                 assert_eq!(wire.get("via"), Some(&serde_json::json!(writer.via)));

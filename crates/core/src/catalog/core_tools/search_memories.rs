@@ -325,9 +325,6 @@ fn three_digits<S: serde::Serializer>(score: &f32, serializer: S) -> Result<S::O
 pub struct SearchMemoryOutput {
     /// The UUID of this version.
     pub memory: uuid::Uuid,
-    /// Authorized exact-version read, using a one-item batch when necessary.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub uri: Option<String>,
     /// The series every version of this memory shares. Present where the search
     /// asked for older versions too (`supersession: all`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -495,7 +492,6 @@ impl FoundMemory {
             .then(|| after_title(&self.snippet, title.as_deref()).to_owned());
         SearchMemoryOutput {
             memory: self.memory,
-            uri: None,
             series: versions.then_some(self.series),
             is_current: versions.then_some(self.is_current),
             space: self.space,
@@ -561,7 +557,7 @@ impl Tool for SearchMemoriesTool {
         crate::ledger!(Proxiima.Search.listingPageSizeMax),
         " in a listing. Pages can be shorter to fit ",
         crate::ledger!(Proxiima.Search.answerBytesMax),
-        " JSON bytes. Pass next_cursor as cursor. Read each uri for full text. Counts at proxiima://memories/counts?space=<key>. Compare scores within this list (ranking=rank within each space). A query previews conversations separately. Page them with schema_id core/utterance-v1. Cite the tool and day (said_at) where known. Read on at proxiima://conversation?from=<memory>."
+        " JSON bytes. Pass next_cursor as cursor. `omitted` says where to read full text. Counts at proxiima://memories/counts?space=<key>. Compare scores within this list (ranking=rank within each space). A query previews conversations separately. Page them with schema_id core/utterance-v1. Cite the tool and day (said_at) where known. Read on at proxiima://conversation?from=<memory>."
     );
     const EFFECT: Option<ToolEffect> = Some(ToolEffect::ReadOnly);
     // `stores` is rendered per caller (see `core_tools::render_stores`),

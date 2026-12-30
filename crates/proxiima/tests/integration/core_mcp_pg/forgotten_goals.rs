@@ -239,10 +239,9 @@ async fn a_forgotten_goal_is_in_no_read_and_comes_back_whole() -> TestResult {
     home.forget(&kin.first).await?;
     let forgotten = home.everything(&kin.cue).await?;
     // Who may bring it back is told its title in the one list made for that.
-    let listed = vec!["proxiima://memories/forgotten"];
     for (reader, shown) in [
-        ("admin", listed.clone()),
-        ("member", listed),
+        ("admin", vec!["proxiima://memories/forgotten"]),
+        ("member", vec![]),
         ("guest", vec![]),
     ] {
         assert_eq!(holding(&forgotten[reader], WORD), shown, "{reader}");
@@ -270,7 +269,7 @@ async fn a_forgotten_goal_is_in_no_read_and_comes_back_whole() -> TestResult {
     assert!(!listed("Achieved").await?.contains(&kin.goal));
 
     let restored = home.restore(&kin.goal).await?;
-    assert_eq!(restored["restored"], true, "{restored}");
+    assert_eq!(restored["restored"].as_array().map(Vec::len), Some(1));
     let after = home.everything(&kin.cue).await?;
     for (reader, answers) in &before {
         for (request, answer) in answers {
@@ -357,11 +356,11 @@ async fn a_forgotten_goal_is_no_new_dependency() -> TestResult {
     Ok(())
 }
 
-/// Whoever works the Goals of its space forgets and restores a Goal. Everybody
-/// else, a guest who works and manages this Goal included, gets the answer an
-/// absent id gets.
+/// Whoever works the Goals of its space and writes there forgets and restores a
+/// Goal. Everybody else, a viewer of the space and a guest who works and manages
+/// this Goal included, gets the answer an absent id gets.
 #[tokio::test]
-async fn only_who_works_the_goals_of_its_space_forgets_one() -> TestResult {
+async fn only_who_writes_in_its_space_forgets_a_goal() -> TestResult {
     let home = Home::new("proxiima_forgotten_goal_rights").await?;
     let group = home.env.owner;
     let (version, goal) = home.set("orchard", json!({})).await?;
@@ -379,39 +378,53 @@ async fn only_who_works_the_goals_of_its_space_forgets_one() -> TestResult {
             space_authz(stranger, vec![stranger], Role::admin()),
         )
     }];
-    let mut works = Vec::new();
+    let mut writers = Vec::new();
     for relation in Relation::ALL {
         let person = user();
         let authz = home.env.stored_in(person, group, relation.role()).await?;
         home.env.store_relation(person, group, relation).await?;
-        if relation.role().works_goals() {
-            works.push((person, authz));
-        } else {
-            refused.push((person, authz));
+        match relation {
+            Relation::Admin | Relation::Editor => writers.push((person, authz)),
+            Relation::Viewer | Relation::Ingest => refused.push((person, authz)),
         }
     }
-    assert_eq!((works.len(), refused.len()), (3, 3));
 
     let absent = Uuid::now_v7().to_string();
-    let ask = |(person, authz): (OwnerId, ResolvedAuthz), tool: &'static str, id: String| {
+    let ask = |(person, authz): (OwnerId, ResolvedAuthz), tool: &'static str, args: Value| {
         let env = &home.env;
-        async move {
-            env.call_as_member(person, &authz, tool, json!({"memory": id}))
-                .await
-        }
+        async move { env.call_as_member(person, &authz, tool, args).await }
     };
-    for (worker, forgotten) in works
+    for (writer, forgotten) in writers
         .iter()
-        .flat_map(|worker| [(worker, false), (worker, true)])
+        .flat_map(|writer| [(writer, false), (writer, true)])
     {
+        // Signed in as an admin or an editor, a viewer by now.
+        let mut refused = refused.clone();
+        for sealed in [Role::admin(), Role::editor()] {
+            let demoted = user();
+            let authz = home.env.stored_in(demoted, group, sealed).await?;
+            home.env
+                .store_relation(demoted, group, Relation::Viewer)
+                .await?;
+            refused.push((demoted, authz));
+        }
         for other in &refused {
-            for tool in ["core_forget", "core_restore"] {
-                let answer = ask(other.clone(), tool, goal.clone()).await;
-                let missing = ask(other.clone(), tool, absent.clone()).await;
+            for (tool, space) in [
+                ("core_forget", json!({})),
+                ("core_restore", json!({})),
+                ("core_forget", json!({"space": group})),
+                ("core_restore", json!({"space": group})),
+            ] {
+                let named = |id: &str| {
+                    let mut args = space.clone();
+                    args["memory"] = id.into();
+                    ask(other.clone(), tool, args)
+                };
+                let (answer, missing) = (named(&goal).await, named(&absent).await);
                 assert_eq!(
                     format!("{answer:?}").replace(&goal, "<id>"),
                     format!("{missing:?}").replace(&absent, "<id>"),
-                    "{tool}, forgotten: {forgotten}"
+                    "{tool} {space}, forgotten: {forgotten}"
                 );
                 assert!(answer.is_err(), "{answer:?}");
             }
@@ -421,12 +434,12 @@ async fn only_who_works_the_goals_of_its_space_forgets_one() -> TestResult {
         } else {
             "core_forget"
         };
-        let elsewhere = json!({"memory": goal, "space": worker.0.to_string()});
+        let elsewhere = json!({"memory": goal, "space": writer.0.to_string()});
         let elsewhere = home
             .env
-            .call_as_member(worker.0, &worker.1, tool, elsewhere);
+            .call_as_member(writer.0, &writer.1, tool, elsewhere);
         assert!(elsewhere.await.is_err(), "it is in the group's space");
-        ask(worker.clone(), tool, goal.clone()).await?;
+        ask(writer.clone(), tool, json!({"memory": goal})).await?;
     }
     home.env.shutdown().await;
     Ok(())
@@ -497,11 +510,32 @@ async fn repeats_answer_as_for_a_forgotten_memory() -> TestResult {
     }
 
     for id in [&memory, &version] {
-        assert_eq!(home.restore(id).await?["restored"], true);
+        assert_eq!(home.restore(id).await?, json!({"restored": [id]}));
         let live = home.restore(id).await?;
-        assert_eq!(live["restored"], false, "{live}");
+        assert_eq!(live, json!({"restored": [], "already_live": [id]}));
     }
     assert!(set("trees").await?["forgotten"].is_null());
+    home.env.shutdown().await;
+    Ok(())
+}
+
+/// A viewer, who works the Goal and may not forget it, repeats a request about it
+/// after somebody else forgot it.
+#[tokio::test]
+async fn a_viewer_repeats_a_request_about_a_forgotten_goal() -> TestResult {
+    let home = Home::new("proxiima_forgotten_goal_viewer_repeats").await?;
+    let (version, goal) = home.set("orchard", json!({})).await?;
+    let close = || {
+        let args = json!({"action": "abandon", "goal": version, "space": home.env.owner,
+            "idempotency_key": "close"});
+        home.env
+            .call_as_member(home.member.0, &home.member.1, "core_goal", args)
+    };
+    let closed = close().await?;
+    home.forget(&goal).await?;
+    let repeated = close().await?;
+    assert_eq!(repeated["handle"], closed["handle"], "{repeated}");
+    assert_eq!(repeated["forgotten"], true, "{repeated}");
     home.env.shutdown().await;
     Ok(())
 }

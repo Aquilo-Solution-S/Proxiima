@@ -1110,7 +1110,7 @@ async fn a_forgotten_goal_moves_forgotten() {
         )
         .await
         .unwrap();
-    let worked = engine.worked_goal(&store.authz, gone).await.unwrap();
+    let worked = engine.forgettable_goal(&store.authz, gone).await.unwrap();
     engine
         .forget_goal(&store.authz, &worked.expect("the owner works it"))
         .await
@@ -1146,7 +1146,7 @@ async fn a_forgotten_goal_moves_forgotten() {
     assert_ne!(moved, before.0);
     assert_eq!(after, (moved, 2, 2, 0, 0, 0));
     let worked = engine
-        .worked_goal(&store.authz, GoalId::new(moved))
+        .forgettable_goal(&store.authz, GoalId::new(moved))
         .await
         .unwrap()
         .expect("the owner works it");

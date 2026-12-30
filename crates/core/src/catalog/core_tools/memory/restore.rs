@@ -1,24 +1,19 @@
+use super::chosen::{ChosenArgs, Refused, on_each};
 use crate::catalog::{OmittedSpace, Replay, ToolEffect};
 use crate::protocol::tool as protocol_tool;
-use crate::{GoalId, Tool, ToolCtx, ToolError};
+use crate::{Tool, ToolCtx, ToolError};
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
-
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct RestoreArgs {
-    #[schemars(description = "Memory or Goal UUID.")]
-    pub memory: String,
-    #[serde(default)]
-    #[schemars(description = "Space key from core_memory_spaces. Omit for its own.")]
-    pub space: Option<String>,
-}
+use serde::Serialize;
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct RestoreOutput {
-    pub ok: bool,
-    pub memory: String,
-    /// The memory was forgotten and is back; false when it was already live.
-    pub restored: bool,
+    pub restored: Vec<String>,
+    /// What was not forgotten. Absent when there is none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub already_live: Vec<String>,
+    /// Absent when none was refused.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub refused: Vec<Refused>,
 }
 
 /// The inverse of [`super::ForgetTool`], served as its own tool so its effect
@@ -32,39 +27,43 @@ impl Tool for RestoreTool {
     const NAME: &'static str = protocol_tool::CORE_RESTORE;
     const TITLE: &'static str = "Undo a forget";
     const DESCRIPTION: &'static str =
-        "Bring back what core_forget hid: proxiima://memories/forgotten lists it.";
-    const EFFECT: Option<ToolEffect> = Some(ToolEffect::Additive(Replay::Idempotent));
+        "Bring back in one call what core_forget hid: proxiima://memories/forgotten lists it.";
+    // A Fact of a Goal's change that was forgotten before its Goal comes back by itself,
+    // and only once the Goal is there. A list that names the Fact first restores the Goal
+    // alone, and made again the Fact.
+    const EFFECT: Option<ToolEffect> = Some(ToolEffect::Additive(Replay::NonIdempotent));
     const OMITTED_SPACE: OmittedSpace = OmittedSpace::Memory;
-    type Args = RestoreArgs;
+    type Args = ChosenArgs;
     type Output = RestoreOutput;
 
     fn call(
         ctx: ToolCtx,
-        args: RestoreArgs,
+        args: ChosenArgs,
     ) -> futures::future::BoxFuture<'static, Result<RestoreOutput, ToolError>> {
         Box::pin(async move {
-            let named = ctx.resolve_memory(&args.memory)?;
-            let space = args
-                .space
-                .as_deref()
-                .map(|raw| super::super::memory_spaces::resolve_space_for_write(&ctx, Some(raw)))
-                .transpose()?;
-            let authz = space.as_ref().map_or(ctx.authz(), |(_, authz)| authz);
-            let engine = ctx.engine();
-            let goal = engine
-                .worked_goal(authz, GoalId::new(named.into_inner()))
-                .await?;
-            let restored = match (goal, &space) {
-                (Some(goal), _) => engine.restore_goal(authz, &goal).await?,
-                (None, Some((space, authz))) => {
-                    engine.restore_memory(authz, space.owner, named).await?
-                }
-                (None, None) => engine.restore_memory_in_its_space(authz, named).await?,
-            };
+            let (done, refused) = on_each(&ctx, &args, |one| {
+                Box::pin(async move {
+                    let engine = one.ctx.engine();
+                    Ok(match (one.goal().await?, one.space) {
+                        (Some(goal), _) => engine.restore_goal(one.authz, &goal).await?,
+                        (None, Some(space)) => {
+                            engine.restore_memory(one.authz, space, one.id).await?
+                        }
+                        (None, None) => {
+                            engine
+                                .restore_memory_in_its_space(one.authz, one.id)
+                                .await?
+                        }
+                    })
+                })
+            })
+            .await?;
+            let (restored, live): (Vec<_>, Vec<_>) = done.into_iter().partition(|(_, was)| *was);
+            let ids = |part: Vec<(String, bool)>| part.into_iter().map(|(id, _)| id).collect();
             Ok(RestoreOutput {
-                ok: true,
-                memory: args.memory,
-                restored,
+                restored: ids(restored),
+                already_live: ids(live),
+                refused,
             })
         })
     }

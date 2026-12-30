@@ -84,7 +84,7 @@ pub(crate) async fn forgotten_on_connection(
 ) -> Result<ForgottenPage, StorageError> {
     let (mut owners, mut kinds, mut goal_owners) = (Vec::new(), Vec::new(), Vec::new());
     for (owner, authority) in restorable {
-        if *authority == WriteAuthority::GoalWork {
+        if *authority == WriteAuthority::GoalForget {
             goal_owners.push(owner.into_inner());
         }
         for kind in kinds_within(authority.memory_limit()) {

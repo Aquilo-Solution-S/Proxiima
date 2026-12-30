@@ -94,7 +94,9 @@ they then stand.
 Only an Achieved or Abandoned Goal is forgotten, and none that an open Goal
 [waits on](ledger.md#goals): each refusal names the next step
 ([`Proxiima.ForgetRestore.goalForgetAdmission`](ledger.md#forget-and-restore)).
-Whoever works the Goals of its space may do both. A guest may do neither and is
+Whoever works the Goals of its space and writes its Facts may do both
+([`Proxiima.OwnerAuthority.goalForgetAdmitted`](ledger.md#owner-authority)). A
+viewer, who works Goals and writes nothing, and a guest may do neither and are
 answered as for an absent id. While a Goal is forgotten nobody changes its
 grants or publications.
 

@@ -2,8 +2,7 @@
 
 use super::{
     Earlier, NAMED_GOALS, RecallConversations, RecallOutput, RecallReason, RecallSketch,
-    RecallTurn, SaidLater, cut_said, memories_uri, memory_uri, newest_first, start, start_of,
-    truncate_sketch,
+    RecallTurn, SaidLater, cut_said, memories_uri, newest_first, start, start_of, truncate_sketch,
 };
 use crate::embedding::PASSAGE_CHARS;
 use crate::read_models::EARLIER_VERSIONS_MAX;
@@ -75,7 +74,7 @@ impl StoreRecall {
                 turns: found
                     .turns
                     .into_iter()
-                    .map(|turn| turn_of_store(ctx, store, turn))
+                    .map(|turn| turn_of_store(store, turn))
                     .collect(),
                 has_more: found.has_more,
             }),
@@ -150,39 +149,23 @@ fn earlier_of_store(ctx: &ToolCtx, store: u16, is_goal: bool, there: Earlier) ->
     })
 }
 
-fn remote_memory_uri(ctx: &ToolCtx, handle: &str) -> Option<String> {
-    crate::catalog::parse_wire_uuid(handle)
-        .ok()
-        .and_then(|id| memory_uri(ctx, id))
-}
-
-fn remote_goal_guidance(ctx: &ToolCtx, store: u16, remote_uri: Option<&str>) -> Option<String> {
+/// Where to read the Goal `handle` of `store`, for a caller whose token offers
+/// Goal reads: this store has none for it.
+fn read_at_store(ctx: &ToolCtx, store: u16, handle: &str) -> Option<String> {
     const GOAL: &crate::spiice::ResourceContract =
         crate::spiice::spiice0::resource(crate::protocol::resource::GOAL);
-    if !ctx.may_read_resource(GOAL) {
-        return None;
-    }
-    let raw = remote_uri?.strip_prefix("proxiima://goal/")?;
-    let id = crate::catalog::parse_wire_uuid(raw).ok()?;
-    (crate::memory_store_number(id) == store)
-        .then(|| format!("Read at store {store}: proxiima://goal/{id}"))
+    ctx.may_read_resource(GOAL)
+        .then(|| format!("Read at store {store}: proxiima://goal/{handle}"))
 }
 
 fn of_store(ctx: &ToolCtx, store: u16, sketch: RecallSketch) -> RecallSketch {
     let said = sketch.said.iter();
     let is_goal = sketch.kind == EntityKind::Goal;
-    // A remote memory is read here through `proxiima://memory/{id}`; a remote
-    // Goal has no local Goal read and gets guidance to its issuing store when
-    // both stores allow `resource:goal`.
-    let uri = (!is_goal)
-        .then(|| remote_memory_uri(ctx, &sketch.handle))
-        .flatten();
-    let read_at_store = is_goal
-        .then(|| remote_goal_guidance(ctx, store, sketch.uri.as_deref()))
-        .flatten();
     RecallSketch {
-        uri,
-        read_at_store,
+        // A memory of another store is read here as one of this store is.
+        read_at_store: is_goal
+            .then(|| read_at_store(ctx, store, &sketch.handle))
+            .flatten(),
         store: Some(store),
         sketch: truncate_sketch(&sketch.sketch),
         text: sketch.text.as_deref().map(cut_there),
@@ -203,12 +186,9 @@ fn cut_there(text: &str) -> String {
     start(text, PASSAGE_CHARS + MARKS)
 }
 
-fn turn_of_store(ctx: &ToolCtx, store: u16, turn: RecallTurn) -> RecallTurn {
+fn turn_of_store(store: u16, turn: RecallTurn) -> RecallTurn {
     let first_line = |text: String| NextTurn::of(crate::Speaker::User, &text).line;
-    let uri = remote_memory_uri(ctx, &turn.handle);
     RecallTurn {
-        uri,
-        kind: EntityKind::Fact,
         store: Some(store),
         sketch: cut_there(&turn.sketch),
         next_turn: turn
@@ -296,7 +276,6 @@ mod tests {
     fn sketch(store: u16, kind: EntityKind, reason: RecallReason, title: &str) -> RecallSketch {
         RecallSketch {
             handle: crate::new_memory_uuid(store).to_string(),
-            uri: None,
             read_at_store: None,
             store: None,
             space: Some("current".into()),
@@ -486,81 +465,26 @@ mod tests {
         }
     }
 
-    /// Remote memories and turns get locally computed memory URIs when the
-    /// caller's scope allows `resource:memory`; remote Goals never get a local
-    /// URI, and untrusted remote URI/kind fields are ignored.
+    /// A Goal of another store is read at that store, and says so to a caller whose
+    /// token offers Goal reads. A memory of it is read here like any other.
     #[test]
-    fn remote_uris_honor_kind_and_local_resource_scope() {
-        let full = test_ctx();
-        let limited = scoped_ctx(&["core_recall"]);
-
-        let mut memory = sketch(1, EntityKind::Fact, RecallReason::Question, "theirs");
-        memory.uri = Some("proxiima://goal/spoofed".into());
-        let memory_handle = memory.handle.clone();
-
-        let mut goal = sketch(1, EntityKind::Goal, RecallReason::Question, "their goal");
-        let goal_series = crate::new_memory_uuid(1);
-        goal.uri = Some(format!("proxiima://goal/{goal_series}"));
-
-        let mut foreign_goal = sketch(1, EntityKind::Goal, RecallReason::Question, "spoofed goal");
-        foreign_goal.uri = Some(format!("proxiima://goal/{}", crate::new_memory_uuid(2)));
-
-        let turn_handle = crate::new_memory_uuid(1).to_string();
-        let older_turn = serde_json::json!({
-            "handle": turn_handle,
-            "space": "current",
-            "sketch": "said there",
-            "turn": {"speaker": "user", "tool": null, "said_at": null}
-        });
-        let parsed_turn: RecallTurn =
-            serde_json::from_value(older_turn).expect("older turn without uri/kind reads");
-        assert_eq!(parsed_turn.uri, None);
-        assert_eq!(parsed_turn.kind, EntityKind::Fact);
-
-        let turn = RecallTurn {
-            uri: Some("proxiima://goal/spoofed".into()),
-            kind: EntityKind::Goal,
-            ..parsed_turn
+    fn only_a_remote_goal_says_where_it_is_read() {
+        let memory = sketch(1, EntityKind::Fact, RecallReason::Question, "theirs");
+        let goal = sketch(1, EntityKind::Goal, RecallReason::Question, "their goal");
+        let there = format!("Read at store 1: proxiima://goal/{}", goal.handle);
+        let recalled = |ctx: &ToolCtx| {
+            let answer = RecallOutput {
+                sketches: vec![memory.clone(), goal.clone()],
+                ..RecallOutput::empty("current".into())
+            };
+            let matches = StoreRecall::of(ctx, 1, answer, &ASKED)
+                .expect("read")
+                .matches;
+            assert_eq!(matches.memories[0].read_at_store, None);
+            matches.goals[0].read_at_store.clone()
         };
-
-        let remote = || RecallOutput {
-            sketches: vec![memory.clone(), goal.clone(), foreign_goal.clone()],
-            conversations: Some(RecallConversations {
-                turns: vec![turn.clone()],
-                has_more: false,
-            }),
-            ..RecallOutput::empty("current".into())
-        };
-
-        let full_recall = StoreRecall::of(&full, 1, remote(), &ASKED).expect("full");
-        assert_eq!(
-            full_recall.matches.memories[0].uri.as_deref(),
-            Some(format!("proxiima://memory/{memory_handle}").as_str())
-        );
-        assert_eq!(full_recall.matches.memories[0].read_at_store, None);
-        assert_eq!(full_recall.matches.memories[0].kind, EntityKind::Fact);
-        assert_eq!(full_recall.matches.goals[0].uri, None);
-        assert_eq!(
-            full_recall.matches.goals[0].read_at_store.as_deref(),
-            Some(format!("Read at store 1: proxiima://goal/{goal_series}").as_str())
-        );
-        assert_eq!(full_recall.matches.goals[0].kind, EntityKind::Goal);
-        assert_eq!(full_recall.matches.goals[1].uri, None);
-        assert_eq!(full_recall.matches.goals[1].read_at_store, None);
-        let full_turn = &full_recall.conversations.expect("turns").turns[0];
-        assert_eq!(
-            full_turn.uri.as_deref(),
-            Some(format!("proxiima://memory/{turn_handle}").as_str())
-        );
-        assert_eq!(full_turn.kind, EntityKind::Fact);
-
-        let limited_recall = StoreRecall::of(&limited, 1, remote(), &ASKED).expect("limited");
-        assert_eq!(limited_recall.matches.memories[0].uri, None);
-        assert_eq!(limited_recall.matches.goals[0].uri, None);
-        assert_eq!(limited_recall.matches.goals[0].read_at_store, None);
-        let limited_turn = &limited_recall.conversations.expect("turns").turns[0];
-        assert_eq!(limited_turn.uri, None);
-        assert_eq!(limited_turn.kind, EntityKind::Fact);
+        assert_eq!(recalled(&test_ctx()), Some(there));
+        assert_eq!(recalled(&scoped_ctx(&["core_recall"])), None);
     }
 
     const ASKED: RemoteRecall = RemoteRecall {
@@ -640,8 +564,6 @@ mod tests {
         let run = |later_handle: Option<String>| {
             let turn = RecallTurn {
                 handle: own_turn.clone(),
-                uri: None,
-                kind: EntityKind::Fact,
                 store: None,
                 space: "current".into(),
                 written_by: None,
