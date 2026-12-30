@@ -13819,11 +13819,11 @@ Causa — Audience
 
 `∀ (s : Causa.OwnerState) (o : Causa.Owner) (gs : List Causa.Grant) (u : Causa.User) (c : Causa.Capability), (Causa.flattened s o gs).gives u c ↔ Causa.Group.gives o u c ∨ ∃ g, g ∈ gs ∧ g.gives s u c`
 
-✓ **mount mount** (axioms: `propext`, `Quot.sound`): Composition of nested subgroup caps.
+✓ **mount mount** (axioms: `propext`, `Classical.choice`, `Quot.sound`): Composition of nested subgroup caps.
 
 `∀ (g : Causa.Group) (a b : Causa.Role), (g.mount a).mount b = g.mount (a.meet b)`
 
-✓ **mount union** (axioms: `propext`, `Quot.sound`): Distribution of a subgroup cap over a group union.
+✓ **mount union** (axioms: `propext`, `Classical.choice`, `Quot.sound`): Distribution of a subgroup cap over a group union.
 
 `∀ (a b : Causa.Group) (cap : Causa.Role), (a.union b).mount cap = (a.mount cap).union (b.mount cap)`
 
@@ -13879,27 +13879,27 @@ Causa — Authorization
 
 - Definition **request may read**: `Causa.OwnerState → Causa.ForwardingPolicy → Causa.User → Causa.RequestAuthority → Causa.OwnerRef → Causa.AccessKind → Prop`
 
-✓ **forwarding role capped** (axioms: `propext`, `Quot.sound`): A forwarded role is bounded by `Causa.Role.forwardingCap`.
+✓ **forwarding role capped** (axioms: `propext`, `Classical.choice`, `Quot.sound`): A forwarded role is bounded by `Causa.Role.forwardingCap`.
 
 `∀ (s : Causa.OwnerState) (p : Causa.ForwardingPolicy) (r : Causa.User) (c : Causa.VerifiedForwardedOwner) (o : Causa.OwnerRef) (role : Causa.Role), Causa.request_has_role s p r (Causa.RequestAuthority.forwarded c) o role → ∃ x, role = x.meet Causa.Role.forwardingCap`
 
-✓ **forwarding role reads within claim** (axioms: `propext`, `Quot.sound`): A forwarded request reads no memory kind above the read ceiling its credential claims.
+✓ **forwarding role reads within claim** (axioms: `propext`, `Classical.choice`, `Quot.sound`): A forwarded request reads no memory kind above the read ceiling its credential claims.
 
 `∀ (s : Causa.OwnerState) (p : Causa.ForwardingPolicy) (r : Causa.User) (c : Causa.VerifiedForwardedOwner) (o : Causa.OwnerRef) (role : Causa.Role), Causa.request_has_role s p r (Causa.RequestAuthority.forwarded c) o role → ∀ (k : Causa.AccessKind), role.mayRead k → Proxiima.OwnerAuthority.covers c.read k = true`
 
-✓ **forwarding role reads goals within claim** (axioms: `propext`, `Quot.sound`): A forwarded request reads no Goal its credential's Goal claim does not read.
+✓ **forwarding role reads goals within claim** (axioms: `propext`, `Classical.choice`, `Quot.sound`): A forwarded request reads no Goal its credential's Goal claim does not read.
 
 `∀ (s : Causa.OwnerState) (p : Causa.ForwardingPolicy) (r : Causa.User) (c : Causa.VerifiedForwardedOwner) (o : Causa.OwnerRef) (role : Causa.Role), Causa.request_has_role s p r (Causa.RequestAuthority.forwarded c) o role → role.readsGoals → c.goals.canRead = true`
 
-✓ **forwarding role no management** (axioms: `propext`, `Quot.sound`)
+✓ **forwarding role no management** (axioms: `propext`, `Classical.choice`, `Quot.sound`)
 
 `∀ (s : Causa.OwnerState) (p : Causa.ForwardingPolicy) (r : Causa.User) (c : Causa.VerifiedForwardedOwner) (o : Causa.OwnerRef) (role : Causa.Role), Causa.request_has_role s p r (Causa.RequestAuthority.forwarded c) o role → ¬role.manages`
 
-✓ **forwarding role no administration** (axioms: `propext`, `Quot.sound`)
+✓ **forwarding role no administration** (axioms: `propext`, `Classical.choice`, `Quot.sound`)
 
 `∀ (s : Causa.OwnerState) (p : Causa.ForwardingPolicy) (r : Causa.User) (c : Causa.VerifiedForwardedOwner) (o : Causa.OwnerRef) (role : Causa.Role), Causa.request_has_role s p r (Causa.RequestAuthority.forwarded c) o role → ¬role.administers`
 
-✓ **forwarding role no goal work** (axioms: `propext`, `Quot.sound`)
+✓ **forwarding role no goal work** (axioms: `propext`, `Classical.choice`, `Quot.sound`)
 
 `∀ (s : Causa.OwnerState) (p : Causa.ForwardingPolicy) (r : Causa.User) (c : Causa.VerifiedForwardedOwner) (o : Causa.OwnerRef) (role : Causa.Role), Causa.request_has_role s p r (Causa.RequestAuthority.forwarded c) o role → ¬role.worksGoals`
 
@@ -13963,11 +13963,11 @@ Causa — Compliance
 - Premise **memories eq**: memories' = Causa.hardEraseMemoryRows memories target
 - Premise **targets eq**: targets' = Causa.hardEraseMemoryWitnesses targets target
 
-✓ **hard erase memory records kind** (axioms: `propext`)
+✓ **hard erase memory records kind** (axioms: `propext`, `Classical.choice`, `Quot.sound`)
 
 `∀ (memories : Causa.Set Causa.Memory) (goals : Causa.Set Causa.Goal) (targets : Causa.Set Causa.ErasedPinTarget) (target : Causa.Memory) (memories' : Causa.Set Causa.Memory) (targets' : Causa.Set Causa.ErasedPinTarget), Causa.HardEraseMemoryTransition memories goals targets target memories' targets' → Causa.recordedMemoryTargetKind targets' (Causa.memory_t target) (Causa.memory_kind target)`
 
-✓ **hard erase memory result well formed** (axioms: `propext`)
+✓ **hard erase memory result well formed** (axioms: `propext`, `Classical.choice`, `Quot.sound`)
 
 `∀ (memories : Causa.Set Causa.Memory) (goals : Causa.Set Causa.Goal) (targets : Causa.Set Causa.ErasedPinTarget) (target : Causa.Memory) (memories' : Causa.Set Causa.Memory) (targets' : Causa.Set Causa.ErasedPinTarget), Causa.HardEraseMemoryTransition memories goals targets target memories' targets' → Causa.ErasedPinTargetIdUnique targets' ∧ Causa.ErasedTargetsDisjointMemories targets' memories' ∧ Causa.ErasedTargetsDisjointGoals targets' goals`
 
@@ -13987,11 +13987,11 @@ Causa — Compliance
 - Premise **goals eq**: goals' = Causa.hardEraseGoalRows goals target
 - Premise **targets eq**: targets' = Causa.hardEraseGoalWitnesses targets target
 
-✓ **hard erase goal records kind** (axioms: `propext`)
+✓ **hard erase goal records kind** (axioms: `propext`, `Classical.choice`, `Quot.sound`)
 
 `∀ (memories : Causa.Set Causa.Memory) (goals : Causa.Set Causa.Goal) (targets : Causa.Set Causa.ErasedPinTarget) (target : Causa.Goal) (memories' : Causa.Set Causa.Memory) (goals' : Causa.Set Causa.Goal) (targets' : Causa.Set Causa.ErasedPinTarget), Causa.HardEraseGoalTransition memories goals targets target memories' goals' targets' → Causa.recordedGoalTargetExists targets' (Causa.goal_t target)`
 
-✓ **hard erase goal result well formed** (axioms: `propext`)
+✓ **hard erase goal result well formed** (axioms: `propext`, `Classical.choice`, `Quot.sound`)
 
 `∀ (memories : Causa.Set Causa.Memory) (goals : Causa.Set Causa.Goal) (targets : Causa.Set Causa.ErasedPinTarget) (target : Causa.Goal) (memories' : Causa.Set Causa.Memory) (goals' : Causa.Set Causa.Goal) (targets' : Causa.Set Causa.ErasedPinTarget), Causa.HardEraseGoalTransition memories goals targets target memories' goals' targets' → Causa.ErasedPinTargetIdUnique targets' ∧ Causa.ErasedTargetsDisjointMemories targets' memories' ∧ Causa.ErasedTargetsDisjointGoals targets' goals'`
 
@@ -14079,7 +14079,7 @@ Causa — Decisions: the quote of a sentence, over the rule of `Proxiima.Decisio
 
 - Premise **in order**: List.Pairwise (fun before after =\> stepAt before \< stepAt after) Proxiima.Decisions.proofOrder
 
-✓ **one of two writers sees the other** (axioms: `propext`, `Quot.sound`): Of a decision and a turn written at the same time, the one that gets the lock second looks after the first committed, so no sentence is missed by both.
+✓ **one of two writers sees the other** (axioms: `propext`, `Classical.choice`, `Quot.sound`): Of a decision and a turn written at the same time, the one that gets the lock second looks after the first committed, so no sentence is missed by both.
 
 `∀ (decision turn : Causa.Decisions.Writer), decision.stepAt Proxiima.Decisions.ProofStep.commit < turn.stepAt Proxiima.Decisions.ProofStep.holdConversations ∨ turn.stepAt Proxiima.Decisions.ProofStep.commit < decision.stepAt Proxiima.Decisions.ProofStep.holdConversations → decision.stepAt Proxiima.Decisions.ProofStep.commit < turn.stepAt Proxiima.Decisions.ProofStep.lookForNotedSentences ∨ turn.stepAt Proxiima.Decisions.ProofStep.commit < decision.stepAt Proxiima.Decisions.ProofStep.lookForNotedSentences`
 
@@ -14133,7 +14133,7 @@ Causa — Decisions: the quote of a sentence, over the rule of `Proxiima.Decisio
 
 `∀ (time turn start later : Nat) (question : Option (List Nat)), start < later → Causa.Decisions.place time turn start question < Causa.Decisions.place time turn later question`
 
-✓ **only answers stand between** (axioms: `propext`, `Quot.sound`): Every place between a question and an answer that had to move begins with the question's place, so it was moved behind that question too. A rule that puts the answer a fixed distance behind its question breaks this: a later sentence of the question's turn then stands between the two.
+✓ **only answers stand between** (axioms: `propext`, `Classical.choice`, `Quot.sound`): Every place between a question and an answer that had to move begins with the question's place, so it was moved behind that question too. A rule that puts the answer a fixed distance behind its question breaks this: a later sentence of the question's turn then stands between the two.
 
 `∀ (time turn start : Nat) (question between : List Nat), ¬question < [time, turn, start] → question < between → between < Causa.Decisions.place time turn start (some question) → question <+: between`
 
@@ -14141,23 +14141,23 @@ Causa — Decisions: the quote of a sentence, over the rule of `Proxiima.Decisio
 
 - Definition **in order**: The sentences a version lists, by the place each has from its write on (`place`, and the slot where two have one place).
 
-✓ **in order sorted** (axioms: `propext`, `Quot.sound`)
+✓ **in order sorted** (axioms: `propext`, `Classical.choice`, `Quot.sound`)
 
 `∀ {Slot : Type} (place : Slot → Nat) (listed : List Slot), List.Pairwise (fun a b => place a ≤ place b) (Causa.Decisions.inOrder place listed)`
 
-✓ **every read is in the order said** (axioms: `propext`, `Quot.sound`): Whoever reads a decision reads it in the order said, whatever the group has now and had before.
+✓ **every read is in the order said** (axioms: `propext`, `Classical.choice`, `Quot.sound`): Whoever reads a decision reads it in the order said, whatever the group has now and had before.
 
 `∀ {Slot : Type} (place : Slot → Nat) (row : Slot → Proxiima.Decisions.Sentence) (listed : List Slot), List.Pairwise (fun a b => place a ≤ place b) (Causa.Decisions.readOf row (Causa.Decisions.inOrder place listed))`
 
 - Definition **numbers**: The numbers a holder stores with the sentences it has. They follow from the places and are never an input.
 
-✓ **a withheld sentence moves no number** (axioms: `propext`, `Quot.sound`): What the group holds is the same without a withheld sentence, wherever that stands.
+✓ **a withheld sentence moves no number** (axioms: `propext`, `Classical.choice`, `Quot.sound`): What the group holds is the same without a withheld sentence, wherever that stands.
 
 `∀ {Slot : Type} (place : Slot → Nat), (∀ (a b : Slot), place a = place b → a = b) → ∀ (row : Slot → Proxiima.Decisions.Sentence) (slot : Slot), row slot = Proxiima.Decisions.Sentence.blank → ∀ (listed : List Slot), Causa.Decisions.numbers place row (slot :: listed) = Causa.Decisions.numbers place row listed`
 
 - Definition **standing**: What the rows of a group stand by when they are numbered again, in the order of the numbers they have. A row whose sayer was erased with the original has no place, and stands behind the last one before it that has one.
 
-✓ **a row without a place keeps its order** (axioms: `propext`, `Quot.sound`): Nothing turns round when a row has no place any more: what the rows are sorted by rises along the numbers they have, and a sort leaves equals as they were.
+✓ **a row without a place keeps its order** (axioms: `propext`, `Classical.choice`, `Quot.sound`): Nothing turns round when a row has no place any more: what the rows are sorted by rises along the numbers they have, and a sort leaves equals as they were.
 
 `∀ (last : Nat) (numbered : List (Option Nat)), List.Pairwise (fun x1 x2 => x1 ≤ x2) (last :: List.filterMap id numbered) → List.Pairwise (fun x1 x2 => x1 ≤ x2) (last :: Causa.Decisions.standing last numbered)`
 
@@ -14181,11 +14181,11 @@ Causa — Decisions: the quote of a sentence, over the rule of `Proxiima.Decisio
 
 - Definition **read**: What the holder reads.
 
-✓ **a join gives nothing** (axioms: `propext`, `Quot.sound`): A correction that joins gives none of its sentences by that.
+✓ **a join gives nothing** (axioms: `propext`, `Classical.choice`, `Quot.sound`): A correction that joins gives none of its sentences by that.
 
 `∀ {Slot : Type} [inst : DecidableEq Slot] (kept : Causa.Decisions.Kept Slot) (new : List Slot) (slot : Slot), slot ∈ new → ¬slot ∈ (Causa.Decisions.after kept (Causa.Decisions.Act.join new)).read`
 
-✓ **a take back is read no more** (axioms: `propext`, `Quot.sound`): What is taken back is read no more.
+✓ **a take back is read no more** (axioms: `propext`, `Classical.choice`, `Quot.sound`): What is taken back is read no more.
 
 `∀ {Slot : Type} [inst : DecidableEq Slot] (kept : Causa.Decisions.Kept Slot) (slot : Slot), ¬slot ∈ (Causa.Decisions.after kept (Causa.Decisions.Act.takeBack slot)).read`
 
@@ -14197,7 +14197,7 @@ Causa — Decisions: the quote of a sentence, over the rule of `Proxiima.Decisio
 
 `∀ {Slot : Type} [inst : DecidableEq Slot] (kept : Causa.Decisions.Kept Slot) (acts : List (Causa.Decisions.Act Slot)), (List.foldl Causa.Decisions.after kept acts).place = kept.place`
 
-✓ **no sequence changes the order said** (axioms: `propext`, `Quot.sound`): After any sequence of acts, by whoever and however often, the holder reads in the order the sentences were written in.
+✓ **no sequence changes the order said** (axioms: `propext`, `Classical.choice`, `Quot.sound`): After any sequence of acts, by whoever and however often, the holder reads in the order the sentences were written in.
 
 `∀ {Slot : Type} [inst : DecidableEq Slot] (kept : Causa.Decisions.Kept Slot) (acts : List (Causa.Decisions.Act Slot)), List.Pairwise (fun a b => kept.place a ≤ kept.place b) (List.foldl Causa.Decisions.after kept acts).read`
 
@@ -14762,7 +14762,7 @@ Causa — Migrations
 
 - Definition **purge retry delay**: Retry delay in whole units with a capped exponent and a configured ceiling.
 
-✓ **purge retry delay saturates** (axioms: `propext`, `Quot.sound`): Additional failures past the exponent cap do not increase the delay.
+✓ **purge retry delay saturates** (axioms: `propext`, `Classical.choice`, `Quot.sound`): Additional failures past the exponent cap do not increase the delay.
 
 `∀ (attempts base ceiling : Nat), Proxiima.ObjectMaintenance.purgeBackoffExponentMax ≤ attempts → Causa.purgeRetryDelay attempts base ceiling = Causa.purgeRetryDelay Proxiima.ObjectMaintenance.purgeBackoffExponentMax base ceiling`
 
@@ -14770,11 +14770,11 @@ Causa — Migrations
 
 - Definition **key set**: Keys, each once.
 
-✓ **mem key set** (axioms: `propext`, `Quot.sound`)
+✓ **mem key set** (axioms: `propext`, `Classical.choice`, `Quot.sound`)
 
 `∀ {key : Nat × Nat} {keys : List (Nat × Nat)}, key ∈ Causa.keySet keys ↔ key ∈ keys`
 
-✓ **key set nodup** (axioms: `propext`, `Quot.sound`)
+✓ **key set nodup** (axioms: `propext`, `Classical.choice`, `Quot.sound`)
 
 `∀ (keys : List (Nat × Nat)), (Causa.keySet keys).Nodup`
 
@@ -14784,7 +14784,7 @@ Causa — Migrations
 
 `∀ (receipts : List Causa.Receipt) (leaves : Causa.Receipt → Bool) (survivor : Causa.Receipt), survivor ∈ receipts → leaves survivor = false → ¬survivor.key ∈ Causa.release receipts leaves`
 
-✓ **the last release owes once** (axioms: `propext`, `Quot.sound`): An object is owed exactly when its last claiming receipts leave, and once even when several leave together.
+✓ **the last release owes once** (axioms: `propext`, `Classical.choice`, `Quot.sound`): An object is owed exactly when its last claiming receipts leave, and once even when several leave together.
 
 `∀ (receipts : List Causa.Receipt) (leaves : Causa.Receipt → Bool) (key : Nat × Nat), (Causa.release receipts leaves).Nodup ∧ (key ∈ Causa.release receipts leaves ↔ (∃ r, r ∈ receipts ∧ leaves r = true ∧ r.key = key) ∧ ∀ (s : Causa.Receipt), s ∈ receipts → leaves s = false → s.key ≠ key)`
 
@@ -14798,11 +14798,11 @@ Causa — Migrations
 
 - Definition **completion debt**: The debt a completion owes: its own object, once it mounted another payload.
 
-✓ **settle keeps identity** (axioms: `propext`, `Quot.sound`)
+✓ **settle keeps identity** (axioms: `propext`, `Classical.choice`, `Quot.sound`)
 
 `∀ {held : List Causa.Receipt} {p done : Causa.Receipt} {proposal : Causa.ReuseProposal}, Causa.settleReuse held p proposal = some done → done.id = p.id ∧ done.owner = p.owner ∧ done.store = p.store ∧ done.blob = p.blob ∧ (done.mint = p.mint ∨ ∃ r, r ∈ held ∧ r.owner = p.owner ∧ r.store = p.store ∧ r.mint = done.mint)`
 
-✓ **complete keeps identity** (axioms: `propext`, `Quot.sound`)
+✓ **complete keeps identity** (axioms: `propext`, `Classical.choice`, `Quot.sound`)
 
 `∀ (held : List Causa.Receipt) (p : Causa.Receipt) (proposal : Causa.ReuseProposal), have done := Causa.complete held p proposal; done.id = p.id ∧ done.owner = p.owner ∧ done.store = p.store ∧ done.blob = p.blob ∧ (done.mint = p.mint ∨ ∃ r, r ∈ held ∧ r.owner = p.owner ∧ r.store = p.store ∧ r.mint = done.mint)`
 
@@ -14814,11 +14814,11 @@ Causa — Migrations
 
 `∀ (held : List Causa.Receipt) (p : Causa.Receipt) (proposal : Causa.ReuseProposal), p.completed = true → Causa.complete held p proposal = p ∧ Causa.completionDebt p (Causa.complete held p proposal) = []`
 
-✓ **reuse adds no owner** (axioms: `propext`, `Quot.sound`): A completion mounts only a payload a receipt of the same owner already holds in the same store: reuse adds no owner to an object.
+✓ **reuse adds no owner** (axioms: `propext`, `Classical.choice`, `Quot.sound`): A completion mounts only a payload a receipt of the same owner already holds in the same store: reuse adds no owner to an object.
 
 `∀ (held : List Causa.Receipt) (p : Causa.Receipt) (proposal : Causa.ReuseProposal), (Causa.complete held p proposal).mint = p.mint ∨ ∃ r, r ∈ held ∧ r.owner = p.owner ∧ r.store = p.store ∧ r.mint = (Causa.complete held p proposal).mint`
 
-✓ **reuse keeps charges** (axioms: `propext`, `Quot.sound`): Reuse keeps what quota counts: the receipt's id, owner, store and cited file are those of a completion with its own object.
+✓ **reuse keeps charges** (axioms: `propext`, `Classical.choice`, `Quot.sound`): Reuse keeps what quota counts: the receipt's id, owner, store and cited file are those of a completion with its own object.
 
 `∀ (held : List Causa.Receipt) (p : Causa.Receipt) (proposal : Causa.ReuseProposal), have done := Causa.complete held p proposal; done.id = p.id ∧ done.owner = p.owner ∧ done.store = p.store ∧ done.blob = p.blob`
 
@@ -14845,7 +14845,7 @@ Causa — Operators
 - Premise **memory inputs**: ∀ (out : Causa.Memory), out ∈ inv.outputMemories → ∀ (inp : Causa.Memory), inp ∈ inv.inputs → Causa.memory\_t inp ∈ Causa.memory\_origins out
 - Premise **goal inputs**: ∀ (g : Causa.Goal), g ∈ inv.outputGoals → ∀ (inp : Causa.Memory), inp ∈ inv.inputs → Causa.memory\_t inp ∈ Causa.goal\_evidence g
 
-✓ **operator memory output not fact** (axioms: `propext`)
+✓ **operator memory output not fact** (axioms: `propext`, `Classical.choice`, `Quot.sound`)
 
 `∀ (inv : Causa.OperatorInvocation) (m : Causa.Memory), Causa.InvocationShapeValid inv → m ∈ inv.outputMemories → Causa.memory_kind m ≠ Proxiima.Memory.Kind.Fact`
 
@@ -14895,7 +14895,7 @@ Causa — Owner
 
 - Definition **join**: The union of capabilities used to combine membership paths.
 
-✓ **meet capped** (axioms: `propext`, `Quot.sound`): Preservation of capability bounds under a role cap.
+✓ **meet capped** (axioms: `propext`, `Classical.choice`, `Quot.sound`): Preservation of capability bounds under a role cap.
 
 `∀ (x cap : Causa.Role), ((x.meet cap).worksGoals → cap.worksGoals) ∧ ((x.meet cap).administers → cap.administers) ∧ ((x.meet cap).manages → cap.manages)`
 
@@ -14915,15 +14915,15 @@ Causa — Owner
 
 `∀ {x y : Causa.Role}, x.read = y.read → x.write = y.write → x.goals = y.goals → x.administer = y.administer → x.manage = y.manage → x = y`
 
-✓ **meet comm** (axioms: `propext`, `Quot.sound`)
+✓ **meet comm** (axioms: `propext`, `Classical.choice`, `Quot.sound`)
 
 `∀ (x y : Causa.Role), x.meet y = y.meet x`
 
-✓ **meet assoc** (axioms: `propext`, `Quot.sound`)
+✓ **meet assoc** (axioms: `propext`, `Classical.choice`, `Quot.sound`)
 
 `∀ (x y z : Causa.Role), (x.meet y).meet z = x.meet (y.meet z)`
 
-✓ **meet join distrib** (axioms: `propext`, `Quot.sound`): Distributivity of a role cap over a membership join.
+✓ **meet join distrib** (axioms: `propext`, `Classical.choice`, `Quot.sound`): Distributivity of a role cap over a membership join.
 
 `∀ (x y z : Causa.Role), x.meet (y.join z) = (x.meet y).join (x.meet z)`
 
@@ -14957,7 +14957,7 @@ Causa — Principles
 
 `∀ (m : Causa.Memory), Causa.memory_kind m = Proxiima.Memory.Kind.Fact → Causa.memory_origins m = []`
 
-✓ **principle 2 derivation goes up and grounds in facts** (axioms: `propext`): Principle 2 — The layering and grounding of derived Memory.
+✓ **principle 2 derivation goes up and grounds in facts** (axioms: `propext`, `Classical.choice`, `Quot.sound`): Principle 2 — The layering and grounding of derived Memory.
 
 `∀ (memories : Causa.Set Causa.Memory) (goals : Causa.Set Causa.Goal) (heads : Causa.Set Causa.MemoryHead), Causa.MemoryGraphValid memories goals heads → ∀ (m : Causa.Memory), m ∈ memories → Causa.GroundsInFact memories m ∧ (Causa.memory_kind m = Proxiima.Memory.Kind.Abstraction → ∀ (id : Causa.MemoryId), id ∈ Causa.memory_origins m → Causa.pinKindFactOrAbstraction memories id) ∧ (Causa.memory_kind m = Proxiima.Memory.Kind.Perspective → Causa.memory_origins m = [] ∨ ∀ (id : Causa.MemoryId), id ∈ Causa.memory_origins m → Causa.pinKindIs memories id Proxiima.Memory.Kind.Abstraction)`
 
@@ -14965,11 +14965,11 @@ Causa — Principles
 
 `∀ (s : Causa.OwnerState) (o : Causa.Owner) (gs : List Causa.Grant) (u : Causa.User) (c : Causa.Capability), (Causa.flattened s o gs).gives u c ↔ Causa.Group.gives o u c ∨ ∃ g, g ∈ gs ∧ g.gives s u c`
 
-✓ **principle 4 the field fixes the kind** (axioms: `propext`): Each relationship field fixes its target kind (`Proxiima.Edges.pinField`).
+✓ **principle 4 the field fixes the kind** (axioms: `propext`, `Classical.choice`, `Quot.sound`): Each relationship field fixes its target kind (`Proxiima.Edges.pinField`).
 
 `∀ (memories : Causa.Set Causa.Memory) (goals : Causa.Set Causa.Goal) (heads : Causa.Set Causa.MemoryHead), Causa.MemoryGraphValid memories goals heads → ∀ (m : Causa.Memory), m ∈ memories → (∀ (id : Causa.MemoryId), id ∈ Causa.memory_reference_ids m → Causa.pinExists memories id) ∧ (∀ (g : Causa.Goal), g ∈ goals → ¬Causa.goal_t g ∈ Causa.memory_reference_ids m) ∧ ∀ (id : Causa.GoalId), id ∈ Causa.memory_goal_refs m → Causa.goalReferenceTargetExists goals id`
 
-✓ **principle 5 no transition retargets a pin** (axioms: `propext`): Principle 5 — Stability of pin targets through forgetting and erasure.
+✓ **principle 5 no transition retargets a pin** (axioms: `propext`, `Classical.choice`, `Quot.sound`): Principle 5 — Stability of pin targets through forgetting and erasure.
 
 `(∀ (memories : Causa.Set Causa.Memory) (forgottenId : Causa.MemoryId) (m' : Causa.Memory), m' ∈ Causa.forgetIn memories forgottenId → ∃ m, m ∈ memories ∧ Causa.memory_t m' = Causa.memory_t m ∧ Causa.memory_handle m' = Causa.memory_handle m ∧ Causa.derivePins m' = Causa.derivePins m) ∧ ∀ (memories : Causa.Set Causa.Memory) (goals : Causa.Set Causa.Goal) (targets : Causa.Set Causa.ErasedPinTarget) (target : Causa.Memory) (memories' : Causa.Set Causa.Memory) (targets' : Causa.Set Causa.ErasedPinTarget), Causa.HardEraseMemoryTransition memories goals targets target memories' targets' → ∀ (m' : Causa.Memory), m' ∈ memories' → m' ∈ memories ∧ Causa.memory_t m' ≠ Causa.memory_t target`
 
@@ -14981,11 +14981,11 @@ Causa — Principles
 
 `∀ (memories : Causa.Set Causa.Memory) (m : Causa.Memory) (reads : List Causa.MemoryId), Causa.GroundsInFact memories m ↔ Causa.GroundsInFact memories { handle := m.handle, t := m.t, kind := m.kind, owner := m.owner, writer := m.writer, origins := m.origins, refs := m.refs, goal_refs := m.goal_refs, guided_by := m.guided_by, forked_from := m.forked_from, reads := reads, blob_id := m.blob_id, content_id := m.content_id, tick := m.tick, forgotten := m.forgotten, guided_by_only_perspective := ⋯, fact_origins_empty := ⋯, blob_kind_admitted := ⋯ }`
 
-✓ **principle 8 a goal never grounds** (axioms: `propext`): Principle 8 — Goal intent is outside Memory grounding.
+✓ **principle 8 a goal never grounds** (axioms: `propext`, `Classical.choice`, `Quot.sound`): Principle 8 — Goal intent is outside Memory grounding.
 
 `∀ (memories : Causa.Set Causa.Memory) (goals : Causa.Set Causa.Goal) (heads : Causa.Set Causa.MemoryHead), Causa.MemoryGraphValid memories goals heads → ∀ (m : Causa.Memory), m ∈ memories → (∀ (g : Causa.Goal), g ∈ goals → ¬Causa.goal_t g ∈ Causa.memory_origins m) ∧ (Causa.memory_kind m = Proxiima.Memory.Kind.Perspective → ∀ (id : Causa.GoalId), id ∈ Causa.memory_guided_by m → ¬id ∈ Causa.memory_origins m)`
 
-✓ **principle 9 reflective goal observation grounds** (axioms: `propext`): Principle 9 — A Goal observed in an admitted Fact resolves in Goal space without entering Memory origins, and any admitted derivation chained through that Fact grounds in Facts.
+✓ **principle 9 reflective goal observation grounds** (axioms: `propext`, `Classical.choice`, `Quot.sound`): Principle 9 — A Goal observed in an admitted Fact resolves in Goal space without entering Memory origins, and any admitted derivation chained through that Fact grounds in Facts.
 
 `∀ (memories : Causa.Set Causa.Memory) (goals : Causa.Set Causa.Goal) (heads : Causa.Set Causa.MemoryHead), Causa.MemoryGraphValid memories goals heads → ∀ (f : Causa.Memory) (goal_id : Causa.GoalId), goal_id ∈ Causa.memory_goal_refs f → ∀ (m : Causa.Memory), Causa.GroundsThroughFact memories f m → m ∈ memories ∧ (∃ g, g ∈ goals ∧ Causa.goal_t g = goal_id ∧ ∀ (n : Causa.Memory), n ∈ memories → ¬Causa.goal_t g ∈ Causa.memory_origins n) ∧ Causa.GroundsInFact memories m`
 
@@ -15038,7 +15038,7 @@ Causa — Provenance grounding
 - Premise **evidence**: Causa.RetainedGoalEvidenceValid goals memories targets
 - Premise **terminal close**: Causa.RetainedGoalTerminalCloseFactValid goals memories targets
 
-✓ **grounding wf** (axioms: `propext`)
+✓ **grounding wf** (axioms: `propext`, `Classical.choice`, `Quot.sound`)
 
 `∀ (memories : Causa.Set Causa.Memory) (goals : Causa.Set Causa.Goal) (heads : Causa.Set Causa.MemoryHead), Causa.MemoryGraphValid memories goals heads → WellFounded fun lo hi => Causa.pinFromInTable memories hi lo`
 
@@ -15050,15 +15050,15 @@ Causa — Provenance grounding
 
 `∀ (memories : Causa.Set Causa.Memory) (leaf m : Causa.Memory), Causa.GroundsThroughFact memories leaf m → Causa.GroundsInFact memories m`
 
-✓ **memory grounds in facts** (axioms: `propext`)
+✓ **memory grounds in facts** (axioms: `propext`, `Classical.choice`, `Quot.sound`)
 
 `∀ (memories : Causa.Set Causa.Memory) (goals : Causa.Set Causa.Goal) (heads : Causa.Set Causa.MemoryHead), Causa.MemoryGraphValid memories goals heads → ∀ (m : Causa.Memory), m ∈ memories → Causa.GroundsInFact memories m`
 
-✓ **perspective has provenance** (axioms: `propext`)
+✓ **perspective has provenance** (axioms: `propext`, `Classical.choice`, `Quot.sound`)
 
 `∀ (memories : Causa.Set Causa.Memory) (goals : Causa.Set Causa.Goal) (heads : Causa.Set Causa.MemoryHead), Causa.MemoryGraphValid memories goals heads → ∀ (m : Causa.Memory), m ∈ memories → Causa.memory_kind m = Proxiima.Memory.Kind.Perspective → Causa.memory_origins m ≠ [] ∨ Causa.memory_refs m ≠ []`
 
-✓ **guidance does not ground** (axioms: `propext`)
+✓ **guidance does not ground** (axioms: `propext`, `Classical.choice`, `Quot.sound`)
 
 `∀ (memories : Causa.Set Causa.Memory) (goals : Causa.Set Causa.Goal) (heads : Causa.Set Causa.MemoryHead), Causa.MemoryGraphValid memories goals heads → ∀ (p : Causa.Memory), p ∈ memories → Causa.memory_kind p = Proxiima.Memory.Kind.Perspective → ∀ (goal_id : Causa.GoalId), goal_id ∈ Causa.memory_guided_by p → ¬goal_id ∈ Causa.memory_origins p`
 
@@ -15110,11 +15110,11 @@ Causa — Schema evolution
 
 - Definition **pin target exists**: A pin resolves to an admission or erase witness in its own identity space.
 
-✓ **schema migration pins resolve** (axioms: `propext`): Every Memory and Goal pin in the retained migration graph resolves in its identity space and avoids removed identities.
+✓ **schema migration pins resolve** (axioms: `propext`, `Classical.choice`, `Quot.sound`): Every Memory and Goal pin in the retained migration graph resolves in its identity space and avoids removed identities.
 
 `∀ (migration : Causa.SchemaMigrationWitness), (∀ (m : Causa.Memory), m ∈ migration.newMemories → ∀ (role : Proxiima.Edges.PinField) (id : Causa.Id), id ∈ (Causa.memoryMigrationPins m role).ids → migration.pinTargetExists id (Causa.memoryMigrationPins m role).target ∧ ¬id ∈ migration.removedIdentities (Causa.memoryMigrationPins m role).target) ∧ ∀ (g : Causa.Goal), g ∈ migration.newGoals → ∀ (role : Proxiima.SchemaEvolution.GoalPinRole) (id : Causa.Id), id ∈ (Causa.goalMigrationPins g role).ids → migration.pinTargetExists id (Causa.goalMigrationPins g role).target ∧ ¬id ∈ migration.removedIdentities (Causa.goalMigrationPins g role).target`
 
-✓ **schema migration validates retained store** (axioms: `propext`)
+✓ **schema migration validates retained store** (axioms: `propext`, `Classical.choice`, `Quot.sound`)
 
 `∀ (migration : Causa.SchemaMigrationWitness), Causa.RetainedCommittedStoreValid migration.newMemories migration.newGoals migration.newHeads migration.retainedTargets`
 
@@ -15134,7 +15134,7 @@ Causa — Schema evolution
 
 - Definition **read at**: The evidence a read shows at the version in position `k` of a target series (`replayEvidence` up to it).
 
-✓ **filter map get elem? range** (axioms: `propext`, `Quot.sound`)
+✓ **filter map get elem? range** (axioms: `propext`, `Classical.choice`, `Quot.sound`)
 
 `∀ {α : Type} (l : List α), List.filterMap (fun i => l[i]?) (List.range l.length) = l`
 
@@ -15246,11 +15246,11 @@ Causa — Schema evolution
 
 `Causa.replayEvidence Causa.SplitSeries.setThenStart = [1]`
 
-✓ **parted versions read no evidence** (axioms: `propext`): The hole: with its versions parted, the start is the head of its own series and reads no evidence.
+✓ **parted versions read no evidence** (axioms: `propext`, `Classical.choice`): The hole: with its versions parted, the start is the head of its own series and reads no evidence.
 
 `Causa.readAt Causa.SplitSeries.sources Causa.SplitSeries.partedVersions 11 0 = []`
 
-✓ **not every placement keeps every read** (axioms: `propext`): The wrong decision, shown false: not every placement keeps every read.
+✓ **not every placement keeps every read** (axioms: `propext`, `Classical.choice`): The wrong decision, shown false: not every placement keeps every read.
 
 `¬∀ (plan : List Causa.PlacedVersion) (p : Causa.PlacedVersion), p ∈ plan → Causa.readAt Causa.SplitSeries.sources plan p.series p.version = Causa.replayEvidence (List.take (p.version + 1) (Causa.SplitSeries.sources p.fromSeries))`
 
@@ -15262,15 +15262,15 @@ Causa — Schema evolution
 
 `Causa.admitsGoalPlacement Causa.SplitSeries.lengths Causa.SplitSeries.movedWhole = true`
 
-✓ **a series split whole is admitted** (axioms: `propext`): The rule does not refuse a split: a series copied whole into two successors is admitted, and each successor's head reads the evidence.
+✓ **a series split whole is admitted** (axioms: `propext`, `Classical.choice`): The rule does not refuse a split: a series copied whole into two successors is admitted, and each successor's head reads the evidence.
 
 `Causa.admitsGoalPlacement Causa.SplitSeries.lengths Causa.SplitSeries.splitWhole = true ∧ Causa.readAt Causa.SplitSeries.sources Causa.SplitSeries.splitWhole 10 1 = [1] ∧ Causa.readAt Causa.SplitSeries.sources Causa.SplitSeries.splitWhole 11 1 = [1]`
 
-✓ **versions that change places are refused** (axioms: `propext`): Versions that change places are refused: the start would read nothing.
+✓ **versions that change places are refused** (axioms: `propext`, `Classical.choice`): Versions that change places are refused: the start would read nothing.
 
 `Causa.admitsGoalPlacement Causa.SplitSeries.lengths Causa.SplitSeries.changedPlaces = false ∧ Causa.readAt Causa.SplitSeries.sources Causa.SplitSeries.changedPlaces 10 0 = []`
 
-✓ **mixed series are refused** (axioms: `propext`): Two Goals in one series are refused: the started Goal would read the other Goal's evidence.
+✓ **mixed series are refused** (axioms: `propext`, `Classical.choice`): Two Goals in one series are refused: the started Goal would read the other Goal's evidence.
 
 `Causa.admitsGoalPlacement Causa.SplitSeries.lengths Causa.SplitSeries.mixedSeries = false ∧ Causa.readAt Causa.SplitSeries.sources Causa.SplitSeries.mixedSeries 10 2 = [2]`
 
@@ -15280,7 +15280,7 @@ Causa — Schema evolution
 
 `Causa.replayEvidence [Causa.SplitSeries.carriedRow [1] (Causa.versionOf Proxiima.Goals.Event.start [1] none)] = [1] ∧ (Causa.SplitSeries.carriedRow [1] (Causa.versionOf Proxiima.Goals.Event.start [1] none)).declared ≠ (Causa.versionOf Proxiima.Goals.Event.start [1] none).declared`
 
-✓ **a part that starts by revising keeps its read and is refused** (axioms: `propext`): The rule refuses more than the evidence alone needs: a series parted at a version that revises keeps every read. Such a part still starts a series without a set or decompose, the premise of `decoded_first_row_replays_as_stated`.
+✓ **a part that starts by revising keeps its read and is refused** (axioms: `propext`, `Classical.choice`): The rule refuses more than the evidence alone needs: a series parted at a version that revises keeps every read. Such a part still starts a series without a set or decompose, the premise of `decoded_first_row_replays_as_stated`.
 
 `have revised := fun x => [Causa.versionOf Proxiima.Goals.Event.set [] (some [1]), Causa.versionOf Proxiima.Goals.Event.modify [1] (some [2])]; Causa.readAt revised Causa.SplitSeries.partedVersions 11 0 = Causa.replayEvidence (revised 0) ∧ Causa.admitsGoalPlacement (fun s => (revised s).length) Causa.SplitSeries.partedVersions = false`
 
@@ -15314,7 +15314,7 @@ Causa — Schema evolution
 
 `Causa.EvidencePins.reads (Causa.evolvedStoredRows Causa.EvidencePins.setThenStart [[], []]) = [[], []]`
 
-✓ **not every pin list keeps every read** (axioms: `propext`, `Quot.sound`): The wrong decision, shown false: not every pin list a plan supplies keeps the reads.
+✓ **not every pin list keeps every read** (axioms: `propext`, `Classical.choice`, `Quot.sound`): The wrong decision, shown false: not every pin list a plan supplies keeps the reads.
 
 `¬∀ (pins : List (List Nat)), pins.length = 2 → Causa.Follows Causa.EvidencePins.untouched (Causa.replayEvidence (List.map Causa.decodeRow Causa.EvidencePins.setThenStart)) (Causa.replayEvidence (List.map Causa.decodeRow (Causa.evolvedStoredRows Causa.EvidencePins.setThenStart pins)))`
 
@@ -15368,13 +15368,13 @@ Causa — Schema evolution
 
 - Definition **copied mark row**: The runner before #847: the stored row keeps its source's cleared mark, whatever became of its pins.
 
-✓ **with a copied mark replaced evidence returns** (axioms: `propext`, `Quot.sound`): With the mark copied, the emptied modify reads as silent and the evidence it replaced is in force again: a read shows handle 1, which no memory of the earlier read leads to.
+✓ **with a copied mark replaced evidence returns** (axioms: `propext`, `Classical.choice`, `Quot.sound`): With the mark copied, the emptied modify reads as silent and the evidence it replaced is in force again: a read shows handle 1, which no memory of the earlier read leads to.
 
 `Causa.EvidencePins.reads (List.zipWith Causa.EvidencePins.copiedMarkRow Causa.EvidencePins.setModifyStart [[1], [], []]) = [[1], [1], [1]] ∧ ¬Causa.Follows Causa.EvidencePins.readmitted (Causa.replayEvidence (List.map Causa.decodeRow Causa.EvidencePins.setModifyStart)) (Causa.replayEvidence (List.map Causa.decodeRow (List.zipWith Causa.EvidencePins.copiedMarkRow Causa.EvidencePins.setModifyStart [[1], [], []])))`
 
 ## Transport timing
 
-✓ **heartbeat before idle** (axioms: `propext`, `Quot.sound`): A positive idle timeout strictly above the progress floor admits a heartbeat before the deadline.
+✓ **heartbeat before idle** (axioms: `propext`, `Classical.choice`, `Quot.sound`): A positive idle timeout strictly above the progress floor admits a heartbeat before the deadline.
 
 `∀ (idle floor cadence : Nat), floor < idle → max floor (min cadence (idle / 2)) < idle`
 
@@ -15404,7 +15404,7 @@ Causa — Turns shown once
 
 - Definition **shown turn**: The turn that stands for its copies is the one stored first, by admission.
 
-✓ **shown is stored first** (axioms: `propext`, `Quot.sound`): No copy was stored before the turn that stands for them.
+✓ **shown is stored first** (axioms: `propext`, `Classical.choice`, `Quot.sound`): No copy was stored before the turn that stands for them.
 
 `∀ (first : Nat) (copies : List Nat), Causa.shownTurn first copies ≤ first ∧ ∀ (c : Nat), c ∈ copies → Causa.shownTurn first copies ≤ c`
 
@@ -15424,11 +15424,11 @@ Causa — Turns shown once
 
 - Definition **update**: Apply an update aimed at the stored generation under `Proxiima.Search.metadataLands`.
 
-✓ **lands iff newer** (axioms: `propext`, `Quot.sound`): An update lands exactly when its revision is newer than the stored one.
+✓ **lands iff newer** (axioms: `propext`, `Classical.choice`, `Quot.sound`): An update lands exactly when its revision is newer than the stored one.
 
 `∀ (incoming stored : Nat), Proxiima.Search.metadataLands Proxiima.Search.Compared.same (Causa.compared incoming stored) = true ↔ stored < incoming`
 
-✓ **update eq** (axioms: `propext`, `Quot.sound`): An update replaces the field exactly when its revision is newer.
+✓ **update eq** (axioms: `propext`, `Classical.choice`, `Quot.sound`): An update replaces the field exactly when its revision is newer.
 
 `∀ {α : Type} (stored incoming : Causa.Revised α), stored.update incoming = if stored.revision < incoming.revision then incoming else stored`
 
