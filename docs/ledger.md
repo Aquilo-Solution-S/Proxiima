@@ -388,7 +388,7 @@
 - loopbackHttp
 - other
 
-**Bootstrap url**: The URL boundary checked before reading the subject map or opening storage.
+**Bootstrap url**: The URL boundary checked before opening storage.
 
 - publicUrl
 - issuer
@@ -398,11 +398,10 @@
 
 - audience
 - publicUrl
-- subjectMap
+- admission
 - keyUri
 - inlineKeys
 - timeout
-- subjects
 - strictType
 
 **Key source**: The source of the public verification keys.
@@ -431,9 +430,11 @@
 
 **Subject allowlist setting**: The configured subject allowlist at settings intake.
 
-- omitted
-- empty
-- populated
+- omitted: Not set.
+- empty: Set, and naming no login.
+- populated: Naming single logins.
+- everyone: The mark for everyone the issuer signs in, on its own.
+- everyoneBesideOthers: That mark beside single logins.
 
 **Party check**: The presented authorized party after reading the validated token's audience and exact nonempty route allowset.
 
@@ -497,7 +498,7 @@
 - ingest
 - editor
 
-**Forwarding check**: A forwarded request keeps its subject, verifies owner agreement and resolves only the claim's registered personal or group owner at the configured capped role, read no higher than its claimed ceiling and its claimed Goal access. The owner erase and content routes alone also take an owner the registry does not hold, at no role: `ownerEraseForwardingChecks`.
+**Forwarding check**: A forwarded request keeps its subject, verifies owner agreement and resolves only the claim's registered personal or group owner at the configured capped role, read no higher than its claimed ceiling and its claimed Goal access. A call for an owner the registry does not hold registers them first where the credential says what they are (`Proxiima.OwnerAuthority.forwardedRegistration`). The owner erase and content routes register nobody, and they alone also take an owner the registry does not hold, at no role: `ownerEraseForwardingChecks`.
 
 - verifiedIdentityAndWriter
 - exactOwner
@@ -649,11 +650,11 @@
 
 **issuer url excluded delimiters** = \["?", "\#"]: Raw query and fragment delimiters excluded from issuer URLs.
 
-**bootstrap url checks** = \[publicUrl, issuer, explicitKeyEndpoint]: The URL checks performed before subject-map and storage intake.
+**bootstrap url checks** = \[publicUrl, issuer, explicitKeyEndpoint]: The URL checks performed before storage intake.
 
-**required issuer companions** = \[audience, publicUrl, subjectMap]: An environment issuer requires a resource audience, a public URL and an issuer-aware subject map.
+**required issuer companions** = \[audience, publicUrl, admission]: An environment issuer requires a resource audience, a public URL and who may sign in, through a subject allowlist, a named forwarder or both.
 
-**optional issuer companions** = \[keyUri, inlineKeys, timeout, subjects, strictType]: The remaining issuer settings may be omitted.
+**optional issuer companions** = \[keyUri, inlineKeys, timeout, strictType]: The remaining issuer settings may be omitted.
 
 **refresh cooldown seconds** = 60: Minimum seconds between JWKS fetch attempts, including failed attempts.
 
@@ -783,22 +784,29 @@ stateDiagram-v2
 
 - cached key lookup: Aging hits may use an incumbent during refresh; absent or untrusted keys wait for the gate.
 
-| allowlist present | subject listed | subject admission |
+| allowlisted | forwarder | subject admission |
 | --- | --- | --- |
 | yes | yes | allow |
-| yes | no | refuse |
+| yes | no | allow |
 | no | yes | allow |
-| no | no | allow |
+| no | no | refuse |
 
-- subject admission: Which verified subjects are admitted with or without a configured subject allowlist.
+- subject admission: A verified subject comes in when the allowlist admits it or the host names it as a forwarder.
 
-| subject allowlist setting | admit subject allowlist |
-| --- | --- |
-| omitted | yes |
-| empty | no |
-| populated | yes |
+| subject allowlist setting | forwarder named | admit subject allowlist |
+| --- | --- | --- |
+| omitted | yes | yes |
+| omitted | no | no |
+| empty | yes | no |
+| empty | no | no |
+| populated | yes | yes |
+| populated | no | yes |
+| everyone | yes | yes |
+| everyone | no | yes |
+| everyoneBesideOthers | yes | no |
+| everyoneBesideOthers | no | no |
 
-- admit subject allowlist: An omitted or populated subject allowlist is accepted, while an explicitly empty list is refused.
+- admit subject allowlist: Who may sign in is stated: single logins or everyone, and left out only where a forwarder is named, who then is the only one to come in.
 
 | party check | admit authorized party |
 | --- | --- |
@@ -9632,6 +9640,12 @@ stateDiagram-v2
 - unregistered
 - registered
 
+**Claimed kind**: What a forwarding credential says its owner is.
+
+- person
+- group
+- unstated: The credential names the owner's id alone.
+
 **Group forest invariant**: The invariants checked when an edge is written to the group forest.
 
 - singleParent: A subgroup has at most one parent.
@@ -9946,6 +9960,20 @@ stateDiagram-v2
 
 - register owner: The first owner registration fixes the kind. Explicit group creation refuses a personal ID.
 
+| registration state | claimed kind | forwarded registration |
+| --- | --- | --- |
+| unregistered | person | admit |
+| unregistered | group | createGroup |
+| unregistered | unstated | — |
+| registered (personal) | person | — |
+| registered (personal) | group | — |
+| registered (personal) | unstated | — |
+| registered (group) | person | — |
+| registered (group) | group | — |
+| registered (group) | unstated | — |
+
+- forwarded registration: What a forwarded call registers before it is bound to its owner. An owner the store holds is what the store holds them as, whatever the credential says. An owner it does not hold is registered as what the credential says, so a new person or group needs no visit of their own first. An owner nobody describes is not registered, and the call is refused.
+
 | membership change | owner kind | membership consent |
 | --- | --- | --- |
 | bootstrapFirstAdmin | personal | hostBootstrap |
@@ -10074,6 +10102,14 @@ stateDiagram-v2
 ✓ **a request for a group has no own space**: A request for a group has no own space, and neither has a sign-in confined to a group, although its principal is a person. So neither writes to one.
 
 `∀ (acts : Proxiima.OwnerAuthority.ActsFor) (inScope writesFacts : Bool), acts = Proxiima.OwnerAuthority.ActsFor.forwardedGroup ∨ inScope = false → Proxiima.OwnerAuthority.writesOwnSpace (Proxiima.OwnerAuthority.ownSpace acts inScope) writesFacts = false`
+
+✓ **a new owner is registered as the credential says**: A forwarded call registers a new owner as exactly what its credential says.
+
+`(∃ registration, Proxiima.OwnerAuthority.forwardedRegistration Proxiima.OwnerAuthority.RegistrationState.unregistered Proxiima.OwnerAuthority.ClaimedKind.person = some registration ∧ Proxiima.OwnerAuthority.registerOwner Proxiima.OwnerAuthority.RegistrationState.unregistered registration = some Proxiima.OwnerAuthority.OwnerKind.personal) ∧ ∃ registration, Proxiima.OwnerAuthority.forwardedRegistration Proxiima.OwnerAuthority.RegistrationState.unregistered Proxiima.OwnerAuthority.ClaimedKind.group = some registration ∧ Proxiima.OwnerAuthority.registerOwner Proxiima.OwnerAuthority.RegistrationState.unregistered registration = some Proxiima.OwnerAuthority.OwnerKind.group`
+
+✓ **a credential never changes a registered owner**: A credential never changes what a registered owner is: the call registers nothing.
+
+`∀ (kind : Proxiima.OwnerAuthority.OwnerKind) (claim : Proxiima.OwnerAuthority.ClaimedKind), Proxiima.OwnerAuthority.forwardedRegistration (Proxiima.OwnerAuthority.RegistrationState.registered kind) claim = none`
 
 ✓ **an editor forgets a goal and a viewer does not**: An editor of a group forgets its closed Goals, and a viewer works them and forgets none.
 
@@ -13477,9 +13513,8 @@ stateDiagram-v2
 
 **Oidc sign in**: The sign-in kinds distinguished when stock OIDC authentication decides whether to name a default owner.
 
-- person: An ordinary person's sign-in without an `owner` claim (not a forwarder and not a configured runner with a `trusted_model_id`), with ordinary roles resolved.
+- person: An ordinary person's sign-in without an `owner` claim (not a forwarder), with ordinary roles resolved.
 - namesOwnerClaim: An ordinary sign-in whose verified token carries an `owner` claim, whatever its value.
-- runner: A configured runner principal bound with a `trusted_model_id` in the subject map.
 - forwarder: A configured forwarder subject whose request owner comes from a verified forwarded claim.
 - forwardedOnly: A forwarded-only authentication path where ordinary roles are not resolved.
 
@@ -13698,10 +13733,6 @@ stateDiagram-v2
 | namesOwnerClaim | yes | no | none |
 | namesOwnerClaim | no | yes | none |
 | namesOwnerClaim | no | no | none |
-| runner | yes | yes | none |
-| runner | yes | no | none |
-| runner | no | yes | none |
-| runner | no | no | none |
 | forwarder | yes | yes | none |
 | forwarder | yes | no | none |
 | forwarder | no | yes | none |

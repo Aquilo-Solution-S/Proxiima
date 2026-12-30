@@ -5,8 +5,8 @@ use std::time::{Duration, SystemTime};
 use async_trait::async_trait;
 use proxiima_core::{
     AccessError, AuthError, AuthPath, Engine, ErrorCode, ForwarderRole, GetGraphReadRequest,
-    GroupId, MemoryKind, OwnerId, OwnerRoles, Relation, Role, ScopeKey, SpiiceRegistry, ToolScope,
-    UserId,
+    GroupId, MemoryKind, OwnerId, OwnerRoles, RegisteredOwner, Relation, Role, ScopeKey,
+    SpiiceRegistry, ToolScope, UserId,
 };
 
 fn fake_owner() -> OwnerId {
@@ -245,6 +245,94 @@ async fn forwarded_owner_requires_registered_owner_and_configured_port_subject()
             }))
             .with_owner_access(Arc::new(access));
         assert!(auth.resolve("host-token", owner).await.is_err());
+    }
+}
+
+/// A registry that starts empty and takes every owner a call registers.
+#[derive(Default)]
+struct EmptyRegistry(std::sync::Mutex<Vec<RegisteredOwner>>);
+
+#[async_trait]
+impl OwnerAccessPort for EmptyRegistry {
+    async fn resolve_roles_for_subject(&self, subject: UserId) -> Result<OwnerRoles, AccessError> {
+        OwnerRoles::for_subject(subject, [])
+    }
+
+    fn is_forwarder(&self, _subject: UserId) -> Result<bool, AccessError> {
+        Ok(true)
+    }
+
+    async fn resolve_forwarded_owner_role(
+        &self,
+        _subject: UserId,
+        owner: OwnerId,
+    ) -> Result<Option<proxiima_core::ForwardedOwner>, AccessError> {
+        let held = self.0.lock().unwrap();
+        let held = held.iter().find(|held| OwnerId::from(**held) == owner);
+        Ok(Some(match held {
+            None => proxiima_core::ForwardedOwner::Unregistered,
+            Some(RegisteredOwner::Personal(_)) => {
+                proxiima_core::ForwardedOwner::Person(ForwarderRole::Editor)
+            }
+            Some(RegisteredOwner::Group(_)) => {
+                proxiima_core::ForwardedOwner::Group(ForwarderRole::Editor)
+            }
+        }))
+    }
+
+    async fn register_forwarded_owner(
+        &self,
+        _subject: UserId,
+        owner: RegisteredOwner,
+    ) -> Result<(), AccessError> {
+        self.0.lock().unwrap().push(owner);
+        Ok(())
+    }
+}
+
+/// `Proxiima.OwnerAuthority.forwardedRegistration`: the owner is registered
+/// before the call's work, once, and the owner erase registers nobody.
+#[tokio::test]
+async fn a_forwarded_call_registers_a_new_owner_and_the_owner_erase_does_not() {
+    let person = fake_user();
+    let group = GroupId::new(uuid::Uuid::now_v7());
+    for (claimed, registered) in [
+        (
+            proxiima_core::ClaimedOwner::from(person),
+            RegisteredOwner::Personal(person),
+        ),
+        (group.into(), RegisteredOwner::Group(group)),
+    ] {
+        let owner = claimed.owner();
+        let access = Arc::new(EmptyRegistry::default());
+        let auth = EdgeAuth::headless()
+            .with_host(Arc::new(StubHostAuth {
+                result: Ok(AuthzContext::from_verified_forwarded_owner(
+                    fake_user(),
+                    claimed,
+                    proxiima_core::ForwardedReach::WHOLE,
+                    proxiima_core::WriterAttribution {
+                        by: uuid::Uuid::now_v7(),
+                        via: None,
+                    },
+                )),
+            }))
+            .with_owner_access(access.clone());
+
+        let erase = auth.resolve_unbound("host-token".into()).await.unwrap();
+        assert!(matches!(
+            auth.bind_erase_caller(erase, owner).await,
+            Ok(EraseCaller::Unregistered(_))
+        ));
+        assert_eq!(*access.0.lock().unwrap(), []);
+        for _ in 0..2 {
+            let ctx = auth.resolve("host-token", owner).await.unwrap();
+            assert_eq!(
+                ctx.authz.role_for_owner(&owner),
+                Some(ForwarderRole::Editor.role())
+            );
+            assert_eq!(*access.0.lock().unwrap(), [registered]);
+        }
     }
 }
 

@@ -673,8 +673,8 @@ async fn rest_projects_headers_into_generic_tool_caller_context() {
 
 const TRUSTED_MODEL: &str = "acme/runner-v3";
 
-/// A principal whose bearer token binds a model identity — what an OIDC
-/// subject map entry carrying `trusted_model_id` produces at this edge.
+/// A principal whose bearer token binds a model identity, as a host's
+/// authenticator names its runner at this edge.
 fn trusted_auth() -> AuthContext {
     let owner: OwnerId = OwnerId::from(UserId::new(uuid::Uuid::now_v7()));
     AuthContext {

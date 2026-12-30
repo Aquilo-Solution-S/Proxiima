@@ -17,7 +17,7 @@ use aws_lc_rs::signature::{KeyPair as _, RSA_PKCS1_SHA256, RsaKeyPair};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use jsonwebtoken::DecodingKey;
 use proxiima::{AuthorizationServers, Proxiima, ResourceServerMetadata};
-use proxiima_auth_oidc::{OidcAuthConfig, OidcAuthenticator, OidcSubjectMap, StaticJwksResolver};
+use proxiima_auth_oidc::{AllowedSubjects, OidcAuthConfig, OidcAuthenticator, StaticJwksResolver};
 use proxiima_core::storage_ports::{
     MembershipWritePermit, OwnerMembershipAdminPort, OwnerWritePermit,
 };
@@ -41,8 +41,8 @@ async fn multi_owner_sessions_bind_owner_palette_and_revocation()
     let (database_url, created_db) = live_database_url().await?;
     let (runtime_url, platform_url) = common::split_roles(&database_url).await?;
 
-    let subject_a = UserId::new(Uuid::now_v7());
-    let subject_b = UserId::new(Uuid::now_v7());
+    let subject_a = UserId::of_login(ISSUER, "subject-a");
+    let subject_b = UserId::of_login(ISSUER, "subject-b");
     let group_a = GroupId::new(Uuid::now_v7());
     let group_b = GroupId::new(Uuid::now_v7());
     let owner_a = OwnerId::from(group_a);
@@ -51,19 +51,15 @@ async fn multi_owner_sessions_bind_owner_palette_and_revocation()
         Arc::new(common::owner_access(&runtime_url, &platform_url).await?);
 
     let (signing, resolver) = keypair();
-    let mut subject_map = OidcSubjectMap::new();
-    subject_map.insert(ISSUER, "subject-a", subject_a)?;
-    subject_map.insert(ISSUER, "subject-b", subject_b)?;
     let authn = OidcAuthenticator::new(
         OidcAuthConfig {
             issuer: ISSUER.to_string(),
             jwks_uri: None,
             audience: AUDIENCE.to_string(),
-            allowed_subjects: None,
+            allowed_subjects: AllowedSubjects::Everyone,
             leeway_secs: 60,
         },
         Arc::new(resolver),
-        subject_map,
         owner_access,
     )?;
 
@@ -277,27 +273,22 @@ async fn multi_owner_core_transfer_needs_admin_on_both_owners_through_the_http_e
     let destination: OwnerId = OwnerId::from(destination_group);
 
     // Three callers, one per authorization shape under test.
-    let both_sides = UserId::new(Uuid::now_v7());
-    let source_side = UserId::new(Uuid::now_v7());
-    let destination_side = UserId::new(Uuid::now_v7());
+    let both_sides = UserId::of_login(ISSUER, "transfer-both-sides");
+    let source_side = UserId::of_login(ISSUER, "transfer-source-side");
+    let destination_side = UserId::of_login(ISSUER, "transfer-destination-side");
 
     let owner_access: Arc<dyn OwnerAccessPort> =
         Arc::new(common::owner_access(&runtime_url, &platform_url).await?);
     let (signing, resolver) = keypair();
-    let mut subject_map = OidcSubjectMap::new();
-    subject_map.insert(ISSUER, "transfer-both-sides", both_sides)?;
-    subject_map.insert(ISSUER, "transfer-source-side", source_side)?;
-    subject_map.insert(ISSUER, "transfer-destination-side", destination_side)?;
     let authn = OidcAuthenticator::new(
         OidcAuthConfig {
             issuer: ISSUER.to_string(),
             jwks_uri: None,
             audience: AUDIENCE.to_string(),
-            allowed_subjects: None,
+            allowed_subjects: AllowedSubjects::Everyone,
             leeway_secs: 60,
         },
         Arc::new(resolver),
-        subject_map,
         owner_access,
     )?;
 

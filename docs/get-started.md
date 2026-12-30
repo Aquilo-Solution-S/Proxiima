@@ -37,7 +37,9 @@ Ctrl-C stops the issuer and MCP server. The Compose volume retains the imported
 data. Keep `.local/open-export/postgres.json` with that volume. Run the same
 command with the same ZIP to restart the services. It reports
 `Archive already imported.` and reuses the data. Use the current connection
-file each time. Use a separate checkout to open a different ZIP.
+file each time. Use a separate checkout to open a different ZIP, or to open one
+that a release up to 0.8.0 opened here: that store keeps its data, what you
+wrote there included, for the release that made it.
 
 If the default ports are occupied, set `PROXIIMA_EXPORT_POSTGRES_PORT`
 (default `5435`) and `PROXIIMA_EXPORT_MCP_PORT` (default `31415`) when running
@@ -81,20 +83,23 @@ In a second shell, run:
 cargo run -p proxiima-dev-idp
 ```
 
-The command prints an issuer, audience, subject map, bearer, and a user UUID.
-Copy the printed `PROXIIMA_OIDC_*` values into the server shell. Set the owner
-to the raw UUID printed after `-> user`; the owner header is not a
-`personal:<uuid>` string.
+The command prints an issuer, an audience, a login, and a bearer. Copy the
+printed values into the server shell:
 
 ```sh
 export PROXIIMA_OIDC_ISSUER="<issuer printed by dev-idp>"
 export PROXIIMA_OIDC_AUDIENCE="<audience printed by dev-idp>"
-export PROXIIMA_OIDC_SUBJECT_MAP_JSON='<issuer-aware JSON map printed by dev-idp>'
+export PROXIIMA_OIDC_JWKS_URI="<key address printed by dev-idp>"
+export PROXIIMA_OIDC_ALLOWED_SUBJECTS="<subject printed by dev-idp>"
 export PROXIIMA_PUBLIC_URL="http://127.0.0.1:31415"
 export PROXIIMA_TOOL_PROFILE=full
-export OWNER_ID="<raw-user-uuid>"
 export ACCESS_TOKEN="<token printed by dev-idp>"
 ```
+
+The issuer's address and the login are who you are to Proxiima
+([who a login is](host-integration.md#credential-verification-and-identity-mapping)).
+Start `dev-idp` on the same address each time, or name one with `--issuer`:
+another address is another person, whose space is empty.
 
 `dev-idp` binds to loopback and is for development only. It stores its signing
 key under `~/.proxiima/dev-idp.pkcs8` with mode `0600`; never expose or deploy
@@ -127,7 +132,6 @@ curl -sS -D- -o/dev/null -X POST "$PROXIIMA_PUBLIC_URL/mcp" \
   -H 'Content-Type: application/json' \
   -H 'Accept: application/json, text/event-stream' \
   -H "Authorization: Bearer $ACCESS_TOKEN" \
-  -H "X-Proxiima-Owner: $OWNER_ID" \
   -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"probe","version":"1"}}}'
 ```
 
@@ -137,11 +141,10 @@ For Claude Code, use the values printed by `dev-idp`:
 
 ```sh
 claude mcp add --transport http proxiima http://127.0.0.1:31415/mcp \
-  --header "Authorization: Bearer $ACCESS_TOKEN" \
-  --header "X-Proxiima-Owner: $OWNER_ID"
+  --header "Authorization: Bearer $ACCESS_TOKEN"
 ```
 
-Other clients use the same URL and headers. Read `tools/list` after
+Other clients use the same URL and header. Read `tools/list` after
 `initialize`; the running catalog is the authority for available tools.
 
 ## 5. Remember and search without embeddings
@@ -182,8 +185,8 @@ import appears alongside readings made at the same time. Set `time_basis` to
 
 - `DATABASE_URL` or `PROXIIMA_PLATFORM_DATABASE_URL` is missing: export both
   values from step 1 and restart the host.
-- `401 Unauthorized`: verify the bearer, issuer, audience, subject map, and
-  raw UUID owner header came from the same `dev-idp` process.
+- `401 Unauthorized`: verify the bearer, issuer, audience, and allowed subject
+  came from the same `dev-idp` process.
 - Postgres is unhealthy: run `docker compose -f docker-compose.dev.yml ps`,
   then replay `scripts/pg-init.sql` after the service is healthy.
 - Port `5434` is occupied: choose another `PROXIIMA_DEV_POSTGRES_PORT` before

@@ -15,6 +15,18 @@ impl UserId {
         Self(inner)
     }
 
+    /// The ID of the login `subject` at `issuer`, the `sub` and `iss` of its
+    /// tokens: the `UUIDv5` of the subject in the namespace that the `UUIDv5`
+    /// of the issuer in the URL namespace is. It is the same on every start,
+    /// server and version, so nothing stores it. Everything a person owns
+    /// hangs on it: an issuer that changes its URL or its subjects makes new
+    /// people of everyone.
+    #[must_use]
+    pub fn of_login(issuer: &str, subject: &str) -> Self {
+        let issuer = Uuid::new_v5(&Uuid::NAMESPACE_URL, issuer.as_bytes());
+        Self(Uuid::new_v5(&issuer, subject.as_bytes()))
+    }
+
     #[must_use]
     pub const fn into_inner(self) -> Uuid {
         self.0
@@ -227,5 +239,28 @@ impl ModelId {
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::UserId;
+
+    /// The IDs already given out: another answer here would part everybody
+    /// from their memories. The expected ID is Python's
+    /// `uuid5(uuid5(NAMESPACE_URL, issuer), subject)`.
+    #[test]
+    fn a_login_has_the_id_its_issuer_and_subject_give() {
+        let id = |issuer, subject| UserId::of_login(issuer, subject).into_inner();
+        let person = id("https://issuer.example", "subject-1");
+        assert_eq!(person.to_string(), "312ead22-11f0-557f-95be-000e8ae7d33f");
+        for other in [
+            id("https://issuer.example", "subject-2"),
+            id("https://issuer.example", "Subject-1"),
+            id("https://issuer.example/", "subject-1"),
+            id("https://issuer.examples", "ubject-1"),
+        ] {
+            assert_ne!(other, person);
+        }
     }
 }

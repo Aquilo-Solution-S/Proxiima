@@ -37,9 +37,8 @@ unconfined ordinary person's own stock OIDC sign-in (without an `owner` claim)
 starts in their personal space when the context carries that personal role
 ([`Proxiima.Transport.oidcDefaultOwner`](ledger.md#transport)); this default
 applies equally to headerless `/mcp`, `/v1`, and host `mount_http` calls.
-Tokens carrying an `owner` claim (whatever its value), configured runners
-(`trusted_model_id`), forwarders, and narrowed contexts receive no personal
-default. A malformed, conflicting, or unauthorized session or
+Tokens carrying an `owner` claim (whatever its value), forwarders, and narrowed
+contexts receive no personal default. A malformed, conflicting, or unauthorized session or
 `X-Proxiima-Owner` header is refused and never falls back to the trusted
 default ([`Proxiima.Transport.settleHeaders`](ledger.md#transport), [`Proxiima.Transport.settleCredential`](ledger.md#transport)).
 Each request reauthenticates the principal, rechecks access,
@@ -147,8 +146,10 @@ claims `by` (principal UUID) and `via` (session UUID or explicit `null`).
 Missing or invalid claims refuse authentication. The owner header may agree
 or be absent; it cannot replace the claim. Every session request must also
 agree with the current token's claim. The policy role, read no higher than the
-claimed ceiling and with no more Goal access than claimed, reaches that one registered
-personal or group owner, while the
+claimed ceiling and with no more Goal access than claimed, reaches that one owner:
+one the store holds, or a new one an optional `owner_kind` claim calls a
+`person` or a `group`, whom the first call registers
+([forwarded owner access](host-integration.md#forwarded-owner-access)). The
 authenticated subject and session principal remain the forwarder. Ordinary
 subjects gain no selection or authority from this claim. The stock host's
 vouched owner routes (`POST /retention/erase`, `POST /owner/erase`,

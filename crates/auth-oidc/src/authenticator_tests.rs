@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 
 use async_trait::async_trait;
@@ -117,7 +117,7 @@ fn config() -> OidcAuthConfig {
         issuer: ISSUER.to_owned(),
         jwks_uri: None,
         audience: AUDIENCE.to_owned(),
-        allowed_subjects: None,
+        allowed_subjects: AllowedSubjects::Everyone,
         leeway_secs: 0,
     }
 }
@@ -129,18 +129,19 @@ fn resolver(kid: &str, decoding: DecodingKey) -> Arc<dyn KeyResolver> {
     )])))
 }
 
-fn mapped_authenticator(
+/// The person who signs in as `subject-1`.
+fn person() -> UserId {
+    UserId::of_login(ISSUER, "subject-1")
+}
+
+/// An authenticator whose `OwnerAccessPort` knows [`person`] alone.
+fn authenticator(
     config: OidcAuthConfig,
-    kid: &str,
-    decoding: DecodingKey,
-    token_subject: &str,
-    subject: UserId,
+    keys: Arc<dyn KeyResolver>,
     roles: Vec<(OwnerId, Role)>,
 ) -> OidcAuthenticator {
-    let mut map = OidcSubjectMap::new();
-    map.insert(ISSUER, token_subject, subject).expect("insert");
-    let owner_access: Arc<dyn OwnerAccessPort> = Arc::new(StaticOwnerAccess { subject, roles });
-    OidcAuthenticator::new(config, resolver(kid, decoding), map, owner_access)
+    let subject = person();
+    OidcAuthenticator::new(config, keys, Arc::new(StaticOwnerAccess { subject, roles }))
         .expect("valid oidc config")
 }
 
@@ -162,23 +163,14 @@ impl OwnerAccessPort for StaticOwnerAccess {
 }
 
 #[tokio::test]
-async fn accepted_token_uses_issuer_subject_map_and_owner_roles() {
+async fn an_accepted_token_is_the_logins_person_with_their_owner_roles() {
     let keys = test_keys();
-    let subject = UserId::new(Uuid::now_v7());
     let group = GroupId::new(Uuid::now_v7());
-    let mut map = OidcSubjectMap::new();
-    map.insert(ISSUER, "subject-1", subject).expect("insert");
-    let owner_access: Arc<dyn OwnerAccessPort> = Arc::new(StaticOwnerAccess {
-        subject,
-        roles: vec![(OwnerId::from(group), Role::admin())],
-    });
-    let auth = OidcAuthenticator::new(
+    let auth = authenticator(
         config(),
         resolver(KID, keys.decoding.clone()),
-        map,
-        owner_access,
-    )
-    .expect("valid oidc config");
+        vec![(OwnerId::from(group), Role::admin())],
+    );
     let token = token(&keys, KID, ISSUER, AUDIENCE, "subject-1", future_exp());
 
     let ctx = auth
@@ -187,40 +179,9 @@ async fn accepted_token_uses_issuer_subject_map_and_owner_roles() {
         .expect("authenticate valid token");
 
     assert_eq!(ctx.auth_path(), AuthProvenance::HostBearer);
-    assert_eq!(ctx.subject(), subject);
+    assert_eq!(ctx.subject(), person());
     assert!(ctx.may_manage(&OwnerId::from(group)));
     assert!(ctx.expires_at().is_some());
-}
-
-#[tokio::test]
-async fn valid_token_with_unknown_issuer_subject_is_denied() {
-    let keys = test_keys();
-    let subject = UserId::new(Uuid::now_v7());
-    let map = OidcSubjectMap::new(); // deliberately empty
-    let owner_access: Arc<dyn OwnerAccessPort> = Arc::new(StaticOwnerAccess {
-        subject,
-        roles: Vec::new(),
-    });
-    let auth = OidcAuthenticator::new(
-        config(),
-        resolver(KID, keys.decoding.clone()),
-        map,
-        owner_access,
-    )
-    .expect("valid oidc config");
-    let token = token(
-        &keys,
-        KID,
-        ISSUER,
-        AUDIENCE,
-        "unmapped-subject",
-        future_exp(),
-    );
-
-    assert_eq!(
-        auth.authenticate(&Credentials::Bearer(token)).await,
-        Err(AuthError::InvalidCredentials)
-    );
 }
 
 #[tokio::test]
@@ -347,16 +308,9 @@ async fn rejects_expiration_outside_system_time_range() {
 #[tokio::test]
 async fn mapped_subject_authenticates_with_personal_owner_access() {
     let keys = test_keys();
-    let subject = UserId::new(Uuid::now_v7());
+    let subject = person();
     let owner = OwnerId::from(subject);
-    let auth = mapped_authenticator(
-        config(),
-        KID,
-        keys.decoding.clone(),
-        "subject-1",
-        subject,
-        Vec::new(),
-    );
+    let auth = authenticator(config(), resolver(KID, keys.decoding.clone()), Vec::new());
     let token = token(&keys, KID, ISSUER, AUDIENCE, "subject-1", future_exp());
 
     let ctx = auth
@@ -371,76 +325,10 @@ async fn mapped_subject_authenticates_with_personal_owner_access() {
     assert!(ctx.expires_at().is_some());
 }
 
-/// The subject map is the only source of trusted model provenance on
-/// this path, and it reaches the caller's `AuthzContext` intact.
-#[tokio::test]
-async fn a_mapped_runner_principal_carries_its_trusted_model_id() {
-    let keys = test_keys();
-    let subject = UserId::new(Uuid::now_v7());
-    let mut map = OidcSubjectMap::new();
-    map.insert_binding(
-        ISSUER,
-        "runner-sub",
-        crate::SubjectBinding::new(subject).with_trusted_model_id("acme/runner-v3"),
-    )
-    .expect("insert");
-    let owner_access: Arc<dyn OwnerAccessPort> = Arc::new(StaticOwnerAccess {
-        subject,
-        roles: Vec::new(),
-    });
-    let auth = OidcAuthenticator::new(
-        config(),
-        resolver(KID, keys.decoding.clone()),
-        map,
-        owner_access,
-    )
-    .expect("valid oidc config");
-    let token = token(&keys, KID, ISSUER, AUDIENCE, "runner-sub", future_exp());
-
-    let ctx = auth
-        .authenticate(&Credentials::Bearer(token))
-        .await
-        .expect("authenticate valid token");
-
-    assert_eq!(ctx.subject(), subject);
-    assert_eq!(ctx.trusted_model_id(), Some("acme/runner-v3"));
-}
-
-/// A mapped principal the deployment did not declare a runner for stays
-/// exactly as it was: authenticated, with no model provenance.
-#[tokio::test]
-async fn a_mapped_principal_without_the_field_carries_no_trusted_model_id() {
-    let keys = test_keys();
-    let subject = UserId::new(Uuid::now_v7());
-    let auth = mapped_authenticator(
-        config(),
-        KID,
-        keys.decoding.clone(),
-        "subject-1",
-        subject,
-        Vec::new(),
-    );
-    let token = token(&keys, KID, ISSUER, AUDIENCE, "subject-1", future_exp());
-
-    let ctx = auth
-        .authenticate(&Credentials::Bearer(token))
-        .await
-        .expect("authenticate valid token");
-
-    assert_eq!(ctx.trusted_model_id(), None);
-}
-
 #[tokio::test]
 async fn rejects_wrong_audience() {
     let keys = test_keys();
-    let auth = mapped_authenticator(
-        config(),
-        KID,
-        keys.decoding.clone(),
-        "subject-1",
-        UserId::new(Uuid::now_v7()),
-        Vec::new(),
-    );
+    let auth = authenticator(config(), resolver(KID, keys.decoding.clone()), Vec::new());
     let token = token(
         &keys,
         KID,
@@ -459,14 +347,7 @@ async fn rejects_wrong_audience() {
 #[tokio::test]
 async fn rejects_wrong_issuer() {
     let keys = test_keys();
-    let auth = mapped_authenticator(
-        config(),
-        KID,
-        keys.decoding.clone(),
-        "subject-1",
-        UserId::new(Uuid::now_v7()),
-        Vec::new(),
-    );
+    let auth = authenticator(config(), resolver(KID, keys.decoding.clone()), Vec::new());
     let token = token(
         &keys,
         KID,
@@ -485,14 +366,7 @@ async fn rejects_wrong_issuer() {
 #[tokio::test]
 async fn rejects_expired_token() {
     let keys = test_keys();
-    let auth = mapped_authenticator(
-        config(),
-        KID,
-        keys.decoding.clone(),
-        "subject-1",
-        UserId::new(Uuid::now_v7()),
-        Vec::new(),
-    );
+    let auth = authenticator(config(), resolver(KID, keys.decoding.clone()), Vec::new());
     let token = token(
         &keys,
         KID,
@@ -511,14 +385,7 @@ async fn rejects_expired_token() {
 #[tokio::test]
 async fn rejects_token_before_nbf() {
     let keys = test_keys();
-    let auth = mapped_authenticator(
-        config(),
-        KID,
-        keys.decoding.clone(),
-        "subject-1",
-        UserId::new(Uuid::now_v7()),
-        Vec::new(),
-    );
+    let auth = authenticator(config(), resolver(KID, keys.decoding.clone()), Vec::new());
     // Valid signature/iss/aud/exp, but `nbf` is 30 minutes in the future
     // and leeway is 0 — must be rejected as not-yet-valid.
     let token = future_nbf_token(&keys);
@@ -533,15 +400,8 @@ async fn rejects_token_before_nbf() {
 async fn rejects_subject_not_in_allowlist() {
     let keys = test_keys();
     let mut config = config();
-    config.allowed_subjects = Some(HashSet::from(["allowed-subject".to_owned()]));
-    let auth = mapped_authenticator(
-        config,
-        KID,
-        keys.decoding.clone(),
-        "subject-1",
-        UserId::new(Uuid::now_v7()),
-        Vec::new(),
-    );
+    config.allowed_subjects = AllowedSubjects::Only(["allowed-subject".to_owned()].into());
+    let auth = authenticator(config, resolver(KID, keys.decoding.clone()), Vec::new());
     let token = token(&keys, KID, ISSUER, AUDIENCE, "subject-1", future_exp());
 
     assert_eq!(
@@ -553,20 +413,8 @@ async fn rejects_subject_not_in_allowlist() {
 #[tokio::test]
 async fn rejects_unknown_kid() {
     let keys = test_keys();
-    let subject = UserId::new(Uuid::now_v7());
-    let mut map = OidcSubjectMap::new();
-    map.insert(ISSUER, "subject-1", subject).expect("insert");
-    let owner_access: Arc<dyn OwnerAccessPort> = Arc::new(StaticOwnerAccess {
-        subject,
-        roles: Vec::new(),
-    });
-    let auth = OidcAuthenticator::new(
-        config(),
-        Arc::new(StaticJwksResolver::new(HashMap::new())),
-        map,
-        owner_access,
-    );
-    let auth = auth.expect("valid oidc config");
+    let no_keys = Arc::new(StaticJwksResolver::new(HashMap::new()));
+    let auth = authenticator(config(), no_keys, Vec::new());
     let token = token(&keys, KID, ISSUER, AUDIENCE, "subject-1", future_exp());
 
     assert_eq!(
@@ -617,37 +465,6 @@ fn token_type_admission_matches_ledger_vectors() {
                 row["out"]
             );
         }
-    }
-}
-
-#[test]
-fn subject_admission_matches_ledger_vectors() {
-    let vectors: serde_json::Value =
-        serde_json::from_str(include_str!("../../core/tests/ledger_vectors.json"))
-            .expect("ledger vectors");
-    let rows = vectors["Proxiima.Authentication.subjectAdmission"]
-        .as_array()
-        .expect("rows");
-    let keys: Arc<dyn KeyResolver> = Arc::new(StaticJwksResolver::new(HashMap::new()));
-    let claims = ValidatedOidcClaims {
-        issuer: ISSUER.into(),
-        audience: AUDIENCE.into(),
-        subject: "actor".into(),
-        expires_at: SystemTime::now(),
-    };
-    for row in rows {
-        let present = row["in"][0].as_bool().expect("allowlist presence");
-        let listed = row["in"][1].as_bool().expect("subject listed");
-        let mut config = config();
-        config.allowed_subjects =
-            present.then(|| [if listed { "actor" } else { "another-actor" }.into()].into());
-        let validator = OidcTokenValidator::new(config, keys.clone()).expect("validator");
-        let actual = if validator.check_subject(&claims).is_ok() {
-            "allow"
-        } else {
-            "refuse"
-        };
-        assert_eq!(actual, row["out"]);
     }
 }
 
@@ -736,24 +553,13 @@ async fn an_unusable_key_set_is_unavailable_through_the_cooldown() {
     server.abort();
 }
 
-fn authenticator_over(keys: Arc<dyn KeyResolver>) -> OidcAuthenticator {
-    let subject = UserId::new(Uuid::now_v7());
-    let mut map = OidcSubjectMap::new();
-    map.insert(ISSUER, "subject-1", subject).expect("insert");
-    let owner_access: Arc<dyn OwnerAccessPort> = Arc::new(StaticOwnerAccess {
-        subject,
-        roles: Vec::new(),
-    });
-    OidcAuthenticator::new(config(), keys, map, owner_access).expect("valid oidc config")
-}
-
 /// A key fetch that did not happen says nothing about the token: the caller
 /// is told to try again, by the authenticator and by the validator alone.
 #[tokio::test]
 async fn a_key_fetch_that_did_not_happen_is_unavailable() {
     let keys = test_keys();
     let token = token(&keys, KID, ISSUER, AUDIENCE, "subject-1", future_exp());
-    let auth = authenticator_over(Arc::new(UnreachableKeys));
+    let auth = authenticator(config(), Arc::new(UnreachableKeys), Vec::new());
     let validator =
         OidcTokenValidator::new(config(), Arc::new(UnreachableKeys)).expect("valid oidc config");
 
@@ -773,7 +579,7 @@ async fn a_key_fetch_that_did_not_happen_is_unavailable() {
 async fn a_token_that_fails_against_fetched_keys_is_invalid_credentials() {
     let signer = test_keys();
     let other = test_keys();
-    let auth = authenticator_over(resolver(KID, other.decoding.clone()));
+    let auth = authenticator(config(), resolver(KID, other.decoding.clone()), Vec::new());
     let signed_by_another_key = token(&signer, KID, ISSUER, AUDIENCE, "subject-1", future_exp());
     let wrong_audience = token(
         &other,
@@ -797,7 +603,11 @@ async fn a_token_that_fails_against_fetched_keys_is_invalid_credentials() {
 #[tokio::test]
 async fn a_kid_the_fetched_set_does_not_hold_is_invalid_credentials() {
     let keys = test_keys();
-    let auth = authenticator_over(resolver("another-kid", keys.decoding.clone()));
+    let auth = authenticator(
+        config(),
+        resolver("another-kid", keys.decoding.clone()),
+        Vec::new(),
+    );
     let token = token(&keys, KID, ISSUER, AUDIENCE, "subject-1", future_exp());
 
     assert_eq!(

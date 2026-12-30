@@ -243,50 +243,36 @@ mod oidc {
     use std::sync::Arc;
 
     use proxiima::auth::{
-        KeyResolver, OidcAuthConfig, OidcAuthenticator, OidcBinding, OidcBindingRoute,
-        OidcBindingSet, OidcBindingSetError, OidcConfigError, OidcRoleShape, OidcSubjectMap,
-        OidcSubjectMapError, StaticJwksResolver, SubjectBinding,
+        AllowedSubjects, KeyResolver, OidcAuthConfig, OidcAuthenticator, OidcBinding,
+        OidcBindingRoute, OidcBindingSet, OidcBindingSetError, OidcConfigError, OidcRoleShape,
+        StaticJwksResolver,
     };
 
     /// One route: the stock single-audience authenticator.
     fn single_route(
         config: OidcAuthConfig,
         keys: Arc<dyn KeyResolver>,
-        subjects: OidcSubjectMap,
         owner_access: Arc<dyn proxiima::OwnerAccessPort>,
     ) -> Result<OidcAuthenticator, OidcConfigError> {
-        OidcAuthenticator::new(config, keys, subjects, owner_access)
+        OidcAuthenticator::new(config, keys, owner_access)
     }
 
     /// One member of a multi-route `OidcBindingSet`.
     fn binding(
         config: OidcAuthConfig,
         keys: Arc<dyn KeyResolver>,
-        subjects: OidcSubjectMap,
         owner_access: Arc<dyn proxiima::OwnerAccessPort>,
     ) -> Result<OidcBinding, OidcConfigError> {
-        OidcBinding::with_role_shape(
-            config,
-            keys,
-            subjects,
-            owner_access,
-            OidcRoleShape::ServerResolved,
-        )
+        OidcBinding::with_role_shape(config, keys, owner_access, OidcRoleShape::ServerResolved)
     }
 
     #[test]
     fn auth_tier_names_the_stock_oidc_authenticators() {
         let _keys: Arc<dyn KeyResolver> = Arc::new(StaticJwksResolver::new(HashMap::new()));
 
-        let issuer = "https://issuer.example.com";
-        let user = proxiima::UserId::new(uuid::Uuid::nil());
-        let mut subjects = OidcSubjectMap::new();
-        subjects
-            .insert_binding(issuer, "subject-1", SubjectBinding::new(user))
-            .expect("fresh entry");
-        let duplicate: Result<(), OidcSubjectMapError> = subjects.insert(issuer, "subject-1", user);
-        assert!(duplicate.is_err());
-        assert_eq!(subjects.resolve(issuer, "subject-1"), Some(user));
+        let _everyone = AllowedSubjects::Everyone;
+        let _person: proxiima::UserId =
+            proxiima::UserId::of_login("https://issuer.example.com", "subject-1");
 
         std::hint::black_box(single_route);
         std::hint::black_box(binding);

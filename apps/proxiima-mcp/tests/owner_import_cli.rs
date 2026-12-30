@@ -4,8 +4,8 @@ use std::process::Output;
 use std::sync::Arc;
 
 use proxiima::{
-    AuthzContext, Engine, OwnerExportRecord, OwnerExportTarget, OwnerId, OwnerImportReceipt,
-    OwnerRoles, UserId,
+    AuthzContext, Engine, GroupId, OwnerExportRecord, OwnerExportTarget, OwnerId,
+    OwnerImportReceipt, OwnerRoles, UserId,
 };
 use proxiima_core::SpiiceRegistry;
 use proxiima_pg_testkit::SplitRoleDb;
@@ -142,24 +142,99 @@ async fn imports_a_core_archive_and_leaves_prior_rows_intact_on_refusal() -> Tes
 }
 
 #[tokio::test]
+async fn the_login_option_gives_the_space_to_whoever_signs_in_so() -> TestResult {
+    const ISSUER: &str = "https://issuer.example";
+    let (stream, exported, _, store_number) = local_archive(None).await?;
+    let store_number = store_number.to_string();
+    let database = SplitRoleDb::create("owner_import_cli_given", &[]).await?;
+    let migrated = common::owner_import_command(&database, &store_number, "migrate").status()?;
+    assert!(migrated.success());
+    let files = tempfile::tempdir()?;
+    let archive = files.path().join("export.zip");
+    common::write_owner_archive(&archive, &stream)?;
+    let import = || {
+        let mut import = common::owner_import_command(&database, &store_number, "import");
+        import.arg(&archive).args(["--login", "subject-1"]);
+        import
+    };
+    assert_refusal(
+        &import().env_remove("PROXIIMA_OIDC_ISSUER").output()?,
+        "a login needs PROXIIMA_OIDC_ISSUER",
+    );
+    // An issuer no server starts with would give the space to nobody.
+    assert_refusal(
+        &import()
+            .env("PROXIIMA_OIDC_ISSUER", "issuer.example")
+            .output()?,
+        "issuer",
+    );
+    let imported = import().env("PROXIIMA_OIDC_ISSUER", ISSUER).output()?;
+    assert!(
+        imported.status.success(),
+        "{}",
+        String::from_utf8_lossy(&imported.stderr)
+    );
+    let person = OwnerId::from(UserId::of_login(ISSUER, "subject-1"));
+    let receipt: OwnerImportReceipt = serde_json::from_slice(&imported.stdout)?;
+    assert_eq!(receipt.owner, person);
+    let rows = imported_rows(&sqlx::PgPool::connect(&database.admin_url()).await?).await?;
+    assert!(rows.contains(&person.to_string()));
+    assert!(!rows.contains(&exported.to_string()));
+    Ok(())
+}
+
+/// Only a person's space goes to a login, and that is said before the command
+/// asks for an object store, which this archive needs, or for a database.
+#[tokio::test]
+async fn a_groups_archive_goes_to_no_login() -> TestResult {
+    let (stream, _, _, store_number) = local_archive(None).await?;
+    let stream = naming_a_file(&stream)?;
+    let group = GroupId::new(Uuid::now_v7());
+    let mut records: Vec<OwnerExportRecord> = stream
+        .split_inclusive(|&byte| byte == b'\n')
+        .map(serde_json::from_slice)
+        .collect::<Result<_, _>>()?;
+    let OwnerExportRecord::Header(header) = &mut records[0] else {
+        return Err("a stream starts with its header".into());
+    };
+    header.owner = OwnerId::from(group);
+    header.target = OwnerExportTarget::GroupOwner { group_id: group };
+    let mut stream = Vec::new();
+    for record in records {
+        stream.extend(record.to_jsonl_line()?);
+    }
+    let files = tempfile::tempdir()?;
+    let archive = files.path().join("export.zip");
+    common::write_owner_archive(&archive, &stream)?;
+    let nowhere = "postgres://proxiima@127.0.0.1:1/none";
+    for recipient in [&["--local"][..], &["--login", "subject-1"][..]] {
+        let refused = std::process::Command::new(env!("CARGO_BIN_EXE_proxiima-mcp"))
+            .env_clear()
+            .arg("import")
+            .arg(&archive)
+            .args(recipient)
+            .envs([
+                ("DATABASE_URL", nowhere),
+                ("PROXIIMA_PLATFORM_DATABASE_URL", nowhere),
+                ("PROXIIMA_STORE_NUMBER", &store_number.to_string()),
+                ("PROXIIMA_OIDC_ISSUER", "https://issuer.example"),
+            ])
+            .output()?;
+        assert_refusal(
+            &refused,
+            &format!(
+                "the stream is of the group {group}",
+                group = OwnerId::from(group)
+            ),
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn an_archive_naming_files_without_an_object_store_reaches_no_database() -> TestResult {
     let (stream, _, _, store_number) = local_archive(None).await?;
-    // The trailer is the last line.
-    let cut = stream[..stream.len() - 1]
-        .iter()
-        .rposition(|&byte| byte == b'\n')
-        .ok_or("a trailer line")?;
-    let (body, trailer) = stream.split_at(cut + 1);
-    let OwnerExportRecord::Trailer(trailer) = serde_json::from_slice(trailer)? else {
-        return Err("the last line is the trailer".into());
-    };
-    // A completed receipt names a file.
-    let names_a_file = with_surface_row(
-        body,
-        trailer,
-        "proxiima_core.blob_uploads",
-        json!({ "status": "completed" }),
-    )?;
+    let names_a_file = naming_a_file(&stream)?;
     let files = tempfile::tempdir()?;
     let archive = files.path().join("export.zip");
     common::write_owner_archive(&archive, &names_a_file)?;
@@ -206,13 +281,20 @@ async fn local_import_bootstraps_and_only_accepts_a_repeat_for_the_same_owner() 
         "{}",
         String::from_utf8_lossy(&first.stderr)
     );
-    let expected = json!({"owner": owner, "store_number": store_number, "already_imported": false});
+    // The local issuer signs the opener in as the login the command reports.
+    let login = |already_imported: bool| {
+        json!({"issuer": "http://localhost/open-export", "subject": owner,
+               "store_number": store_number, "already_imported": already_imported})
+    };
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&first.stdout)?,
-        expected
+        login(false)
     );
     let pool = sqlx::PgPool::connect(&database.admin_url()).await?;
     let after = imported_rows(&pool).await?;
+    let opener = UserId::of_login("http://localhost/open-export", &owner.to_string());
+    assert!(after.contains(&OwnerId::from(opener).to_string()));
+    assert!(!after.contains(&owner.to_string()));
 
     let repeat = import()?;
     assert!(
@@ -222,7 +304,7 @@ async fn local_import_bootstraps_and_only_accepts_a_repeat_for_the_same_owner() 
     );
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&repeat.stdout)?,
-        json!({"owner": owner, "store_number": store_number, "already_imported": true})
+        login(true)
     );
     assert_eq!(imported_rows(&pool).await?, after);
 
@@ -259,6 +341,25 @@ async fn local_archive(handle: Option<Uuid>) -> TestResult<(Vec<u8>, OwnerId, Uu
         )
         .await?;
     Ok((stream, owner, written.handle, engine.store_number()))
+}
+
+/// `stream` with a completed upload receipt, which names a file.
+fn naming_a_file(stream: &[u8]) -> TestResult<Vec<u8>> {
+    // The trailer is the last line.
+    let cut = stream[..stream.len() - 1]
+        .iter()
+        .rposition(|&byte| byte == b'\n')
+        .ok_or("a trailer line")?;
+    let (body, trailer) = stream.split_at(cut + 1);
+    let OwnerExportRecord::Trailer(trailer) = serde_json::from_slice(trailer)? else {
+        return Err("the last line is the trailer".into());
+    };
+    with_surface_row(
+        body,
+        trailer,
+        "proxiima_core.blob_uploads",
+        json!({ "status": "completed" }),
+    )
 }
 
 /// The stream `body` with `row` as the one row of `table`.

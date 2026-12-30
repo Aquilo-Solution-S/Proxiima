@@ -10,13 +10,14 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use proxiima_core::{
-    AccessCeiling, AuthError, AuthPath, AuthProvenance, Authenticator, AuthzContext, Credentials,
-    ForwardedReach, GoalAccess, OwnerAccessPort, OwnerId, ToolScope, UserId, WriterAttribution,
+    AccessCeiling, AuthError, AuthPath, AuthProvenance, Authenticator, AuthzContext, ClaimedOwner,
+    Credentials, ForwardedReach, GoalAccess, OwnerAccessPort, OwnerId, ToolScope, UserId,
+    WriterAttribution,
 };
 
 use crate::{
-    AuthorizedPartyPolicy, KeyResolver, OidcAuthConfig, OidcConfigError, OidcSubjectMap,
-    OidcTokenValidator, ValidatedOidcToken,
+    AuthorizedPartyPolicy, KeyResolver, OidcAuthConfig, OidcConfigError, OidcTokenValidator,
+    ValidatedOidcToken,
 };
 
 /// Every verified claim of a token, as [`OidcRoleShaper`] sees them.
@@ -24,15 +25,15 @@ pub type OidcClaimMap = serde_json::Map<String, serde_json::Value>;
 
 /// Host authz shaping for one binding: runs after the binding validated the
 /// token, resolved ordinary roles (and named an ordinary person's personal
-/// space as default owner when no `trusted_model_id` is bound), or retained a
-/// forwarder's owner claim.
+/// space as default owner), or retained a forwarder's owner claim.
 ///
 /// It receives the server-resolved context and every verified claim, and
 /// returns the context to use. It may narrow (a tool palette, a default
 /// owner or [`AuthzContext::without_default_owner`], publication extensions,
 /// fewer owners or rights) or refuse. A
 /// returned context with another subject, attested writer, auth path,
-/// trusted model id or mandatory forwarded owner, or any owner right the resolved roles lack,
+/// trusted model id or mandatory forwarding claim (the owner, what the token
+/// says they are, and the reach), or any owner right the resolved roles lack,
 /// refuses the token; its tool scope is intersected with the given one and
 /// its expiry clamped to the token's.
 pub trait OidcRoleShaper: Send + Sync + std::fmt::Debug {
@@ -99,7 +100,7 @@ impl OidcRoleShape {
 
 /// Accept a host shaper's context only when it narrows the one it was given:
 /// the same `HostBearer` subject, attested writer, trusted model id and
-/// mandatory forwarded owner and reach, with roles narrowed across memory kinds, Goal
+/// mandatory forwarding claim, with roles narrowed across memory kinds, Goal
 /// access, owner administration and group management. The tool scope is
 /// intersected with the given one and the expiry clamped to the token's.
 fn narrowed_by_host(
@@ -112,8 +113,7 @@ fn narrowed_by_host(
         || shaped.subject() != resolved.subject()
         || shaped.writer() != resolved.writer()
         || shaped.trusted_model_id() != resolved.trusted_model_id()
-        || shaped.verified_forwarded_owner() != resolved.verified_forwarded_owner()
-        || shaped.verified_forwarded_reach() != resolved.verified_forwarded_reach()
+        || !shaped.same_forwarding_claim(resolved)
         || !resolved.owner_roles_include(&shaped)
     {
         tracing::warn!("oidc binding set: host role shape widened the resolved context; refused");
@@ -129,33 +129,13 @@ fn narrowed_by_host(
         .with_served_surface(resolved.served_surface().clone()))
 }
 
-/// Attach the subject map's trusted model id, if it declares one.
-///
-/// The map validated the value at parse time, so a rejection here means the
-/// two bounds disagree — a deployment fault, not a caller fault. Failing the
-/// authentication is the fail-closed answer: a context that silently lost
-/// its provenance would write under the caller's own label.
-fn bind_trusted_model_id(
-    ctx: AuthzContext,
-    trusted_model_id: Option<String>,
-) -> Result<AuthzContext, AuthError> {
-    let Some(trusted_model_id) = trusted_model_id else {
-        return Ok(ctx);
-    };
-    ctx.with_trusted_model_id(trusted_model_id).map_err(|err| {
-        tracing::error!(error = %err, "oidc auth: configured trusted_model_id is unusable");
-        AuthError::InvalidCredentials
-    })
-}
-
 /// Name the subject's personal space as the trusted default owner for an
 /// unconfined ordinary person's sign-in without an `owner` claim
 /// (`Proxiima.Transport.oidcDefaultOwner`).
 ///
 /// Forwarders, forwarded-only routes, tokens carrying an `owner` claim
-/// (whatever its value), configured runners (`trusted_model_id`), and subjects
-/// whose resolved context carries no role for their personal space receive no
-/// default. A later host role shaper that narrows to an owner clears this
+/// (whatever its value), and subjects whose resolved context carries no role
+/// for their personal space receive no default. A later host role shaper that narrows to an owner clears this
 /// default via [`AuthzContext::narrowed_to_owner`] or may drop it with
 /// [`AuthzContext::without_default_owner`].
 fn apply_default_owner(
@@ -164,15 +144,31 @@ fn apply_default_owner(
     token_names_owner: bool,
 ) -> AuthzContext {
     // `Proxiima.Transport.oidcDefaultOwner`.
-    if !resolve_ordinary_roles
-        || token_names_owner
-        || ctx.verified_forwarded_owner().is_some()
-        || ctx.trusted_model_id().is_some()
-    {
+    if !resolve_ordinary_roles || token_names_owner || ctx.verified_forwarded_owner().is_some() {
         return ctx;
     }
     let personal = OwnerId::from(ctx.subject());
     ctx.clone().with_default_owner(personal).unwrap_or(ctx)
+}
+
+/// The owner a forwarder's token names, and what its optional `owner_kind`
+/// says they are. A call registers a new owner as exactly that
+/// (`Proxiima.OwnerAuthority.forwardedRegistration`).
+fn claimed_owner(token: &ValidatedOidcToken<OidcClaimMap>) -> Result<ClaimedOwner, AuthError> {
+    let owner = OwnerId::new(signed_uuid_claim(
+        token
+            .custom
+            .get("owner")
+            .ok_or(AuthError::InvalidCredentials)?,
+    )?);
+    match token.custom.get("owner_kind") {
+        None => Ok(owner.into()),
+        Some(kind) => match kind.as_str() {
+            Some("person") => Ok(owner.as_user().into()),
+            Some("group") => Ok(owner.as_group().into()),
+            _ => Err(AuthError::InvalidCredentials),
+        },
+    }
 }
 
 fn signed_uuid_claim(value: &serde_json::Value) -> Result<uuid::Uuid, AuthError> {
@@ -189,20 +185,13 @@ fn signed_uuid_claim(value: &serde_json::Value) -> Result<uuid::Uuid, AuthError>
 async fn context_for_verified_token(
     owner_access: &dyn OwnerAccessPort,
     subject: UserId,
+    is_forwarder: bool,
     token: &ValidatedOidcToken<OidcClaimMap>,
     resolve_ordinary_roles: bool,
 ) -> Result<AuthzContext, AuthError> {
-    let is_forwarder = owner_access.is_forwarder(subject).inspect_err(|error| {
-        tracing::warn!(%error, "oidc auth: forwarding policy resolution failed");
-    })?;
     // Ordinary requests use membership. Forwarders carry verified owner, reach and writer claims to the edge.
     let context = if is_forwarder {
-        let owner = OwnerId::new(signed_uuid_claim(
-            token
-                .custom
-                .get("owner")
-                .ok_or(AuthError::InvalidCredentials)?,
-        )?);
+        let owner = claimed_owner(token)?;
         let by = signed_uuid_claim(
             token
                 .custom
@@ -251,11 +240,10 @@ async fn context_for_verified_token(
     Ok(context.with_expires_at(Some(token.claims.expires_at)))
 }
 
-/// One OIDC route: validator, identity map, owner-role resolver, authz shape.
+/// One OIDC route: validator, owner-role resolver, authz shape.
 pub struct OidcBinding {
     route: OidcBindingRoute,
     pub(crate) validator: OidcTokenValidator,
-    subject_map: OidcSubjectMap,
     owner_access: Arc<dyn OwnerAccessPort>,
     role_shape: OidcRoleShape,
 }
@@ -278,16 +266,9 @@ impl OidcBinding {
     pub fn new(
         config: OidcAuthConfig,
         keys: Arc<dyn KeyResolver>,
-        subject_map: OidcSubjectMap,
         owner_access: Arc<dyn OwnerAccessPort>,
     ) -> Result<Self, OidcConfigError> {
-        Self::with_role_shape(
-            config,
-            keys,
-            subject_map,
-            owner_access,
-            OidcRoleShape::ServerResolved,
-        )
+        Self::with_role_shape(config, keys, owner_access, OidcRoleShape::ServerResolved)
     }
 
     /// Build a binding with an explicit authz shape.
@@ -298,7 +279,6 @@ impl OidcBinding {
     pub fn with_role_shape(
         config: OidcAuthConfig,
         keys: Arc<dyn KeyResolver>,
-        subject_map: OidcSubjectMap,
         owner_access: Arc<dyn OwnerAccessPort>,
         role_shape: OidcRoleShape,
     ) -> Result<Self, OidcConfigError> {
@@ -310,7 +290,6 @@ impl OidcBinding {
         Ok(Self {
             route,
             validator,
-            subject_map,
             owner_access,
             role_shape,
         })
@@ -352,30 +331,31 @@ impl OidcBinding {
         resolve_ordinary_roles: bool,
     ) -> Result<AuthzContext, AuthError> {
         let claims = &token.claims;
-        // Subject policy applies to the verified subject before principal mapping.
-        self.validator.check_subject(claims)?;
-        let Some(binding) = self
-            .subject_map
-            .resolve_binding(&claims.issuer, &claims.subject)
-        else {
+        let subject = UserId::of_login(&claims.issuer, &claims.subject);
+        let is_forwarder = self
+            .owner_access
+            .is_forwarder(subject)
+            .inspect_err(|error| {
+                tracing::warn!(%error, "oidc auth: forwarding policy resolution failed");
+            })?;
+        // `Proxiima.Authentication.subjectAdmission`.
+        if !self.validator.admits(claims) && !is_forwarder {
             tracing::debug!(
                 sub = %claims.subject,
                 iss = %claims.issuer,
                 aud = %claims.audience,
-                "oidc auth: token subject not in subject map"
+                "oidc auth: token subject is not allowed"
             );
             return Err(AuthError::InvalidCredentials);
-        };
-        let ctx = bind_trusted_model_id(
-            context_for_verified_token(
-                self.owner_access.as_ref(),
-                binding.user_id,
-                &token,
-                resolve_ordinary_roles,
-            )
-            .await?,
-            binding.trusted_model_id,
-        )?;
+        }
+        let ctx = context_for_verified_token(
+            self.owner_access.as_ref(),
+            subject,
+            is_forwarder,
+            &token,
+            resolve_ordinary_roles,
+        )
+        .await?;
         let ctx = apply_default_owner(
             ctx,
             resolve_ordinary_roles,

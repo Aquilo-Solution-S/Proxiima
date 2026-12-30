@@ -12,13 +12,14 @@ use std::sync::{Arc, OnceLock};
 use async_trait::async_trait;
 use proxiima_core::{
     AccessError, ForwardedOwner, ForwarderRole, GroupId, OwnerAccessPort, OwnerId, OwnerRoles,
-    Role, UserId,
+    Role, Setting, UserId,
 };
 use proxiima_storage_pg::RegisteredOwner;
 
 use crate::ProxiimaError;
 use crate::settings::{
     PROXIIMA_FORWARDER_ROLE as FORWARDER_ROLE, PROXIIMA_FORWARDER_SUBJECTS as FORWARDER_SUBJECTS,
+    PROXIIMA_OIDC_ISSUER as ISSUER,
 };
 
 /// Trusted forwarder subjects and their fixed role for a verified owner claim.
@@ -65,7 +66,8 @@ impl ForwarderPolicy {
     }
 
     /// `inner` with this policy answering verified-owner probes for its
-    /// subjects, limited to owners `owners` holds as registered.
+    /// subjects, limited to owners `owners` holds as registered, or takes when
+    /// a call for a new one comes in.
     #[must_use]
     pub fn wrap(
         self,
@@ -92,6 +94,17 @@ pub trait OwnerRegistry: Send + Sync {
         &self,
         owner: OwnerId,
     ) -> Result<Option<RegisteredOwner>, AccessError>;
+
+    /// Register an owner the registry does not hold, as what a forwarder's
+    /// credential says they are ([`OwnerAccessPort::register_forwarded_owner`]).
+    /// The default registers nobody.
+    ///
+    /// # Errors
+    ///
+    /// [`AccessError::Unavailable`] when the registry cannot be written.
+    async fn register_owner(&self, _owner: RegisteredOwner) -> Result<(), AccessError> {
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -102,10 +115,41 @@ impl OwnerRegistry for proxiima_storage_pg::PgOwnerAccessResolver {
     ) -> Result<Option<RegisteredOwner>, AccessError> {
         Self::registered_owner(self, owner).await
     }
+
+    async fn register_owner(&self, owner: RegisteredOwner) -> Result<(), AccessError> {
+        Self::register_owner(self, owner).await
+    }
 }
 
-/// `PROXIIMA_FORWARDER_SUBJECTS` (comma-separated user UUIDs, as in the OIDC
-/// subject map's `user_id`) and `PROXIIMA_FORWARDER_ROLE`
+/// What stands for every login in a list of them.
+pub(crate) const EVERYONE: &str = "*";
+
+/// The comma-separated logins `setting` names, each one exact `sub`.
+pub(crate) fn logins<C: FromIterator<String>>(
+    setting: &Setting,
+    raw: &str,
+) -> Result<C, ProxiimaError> {
+    let mut logins = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|login| !login.is_empty())
+        .peekable();
+    // An empty list would refuse every token without a word.
+    if logins.peek().is_none() {
+        return Err(ProxiimaError::Config(format!("{setting} names no login")));
+    }
+    logins
+        .map(|login| match login {
+            EVERYONE => Err(ProxiimaError::Config(format!(
+                "{setting} lists {EVERYONE} beside or in place of single logins"
+            ))),
+            login => Ok(login.to_owned()),
+        })
+        .collect()
+}
+
+/// `PROXIIMA_FORWARDER_SUBJECTS` (comma-separated logins of
+/// `PROXIIMA_OIDC_ISSUER`) and `PROXIIMA_FORWARDER_ROLE`
 /// (`viewer` | `ingest` | `editor`). Both or neither.
 pub(crate) fn forwarder_from_lookup(
     lookup: &(impl proxiima_core::EnvLookup + ?Sized),
@@ -122,18 +166,12 @@ pub(crate) fn forwarder_from_lookup(
             "{FORWARDER_ROLE} set without {FORWARDER_SUBJECTS}"
         ))),
         (Some(subjects), Some(role)) => {
-            let subjects = subjects
-                .split(',')
-                .map(str::trim)
-                .filter(|raw| !raw.is_empty())
-                .map(|raw| {
-                    raw.parse::<uuid::Uuid>().map(UserId::new).map_err(|_| {
-                        ProxiimaError::Config(format!(
-                            "{FORWARDER_SUBJECTS} entry {raw:?} is not a user UUID"
-                        ))
-                    })
-                })
-                .collect::<Result<Vec<_>, _>>()?;
+            let issuer = ISSUER.read_source(lookup).ok_or_else(|| {
+                ProxiimaError::Config(format!("{FORWARDER_SUBJECTS} set without {ISSUER}"))
+            })?;
+            let subjects = logins::<Vec<_>>(&FORWARDER_SUBJECTS, &subjects)?
+                .into_iter()
+                .map(|login| UserId::of_login(&issuer, &login));
             let role = match role.to_ascii_lowercase().as_str() {
                 "viewer" => ForwarderRole::Viewer,
                 "ingest" => ForwarderRole::Ingest,
@@ -180,6 +218,17 @@ impl OwnerAccessPort for ForwarderOwnerAccess {
             Some(RegisteredOwner::Group(_)) => ForwardedOwner::Group(self.policy.role),
             None => ForwardedOwner::Unregistered,
         }))
+    }
+
+    async fn register_forwarded_owner(
+        &self,
+        subject: UserId,
+        owner: RegisteredOwner,
+    ) -> Result<(), AccessError> {
+        if self.policy.is_forwarder(subject) {
+            self.owners.register_owner(owner).await?;
+        }
+        Ok(())
     }
 
     async fn resolve_group_role(
@@ -245,6 +294,16 @@ impl OwnerAccessPort for LateOwnerAccess {
             .await
     }
 
+    async fn register_forwarded_owner(
+        &self,
+        subject: UserId,
+        owner: RegisteredOwner,
+    ) -> Result<(), AccessError> {
+        self.target()?
+            .register_forwarded_owner(subject, owner)
+            .await
+    }
+
     async fn resolve_group_role(
         &self,
         subject: UserId,
@@ -281,8 +340,14 @@ mod tests {
         }
     }
 
-    /// A registry holding exactly the listed owners.
-    struct Registered(Vec<RegisteredOwner>);
+    /// A registry holding the listed owners and every owner it was given.
+    struct Registered(std::sync::Mutex<Vec<RegisteredOwner>>);
+
+    impl Registered {
+        fn new(owners: Vec<RegisteredOwner>) -> Self {
+            Self(owners.into())
+        }
+    }
 
     #[async_trait]
     impl OwnerRegistry for Registered {
@@ -290,10 +355,16 @@ mod tests {
             &self,
             owner: OwnerId,
         ) -> Result<Option<RegisteredOwner>, AccessError> {
-            Ok(self.0.iter().copied().find(|registered| match registered {
-                RegisteredOwner::Personal(user) => OwnerId::from(*user) == owner,
-                RegisteredOwner::Group(group) => OwnerId::from(*group) == owner,
-            }))
+            let held = self.0.lock().unwrap();
+            Ok(held
+                .iter()
+                .copied()
+                .find(|held| OwnerId::from(*held) == owner))
+        }
+
+        async fn register_owner(&self, owner: RegisteredOwner) -> Result<(), AccessError> {
+            self.0.lock().unwrap().push(owner);
+            Ok(())
         }
     }
 
@@ -321,7 +392,7 @@ mod tests {
                     OwnerRoles::for_subject(forwarder, [(OwnerId::from(group), Role::admin())])
                         .unwrap(),
                 )),
-                Arc::new(Registered(vec![RegisteredOwner::Group(group)])),
+                Arc::new(Registered::new(vec![RegisteredOwner::Group(group)])),
             );
 
         assert!(port.is_forwarder(forwarder).unwrap());
@@ -372,7 +443,7 @@ mod tests {
             .unwrap()
             .wrap(
                 Arc::new(Members(OwnerRoles::for_subject(forwarder, []).unwrap())),
-                Arc::new(Registered(vec![
+                Arc::new(Registered::new(vec![
                     RegisteredOwner::Personal(user),
                     RegisteredOwner::Group(group),
                 ])),
@@ -425,6 +496,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_a_forwarder_registers_an_owner_through_every_wrapper() {
+        let forwarder = UserId::new(uuid::Uuid::now_v7());
+        let person = UserId::new(uuid::Uuid::now_v7());
+        let policy = ForwarderPolicy::new([forwarder], ForwarderRole::Editor).unwrap();
+        let late = LateOwnerAccess::default();
+        late.bind(policy.wrap(
+            Arc::new(Members(OwnerRoles::for_subject(forwarder, []).unwrap())),
+            Arc::new(Registered::new(Vec::new())),
+        ));
+        for (subject, held) in [
+            (person, ForwardedOwner::Unregistered),
+            (forwarder, ForwardedOwner::Person(ForwarderRole::Editor)),
+        ] {
+            late.register_forwarded_owner(subject, RegisteredOwner::Personal(person))
+                .await
+                .unwrap();
+            assert_eq!(
+                late.resolve_forwarded_owner_role(forwarder, person.into())
+                    .await
+                    .unwrap(),
+                Some(held),
+                "registered by {subject:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn registry_failure_refuses_forwarding_without_affecting_policy_or_memberships() {
         let forwarder = UserId::new(uuid::Uuid::now_v7());
         let other = UserId::new(uuid::Uuid::now_v7());
@@ -472,21 +570,38 @@ mod tests {
 
     #[test]
     fn the_env_policy_is_both_or_neither_and_never_admin() {
-        let id = uuid::Uuid::now_v7().to_string();
-        assert!(forwarder_from_lookup(&lookup(&[])).unwrap().is_none());
+        const ISSUER: &str = "https://issuer.example";
+        let issuer = (super::ISSUER.name(), ISSUER);
+        let named = |logins| (FORWARDER_SUBJECTS, logins);
+        let role = |role| (FORWARDER_ROLE, role);
+        assert!(forwarder_from_lookup(&lookup(&[issuer])).unwrap().is_none());
         let policy = forwarder_from_lookup(&lookup(&[
-            (FORWARDER_SUBJECTS, &id),
-            (FORWARDER_ROLE, "Editor"),
+            issuer,
+            named("home, second-home"),
+            role("Editor"),
         ]))
         .unwrap()
         .unwrap();
         assert_eq!(policy.role(), ForwarderRole::Editor.role());
+        for (at, login, forwards) in [
+            (ISSUER, "home", true),
+            (ISSUER, "second-home", true),
+            (ISSUER, "a-person", false),
+            ("https://another.example", "home", false),
+        ] {
+            assert_eq!(
+                policy.is_forwarder(UserId::of_login(at, login)),
+                forwards,
+                "{login} at {at}"
+            );
+        }
         for pairs in [
-            vec![(FORWARDER_SUBJECTS, id.as_str())],
-            vec![(FORWARDER_ROLE, "viewer")],
-            vec![(FORWARDER_SUBJECTS, id.as_str()), (FORWARDER_ROLE, "admin")],
-            vec![(FORWARDER_SUBJECTS, "user:x"), (FORWARDER_ROLE, "viewer")],
-            vec![(FORWARDER_SUBJECTS, " , "), (FORWARDER_ROLE, "viewer")],
+            vec![issuer, named("home")],
+            vec![issuer, role("viewer")],
+            vec![issuer, named("home"), role("admin")],
+            vec![issuer, named(" , "), role("viewer")],
+            vec![issuer, named("*"), role("viewer")],
+            vec![named("home"), role("viewer")],
         ] {
             assert!(
                 forwarder_from_lookup(&lookup(&pairs)).is_err(),
@@ -514,7 +629,7 @@ mod tests {
                 .unwrap()
                 .wrap(
                     Arc::new(Members(OwnerRoles::for_subject(subject, []).unwrap())),
-                    Arc::new(Registered(vec![RegisteredOwner::Group(group)])),
+                    Arc::new(Registered::new(vec![RegisteredOwner::Group(group)])),
                 ),
         );
         assert!(late.resolve_roles_for_subject(subject).await.is_ok());

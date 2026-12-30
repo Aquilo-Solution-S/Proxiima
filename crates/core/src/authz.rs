@@ -24,7 +24,9 @@ use tokio::time::{Instant, Sleep};
 
 use crate::MemoryKind;
 use crate::OwnerScope;
-use crate::access::{ForwardedOwner, ForwardedReach, OwnerAccessPort, OwnerRoles, Role};
+use crate::access::{
+    ForwardedOwner, ForwardedReach, OwnerAccessPort, OwnerRoles, RegisteredOwner, Role,
+};
 use crate::auth::{AuthError, Credentials};
 use crate::error::ProtocolError;
 use crate::owner_scope::ScopeGrant;
@@ -629,11 +631,17 @@ impl BoundReadSet {
 /// for, and what the party it acts for reaches there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ForwardedClaim {
-    owner: OwnerId,
+    owner: ClaimedOwner,
     reach: ForwardedReach,
-    /// Whether the owner registry holds `owner` as a person. The credential
-    /// does not say it, so it is false until the claim is bound.
-    person: bool,
+}
+
+/// A request that carries a verified forwarding credential.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Forwarded {
+    /// What the credential states. Binding leaves it as it is.
+    claim: ForwardedClaim,
+    /// Whether the claim is bound to an owner the registry holds as a person.
+    for_person: bool,
 }
 
 /// The caller's own space: the personal space of the person a request acts
@@ -668,7 +676,7 @@ pub struct AuthzContext {
     /// Mandatory owner and reach from a verified forwarding
     /// credential. It selects no ordinary membership and survives request
     /// narrowing.
-    forwarded: Option<ForwardedClaim>,
+    forwarded: Option<Forwarded>,
     /// `CloudEvents` extension attributes the HOST bound to this context.
     ///
     /// Deliberately NOT part of [`Identity`]: it is deployment-shaped
@@ -718,6 +726,54 @@ pub enum ForwardedBinding {
     /// The verified credential for an owner the registry does not hold. It
     /// holds no owner role.
     Unregistered(AuthzContext),
+}
+
+/// The owner a forwarding credential names: a person, a group, or an id the
+/// credential says no more of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaimedOwner {
+    Person(UserId),
+    Group(GroupId),
+    Unstated(OwnerId),
+}
+
+impl ClaimedOwner {
+    #[must_use]
+    pub fn owner(self) -> OwnerId {
+        match self {
+            Self::Person(user) => user.into(),
+            Self::Group(group) => group.into(),
+            Self::Unstated(owner) => owner,
+        }
+    }
+
+    /// What a call registers this owner as when the store does not hold them.
+    const fn registration(self) -> Option<RegisteredOwner> {
+        // `Proxiima.OwnerAuthority.forwardedRegistration`.
+        match self {
+            Self::Person(user) => Some(RegisteredOwner::Personal(user)),
+            Self::Group(group) => Some(RegisteredOwner::Group(group)),
+            Self::Unstated(_) => None,
+        }
+    }
+}
+
+impl From<UserId> for ClaimedOwner {
+    fn from(person: UserId) -> Self {
+        Self::Person(person)
+    }
+}
+
+impl From<GroupId> for ClaimedOwner {
+    fn from(group: GroupId) -> Self {
+        Self::Group(group)
+    }
+}
+
+impl From<OwnerId> for ClaimedOwner {
+    fn from(owner: OwnerId) -> Self {
+        Self::Unstated(owner)
+    }
 }
 
 /// The registered tool a context was handed to, and the declared effect of
@@ -1266,7 +1322,10 @@ impl AuthzContext {
         // `Proxiima.OwnerAuthority.a_request_for_a_group_has_no_own_space`.
         let owner = match self.forwarded {
             None => self.principal(),
-            Some(claim) if claim.person => claim.owner,
+            Some(Forwarded {
+                claim,
+                for_person: true,
+            }) => claim.owner.owner(),
             Some(_) => return None,
         };
         self.role_for_owner(&owner).map(|_| OwnSpace {
@@ -1410,7 +1469,9 @@ impl AuthzContext {
     ///
     /// For trusted authenticators only: `subject` is the authenticated
     /// forwarder, and `owner` and `reach` come from its verified credential,
-    /// never a request header or tool argument. `reach` is what the party the
+    /// never a request header or tool argument. Pass the [`UserId`] or the
+    /// [`GroupId`] the credential says the owner is, and an [`OwnerId`] where it
+    /// does not say it ([`ClaimedOwner`]). `reach` is what the party the
     /// forwarder acts for reads at `owner`: its highest memory kind and its
     /// Goal access. `writer` is attested by the same credential.
     /// The edge must check selection agreement and resolve the registered
@@ -1418,7 +1479,7 @@ impl AuthzContext {
     #[must_use]
     pub fn from_verified_forwarded_owner(
         subject: UserId,
-        owner: OwnerId,
+        owner: impl Into<ClaimedOwner>,
         reach: ForwardedReach,
         writer: WriterAttribution,
     ) -> Self {
@@ -1427,27 +1488,36 @@ impl AuthzContext {
             AuthProvenance::HostBearer,
             writer,
         );
-        context.forwarded = Some(ForwardedClaim {
-            owner,
-            reach,
-            person: false,
+        context.forwarded = Some(Forwarded {
+            claim: ForwardedClaim {
+                owner: owner.into(),
+                reach,
+            },
+            for_person: false,
         });
         context
     }
 
     #[must_use]
-    pub const fn verified_forwarded_owner(&self) -> Option<OwnerId> {
-        match self.forwarded {
-            Some(claim) => Some(claim.owner),
-            None => None,
-        }
+    pub fn verified_forwarded_owner(&self) -> Option<OwnerId> {
+        self.forwarded
+            .map(|forwarded| forwarded.claim.owner.owner())
+    }
+
+    /// Whether `other` carries the same verified forwarding claim, or both
+    /// carry none: the owner, what the credential says they are, and the reach.
+    /// Binding a claim does not change it.
+    #[must_use]
+    pub fn same_forwarding_claim(&self, other: &Self) -> bool {
+        let claim = |context: &Self| context.forwarded.map(|forwarded| forwarded.claim);
+        claim(self) == claim(other)
     }
 
     /// The reach the verified forwarding credential states.
     #[must_use]
     pub const fn verified_forwarded_reach(&self) -> Option<ForwardedReach> {
         match self.forwarded {
-            Some(claim) => Some(claim.reach),
+            Some(forwarded) => Some(forwarded.claim.reach),
             None => None,
         }
     }
@@ -1472,7 +1542,8 @@ impl AuthzContext {
         // `Proxiima.Authentication.forwardingChecks`.
         let claim = self
             .forwarded
-            .filter(|claim| claim.owner == owner)
+            .map(|forwarded| forwarded.claim)
+            .filter(|claim| claim.owner.owner() == owner)
             .ok_or(AuthError::InvalidCredentials)?;
         if scope.is_expired() {
             return Err(AuthError::InvalidCredentials);
@@ -1483,7 +1554,7 @@ impl AuthzContext {
         })? {
             return Err(AuthError::InvalidCredentials);
         }
-        let (role, person) = match port
+        let (role, for_person) = match port
             .resolve_forwarded_owner_role(subject, owner)
             .await
             .inspect_err(|error| {
@@ -1504,7 +1575,7 @@ impl AuthzContext {
         let roles =
             OwnerRoles::scoped_to(subject, owner, role.role().meet(Role::within(claim.reach)));
         let mut next = self.clone();
-        next.forwarded = Some(ForwardedClaim { person, ..claim });
+        next.forwarded = Some(Forwarded { claim, for_person });
         next.owner_scope = OwnerScopeState::Sealed(OwnerScope::from_verified_roles(
             roles,
             scope.expires_at(),
@@ -1513,6 +1584,45 @@ impl AuthzContext {
         next.narrowed_to_owner(owner)
             .map(ForwardedBinding::Registered)
             .ok_or(AuthError::InvalidCredentials)
+    }
+
+    /// [`Self::bind_forwarded_owner`] for a call at its owner. An owner the
+    /// registry does not hold is registered first, as what the credential says
+    /// they are, so all the call's work meets a registered owner.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::bind_forwarded_owner`], and
+    /// [`AuthError::InvalidCredentials`] for an owner the registry does not hold
+    /// and the credential says nothing of, or whom the registry does not take,
+    /// and for a credential that expired before the registration.
+    pub async fn admit_forwarded_owner(
+        &self,
+        port: &dyn OwnerAccessPort,
+        owner: OwnerId,
+    ) -> Result<Self, AuthError> {
+        if let ForwardedBinding::Registered(bound) = self.bind_forwarded_owner(port, owner).await? {
+            return Ok(bound);
+        }
+        // `Proxiima.OwnerAuthority.forwardedRegistration`,
+        // `Proxiima.OwnerAuthority.a_new_owner_is_registered_as_the_credential_says`.
+        let registration = self
+            .forwarded
+            .and_then(|forwarded| forwarded.claim.owner.registration())
+            // The lookup took time: like every write, this one starts live.
+            .filter(|_| self.owner_scope().is_some_and(|scope| !scope.is_expired()))
+            .ok_or(AuthError::InvalidCredentials)?;
+        port.register_forwarded_owner(self.subject(), registration)
+            .await
+            .inspect_err(|error| {
+                tracing::warn!(%error, "forwarded owner: registration failed");
+            })?;
+        // What the registry holds now counts, whoever registered the id first
+        // (`Proxiima.OwnerAuthority.a_credential_never_changes_a_registered_owner`).
+        match self.bind_forwarded_owner(port, owner).await? {
+            ForwardedBinding::Registered(bound) => Ok(bound),
+            ForwardedBinding::Unregistered(_) => Err(AuthError::InvalidCredentials),
+        }
     }
 
     #[must_use]
@@ -1534,9 +1644,8 @@ impl AuthzContext {
     /// Bind the model/runner identity this credential certifies.
     ///
     /// **For authenticators only.** The value must come from the credential
-    /// itself — an OIDC subject binding, or the equivalent in a custom host
-    /// — never from a tool argument, request header, MCP `clientInfo`, or
-    /// any other caller-controlled payload. A transport that lets a caller
+    /// itself, as a custom host's authenticator verified it, never from a tool
+    /// argument, request header, MCP `clientInfo`, or any other caller-controlled payload. A transport that lets a caller
     /// reach this builder has published a forgeable provenance field.
     ///
     /// Takes a `String`, deliberately not an `Option`: there is no "clear

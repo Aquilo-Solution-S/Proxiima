@@ -24,14 +24,30 @@ pub enum OidcConfigError {
     },
 }
 
-/// Configuration for [`crate::OidcTokenValidator`] / [`crate::OidcAuthenticator`].
-///
-/// Carries only the audited JWT-validation boundary (issuer, audience, JWKS,
-/// clock skew) plus an optional `sub` allowlist. It carries no identity
-/// mapping: [`crate::OidcAuthenticator::new`] maps the validated
-/// `(iss, sub)` through a [`crate::OidcSubjectMap`] and an
-/// `OwnerAccessPort`. [`Self::allowed_subjects`] is always an additional
-/// allowlist gate on the token's actual `sub`, never an identity source.
+/// Which of the logins an issuer signs in may come in. There is no default:
+/// an issuer that signs in a whole company or the public is a decision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AllowedSubjects {
+    /// Everyone the issuer gives a token for this audience.
+    Everyone,
+    /// The logins with exactly these `sub` values. A forwarder the host's
+    /// `OwnerAccessPort` names comes in beside them.
+    Only(HashSet<String>),
+}
+
+impl AllowedSubjects {
+    pub(crate) fn admits(&self, subject: &str) -> bool {
+        match self {
+            Self::Everyone => true,
+            Self::Only(subjects) => subjects.contains(subject),
+        }
+    }
+}
+
+/// Configuration for [`crate::OidcTokenValidator`] / [`crate::OidcAuthenticator`]:
+/// the JWT-validation boundary (issuer, audience, JWKS, clock skew) and which
+/// logins may come in. Who a login is follows from its issuer and its `sub`
+/// ([`proxiima_core::UserId::of_login`]).
 #[derive(Clone, Debug)]
 pub struct OidcAuthConfig {
     /// Exact `iss` claim required (e.g. `https://zitadel.example.com`).
@@ -42,9 +58,8 @@ pub struct OidcAuthConfig {
     pub jwks_uri: Option<String>,
     /// Required value in the token `aud` (RFC 8707 resource id).
     pub audience: String,
-    /// Optional `sub` allowlist; `None` => accept any valid token for this
-    /// issuer/audience (identity is still resolved separately).
-    pub allowed_subjects: Option<HashSet<String>>,
+    /// Which logins may come in.
+    pub allowed_subjects: AllowedSubjects,
     /// Clock-skew tolerance in seconds (default 60).
     pub leeway_secs: u64,
 }
@@ -68,7 +83,13 @@ impl OidcAuthConfig {
     }
 }
 
-pub(crate) fn validate_issuer_url(raw: &str) -> Result<(), OidcConfigError> {
+/// Whether `raw` may be an issuer: an HTTPS URL, or an HTTP one on loopback,
+/// without a query or a fragment.
+///
+/// # Errors
+///
+/// [`OidcConfigError`] says what is wrong with it.
+pub fn validate_issuer_url(raw: &str) -> Result<(), OidcConfigError> {
     const EXCLUDED_DELIMITERS: [&str; 2] =
         proxiima_core::ledger!(Proxiima.Authentication.issuerUrlExcludedDelimiters);
     // `Proxiima.Authentication.issuerTransport`.
@@ -136,8 +157,8 @@ pub fn validate_jwks_url(
 ///
 /// This is a transport check on the endpoint, not a trust decision about the
 /// issuer: tokens still verify using `Proxiima.Authentication.signatureAlgorithms` against the JWKS this
-/// URL serves, and `(iss, sub)` is still mapped through an explicit subject
-/// map before it becomes an identity.
+/// URL serves, and only the logins of [`OidcAuthConfig::allowed_subjects`]
+/// come in.
 ///
 /// # Errors
 ///
@@ -204,7 +225,7 @@ mod tests {
             issuer: issuer.to_string(),
             jwks_uri: jwks_uri.map(ToOwned::to_owned),
             audience: "proxiima-api".to_string(),
-            allowed_subjects: None,
+            allowed_subjects: AllowedSubjects::Everyone,
             leeway_secs: 60,
         }
     }

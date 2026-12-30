@@ -1289,7 +1289,7 @@ mod tests {
         use base64::Engine as _;
         use base64::engine::general_purpose::URL_SAFE_NO_PAD;
         use proxiima_auth_oidc::{
-            OidcAuthConfig, OidcAuthenticator, OidcSubjectMap, StaticJwksResolver,
+            AllowedSubjects, OidcAuthConfig, OidcAuthenticator, StaticJwksResolver,
         };
         use proxiima_core::{
             AccessError, ForwardedOwner, OwnerAccessPort, RevalidationConfig, Role, SpiiceServices,
@@ -1355,18 +1355,9 @@ mod tests {
         .to_string();
         let keys = Arc::new(StaticJwksResolver::from_jwks_json(&jwks).expect("static jwks"));
 
-        let forwarder = UserId::new(uuid::Uuid::now_v7());
-        let ordinary = UserId::new(uuid::Uuid::now_v7());
+        let forwarder = UserId::of_login(issuer, "forwarder");
         let owner = OwnerId::new(uuid::Uuid::now_v7());
         let other = OwnerId::new(uuid::Uuid::now_v7());
-
-        let mut subject_map = OidcSubjectMap::new();
-        subject_map
-            .insert(issuer, "forwarder", forwarder)
-            .expect("forwarder subject");
-        subject_map
-            .insert(issuer, "member", ordinary)
-            .expect("ordinary subject");
 
         let resolver = Arc::new(CountingFailingResolver {
             forwarder,
@@ -1378,11 +1369,10 @@ mod tests {
                     issuer: issuer.into(),
                     jwks_uri: None,
                     audience: audience.into(),
-                    allowed_subjects: None,
+                    allowed_subjects: AllowedSubjects::Only(["member".to_owned()].into()),
                     leeway_secs: 60,
                 },
                 keys,
-                subject_map,
                 resolver.clone(),
             )
             .expect("oidc authenticator"),

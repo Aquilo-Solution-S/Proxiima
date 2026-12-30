@@ -11,14 +11,16 @@ pub mod upload_keys;
 
 pub use authority::{
     AuthorityTargets, DirectGroupMembership, DirectUserMembership, GroupContainment,
-    PgAuthorityGroup, PgAuthorityPerson, PgAuthoritySession, RegisteredOwner,
+    PgAuthorityGroup, PgAuthorityPerson, PgAuthoritySession,
 };
 pub(crate) use authority::{registered_owner_held, stored_roles};
+pub use proxiima_core::RegisteredOwner;
 pub use transfer::PgGroupMoveTransaction;
 
 use async_trait::async_trait;
 use proxiima_core::{
-    AccessError, GroupId, OwnerAccessPort, OwnerId, OwnerRoles, Role, StorageError, UserId,
+    AccessError, GroupId, OwnerAccessPort, OwnerId, OwnerRoles, Role, StorageError, StorageRule,
+    UserId,
 };
 use sqlx::{PgConnection, PgPool};
 
@@ -73,6 +75,48 @@ impl PgOwnerAccessResolver {
             .map_err(|err| AccessError::Unavailable(err.to_string()));
         tx.rollback().await.ok();
         result
+    }
+}
+
+impl PgOwnerAccessResolver {
+    /// Register `owner` as what they are, in a transaction of its own. An id
+    /// the store already holds stays what it is, a person the owner erase
+    /// removed stays removed, and a member of a group becomes no group: read
+    /// [`Self::registered_owner`] for the outcome.
+    ///
+    /// # Errors
+    ///
+    /// [`AccessError::Unavailable`] when the write fails.
+    pub async fn register_owner(&self, owner: RegisteredOwner) -> Result<(), AccessError> {
+        match self.try_register(owner).await {
+            // `Proxiima.OwnerAuthority.registerOwner`,
+            // `Proxiima.ErasureExport.removedOwnerOrder`.
+            Ok(())
+            | Err(
+                StorageError::Conflict(_)
+                | StorageError::Refused {
+                    rule: StorageRule::OwnerRemoved | StorageRule::OwnerHasPersonMemberships,
+                    ..
+                },
+            ) => Ok(()),
+            Err(error) => Err(AccessError::Unavailable(error.to_string())),
+        }
+    }
+
+    async fn try_register(&self, owner: RegisteredOwner) -> Result<(), StorageError> {
+        let mut tx = self.platform.begin().await?;
+        // The fence comes before the kind lock both registrations take
+        // (`Proxiima.SchemaEvolution.eraseFenceOrder`).
+        fences::lock_owner_fence_shared_tx(&mut tx, &owner.into()).await?;
+        match owner {
+            RegisteredOwner::Personal(user) => {
+                owner_registry::ensure_owner_row(&mut tx, &user.into()).await?;
+            }
+            RegisteredOwner::Group(group) => {
+                owner_registry::register_group(&mut tx, group).await?;
+            }
+        }
+        tx.commit().await.map_err(crate::map_err)
     }
 }
 

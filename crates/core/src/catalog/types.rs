@@ -5,8 +5,7 @@ use std::sync::Arc;
 /// Enforced in two places, both of which must agree or a deployment can
 /// authenticate and then fail every write:
 /// [`AuthzContext::with_trusted_model_id`](crate::AuthzContext::with_trusted_model_id)
-/// (and the OIDC subject map that feeds it) bounds what an authenticator
-/// may bind, and the operator-label resolvers
+/// bounds what an authenticator may bind, and the operator-label resolvers
 /// ([`ToolCtx::operator_label`](crate::ToolCtx::operator_label)) bound the
 /// label a tool records through it.
 ///

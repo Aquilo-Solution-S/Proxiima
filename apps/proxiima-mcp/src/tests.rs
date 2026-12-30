@@ -40,12 +40,20 @@ fn import_takes_one_archive_path() {
     let config = parse(&["export.zip", "--database-url", "postgresql:///fixture"]).unwrap();
     assert_eq!(config.archive, std::path::Path::new("export.zip"));
     assert_eq!(config.database_url, "postgresql:///fixture");
+    assert_eq!(config.recipient, Recipient::Exported);
+    let config = parse(&["export.zip", "--login", "subject-1"]).unwrap();
+    assert_eq!(config.recipient, Recipient::Login("subject-1".to_owned()));
+    let config = parse(&["export.zip", "--local"]).unwrap();
+    assert_eq!(config.recipient, Recipient::LocalLogin);
     assert!(matches!(parse(&["--help"]), Err(ArgsError::Help)));
     for args in [
         &[][..],
         &["--database-url"][..],
         &["--unknown"][..],
         &["one.zip", "two.zip"][..],
+        &["export.zip", "--login"][..],
+        &["export.zip", "--local", "--login", "me"][..],
+        &["export.zip", "--login", "me", "--local"][..],
     ] {
         assert!(matches!(parse(args), Err(ArgsError::Invalid(_))));
     }
@@ -791,10 +799,7 @@ async fn oidc_env_wires_authenticator_and_metadata() {
         "PROXIIMA_OIDC_ISSUER" => Some("https://idp.test".into()),
         "PROXIIMA_OIDC_AUDIENCE" => Some("proxiima-mcp".into()),
         "PROXIIMA_PUBLIC_URL" => Some("https://proxiima.test".into()),
-        "PROXIIMA_OIDC_SUBJECT_MAP_JSON" => Some(format!(
-            r#"[{{"iss":"https://idp.test","sub":"subject-1","user_id":"{}"}}]"#,
-            uuid::Uuid::nil()
-        )),
+        "PROXIIMA_OIDC_ALLOWED_SUBJECTS" => Some("subject-1".into()),
         "PROXIIMA_OIDC_HTTP_TIMEOUT_SECONDS" => Some("17".into()),
         _ => None,
     })
@@ -807,10 +812,7 @@ async fn oidc_env_rejects_invalid_http_timeout() {
         "PROXIIMA_OIDC_ISSUER" => Some("https://idp.test".into()),
         "PROXIIMA_OIDC_AUDIENCE" => Some("proxiima-mcp".into()),
         "PROXIIMA_PUBLIC_URL" => Some("https://proxiima.test".into()),
-        "PROXIIMA_OIDC_SUBJECT_MAP_JSON" => Some(format!(
-            r#"[{{"iss":"https://idp.test","sub":"subject-1","user_id":"{}"}}]"#,
-            uuid::Uuid::nil()
-        )),
+        "PROXIIMA_OIDC_ALLOWED_SUBJECTS" => Some("subject-1".into()),
         "PROXIIMA_OIDC_HTTP_TIMEOUT_SECONDS" => Some("0".into()),
         _ => None,
     })
@@ -826,23 +828,7 @@ async fn oidc_env_rejects_invalid_http_timeout() {
 }
 
 #[tokio::test]
-async fn oidc_env_wires_authenticator_with_issuer_aware_subject_map_json() {
-    let subject_map_json = format!(
-        r#"[{{"iss":"https://idp.test","sub":"subject-1","user_id":"{}"}}]"#,
-        uuid::Uuid::nil()
-    );
-    build_app(config(), move |key| match key {
-        "PROXIIMA_OIDC_ISSUER" => Some("https://idp.test".into()),
-        "PROXIIMA_OIDC_AUDIENCE" => Some("proxiima-mcp".into()),
-        "PROXIIMA_PUBLIC_URL" => Some("https://proxiima.test".into()),
-        "PROXIIMA_OIDC_SUBJECT_MAP_JSON" => Some(subject_map_json.clone()),
-        _ => None,
-    })
-    .expect("app builds with issuer-aware subject map json");
-}
-
-#[tokio::test]
-async fn oidc_env_requires_a_subject_map_when_issuer_is_configured() {
+async fn oidc_env_requires_who_may_sign_in_when_issuer_is_configured() {
     let err = build_app(config(), |key| match key {
         "PROXIIMA_OIDC_ISSUER" => Some("https://idp.test".into()),
         "PROXIIMA_OIDC_AUDIENCE" => Some("proxiima-mcp".into()),
@@ -852,9 +838,9 @@ async fn oidc_env_requires_a_subject_map_when_issuer_is_configured() {
     .expect("builder accepts unresolved OIDC settings")
     .build()
     .await
-    .expect_err("missing subject map must be rejected");
+    .expect_err("an issuer without who may sign in must be rejected");
     assert!(
-        err.to_string().contains("PROXIIMA_OIDC_SUBJECT_MAP_JSON"),
+        err.to_string().contains("PROXIIMA_OIDC_ALLOWED_SUBJECTS"),
         "message: {err}"
     );
 }
@@ -872,6 +858,7 @@ async fn oidc_env_rejects_http_issuer_and_jwks_uri() {
                 Some("http://idp.test/keys".into())
             }
             "PROXIIMA_OIDC_AUDIENCE" => Some("proxiima-mcp".into()),
+            "PROXIIMA_OIDC_ALLOWED_SUBJECTS" => Some("subject-1".into()),
             "PROXIIMA_PUBLIC_URL" => Some("https://proxiima.test".into()),
             _ => None,
         })

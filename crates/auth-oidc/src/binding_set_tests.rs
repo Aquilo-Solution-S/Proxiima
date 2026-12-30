@@ -111,7 +111,7 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use super::*;
-use crate::StaticJwksResolver;
+use crate::{AllowedSubjects, StaticJwksResolver};
 
 const ISSUER: &str = "https://issuer.example";
 
@@ -220,15 +220,19 @@ fn config(audience: &str) -> OidcAuthConfig {
         issuer: ISSUER.to_string(),
         jwks_uri: None,
         audience: audience.to_string(),
-        allowed_subjects: None,
+        allowed_subjects: AllowedSubjects::Everyone,
         leeway_secs: 0,
     }
 }
 
-fn subject_map(subject: &str, user_id: UserId) -> OidcSubjectMap {
-    let mut map = OidcSubjectMap::new();
-    map.insert(ISSUER, subject, user_id).expect("subject map");
-    map
+/// The person who signs in as `agent-sub`.
+fn agent() -> UserId {
+    UserId::of_login(ISSUER, "agent-sub")
+}
+
+/// The person who signs in as `owner-sub`.
+fn owner() -> UserId {
+    UserId::of_login(ISSUER, "owner-sub")
 }
 
 struct FailedOwnerAccess(AccessError);
@@ -243,9 +247,7 @@ impl OwnerAccessPort for FailedOwnerAccess {
 #[tokio::test]
 async fn verified_credentials_distinguish_unavailable_membership_from_invalid_rows() {
     let keys = test_keys();
-    let subject_name = "subject";
-    let subject = UserId::new(Uuid::now_v7());
-    let credential = Credentials::Bearer(token(&keys, "aud", subject_name));
+    let credential = Credentials::Bearer(token(&keys, "aud", "subject"));
 
     for (failure, expected) in [
         (
@@ -261,17 +263,11 @@ async fn verified_credentials_distinguish_unavailable_membership_from_invalid_ro
         let one = crate::OidcAuthenticator::new(
             config("aud"),
             resolver(keys.decoding.clone()),
-            subject_map(subject_name, subject),
             Arc::clone(&port),
         )
         .unwrap();
-        let binding = OidcBinding::new(
-            config("aud"),
-            resolver(keys.decoding.clone()),
-            subject_map(subject_name, subject),
-            port,
-        )
-        .unwrap();
+        let binding =
+            OidcBinding::new(config("aud"), resolver(keys.decoding.clone()), port).unwrap();
         let set = OidcBindingSet::new([binding]).unwrap();
         for auth in [&one as &dyn Authenticator, &set] {
             assert_eq!(auth.authenticate(&credential).await.unwrap_err(), expected);
@@ -280,8 +276,8 @@ async fn verified_credentials_distinguish_unavailable_membership_from_invalid_ro
 }
 
 fn binding_set(keys: &TestKeys) -> (OidcBindingSet, proxiima_core::GroupId) {
-    let agent = UserId::new(Uuid::from_u128(0xA9E1));
-    let owner = UserId::new(Uuid::from_u128(0x0E1E));
+    let agent = agent();
+    let owner = owner();
     let agent_group = proxiima_core::GroupId::new(Uuid::now_v7());
     let owner_group = proxiima_core::GroupId::new(Uuid::now_v7());
     let owner_access: Arc<dyn OwnerAccessPort> = Arc::new(StaticOwnerAccess {
@@ -293,7 +289,6 @@ fn binding_set(keys: &TestKeys) -> (OidcBindingSet, proxiima_core::GroupId) {
     let agent_binding = OidcBinding::with_role_shape(
         config(AGENT_AUD),
         resolver(keys.decoding.clone()),
-        subject_map("agent-sub", agent),
         owner_access.clone(),
         OidcRoleShape::ServerResolvedWithToolScope(ToolScope::Palette(vec![key("core_goal:set")])),
     )
@@ -301,7 +296,6 @@ fn binding_set(keys: &TestKeys) -> (OidcBindingSet, proxiima_core::GroupId) {
     let owner_binding = OidcBinding::new(
         config(OWNER_AUD),
         resolver(keys.decoding.clone()),
-        subject_map("owner-sub", owner),
         owner_access,
     )
     .expect("owner binding");
@@ -309,65 +303,6 @@ fn binding_set(keys: &TestKeys) -> (OidcBindingSet, proxiima_core::GroupId) {
         OidcBindingSet::new([agent_binding, owner_binding]).expect("binding set"),
         agent_group,
     )
-}
-
-/// Trusted model provenance is per-binding, resolved from that
-/// binding's own subject map — the agent audience certifies a runner,
-/// the owner audience certifies a person.
-#[tokio::test]
-async fn a_binding_attaches_its_own_trusted_model_id() {
-    let keys = test_keys();
-    let agent = UserId::new(Uuid::from_u128(0xA9E1));
-    let owner = UserId::new(Uuid::from_u128(0x0E1E));
-    let agent_group = proxiima_core::GroupId::new(Uuid::now_v7());
-    let owner_group = proxiima_core::GroupId::new(Uuid::now_v7());
-    let owner_access: Arc<dyn OwnerAccessPort> = Arc::new(StaticOwnerAccess {
-        agent,
-        owner,
-        agent_group,
-        owner_group,
-    });
-    let mut agent_map = OidcSubjectMap::new();
-    agent_map
-        .insert_binding(
-            ISSUER,
-            "agent-sub",
-            crate::SubjectBinding::new(agent).with_trusted_model_id("acme/runner-v3"),
-        )
-        .expect("subject map");
-    let bindings = OidcBindingSet::new([
-        OidcBinding::new(
-            config(AGENT_AUD),
-            resolver(keys.decoding.clone()),
-            agent_map,
-            owner_access.clone(),
-        )
-        .expect("agent binding"),
-        OidcBinding::new(
-            config(OWNER_AUD),
-            resolver(keys.decoding.clone()),
-            subject_map("owner-sub", owner),
-            owner_access,
-        )
-        .expect("owner binding"),
-    ])
-    .expect("binding set");
-
-    let agent_ctx = bindings
-        .authenticate(&Credentials::Bearer(token(&keys, AGENT_AUD, "agent-sub")))
-        .await
-        .expect("agent binding authenticates");
-    assert_eq!(agent_ctx.trusted_model_id(), Some("acme/runner-v3"));
-
-    let owner_ctx = bindings
-        .authenticate(&Credentials::Bearer(token(&keys, OWNER_AUD, "owner-sub")))
-        .await
-        .expect("owner binding authenticates");
-    assert_eq!(
-        owner_ctx.trusted_model_id(),
-        None,
-        "a binding that declares no runner certifies none"
-    );
 }
 
 #[tokio::test]
@@ -410,26 +345,19 @@ async fn unknown_audience_is_denied() {
 fn duplicate_route_is_boot_error() {
     let keys = test_keys();
     let owner_access: Arc<dyn OwnerAccessPort> = Arc::new(StaticOwnerAccess {
-        agent: UserId::new(Uuid::from_u128(0xA9E1)),
-        owner: UserId::new(Uuid::from_u128(0x0E1E)),
+        agent: agent(),
+        owner: owner(),
         agent_group: proxiima_core::GroupId::new(Uuid::now_v7()),
         owner_group: proxiima_core::GroupId::new(Uuid::now_v7()),
     });
-    let user = UserId::new(Uuid::now_v7());
     let first = OidcBinding::new(
         config(AGENT_AUD),
         resolver(keys.decoding.clone()),
-        subject_map("subject-a", user),
         owner_access.clone(),
     )
     .expect("first binding");
-    let second = OidcBinding::new(
-        config(AGENT_AUD),
-        resolver(keys.decoding),
-        subject_map("subject-b", user),
-        owner_access,
-    )
-    .expect("second binding");
+    let second = OidcBinding::new(config(AGENT_AUD), resolver(keys.decoding), owner_access)
+        .expect("second binding");
 
     let err = OidcBindingSet::new([first, second]).expect_err("duplicate route rejected");
 
@@ -487,7 +415,7 @@ async fn validate_with_reads_custom_claims_and_names_the_refusal() {
         .expect("valid token");
     assert_eq!(validated.claims.subject, "owner-sub");
     let mut restricted = config(OWNER_AUD);
-    restricted.allowed_subjects = Some(["another-subject".into()].into());
+    restricted.allowed_subjects = AllowedSubjects::Only(["another-subject".into()].into());
     let restricted =
         OidcTokenValidator::new(restricted, resolver(keys.decoding.clone())).expect("validator");
     assert_eq!(
@@ -564,9 +492,9 @@ impl OidcRoleShaper for TenantShaper {
 #[tokio::test]
 async fn a_host_role_shape_sees_every_verified_claim() {
     let keys = test_keys();
-    let owner = UserId::new(Uuid::from_u128(0x0E1E));
+    let owner = owner();
     let owner_access: Arc<dyn OwnerAccessPort> = Arc::new(StaticOwnerAccess {
-        agent: UserId::new(Uuid::from_u128(0xA9E1)),
+        agent: agent(),
         owner,
         agent_group: proxiima_core::GroupId::new(Uuid::now_v7()),
         owner_group: proxiima_core::GroupId::new(Uuid::now_v7()),
@@ -575,7 +503,6 @@ async fn a_host_role_shape_sees_every_verified_claim() {
     let bindings = OidcBindingSet::new([OidcBinding::with_role_shape(
         config(OWNER_AUD),
         resolver(keys.decoding.clone()),
-        subject_map("owner-sub", owner),
         owner_access,
         OidcRoleShape::Host(shaper.clone()),
     )
@@ -671,7 +598,7 @@ impl OidcRoleShaper for Reshape {
 #[tokio::test]
 async fn a_host_role_shape_narrows_or_refuses() {
     let keys = test_keys();
-    let owner = UserId::new(Uuid::from_u128(0x0E1E));
+    let owner = owner();
     let later = jsonwebtoken::get_current_timestamp() + 3_600;
     let claims = claims_with(
         OWNER_AUD,
@@ -680,7 +607,7 @@ async fn a_host_role_shape_narrows_or_refuses() {
     );
     let authenticate = |reshape: Reshape| {
         let owner_access: Arc<dyn OwnerAccessPort> = Arc::new(StaticOwnerAccess {
-            agent: UserId::new(Uuid::from_u128(0xA9E1)),
+            agent: agent(),
             owner,
             agent_group: proxiima_core::GroupId::new(Uuid::now_v7()),
             owner_group: proxiima_core::GroupId::new(Uuid::now_v7()),
@@ -688,7 +615,6 @@ async fn a_host_role_shape_narrows_or_refuses() {
         let bindings = OidcBindingSet::new([OidcBinding::with_role_shape(
             config(OWNER_AUD),
             resolver(keys.decoding.clone()),
-            subject_map("owner-sub", owner),
             owner_access,
             OidcRoleShape::Host(Arc::new(reshape)),
         )
@@ -747,9 +673,9 @@ fn counted_set(
     keys: &TestKeys,
     routes: &[(&str, &str)],
 ) -> (OidcBindingSet, Vec<Arc<std::sync::atomic::AtomicUsize>>) {
-    let subject = UserId::new(Uuid::from_u128(0x0E1E));
+    let subject = owner();
     let owner_access: Arc<dyn OwnerAccessPort> = Arc::new(StaticOwnerAccess {
-        agent: UserId::new(Uuid::from_u128(0xA9E1)),
+        agent: agent(),
         owner: subject,
         agent_group: proxiima_core::GroupId::new(Uuid::now_v7()),
         owner_group: proxiima_core::GroupId::new(Uuid::now_v7()),
@@ -759,9 +685,6 @@ fn counted_set(
     for (issuer, audience) in routes {
         let lookups = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         counters.push(Arc::clone(&lookups));
-        let mut map = OidcSubjectMap::new();
-        map.insert(*issuer, "owner-sub", subject)
-            .expect("subject map");
         let mut config = config(audience);
         config.issuer = (*issuer).to_owned();
         bindings.push(
@@ -771,7 +694,6 @@ fn counted_set(
                     inner: resolver(keys.decoding.clone()),
                     lookups,
                 }),
-                map,
                 Arc::clone(&owner_access),
             )
             .expect("binding"),
@@ -923,21 +845,15 @@ async fn a_signed_issuer_array_is_still_accepted_by_the_binding_it_names() {
 async fn a_binding_set_with_an_unreachable_key_source_is_unavailable_unless_another_binding_verifies()
  {
     let keys = test_keys();
-    let subject = UserId::new(Uuid::from_u128(0x0E1E));
+    let subject = owner();
     let owner_access: Arc<dyn OwnerAccessPort> = Arc::new(StaticOwnerAccess {
-        agent: UserId::new(Uuid::from_u128(0xA9E1)),
+        agent: agent(),
         owner: subject,
         agent_group: proxiima_core::GroupId::new(Uuid::now_v7()),
         owner_group: proxiima_core::GroupId::new(Uuid::now_v7()),
     });
     let binding = |audience: &str, key_source: Arc<dyn KeyResolver>| {
-        OidcBinding::new(
-            config(audience),
-            key_source,
-            subject_map("owner-sub", subject),
-            Arc::clone(&owner_access),
-        )
-        .expect("binding")
+        OidcBinding::new(config(audience), key_source, Arc::clone(&owner_access)).expect("binding")
     };
     let down = OidcBindingSet::new([
         binding(AGENT_AUD, Arc::new(crate::keys::UnreachableKeys)),
@@ -1002,6 +918,59 @@ impl OwnerAccessPort for ForwarderAccess {
     }
 }
 
+/// A binding lets in whom its allowlist or its host's forwarder policy names,
+/// and nobody else.
+#[tokio::test]
+async fn subject_admission_matches_ledger_vectors() {
+    let vectors: serde_json::Value =
+        serde_json::from_str(include_str!("../../core/tests/ledger_vectors.json"))
+            .expect("ledger vectors");
+    let keys = test_keys();
+    let owner_space = OwnerId::from(owner());
+    let later = jsonwebtoken::get_current_timestamp() + 3_600;
+    let acting = serde_json::json!({
+        "owner": owner_space.to_string(), "by": owner().into_inner(), "via": null,
+        "read": "perspective", "goals": "reads",
+    });
+    let token = signed(&keys, &claims_with(OWNER_AUD, later, acting));
+    let named = |login: &str| AllowedSubjects::Only([login.to_owned()].into());
+    let rows = vectors["Proxiima.Authentication.subjectAdmission"]
+        .as_array()
+        .expect("rows");
+    for row in rows {
+        let allowlisted = row["in"][0].as_bool().expect("allowlisted");
+        let forwards = row["in"][1].as_bool().expect("forwarder");
+        let access: Arc<dyn OwnerAccessPort> = Arc::new(ForwarderAccess {
+            forwarder: if forwards { owner() } else { agent() },
+            group: proxiima_core::GroupId::new(Uuid::now_v7()),
+        });
+        let allowlists = if allowlisted {
+            [AllowedSubjects::Everyone, named("owner-sub")]
+        } else {
+            [AllowedSubjects::Only(HashSet::new()), named("agent-sub")]
+        };
+        for allowed_subjects in allowlists {
+            let config = OidcAuthConfig {
+                allowed_subjects,
+                ..config(OWNER_AUD)
+            };
+            let binding = OidcBinding::new(config, resolver(keys.decoding.clone()), access.clone())
+                .expect("binding");
+            let set = OidcBindingSet::new([binding]).expect("binding set");
+            let answer = set
+                .authenticate(&Credentials::Bearer(token.clone()))
+                .await
+                .map(|ctx| ctx.verified_forwarded_owner());
+            let expected = match row["out"].as_str().expect("admission") {
+                "allow" => Ok(forwards.then_some(owner_space)),
+                "refuse" => Err(AuthError::InvalidCredentials),
+                other => panic!("unknown admission {other}"),
+            };
+            assert_eq!(answer, expected, "{row}");
+        }
+    }
+}
+
 /// Replays every emitted row of `Proxiima.Transport.oidcDefaultOwner` and
 /// `Proxiima.Transport.only_unconfined_person_with_personal_role_defaults`.
 #[tokio::test]
@@ -1013,26 +982,14 @@ async fn oidc_default_owner_matches_ledger_vectors() {
     let rows = vectors["Proxiima.Transport.oidcDefaultOwner"]
         .as_array()
         .expect("oidcDefaultOwner rows");
-    assert_eq!(rows.len(), 20);
+    assert_eq!(rows.len(), 16);
 
     let keys = test_keys();
-    let person = UserId::new(Uuid::now_v7());
-    let runner = UserId::new(Uuid::now_v7());
-    let forwarder = UserId::new(Uuid::now_v7());
+    let person = UserId::of_login(ISSUER, "person-sub");
+    let forwarder = UserId::of_login(ISSUER, "forwarder-sub");
     let group = proxiima_core::GroupId::new(Uuid::now_v7());
     let group_owner = OwnerId::from(group);
     let access: Arc<dyn OwnerAccessPort> = Arc::new(ForwarderAccess { forwarder, group });
-
-    let mut map = OidcSubjectMap::new();
-    map.insert(ISSUER, "person-sub", person).expect("person");
-    map.insert_binding(
-        ISSUER,
-        "runner-sub",
-        crate::SubjectBinding::new(runner).with_trusted_model_id("acme/runner-v3"),
-    )
-    .expect("runner");
-    map.insert(ISSUER, "forwarder-sub", forwarder)
-        .expect("forwarder");
 
     let later = jsonwebtoken::get_current_timestamp() + 3_600;
     let forwarder_claims = serde_json::json!({
@@ -1062,7 +1019,6 @@ async fn oidc_default_owner_matches_ledger_vectors() {
             let set = OidcBindingSet::new([OidcBinding::with_role_shape(
                 config(OWNER_AUD),
                 resolver(keys.decoding.clone()),
-                map.clone(),
                 Arc::clone(&access),
                 role_shape,
             )
@@ -1099,11 +1055,6 @@ async fn oidc_default_owner_matches_ledger_vectors() {
                     }
                     result
                 }
-                "runner" => set
-                    .authenticate(&Credentials::Bearer(token(&keys, OWNER_AUD, "runner-sub")))
-                    .await
-                    .expect("runner authenticates")
-                    .default_owner(),
                 "forwarder" => {
                     // Forwarders carry no roles before edge binding, so a narrowing shaper
                     // refuses them; exercise the resolved context directly when narrowed.
@@ -1162,15 +1113,6 @@ async fn oidc_default_owner_matches_ledger_vectors() {
                         via: None,
                     },
                 ),
-                "runner" => AuthzContext::for_subject_with_role(
-                    runner,
-                    [(group_owner, Role::editor())],
-                    AuthPath::HostBearer,
-                )
-                .with_trusted_model_id("acme/runner-v3")
-                .expect("runner")
-                .narrowed_to_owner(group_owner)
-                .expect("group only"),
                 "person" | "namesOwnerClaim" | "forwardedOnly" => {
                     AuthzContext::for_subject_with_role(
                         person,
@@ -1209,7 +1151,6 @@ async fn oidc_default_owner_matches_ledger_vectors() {
     let no_default_set = OidcBindingSet::new([OidcBinding::with_role_shape(
         config(OWNER_AUD),
         resolver(keys.decoding.clone()),
-        map,
         access,
         OidcRoleShape::Host(Arc::new(ClearDefaultShaper)),
     )

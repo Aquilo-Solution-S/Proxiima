@@ -2327,8 +2327,7 @@ async fn facade_core_episode_commit_binds_only_listed_members() {
     result.expect("core episode commit MCP facade integration test failed");
 }
 
-/// A bound principal, as the OIDC subject map produces for a configured
-/// runner.
+/// A bound principal, as a host's authenticator names its runner.
 fn trusted_host_authz(owner: &OwnerId, trusted_model_id: &str) -> ResolvedAuthz {
     host_authz(owner, ToolScope::All)
         .with_trusted_model_id(trusted_model_id)

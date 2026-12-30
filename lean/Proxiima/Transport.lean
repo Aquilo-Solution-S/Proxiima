@@ -203,12 +203,10 @@ def ownerHeader : String := "X-Proxiima-Owner"
 
 /-- The sign-in kinds distinguished when stock OIDC authentication decides whether to name a default owner. -/
 inductive OidcSignIn where
-  /-- An ordinary person's sign-in without an `owner` claim (not a forwarder and not a configured runner with a `trusted_model_id`), with ordinary roles resolved. -/
+  /-- An ordinary person's sign-in without an `owner` claim (not a forwarder), with ordinary roles resolved. -/
   | person
   /-- An ordinary sign-in whose verified token carries an `owner` claim, whatever its value. -/
   | namesOwnerClaim
-  /-- A configured runner principal bound with a `trusted_model_id` in the subject map. -/
-  | runner
   /-- A configured forwarder subject whose request owner comes from a verified forwarded claim. -/
   | forwarder
   /-- A forwarded-only authentication path where ordinary roles are not resolved. -/
@@ -229,7 +227,6 @@ def oidcDefaultOwner : OidcSignIn → (carriesPersonalRole : Bool) → (narrowed
   | .person, true, true
   | .person, false, true | .person, false, false
   | .namesOwnerClaim, true, true | .namesOwnerClaim, true, false | .namesOwnerClaim, false, true | .namesOwnerClaim, false, false
-  | .runner, true, true | .runner, true, false | .runner, false, true | .runner, false, false
   | .forwarder, true, true | .forwarder, true, false | .forwarder, false, true | .forwarder, false, false
   | .forwardedOnly, true, true | .forwardedOnly, true, false | .forwardedOnly, false, true | .forwardedOnly, false, false => .none
 

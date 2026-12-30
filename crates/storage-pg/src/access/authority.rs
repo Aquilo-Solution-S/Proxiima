@@ -2,7 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use proxiima_core::{GroupId, OwnerId, OwnerRoles, Relation, StorageError, UserId};
+use proxiima_core::{
+    GroupId, OwnerId, OwnerRoles, RegisteredOwner, Relation, StorageError, UserId,
+};
 use sqlx::{PgConnection, Postgres, Transaction};
 use uuid::Uuid;
 
@@ -32,13 +34,6 @@ pub struct DirectUserMembership {
 pub struct DirectGroupMembership {
     pub group: GroupId,
     pub relation: Relation,
-}
-
-/// The registered kind of an existing owner, read under its kind fence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RegisteredOwner {
-    Personal(UserId),
-    Group(GroupId),
 }
 
 /// A directional topology fact, distinct from a membership relation.

@@ -243,8 +243,8 @@ fn full_auth(scope: ToolScope) -> AuthContext {
     }
 }
 
-/// An auth context whose token binds a model identity, as the OIDC
-/// subject map produces for a configured runner principal.
+/// An auth context whose token binds a model identity, as a host's
+/// authenticator names its runner.
 fn trusted_auth(trusted_model_id: &str) -> AuthContext {
     let owner = proxiima_core::OwnerId::from(proxiima_core::UserId::new(uuid::Uuid::now_v7()));
     AuthContext {

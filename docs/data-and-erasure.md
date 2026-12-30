@@ -647,6 +647,15 @@ repeated exactly, one file given two reasons, or a file the archive also
 carries. One file listed under several names with one reason is one
 declaration. Export such an archive again.
 
+A person who signs in with another issuer or login has another ID
+([who a login is](host-integration.md#credential-verification-and-identity-mapping)).
+`--login <SUB>` gives the space of a personal archive to that login at
+`PROXIIMA_OIDC_ISSUER`: they become the owner of every row, and the writer of
+each one the exported person wrote (`OwnerExportStream::for_person`). Texts,
+version ids, sessions and other writers stay as they are, and so do the other
+columns of a spiice's tables. A person's groups are in no archive: add the new
+ID to each of them. A group's archive is refused.
+
 The import holds the whole stream in memory. While the entry
 is parsed, the decompressed bytes and the parsed records coexist. Staging
 consumes the parsed records, so through the transaction the staged rows and

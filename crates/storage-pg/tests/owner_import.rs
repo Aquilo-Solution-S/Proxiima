@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use proxiima_core::owner_inverse::{
     EraseAuthorization, ExportAuthorization, OwnerEraseTarget, OwnerExportRecord,
-    OwnerExportTarget, OwnerImportError, OwnerImportReceipt, OwnerImportRefusal,
+    OwnerExportStream, OwnerExportTarget, OwnerImportError, OwnerImportReceipt, OwnerImportRefusal,
 };
 use proxiima_core::storage_ports::other_stores::ReadAt;
 use proxiima_core::storage_ports::{MemoryAuthoringPort, OwnerInversePort, OwnerWritePermit};
@@ -73,12 +73,46 @@ impl Store {
         Ok(bytes)
     }
 
-    async fn import(&self, stream: &[u8]) -> Result<OwnerImportReceipt, OwnerImportError> {
-        let operator = AuthzContext::for_system(
+    /// Register `person` here, then erase them for good.
+    async fn remove_person(&self, person: UserId) -> TestResult {
+        create_user(self.pg.pool_for_tests(), person).await?;
+        self.pg
+            .erase_personal_owner(
+                &EraseAuthorization::new_for_tests(OwnerEraseTarget::PersonalOwner {
+                    user_id: person,
+                    drop_event_id: "dropped".to_owned(),
+                }),
+                person,
+                self.pg.surfaces(),
+            )
+            .await?;
+        Ok(())
+    }
+
+    fn operator(&self) -> AuthzContext {
+        AuthzContext::for_system(
             &self.witness,
             OwnerRoles::empty_for_subject(UserId::new(Uuid::now_v7())),
-        );
-        self.engine.import_owner(&operator, &mut { stream }).await
+        )
+    }
+
+    async fn import(&self, stream: &[u8]) -> Result<OwnerImportReceipt, OwnerImportError> {
+        self.engine
+            .import_owner(&self.operator(), &mut { stream })
+            .await
+    }
+
+    async fn import_for(
+        &self,
+        stream: &[u8],
+        person: UserId,
+    ) -> Result<OwnerImportReceipt, OwnerImportError> {
+        let stream = OwnerExportStream::parse(stream)
+            .and_then(|stream| stream.for_person(person))
+            .map_err(OwnerImportError::Refused)?;
+        self.engine
+            .import_owner_stream(&self.operator(), stream)
+            .await
     }
 
     /// Import `stream`, which must be refused by name and leave every table
@@ -440,6 +474,74 @@ async fn every_read_answers_the_same_in_both_stores() -> TestResult {
     Ok(())
 }
 
+/// The fixture's writers are strangers, so the exported person stands in the
+/// stream as the owner alone: replacing that ID in what the source answers
+/// gives what the receiving store must answer the other person.
+#[tokio::test]
+async fn a_space_given_to_another_person_reads_the_same_for_them() -> TestResult {
+    let source = Store::new("owner_import_given_a").await;
+    let history = History::write(&source).await?;
+    let stream = source.export(history.target()).await?;
+
+    let person = UserId::new(Uuid::now_v7());
+    let receiving = Store::new("owner_import_given_b").await;
+    let receipt = receiving.import_for(&stream, person).await?;
+    assert_eq!(receipt.owner, OwnerId::from(person));
+
+    let there = Reads::of(&source, &history).await?;
+    let theirs = History {
+        user: person,
+        ..history.clone()
+    };
+    let here = Reads::of(&receiving, &theirs).await?;
+    let [exported, given] = [history.user, person].map(|user| user.into_inner().to_string());
+    assert_eq!(
+        format!("{here:?}"),
+        format!("{there:?}").replace(&exported, &given)
+    );
+    assert!(format!("{here:?}").contains(&given));
+    Ok(())
+}
+
+/// The checks about an owner are about the one the import writes for: that
+/// the exported owner was removed here, or is a group here, does not matter.
+#[tokio::test]
+async fn an_import_for_another_person_is_held_to_that_person() -> TestResult {
+    let source = Store::new("owner_import_held_a").await;
+    let history = History::write(&source).await?;
+    let stream = source.export(history.target()).await?;
+
+    let receiving = Store::new("owner_import_held_b").await;
+    let [removed, group, person] = [(); 3].map(|()| UserId::new(Uuid::now_v7()));
+    for user in [history.user, removed] {
+        receiving.remove_person(user).await?;
+    }
+    let as_group = GroupId::new(group.into_inner());
+    create_group(receiving.pg.pool_for_tests(), as_group).await?;
+    for (to, refusal) in [
+        (
+            removed,
+            OwnerImportRefusal::OwnerRemoved {
+                owner: OwnerId::from(removed),
+            },
+        ),
+        (
+            group,
+            OwnerImportRefusal::OwnerKindDiffers {
+                owner: OwnerId::from(group),
+            },
+        ),
+    ] {
+        match receiving.import_for(&stream, to).await {
+            Err(OwnerImportError::Refused(refused)) => assert_eq!(refused, refusal),
+            other => panic!("the import is refused by name, not {other:?}"),
+        }
+    }
+    let receipt = receiving.import_for(&stream, person).await?;
+    assert_eq!(receipt.owner, OwnerId::from(person));
+    Ok(())
+}
+
 #[tokio::test]
 async fn an_import_bounds_every_mint_floor_before_it_can_date_another_owners_fact() -> TestResult {
     let source = Store::new("owner_import_clock_source").await;
@@ -729,18 +831,7 @@ async fn an_owner_this_store_removed_is_refused() -> TestResult {
     let stream = source.export(history.target()).await?;
 
     let receiving = Store::new("owner_import_removed_b").await;
-    create_user(receiving.pg.pool_for_tests(), history.user).await?;
-    receiving
-        .pg
-        .erase_personal_owner(
-            &EraseAuthorization::new_for_tests(OwnerEraseTarget::PersonalOwner {
-                user_id: history.user,
-                drop_event_id: "dropped".to_owned(),
-            }),
-            history.user,
-            receiving.pg.surfaces(),
-        )
-        .await?;
+    receiving.remove_person(history.user).await?;
     assert_eq!(
         receiving.refused(&stream).await,
         OwnerImportRefusal::OwnerRemoved {

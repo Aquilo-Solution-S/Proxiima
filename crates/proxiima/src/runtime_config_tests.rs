@@ -1452,15 +1452,11 @@ fn host_service_bags_merge_across_layers_and_refuse_duplicates() {
 #[cfg(feature = "auth-oidc")]
 #[tokio::test]
 async fn the_env_oidc_authenticator_fills_in_only_without_one_in_code() {
-    let map = format!(
-        r#"[{{"iss":"https://idp.test","sub":"subject","user_id":"{}"}}]"#,
-        uuid::Uuid::now_v7()
-    );
     let oidc = [
         ("PROXIIMA_OIDC_ISSUER", "https://idp.test"),
         ("PROXIIMA_OIDC_AUDIENCE", "proxiima"),
         ("PROXIIMA_PUBLIC_URL", "https://mcp.test"),
-        ("PROXIIMA_OIDC_SUBJECT_MAP_JSON", map.as_str()),
+        ("PROXIIMA_OIDC_ALLOWED_SUBJECTS", "subject"),
     ];
     let (config, parts) = served_builder()
         .apply_lookup(lookup(&oidc))
