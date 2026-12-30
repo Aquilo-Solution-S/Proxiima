@@ -213,9 +213,11 @@ for earlier versions. An explicit `space` on a
 another store. When `space` is omitted, only the local route requires read
 access to the session's own space.
 
-Where a result includes `uri`, use it to open the item. A memory URI names
-the exact version returned. A Goal URI opens its current head. For a tool
-argument that takes an ID, copy the full hyphenated UUID.
+An answer names an item by its ID alone. `proxiima://memory/{id}` opens a memory,
+also one of another store, at exactly that version, and `proxiima://goal/{id}` a
+Goal at its current head. A recalled Goal of another store is read there: for a
+token that offers Goal reads `read_at_store` says so. For a tool argument that
+takes an ID, copy the full hyphenated UUID.
 
 To see why a decision was made, read `proxiima://memory/{id}/why` with the
 handle `core_decide` returned. It answers the sentences the decision rests
@@ -286,7 +288,6 @@ is a field with nothing to say:
 
 | Field | Present where |
 |---|---|
-| `uri` | the caller may read memories |
 | `by` | the writer is not the owner of `space` |
 | `via` | the memory was written through a session that has an ID |
 | `series`, `is_current` | the search asked for older versions too (`supersession: all`) |
@@ -440,8 +441,8 @@ with no readable turn answers an empty `turns`. The read covers this store.
 
 In a search hit, `schema_id: "core/utterance-v1"` identifies a conversation
 turn even when the page size limit leaves out `turn`. Check the page's
-`omitted` for details. If the caller's token permits a memory read, follow
-the hit's `uri` to read the exact version with its full `turn` metadata.
+`omitted` for details: for a token that permits a single or a batch memory read
+it names the address of the exact version with its full `turn` metadata.
 
 Conversation reads include this `turn` object, as do reads by handle and
 batch reads of turns from this or another store.

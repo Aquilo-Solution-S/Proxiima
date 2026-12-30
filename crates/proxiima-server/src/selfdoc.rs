@@ -1367,9 +1367,10 @@ fn push_conversations(out: &mut String, s: Surface) {
             "In search results, including listings, `schema_id: \"core/utterance-v1\"` identifies a \
              turn. Check `omitted` before grouping turns by `conversation_id` or attributing them. ",
         );
-        if hydrate_read(s).is_some() {
-            out.push_str(
-                "If `turn` is missing, follow the hit's `uri` to read that exact version. ",
+        if let Some(read) = hydrate_read(s) {
+            let _ = write!(
+                out,
+                "If `turn` is missing, read that exact version at {read}. "
             );
         }
         out.push_str(
@@ -1811,7 +1812,7 @@ mod tests {
     #[test]
     fn missing_turn_guidance_uses_only_advertised_exact_reads() {
         let search = BTreeSet::from([SearchMemoriesTool::NAME]);
-        let recovery = "follow the hit's `uri`";
+        let recovery = "read that exact version at `proxiima://memor";
         for read in [
             None,
             Some(protocol_resource::MEMORY),

@@ -9,6 +9,8 @@ use crate::MemoryId;
 use crate::catalog::core_tools::get_memories::{MAX_BATCH_GET_MEMORIES, memories_uri};
 use crate::catalog::core_tools::get_memory::memory_uri;
 use crate::catalog::core_tools::list_substrate_tools::substrate_tool_actions;
+use crate::protocol::resource::{MEMORIES, MEMORY};
+use crate::spiice::{ResourceContract, spiice0::resource};
 use uuid::Uuid;
 
 /// `Proxiima.Search.unescaped_ascii_fits` leaves room for an ordinary body.
@@ -23,13 +25,26 @@ fn full_text_uri(ctx: &ToolCtx, memory: Uuid) -> Option<String> {
     memory_uri(ctx, memory).or_else(|| memories_uri(ctx, &[MemoryId::new(memory)]))
 }
 
+/// [`full_text_uri`] for any hit: its `memory` stands in for `{memory}`.
+fn exact_read(ctx: &ToolCtx) -> Option<&'static str> {
+    const ONE: &ResourceContract = resource(MEMORY);
+    const BATCH: &ResourceContract = resource(MEMORIES);
+    if ctx.may_read_resource(ONE) {
+        Some("proxiima://memory/{memory}")
+    } else {
+        ctx.may_read_resource(BATCH)
+            .then_some("proxiima://memories?ids={memory}")
+    }
+}
+
 #[derive(Default)]
 struct Cuts {
     local_copies: bool,
     reasons: bool,
     remote_ids: Option<usize>,
     citation: Option<String>,
-    field_advice: Option<&'static str>,
+    /// The version whose own field was cut: only an exact read has it whole.
+    cut_version: Option<Uuid>,
     fields: Vec<&'static str>,
     bodies: Vec<(Option<String>, Option<bool>)>,
 }
@@ -37,11 +52,7 @@ struct Cuts {
 impl Cuts {
     fn omit_version_field(&mut self, hit: &SearchMemoryOutput, field: &'static str) {
         self.fields.push(field);
-        self.field_advice = Some(if hit.uri.is_some() {
-            "Read this hit's uri for the exact version's full text and metadata."
-        } else {
-            REQUEST_EXACT_READ
-        });
+        self.cut_version = Some(hit.memory);
     }
 
     /// Try prefixes on a fixed set of hits. If even the shortest prefixes
@@ -177,7 +188,7 @@ fn edge_advice(ctx: &ToolCtx, hit: &SearchMemoryOutput, scope: crate::NeighborEd
     let scope = scope.as_str();
     if copy.is_some() {
         format!(
-            "Some neighbor edges omitted. Append ?neighbor_edges={scope} to the hit's uri. For copies, use each copies[].memory as the UUID in {uri}?neighbor_edges={scope}"
+            "Some neighbor edges omitted. Read each version's edge sample: for the hit's memory and each copies[].memory, use it as the UUID in {uri}?neighbor_edges={scope}"
         )
     } else {
         format!(
@@ -290,14 +301,6 @@ impl SaidPage {
         args: &SearchMemoriesArgs,
     ) -> Result<SearchMemoriesOutput, ToolError> {
         let mut size = JsonSize(vec![0; ANSWER_BYTES]);
-        let turns = self
-            .output
-            .conversations
-            .iter_mut()
-            .flat_map(|list| &mut list.turns);
-        for hit in self.memories.iter_mut().map(Listed::shown_mut).chain(turns) {
-            hit.uri = full_text_uri(ctx, hit.memory);
-        }
         let store = ctx.engine().store_number();
         let mut prefix = size.prefix(&self.memories)?;
         let mut cuts = Cuts::default();
@@ -514,7 +517,7 @@ impl SaidPage {
             // The adjacent lines are already bounded independently.
             cuts.omit_version_field(hit, "turn (including conversation_id)");
         } else {
-            return Err(too_wide(hit.uri.as_deref()));
+            return Err(too_wide(full_text_uri(ctx, hit.memory).as_deref()));
         }
         Ok(())
     }
@@ -532,7 +535,6 @@ impl SaidPage {
             .iter()
             .flat_map(|list| &list.turns);
         let mut hits = self.memories.iter().map(Listed::shown).chain(turns);
-        let readable = hits.clone().any(|hit| hit.uri.is_some());
         let omitted = &mut self.output.omitted;
         omitted.clear();
         if self.output.has_more {
@@ -573,9 +575,12 @@ impl SaidPage {
                 "Shortened or omitted on the first hit to fit the page: {}.",
                 cuts.fields.join(", ")
             );
-            if let Some(advice) = cuts.field_advice {
+            if let Some(version) = cuts.cut_version {
                 note.push(' ');
-                note.push_str(advice);
+                note.push_str(&full_text_uri(ctx, version).map_or_else(
+                    || REQUEST_EXACT_READ.to_owned(),
+                    |uri| format!("Read {uri} for the exact version's full text and metadata."),
+                ));
             }
             omitted.push(note);
         }
@@ -588,19 +593,18 @@ impl SaidPage {
         } else {
             String::new()
         };
-        let recovery = if readable {
-            Some("Read each uri for the full version.")
-        } else {
-            truncated.then_some(REQUEST_EXACT_READ)
+        let recovery = match exact_read(ctx) {
+            Some(read) => Some(format!("Read {read} for the full version.")),
+            None => truncated.then(|| REQUEST_EXACT_READ.to_owned()),
         };
         if let Some(advice) = recovery
-            && cuts.field_advice.is_none()
+            && cuts.cut_version.is_none()
             && (!text.is_empty() || !cuts.fields.is_empty())
         {
             if !text.is_empty() {
                 text.push(' ');
             }
-            text.push_str(advice);
+            text.push_str(&advice);
         }
         if !text.is_empty() {
             omitted.push(text);

@@ -417,7 +417,6 @@ async fn batch_preserves_request_order_with_erased_missing_and_mismatched_unansw
 
 fn assert_read_projection(row: &GetMemoryOutput, local: &MemorySnapshot) {
     assert_eq!(row.kind, crate::EntityKind::Fact);
-    assert_eq!(row.uri, Some(format!("proxiima://memory/{}", row.memory)));
     let writer = if row.memory == local.memory_id.into_inner().to_string() {
         assert_eq!(row.owner, local.owner.into_inner());
         assert_eq!(row.body.as_deref(), Some("local body"));

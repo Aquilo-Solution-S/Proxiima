@@ -48,17 +48,17 @@ is not yours.
 
    Check `omitted` on every page, even when `has_more` is false. A hit with
    `schema_id: "core/utterance-v1"` is a turn. If its `turn` object is missing,
-   follow the hit's `uri` to read that exact version before grouping or
+   read that exact version at the address in `omitted` before grouping or
    attributing it, even if its text looks complete.
    For a batch read, use the row with the matching `memory` UUID.
    In `turn`, `speaker` distinguishes the user from the agent,
    `conversation_id` groups the turns, and `tool` and `said_at` tell where
    and when it was said. A `null` value is unknown.
 
-   Also read the full text through the hit's `uri` where `body_truncated` is
-   `true` and the body shows something to keep or ends before the outcome. If a required read
-   has no `uri`, fails or leaves `turn` unavailable, stop before writing
-   this page. Report the gap and ask for exact read access if needed.
+   Also read the full text there where `body_truncated` is `true` and the body
+   shows something to keep or ends before the outcome. If a required read is
+   refused, fails or leaves `turn` unavailable, stop before writing this page.
+   Report the gap and ask for exact read access if needed.
    Leave the marker unchanged so the next run retries the page.
 
    Before you write, list in your answer every `conversation_id` of the page,

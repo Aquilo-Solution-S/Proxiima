@@ -236,8 +236,7 @@ fn assert_two_home_items(
     both: &RecallOutput,
     ours: &str,
     theirs: &str,
-    local_goal_series: &str,
-    remote_goal_series: &str,
+    goals: &[String],
     remote_turn: &str,
 ) -> TestResult {
     let found = shown(both);
@@ -247,29 +246,19 @@ fn assert_two_home_items(
     assert_eq!(found[3], (Some(1), "Repair the boathouse roof"));
     assert_eq!(found.len(), 4, "{found:?}");
     assert_eq!(both.sketches[0].kind, proxiima_core::EntityKind::Fact);
-    assert_eq!(
-        both.sketches[0].uri.as_deref(),
-        Some(format!("proxiima://memory/{ours}").as_str())
-    );
+    assert_eq!(both.sketches[0].handle, ours);
     assert_eq!(both.sketches[0].read_at_store, None);
     assert_eq!(both.sketches[1].handle, theirs);
     assert_eq!(both.sketches[1].kind, proxiima_core::EntityKind::Fact);
-    assert_eq!(
-        both.sketches[1].uri.as_deref(),
-        Some(format!("proxiima://memory/{theirs}").as_str())
-    );
     assert_eq!(both.sketches[1].read_at_store, None);
     assert_eq!(both.sketches[2].kind, proxiima_core::EntityKind::Goal);
-    assert_eq!(
-        both.sketches[2].uri.as_deref(),
-        Some(format!("proxiima://goal/{local_goal_series}").as_str())
-    );
     assert_eq!(both.sketches[2].read_at_store, None);
     assert_eq!(both.sketches[3].kind, proxiima_core::EntityKind::Goal);
-    assert_eq!(both.sketches[3].uri, None, "remote Goals have no local URI");
+    assert_eq!(both.sketches[2].handle, goals[0]);
+    assert_eq!(both.sketches[3].handle, goals[1]);
     assert_eq!(
-        both.sketches[3].read_at_store.as_deref(),
-        Some(format!("Read at store 1: proxiima://goal/{remote_goal_series}").as_str())
+        both.sketches[3].read_at_store,
+        Some(format!("Read at store 1: proxiima://goal/{}", goals[1]))
     );
     assert!(both.sketches[3].state.is_some(), "{:?}", both.sketches[3]);
     assert_eq!(both.unanswered, Some(Vec::new()));
@@ -279,11 +268,7 @@ fn assert_two_home_items(
         .map(|turn| (turn.store, turn.sketch.as_str()))
         .collect();
     assert_eq!(said, [(Some(1), "The boathouse roof can wait until May")]);
-    assert_eq!(turns[0].kind, proxiima_core::EntityKind::Fact);
-    assert_eq!(
-        turns[0].uri.as_deref(),
-        Some(format!("proxiima://memory/{remote_turn}").as_str())
-    );
+    assert_eq!(turns[0].handle, remote_turn);
     Ok(())
 }
 
@@ -301,8 +286,7 @@ async fn a_recall_asks_every_home_by_its_own_recall() -> TestResult {
     let theirs = there
         .remember("Orrin repairs the roof", "of the boathouse")
         .await?;
-    let mut local_goal_series = String::new();
-    let mut remote_goal_series = String::new();
+    let mut goals = Vec::new();
     for (home, title) in [
         (here, "Water the plants"),
         (there, "Repair the boathouse roof"),
@@ -310,12 +294,7 @@ async fn a_recall_asks_every_home_by_its_own_recall() -> TestResult {
         let goal = json!({"action": "set", "schema_id": "core/simple-text-v1", "title": title,
             "text": "Before winter"});
         let set = home.call("core_goal", goal).await?;
-        let series = set["goal_handle"].as_str().ok_or("goal_handle")?.to_owned();
-        if Arc::ptr_eq(home, here) {
-            local_goal_series = series;
-        } else {
-            remote_goal_series = series;
-        }
+        goals.push(set["handle"].as_str().ok_or("handle")?.to_owned());
     }
     let turn = json!({"idempotency_key": "one", "conversation_id": "codex/one",
         "speaker": "user", "text": "The boathouse roof can wait until May",
@@ -335,14 +314,7 @@ async fn a_recall_asks_every_home_by_its_own_recall() -> TestResult {
     let other_words = "who mends the leak";
     let both = here.recall(json!({"query": question, "other_words": other_words}));
     let both = tokio::time::timeout(Duration::from_secs(20), both).await??;
-    assert_two_home_items(
-        &both,
-        &ours,
-        &theirs,
-        &local_goal_series,
-        &remote_goal_series,
-        &remote_turn,
-    )?;
+    assert_two_home_items(&both, &ours, &theirs, &goals, &remote_turn)?;
     for home in &homes {
         let texts = home.texts();
         for words in [question, other_words] {

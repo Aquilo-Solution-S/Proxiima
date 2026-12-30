@@ -26,8 +26,7 @@ use crate::{
 use uuid::Uuid;
 
 use super::get_memories::memories_uri;
-use super::get_memory::{goal_versions_uri, memory_uri};
-use super::goal_reads::readable_goal_uri;
+use super::get_memory::goal_versions_uri;
 use super::memory_spaces::ResolvedMemorySpace;
 use super::memory_why::why_uri;
 use super::other_stores::{SearchStores, only_here, recall_remotes, route_search};
@@ -183,21 +182,10 @@ pub struct RecallConversations {
     pub has_more: bool,
 }
 
-const fn turn_kind() -> EntityKind {
-    EntityKind::Fact
-}
-
 /// One conversation turn, cut to its start or the passage that matches.
 #[derive(Debug, Serialize, Deserialize, JsonSchema, Clone)]
 pub struct RecallTurn {
     pub handle: String,
-    /// Full resource URI to read this turn, when the caller's token offers the
-    /// memory resource.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub uri: Option<String>,
-    /// Always `Fact`: a conversation turn is a memory, never a Goal.
-    #[serde(default = "turn_kind")]
-    pub kind: EntityKind,
     /// As on a [`RecallSketch`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store: Option<u16>,
@@ -249,13 +237,8 @@ pub struct SaidLater {
 #[derive(Debug, Serialize, Deserialize, JsonSchema, Clone)]
 pub struct RecallSketch {
     pub handle: String,
-    /// Full resource URI to read this item, when the caller's token offers that
-    /// resource here. Absent for another store's Goal and when the caller's
-    /// scope does not offer it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub uri: Option<String>,
-    /// On another store's Goal: where to read it at its issuing store, when
-    /// both stores allow the Goal resource. Absent everywhere else.
+    /// On another store's Goal, for a token that offers Goal reads: where to read
+    /// it at that store. Absent everywhere else.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_at_store: Option<String>,
     /// The number of the other store that holds it. Absent on a memory of this
@@ -848,7 +831,6 @@ fn told(ctx: &ToolCtx, mut shown: Vec<Entry>, read: ShownRows, passages: &Passag
             let Some(goal) = goals.remove(&entry.handle) else {
                 return false;
             };
-            entry.uri = readable_goal_uri(ctx, goal.handle);
             let words = before.get(&goal.id);
             entry.earlier = words.map(|words| Earlier::of_goal(ctx, &goal, words));
             entry.text = entry.beside_sketch(&goal.title, goal.text, passages);
@@ -857,7 +839,6 @@ fn told(ctx: &ToolCtx, mut shown: Vec<Entry>, read: ShownRows, passages: &Passag
         let Some(memory) = read.remove(&(entry.handle, entry.owner)) else {
             return false;
         };
-        entry.uri = memory_uri(ctx, memory.memory_id.into_inner());
         entry.why = address_of_why(ctx, &memory);
         entry.earlier = memory
             .earlier
@@ -1016,8 +997,6 @@ fn recalled_turns(
                 .ok_or_else(|| ToolError::Other("a recalled turn has no payload".into()))?;
             Ok(RecallTurn {
                 handle: hit.memory.to_string(),
-                uri: memory_uri(ctx, hit.memory),
-                kind: hit.kind,
                 store: None,
                 // A hit repeats the key the search was asked for; a sketch
                 // names the space the memory is in.
@@ -1207,7 +1186,6 @@ fn ordered_sketches(
 
 struct Entry {
     handle: Uuid,
-    uri: Option<String>,
     kind: EntityKind,
     occurred_at: Option<time::OffsetDateTime>,
     reason: RecallReason,
@@ -1229,7 +1207,6 @@ impl Entry {
     fn into_sketch(self) -> RecallSketch {
         RecallSketch {
             handle: self.handle.to_string(),
-            uri: self.uri,
             read_at_store: None,
             store: None,
             space: Some(self.space),
@@ -1393,7 +1370,6 @@ impl Packet {
         let idx = self.entries.len();
         self.entries.push(Entry {
             handle: key,
-            uri: None,
             kind,
             occurred_at: sketch.occurred_at,
             reason,
@@ -1926,7 +1902,6 @@ mod wire_tests {
         let sketch = RecallSketch {
             store: None,
             handle: "h".into(),
-            uri: None,
             read_at_store: None,
             space: Some("current".into()),
             written_by: None,

@@ -262,10 +262,16 @@ fn assert_page(page: &Value) {
         assert!(page["next_cursor"].is_null());
     }
     for hit in page["memories"].as_array().unwrap() {
-        let version = hit["memory"].as_str().unwrap();
-        assert_eq!(hit["uri"], format!("proxiima://memory/{version}"));
         assert!(hit["kind"].is_string());
     }
+}
+
+/// Where a hit is read whole.
+fn address(hit: &Value) -> String {
+    format!(
+        "proxiima://memory/{}",
+        hit["memory"].as_str().expect("an id")
+    )
 }
 
 fn assert_search_only_recovery(page: &Value) {
@@ -276,8 +282,8 @@ fn assert_search_only_recovery(page: &Value) {
     );
     assert_eq!(advice.matches("batch read access").count(), 1);
     assert!(advice.contains("memory UUID") && advice.contains("exact version"));
-    assert!(!advice.contains("uri") && !advice.contains("body_max_chars"));
-    assert!(page["memories"][0].get("uri").is_none() && !page.to_string().contains("proxiima://"));
+    assert!(!advice.contains("body_max_chars"));
+    assert!(!page.to_string().contains("proxiima://"));
 }
 
 #[tokio::test]
@@ -332,9 +338,13 @@ async fn oversized_bodies_advance_by_exact_version_in_either_order()
             assert_eq!(hit["body_truncated"], true);
             let prefix = hit["body"].as_str().unwrap();
             assert!(!prefix.is_empty() && prefix.len() < body.len() && body.starts_with(prefix));
-            assert!(page["omitted"].to_string().contains("uri"));
+            assert!(
+                page["omitted"]
+                    .to_string()
+                    .contains("proxiima://memory/{memory}")
+            );
             assert!(!page["omitted"].to_string().contains("batch read access"));
-            let hydrated = env.read(hit["uri"].as_str().unwrap()).await?;
+            let hydrated = env.read(&address(hit)).await?;
             assert_eq!(hydrated["memory"], hit["memory"]);
             assert_eq!(hydrated["body"], body);
             actual.extend(ids(&page));
@@ -357,9 +367,10 @@ fn assert_turn_recovery(page: &Value) {
         .filter_map(Value::as_str)
         .find(|line| line.contains("conversation_id"))
         .expect("omitted turn metadata");
-    if page["memories"][0]["uri"].is_string() {
+    if advice.contains("proxiima://") {
+        let id = page["memories"][0]["memory"].as_str().unwrap();
         assert!(
-            advice.contains("uri") && !advice.contains("access"),
+            advice.contains(id) && !advice.contains("access"),
             "{advice}"
         );
     } else {
@@ -367,7 +378,6 @@ fn assert_turn_recovery(page: &Value) {
             advice.contains("single-memory") && advice.contains("batch read access"),
             "{advice}"
         );
-        assert!(!advice.contains("uri") && !page.to_string().contains("proxiima://"));
         assert_search_only_recovery(page);
     }
     assert!(advice.contains("exact version"), "{advice}");
@@ -404,7 +414,7 @@ async fn an_unrepresentable_conversation_id_is_read_in_full_by_its_version()
     assert_eq!(hit["schema_id"], "core/utterance-v1");
     assert!(hit.get("turn").is_none());
     assert!(page["omitted"].to_string().contains("conversation_id"));
-    let full = env.read(hit["uri"].as_str().unwrap()).await?;
+    let full = env.read(&address(hit)).await?;
     assert_eq!(full["turn"]["conversation_id"], conversation);
     // With no resource reads and no next page, this hit is the only
     // chance to return the requested text once the turn is omitted.
@@ -423,7 +433,7 @@ async fn an_unrepresentable_conversation_id_is_read_in_full_by_its_version()
     let hit = &page["memories"][0];
     assert_eq!(hit["memory"], turn["handle"]);
     assert!(hit.get("turn").is_none());
-    assert!(hit.get("uri").is_none() && !page.to_string().contains("proxiima://"));
+    assert!(!page.to_string().contains("proxiima://"));
     let text = hit["body"].as_str().ok_or("missing requested body")?;
     assert_eq!(text.len(), body.len());
     assert!(text.ends_with(tail));
@@ -467,10 +477,10 @@ async fn an_unrepresentable_conversation_id_is_read_in_full_by_its_version()
         );
         assert_turn_recovery(&answer);
         if scopes.contains(&"resource:memories") {
-            let uri = answer["memories"][0]["uri"]
-                .as_str()
-                .ok_or("batch address")?;
-            let read = env.read_as_member(env.owner, &authz, uri).await?;
+            let id = answer["memories"][0]["memory"].as_str().ok_or("id")?;
+            let uri = format!("proxiima://memories?ids={id}");
+            assert!(wire.contains(&uri), "the address of the one hit it cut");
+            let read = env.read_as_member(env.owner, &authz, &uri).await?;
             assert_eq!(read["memories"][0]["memory"], target);
             assert_eq!(read["memories"][0]["turn"]["conversation_id"], conversation);
         }
@@ -529,7 +539,7 @@ async fn the_edge_hint_reads_a_fork_copy_that_alone_has_the_missing_reference()
         assert_eq!(edge["target"], ids[1]);
         assert!(sources.remove(edge["source"].as_str().ok_or("source")?));
     }
-    let main_uri = shown["uri"].as_str().ok_or("version address")?;
+    let main_uri = address(shown);
     let main = env
         .read_as_member(
             env.owner,
@@ -621,7 +631,7 @@ async fn an_oversized_fork_preview_pages_each_copy_by_schema()
         let hit = &page["memories"][0];
         let id = hit["memory"].as_str().unwrap();
         assert!(ids.remove(id), "each exact version once");
-        let full = env.read(hit["uri"].as_str().unwrap()).await?;
+        let full = env.read(&address(hit)).await?;
         assert_eq!(full["memory"], id);
         assert!(
             full["turn"]["conversation_id"]
@@ -670,15 +680,14 @@ async fn a_batch_only_reader_recovers_the_whole_search_body()
         let wire = page.to_string();
         assert!(!wire.contains("proxiima://memory/") && !wire.contains("?neighbor_edges="));
         if scopes.contains(&"resource:memories") {
-            let uri = hit["uri"].as_str().ok_or("missing batch recovery")?;
-            assert_eq!(uri, format!("proxiima://memories?ids={id}"));
-            assert!(page["omitted"].to_string().contains("uri"));
-            assert!(!page["omitted"].to_string().contains("batch read access"));
-            let full = env.read_as_member(env.owner, &authz, uri).await?;
+            let advice = page["omitted"].to_string();
+            assert!(advice.contains("proxiima://memories?ids={memory}"));
+            assert!(!advice.contains("batch read access"));
+            let uri = format!("proxiima://memories?ids={id}");
+            let full = env.read_as_member(env.owner, &authz, &uri).await?;
             assert_eq!(full["memories"][0]["memory"], id);
             assert_eq!(full["memories"][0]["body"], body);
         } else {
-            assert!(hit.get("uri").is_none());
             assert!(!wire.contains("proxiima://memories?"));
             assert_search_only_recovery(&page);
         }

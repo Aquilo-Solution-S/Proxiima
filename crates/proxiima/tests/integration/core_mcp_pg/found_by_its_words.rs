@@ -29,8 +29,7 @@ async fn listed(
     loop {
         let page = home.call("core_search_memories", search.clone()).await?;
         for hit in page["memories"].as_array().expect("memories") {
-            let uri = hit["uri"].as_str().expect("a uri");
-            let id = uri.rsplit('/').next().expect("an id");
+            let id = hit["memory"].as_str().expect("an id");
             assert!(found.insert(id.to_owned()), "{id} is listed twice");
             for copy in hit["copies"].as_array().into_iter().flatten() {
                 copies.insert(copy["memory"].as_str().expect("a copy").to_owned());

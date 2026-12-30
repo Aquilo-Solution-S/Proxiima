@@ -68,8 +68,8 @@ order.
    Fact may change what an earlier one said.
 5. **Name the tool and the day of what was said elsewhere.** In search
    results, `schema_id: "core/utterance-v1"` identifies a turn. Check
-   `omitted`. If `turn` is missing, follow the hit's `uri` for that exact
-   version before attributing the words. If unavailable, report the gap and
+   `omitted`. If `turn` is missing, read that exact version at the address
+   given there before attributing the words. If unavailable, report the gap and
    leave the words unattributed. When your answer rests on a turn, name its
    `tool` and the day from `said_at` in the same sentence. Why: the
    person remembers the conversation, not the memory, and can go back to it.
