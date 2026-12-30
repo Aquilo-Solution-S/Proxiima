@@ -33,6 +33,8 @@ const STATEMENT_MAX: usize = crate::ledger!(Proxiima.Memory.claimMax);
 const SENTENCE_MAX: usize = crate::ledger!(Proxiima.Decisions.sentenceMax);
 const SENTENCE_MAX_CHARS: usize = crate::ledger!(Proxiima.Decisions.sentenceMaxChars);
 const SOURCE_ID: &str = "core/decide";
+const NOTE_STANDS: &str = "If a note says otherwise, it still stands: replace it with \
+                           core_remember and `supersedes`, so that no outdated one is left.";
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -117,6 +119,11 @@ pub struct DecideRecorded {
     pub private: bool,
     /// Your sentences of this version, in the order said.
     pub sentences: Vec<RecordedSentence>,
+    /// What is left to do: a decision replaces a decision, so a note that says
+    /// otherwise stands until it is replaced too. Absent for a call that named
+    /// `supersedes`, on a replay, and for a caller without `core_remember`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub before_you_answer: Option<&'static str>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -237,7 +244,9 @@ impl Tool for DecideTool {
                     .map(|replay| Written::replay(replay.memory_id, replay.forgotten)),
             };
             match written {
-                Ok(written) => recorded(&ctx, written).await.map(DecideOutput::Recorded),
+                Ok(written) => recorded(&ctx, &decision, written)
+                    .await
+                    .map(DecideOutput::Recorded),
                 Err(Stop::Refused(refusals)) => Ok(DecideOutput::Refused(DecideRefused {
                     recorded: false,
                     refusals,
@@ -409,7 +418,11 @@ impl Written {
     }
 }
 
-async fn recorded(ctx: &ToolCtx, written: Written) -> Result<DecideRecorded, ToolError> {
+async fn recorded(
+    ctx: &ToolCtx,
+    decision: &ParsedDecision,
+    written: Written,
+) -> Result<DecideRecorded, ToolError> {
     let rows = ctx
         .engine()
         .why_rows(ctx.authz(), written.memory)
@@ -434,6 +447,10 @@ async fn recorded(ctx: &ToolCtx, written: Written) -> Result<DecideRecorded, Too
                 text: sentence.words.clone(),
             })
             .collect(),
+        before_you_answer: (!written.replay
+            && decision.named.is_none()
+            && ctx.may_call(protocol_tool::CORE_REMEMBER))
+        .then_some(NOTE_STANDS),
     })
 }
 
@@ -612,8 +629,10 @@ async fn read_decision(
         .memory
         .ok_or_else(|| ToolError::memory_not_found(memory.into_inner()))?;
     if snapshot.schema_id.as_str() != DecisionV1::SCHEMA_ID {
-        return Err(ToolError::InvalidInput(
-            "supersedes must name a core/decision-v1 Fact".into(),
+        return Err(super::util::cannot_replace(
+            ctx,
+            &snapshot,
+            DecisionV1::SCHEMA_ID,
         ));
     }
     Ok(snapshot)

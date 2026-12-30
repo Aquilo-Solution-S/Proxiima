@@ -1,8 +1,12 @@
 use crate::ToolCtx;
 use crate::ToolError;
+use crate::protocol::tool as protocol_tool;
+use crate::read_models::MemorySnapshot;
 use crate::verbs::goal_write::IdempotencyKey;
 use crate::verbs::idempotency::ContentFingerprintBuilder;
-use crate::{MemoryId, RevisedVersion};
+use crate::{
+    AgentNoteV1, DecisionV1, FactPayload, MemoryId, MemoryKind, RevisedVersion, UtteranceV1,
+};
 
 /// The id a conversation's turns are stored and deleted under.
 pub(super) fn parse_conversation_id(raw: &str) -> Result<&str, ToolError> {
@@ -37,6 +41,36 @@ pub(super) async fn resolve_destination(
             .owner,
         )),
     }
+}
+
+/// The refusal of a `supersedes` that names `named` where the tool replaces a
+/// Fact of the schema `wanted`. It says how to replace what is named: a caller
+/// who is only refused saves the new entry without `supersedes`, and the outdated
+/// one stands beside it.
+pub(super) fn cannot_replace(ctx: &ToolCtx, named: &MemorySnapshot, wanted: &str) -> ToolError {
+    let may_note = || {
+        ctx.may_call(protocol_tool::CORE_REMEMBER)
+            && ctx.authz().may_write(&named.owner, MemoryKind::Fact)
+    };
+    let instead = match named.schema_id.as_str() {
+        AgentNoteV1::SCHEMA_ID if may_note() => {
+            ", and this is a note: save this without `supersedes` and what goes with it, then \
+             replace the note with core_remember, this `supersedes` and the note's `space`, so \
+             that no outdated one stands beside it"
+        }
+        DecisionV1::SCHEMA_ID if ctx.may_decide() => {
+            ", and this is a decision: correct it with core_decide, its newest version in \
+             `supersedes`"
+        }
+        UtteranceV1::SCHEMA_ID => {
+            ", and this is a turn of a conversation, which stays as it was said: leave out \
+             `supersedes` and what goes with it"
+        }
+        _ => "",
+    };
+    ToolError::InvalidInput(format!(
+        "supersedes must name a live {wanted} Fact{instead}"
+    ))
 }
 
 /// Resolve a caller's handle list to memories in request order with repeats

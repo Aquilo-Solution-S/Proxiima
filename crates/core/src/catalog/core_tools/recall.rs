@@ -498,9 +498,7 @@ fn what_is_left(ctx: &ToolCtx, kind: Option<EntityKind>, open_goal: OpenGoal) ->
 /// a write, `core_decide` the caller's own.
 fn store_what_is_new(ctx: &ToolCtx) -> Option<String> {
     let authz = ctx.authz();
-    let decides = ctx.may_call(protocol_tool::CORE_DECIDE)
-        && authz.own_space().is_some_and(crate::OwnSpace::is_writable);
-    let (decision, revised) = if decides {
+    let (decision, revised) = if ctx.may_decide() {
         (" (a decision with core_decide)", "note or decision")
     } else {
         ("", "note")

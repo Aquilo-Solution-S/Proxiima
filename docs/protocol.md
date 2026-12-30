@@ -71,6 +71,14 @@ as its first instant in UTC
 March and found in May in the stored conversations is one of March. A turn that
 arrives later still proves its sentence, and changes no day.
 
+A decision replaces a decision, and a note replaces a note. A `supersedes` of
+`core_decide` that names a note, or one of `core_remember` that names a decision of
+the space it writes to, fails the call with an `InvalidInput` error. It says what
+the named memory is and what to do instead, to a caller who is offered the other
+tool and may write there. A decision written without `supersedes` is answered with
+`before_you_answer` where the caller is offered `core_remember`: it asks to replace
+a note that says otherwise, if there is one. A replay is answered without.
+
 `core_share` hands a decision to a group and takes no `space` either.
 `core_preview_share` is the read beside it, a tool with a key of its own. Both
 are offered where `core_decide` is: `take_back` acts for the person the request

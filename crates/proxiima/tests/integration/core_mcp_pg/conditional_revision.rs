@@ -405,3 +405,83 @@ async fn a_conditional_item_on_a_series_revised_earlier_in_the_call_is_refused()
     assert_head_moved(refused, &head, "behind a replayed item");
     f.close().await;
 }
+
+/// A note replaces a note and a decision a decision. Whoever mixes them up is
+/// told what the named memory is and how to replace it, and each way told works.
+#[tokio::test]
+async fn an_entry_of_another_kind_is_refused_with_the_way_to_replace_it() {
+    let fixture = Fixture::new("proxiima_replace_another_kind").await;
+    let handle = async |tool: &str, args: Value| text(&fixture.admit(tool, args).await["handle"]);
+    let note = |body: &str, key: &str, more: Value| {
+        let mut args = json!({"title": "Shop hours", "body": body, "idempotency_key": key});
+        args.as_object_mut()
+            .expect("object")
+            .extend(more.as_object().expect("object").clone());
+        args
+    };
+    let closes = |day: &str, supersedes: Option<&str>| {
+        json!({"statement": format!("The shop closes on {day}."), "supersedes": supersedes,
+               "rests_on": [{"said": format!("We close on {day}."), "speaker": "person"}]})
+    };
+    let noted = handle(
+        "core_remember",
+        note("The shop closes on Mondays.", "noted", json!({})),
+    )
+    .await;
+    let decided = handle("core_decide", closes("Tuesdays", None)).await;
+    let turn = handle(
+        "core_record_utterance",
+        json!({"conversation_id": "codex/shop", "speaker": "user", "text": "We close on Fridays."}),
+    )
+    .await;
+
+    let replaces = |named: &str| note("It closes on Fridays.", "new", json!({"supersedes": named}));
+    let rows = fixture.rows().await;
+    for (tool, args, instead) in [
+        (
+            "core_decide",
+            closes("Fridays", Some(&noted)),
+            "a note: save this without `supersedes` and what goes with it, then replace the note \
+             with core_remember",
+        ),
+        (
+            "core_decide",
+            closes("Fridays", Some(&turn)),
+            "leave out `supersedes`",
+        ),
+        (
+            "core_remember",
+            replaces(&decided),
+            "a decision: correct it with core_decide, its newest version",
+        ),
+        (
+            "core_episode_commit",
+            json!({"remember": [note("The shop is on Elm Street.", "street", json!({})),
+                                replaces(&decided)]}),
+            "a decision: correct it with core_decide, its newest version",
+        ),
+        ("core_remember", replaces(&turn), "leave out `supersedes`"),
+    ] {
+        match fixture.call(tool, args.clone()).await {
+            Err(CoreMcpError::Tool {
+                kind: ToolErrorKind::InvalidInput,
+                message,
+            }) if message.contains(instead) => {}
+            other => panic!("{tool} {args}: {other:?}"),
+        }
+        assert_eq!(fixture.rows().await, rows, "{tool} {args}");
+    }
+
+    // What the refusals say goes through.
+    let new = fixture.admit("core_decide", closes("Fridays", None)).await;
+    assert!(new["handle"].is_string(), "{new}");
+    assert_eq!(new["idempotent_replay"], false, "{new}");
+    assert!(new.get("superseded").is_none(), "{new}");
+    let again = fixture.admit("core_remember", replaces(&noted)).await;
+    assert_eq!(again["superseded"], noted.as_str(), "{again}");
+    let again = fixture
+        .admit("core_decide", closes("Fridays", Some(&decided)))
+        .await;
+    assert_eq!(again["superseded"], decided.as_str(), "{again}");
+    fixture.close().await;
+}

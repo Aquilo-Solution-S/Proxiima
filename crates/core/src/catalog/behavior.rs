@@ -218,6 +218,16 @@ impl ToolCtx {
         })
     }
 
+    /// Whether this caller may record a decision, which goes to their own space.
+    #[must_use]
+    pub(crate) fn may_decide(&self) -> bool {
+        self.may_call(crate::protocol::tool::CORE_DECIDE)
+            && self
+                .authz()
+                .own_space()
+                .is_some_and(crate::OwnSpace::is_writable)
+    }
+
     /// Whether a listing shows this caller `action` of `tool`, a dispatcher,
     /// for `owner`: palette, owner role, then every behavior, which only
     /// narrows.

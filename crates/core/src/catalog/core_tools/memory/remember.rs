@@ -363,8 +363,10 @@ async fn resolve_note_identity(
     if snapshot.kind != crate::EntityKind::Fact
         || snapshot.schema_id.as_str() != AgentNoteV1::SCHEMA_ID
     {
-        return Err(ToolError::InvalidInput(
-            "supersedes must name a live core/agent-note-v1 Fact".into(),
+        return Err(super::util::cannot_replace(
+            ctx,
+            &snapshot,
+            AgentNoteV1::SCHEMA_ID,
         ));
     }
     if snapshot.owner != write_owner {

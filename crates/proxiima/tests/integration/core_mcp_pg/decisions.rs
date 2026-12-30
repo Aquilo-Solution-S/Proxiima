@@ -797,6 +797,7 @@ async fn decision_correction_of_a_groups_version_stays_private() -> TestResult {
     assert_eq!(corrected["corrects"], decision, "{corrected}");
     assert_eq!(corrected["private"], true);
     assert_eq!(corrected.get("superseded"), None);
+    assert_eq!(corrected.get("before_you_answer"), None);
     assert_eq!(corrected["sentences"].as_array().unwrap().len(), 3);
     let correction = handle_of(&corrected)?;
 
@@ -2076,6 +2077,89 @@ async fn decision_forgotten_keeps_its_rows_until_the_erase() -> TestResult {
         )
         .await?;
     assert_eq!(left, 0);
+    shop.env.shutdown().await;
+    Ok(())
+}
+
+/// A decision replaces no note. So its answer asks to replace one that says
+/// otherwise, where the caller can and where it replaced no decision either.
+#[tokio::test]
+async fn a_first_decision_asks_to_replace_a_note_that_says_otherwise() {
+    let env = Env::new("proxiima_decision_beside_note")
+        .await
+        .expect("PG required for tests");
+    let result: TestResult = async {
+        let closes = |day: &str, supersedes: Option<&str>| {
+            json!({"statement": format!("The shop closes on {day}."), "supersedes": supersedes,
+                   "rests_on": [{"said": format!("We close on {day}."), "speaker": "person"}],
+                   "idempotency_key": day})
+        };
+        let first = env.call("core_decide", closes("Mondays", None)).await?;
+        let asked = first["before_you_answer"].as_str().ok_or("asks")?;
+        assert_eq!(
+            asked,
+            "If a note says otherwise, it still stands: replace it with core_remember and \
+             `supersedes`, so that no outdated one is left."
+        );
+
+        let decided = handle_of(&first)?;
+        let next = env
+            .call("core_decide", closes("Tuesdays", Some(&decided)))
+            .await?;
+        let replay = env.call("core_decide", closes("Mondays", None)).await?;
+        let decides_only = super::host_authz(&env.owner, super::palette_of(&["core_decide"]));
+        let alone = env
+            .call_as_member(
+                env.owner,
+                &decides_only,
+                "core_decide",
+                closes("Fridays", None),
+            )
+            .await?;
+        for answer in [next, replay, alone] {
+            assert!(answer["handle"].is_string(), "{answer}");
+            assert_eq!(answer.get("before_you_answer"), None, "{answer}");
+        }
+        Ok(())
+    }
+    .await;
+    env.shutdown().await;
+    result.expect("the answer to a decision");
+}
+
+/// Nobody is sent to a tool they are not offered, or to a space they only read.
+#[tokio::test]
+async fn a_decision_on_a_note_the_caller_cannot_replace_is_refused_without_advice() -> TestResult {
+    let shop =
+        Shop::with_roles("proxiima_decision_on_a_note", Role::viewer(), Role::admin()).await?;
+    let note =
+        |space: Value| json!({"title": "Shop hours", "body": "Closed on Mondays.", "space": space});
+    let own = handle_of(&shop.call("core_remember", note(Value::Null)).await?)?;
+    let in_group = note(json!(shop.group.into_inner()));
+    let theirs = shop
+        .env
+        .call_as_member(shop.colleague, &shop.theirs, "core_remember", in_group)
+        .await?;
+    let decides_only = super::host_authz(&shop.person, super::palette_of(&["core_decide"]));
+    for (caller, named, advised) in [
+        (&shop.me, &own, true),
+        (&shop.me, &handle_of(&theirs)?, false),
+        (&decides_only, &own, false),
+    ] {
+        let decision = json!({"statement": "The shop closes on Tuesdays.", "supersedes": named});
+        let refused = shop
+            .env
+            .call_as_member(shop.person, caller, DECIDE, decision)
+            .await
+            .expect_err("a note is no decision");
+        assert_eq!(refused.kind(), CoreMcpErrorKind::InvalidInput, "{refused}");
+        let message = refused.to_string();
+        assert!(
+            message.contains("must name a live core/decision-v1 Fact"),
+            "{message}"
+        );
+        assert_eq!(message.contains("core_remember"), advised, "{message}");
+    }
     shop.env.shutdown().await;
     Ok(())
 }
