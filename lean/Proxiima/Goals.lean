@@ -1,3 +1,4 @@
+import Proxiima.Edges
 import Proxiima.ToolSurface
 
 /-! # Goals -/
@@ -518,6 +519,27 @@ def displayAdmitted : TrimmedDisplayLength → Bool
 def editSpaceMatches : (explicitSpace : Bool) → (sameOwner : Bool) → Bool
   | false, false | false, true | true, true => true
   | true, false => false
+
+/-- The number of hops from a Goal when the reader omits depth. Explicit depths keep the walk bounds. -/
+def defaultSurroundingsDepth : Nat := 1
+
+/-- The three requests a Goal list accepts for its head rows. -/
+inductive ListText where
+  | omitted
+  | withoutText
+  | withText
+  deriving DecidableEq
+
+/-- Of the same readable heads, only an explicit request for text gives the complete rows. -/
+def fullListRows : ListText → Bool
+  | .omitted | .withoutText => false
+  | .withText => true
+
+/-- By default the list leaves out detail and surroundings reach direct neighbours only. A deeper walk remains available. -/
+theorem short_reads_by_default :
+    fullListRows .omitted = false ∧ defaultSurroundingsDepth = 1 ∧
+      defaultSurroundingsDepth < Proxiima.Edges.maxWalkDepth := by
+  decide
 
 /-- Goal queries select every state when the filter is omitted, otherwise the union of the supplied labels. -/
 def stateFilter : (filterOmitted : Bool) → (inCanonicalSet : Bool) → Bool

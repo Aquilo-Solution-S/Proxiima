@@ -92,6 +92,7 @@ async fn a_link_is_named_only_at_a_head_that_still_holds_it() {
         .await
         .expect("links");
     let link = |handle, head| GoalLink {
+        kind: crate::EntityKind::Goal,
         handle: uuid::Uuid::from_u128(handle),
         head: uuid::Uuid::from_u128(head),
     };

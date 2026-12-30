@@ -59,6 +59,12 @@ pub struct GetMemoryArgs {
 pub struct GetMemoryOutput {
     /// The version this read returned.
     pub memory: String,
+    /// On a batch head read, the requested version whose series this row answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_memory: Option<String>,
+    /// Read this exact version when the caller can use the memory resource.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uri: Option<String>,
     /// The series every version of this memory shares.
     pub series: String,
     pub space: String,
@@ -192,6 +198,14 @@ pub(super) async fn goals_to_read(
     reader.goals_among(ids).await
 }
 
+/// The exact version's address, when the caller can use the memory resource.
+pub(super) fn memory_uri(ctx: &ToolCtx, memory: uuid::Uuid) -> Option<String> {
+    const MEMORY: &crate::spiice::ResourceContract =
+        crate::spiice::spiice0::resource(crate::protocol::resource::MEMORY);
+    ctx.may_read_resource(MEMORY)
+        .then(|| format!("proxiima://{}/{memory}", MEMORY.path))
+}
+
 /// The resource that reads the Goal `goal`.
 pub(super) fn goal_uri(goal: uuid::Uuid) -> String {
     format!("proxiima://goal/{goal}")
@@ -253,23 +267,25 @@ pub(super) async fn remote_memory_output(
     };
     Ok(GetMemoryOutput {
         neighbor_edges,
-        ..project_remote_memory(Asker::of(ctx), memory)
+        ..project_remote_memory(ctx, memory)
     })
 }
 
 /// Project a UUID-checked remote row for either a single or a batch read.
 pub(super) fn project_remote_memory(
-    asker: Asker,
+    ctx: &ToolCtx,
     memory: crate::storage_ports::other_stores::RemoteMemory,
 ) -> GetMemoryOutput {
     let turn = Turn::of_remote(&memory);
     GetMemoryOutput {
         memory: memory.handle.to_string(),
+        requested_memory: None,
+        uri: memory_uri(ctx, memory.handle),
         series: memory.series.to_string(),
         // `Proxiima.Query.spaceLabel`.
         space: memory.owner.to_string(),
         owner: memory.owner.into_inner(),
-        written_by: asker.written_by(memory.kind, memory.owner, memory.writer.by),
+        written_by: Asker::of(ctx).written_by(memory.kind, memory.owner, memory.writer.by),
         by: memory.writer.by,
         via: memory.writer.via,
         kind: memory.kind,
@@ -320,6 +336,8 @@ pub(super) fn project_memory_snapshot(
     );
     Ok(GetMemoryOutput {
         memory: snapshot.memory_id.into_inner().to_string(),
+        requested_memory: None,
+        uri: memory_uri(ctx, snapshot.memory_id.into_inner()),
         series: snapshot.series.into_inner().to_string(),
         space,
         owner: snapshot.owner.into_inner(),
@@ -368,9 +386,7 @@ pub(super) fn memory_class(kind: crate::EntityKind) -> Result<MemoryKind, ToolEr
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        Asker, GetMemoryOutput, WrittenBy, project_memory_snapshot, project_remote_memory,
-    };
+    use super::{GetMemoryOutput, WrittenBy, project_memory_snapshot, project_remote_memory};
     use crate::catalog::core_tools::memory_spaces::test_ctx::ctx_for;
     use crate::read_models::MemorySnapshot;
     use crate::storage_ports::other_stores::RemoteMemory;
@@ -414,7 +430,7 @@ mod tests {
                 body: "stored remote note".into(),
                 ..RemoteMemory::fixture(origin)
             };
-            let remote = project_remote_memory(Asker::person(1), remote_memory.clone());
+            let remote = project_remote_memory(&ctx, remote_memory.clone());
             assert_eq!(local.owner, ctx.owner().into_inner());
             assert_eq!(local.space, "current");
             assert_eq!(remote.owner, remote_memory.owner.into_inner());
@@ -425,6 +441,10 @@ mod tests {
             assert_eq!(local.written_by, None, "it is in the reader's own space");
             assert_eq!(remote.written_by, Some(WrittenBy::AnotherMember));
             for output in [local, remote] {
+                assert_eq!(
+                    output.uri,
+                    Some(format!("proxiima://memory/{}", output.memory))
+                );
                 let wire = serde_json::to_value(output).expect("wire output");
                 assert_eq!(wire["by"], serde_json::json!(writer.by));
                 assert_eq!(wire.get("via"), Some(&serde_json::json!(writer.via)));
@@ -465,7 +485,7 @@ mod tests {
             project_memory_snapshot(&ctx, snapshot(EntityKind::Abstraction, None), None, None)
                 .expect("abstraction projection");
         let remote = project_remote_memory(
-            Asker::person(1),
+            &ctx,
             RemoteMemory {
                 created_at: written,
                 occurred_at: None,
@@ -489,13 +509,11 @@ mod tests {
 
     #[test]
     fn remote_memory_output_forwards_schema_version() {
+        let ctx = ctx_for(UserId::new(uuid::Uuid::from_u128(1)), Vec::new());
         let mut remote_memory = RemoteMemory::fixture(crate::new_memory_uuid(1));
         remote_memory.schema_version = SchemaVersion::new(3);
 
-        assert_eq!(
-            project_remote_memory(Asker::person(1), remote_memory).schema_version,
-            3
-        );
+        assert_eq!(project_remote_memory(&ctx, remote_memory).schema_version, 3);
     }
 
     #[test]

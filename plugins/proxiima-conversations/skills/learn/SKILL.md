@@ -21,14 +21,11 @@ is not yours.
 
 1. **Find the marker** of earlier runs: `core_search_memories` with
    `tags: ["learn-marker"]`, `order: "recency"`, `limit: 1`,
-   `spaces: ["current"]`, `include_body: true`. Its body holds up to three
-   lines, each with a turn's `created_at`:
-   - `done up to`: every turn written up to then has been read;
-   - `pass top` and `walked down to`: a pass that is not finished. The turns
-     between the two have been read; the turns between `done up to` and
-     `walked down to` have not.
-
-   No marker means nothing was read yet.
+   `spaces: ["current"]`, `include_body: true`. Read the full marker body
+   (step 6). `done up to` is the latest `created_at` covered by a finished
+   pass. `pass top` means a pass is still in progress. No marker means
+   nothing was read yet. If a marker exists but you cannot read it in full,
+   report the gap and stop without changing it.
 
 2. **Take one page of turns at a time, newest first, and write what it holds
    (steps 3 to 5) before you ask for the next.** Who reads many pages first
@@ -36,29 +33,45 @@ is not yours.
    `schema_id: "core/utterance-v1"`, `order: "recency"`, `limit: 20`,
    `spaces: ["current"]`, `time_basis: "created"`, and `since` = `done up to`
    when the marker has one.
-   - A pass that is not finished goes on below where it stopped: add `until` =
-     `walked down to`.
-   - Otherwise a new pass starts at the newest turn. The `created_at` of the
-     first turn you get is its `pass top`.
+   - Start a new pass without `cursor` or `until`. The first turn's
+     `created_at` is the `pass top`. Keep it and `done up to` fixed throughout
+     the pass.
+   - Resume an unfinished pass with the saved `next_cursor` as `cursor`.
+     Repeat the same listing with unchanged filters, including `since` and
+     `until` only if used before. The cursor distinguishes turns written in
+     the same millisecond. Adding or changing `until` invalidates it.
+   - If an unfinished pass has no saved cursor (older markers) or the
+     server rejects that cursor, restart without `cursor` using
+     `walked down to` as the inclusive `until`. Keep that bound fixed on
+     subsequent pages. Recheck repeated turns against existing notes
+     (step 4). An earlier cutoff could skip unread turns at the same time.
+
+   Check `omitted` on every page, even when `has_more` is false. A hit with
+   `schema_id: "core/utterance-v1"` is a turn. If its `turn` object is missing,
+   follow the hit's `uri` to read that exact version before grouping or
+   attributing it, even if the snippet looks complete.
+   For a batch read, use the row with the matching `memory` UUID.
+   In `turn`, `speaker` distinguishes the user from the agent,
+   `conversation_id` groups the turns, and `tool` and `said_at` tell where
+   and when it was said. A `null` value is unknown.
+
+   Also read the full text through the hit's `uri` when a snippet shows
+   something to keep or cuts off before the outcome. If a required read
+   has no `uri`, fails or leaves `turn` unavailable, stop before writing
+   this page. Report the gap and ask for exact read access if needed.
+   Leave the marker unchanged so the next run retries the page.
 
    Before you write, list in your answer every `conversation_id` of the page,
    one line each, with how that conversation ended: the day, price, name, place
    or person, or the rule. Each such line becomes a decision or a note now. A
    line may say "nothing" only where the conversation settled nothing. Where
    the page cuts a conversation, read one page of its beginning at
-   `proxiima://conversation?id=<conversation_id>` (percent-encoded) and write it
-   now too.
+   `proxiima://conversation?id=<conversation_id>` (percent-encoded) if
+   advertised and write it now too.
 
-   For the next page, pass the page's `next_cursor` as `cursor`. The pass is
-   finished when a page's `has_more` is false. A page shows each turn's `title`
-   and `snippet`, and in the object `turn`, without a full read: `speaker`
-   (`user` or `agent`) tells the user's words from an agent's,
-   `conversation_id` groups the turns of one conversation, and `tool` and
-   `said_at` tell where and when it was said, `null` where that is not known.
-   Read a turn's full text at `proxiima://memory/{id}` only where a snippet
-   shows something to keep, or is cut off before it shows how the matter ended.
-   Read at most 8 pages in one run: a larger page does not fit into one tool
-   answer, and the rest of the pass waits for the next run.
+   Pass `next_cursor` as `cursor` for the next page. A pass finishes only
+   after all pages through `has_more: false` have been processed. Read at most
+   8 pages per run and leave the rest of the pass for the next run.
 
 3. **Decide what to keep.** Keep what a later session will need and cannot
    get from the code or a document:
@@ -116,14 +129,19 @@ is not yours.
    built the church organ, is on Friday the 22nd at ten".
 
 6. **Write the marker** with `core_remember` and `tags: ["learn-marker"]`.
-   When a marker exists, give its handle as `supersedes` together with an
+   Never advance past an unread turn, even on the last page.
+   When a marker exists, give its `memory` UUID as `supersedes` together with an
    `idempotency_key` you have not used before, such as `learn-marker-` and
-   the time now: the tool asks for a new key with `supersedes`. The body:
-   - after a finished pass, one line: `done up to: <its pass top>`;
-   - after a pass that is not finished: `done up to: <as before, if the
-     marker had one>`, `pass top: <as noted>`, and
-     `walked down to: <created_at of the last turn on the last page>`, not of a
-     conversation's beginning you read beside it.
+   the time now.
+
+   After a finished pass write only `done up to: <its pass top>`. If you
+   reach the eight-page cap with more to read, save these lines from the
+   last fully processed listing page. Ignore any separate conversation reads.
+   - `done up to: <previous value>` if there was one
+   - `pass top: <as noted>`
+   - `walked down to: <created_at of the last turn>` for recovery
+   - `until: <unchanged upper bound>` only if the listing used one
+   - `next_cursor: <the page's next_cursor copied verbatim>`
 
 7. **Tell the user** in a few lines what you kept, what you revised, and
    whether the pass is finished or turns are left for the next run.

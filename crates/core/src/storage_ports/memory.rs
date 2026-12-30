@@ -432,6 +432,32 @@ pub trait MemoryInspectPort: Send + Sync {
         read_owners: &[OwnerId],
         memory_id: crate::MemoryId,
     ) -> Result<Option<crate::MemoryId>, StorageError>;
+
+    /// The readable heads keyed by the requested version, which must itself
+    /// be readable (`Causa.selectsReadableMemory`). Distinct versions may
+    /// select the same head. Backends can resolve the batch in one snapshot.
+    async fn load_memory_heads_by_ids(
+        &self,
+        owner_scope: Option<&OwnerScope>,
+        read_owners: &[OwnerId],
+        memory_ids: &[MemoryId],
+        schemas: &[MemorySchemaSpec],
+    ) -> Result<std::collections::HashMap<MemoryId, MemorySnapshot>, StorageError> {
+        let mut found = std::collections::HashMap::new();
+        for &id in memory_ids {
+            let Some(head) = self.load_series_head(owner_scope, read_owners, id).await? else {
+                continue;
+            };
+            if let Some(row) = self
+                .load_memories_by_ids(owner_scope, read_owners, &[head], schemas)
+                .await?
+                .pop()
+            {
+                found.insert(id, row);
+            }
+        }
+        Ok(found)
+    }
 }
 
 #[async_trait::async_trait]

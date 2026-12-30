@@ -354,6 +354,13 @@
    "in": ["strictOrder"]},
   {"out": ["searchBreadth", "iterativeScan", "scanTupleCap"],
    "in": ["relaxedOrder"]}],
+ "Proxiima.Search.effectiveOrder":
+ [{"out": "relevance", "in": [true, "omitted"]},
+  {"out": "relevance", "in": [true, "relevance"]},
+  {"out": "recency", "in": [true, "recency"]},
+  {"out": "recency", "in": [false, "omitted"]},
+  {"out": "refused", "in": [false, "relevance"]},
+  {"out": "recency", "in": [false, "recency"]}],
  "Proxiima.Search.deleteRemoves":
  [{"out": true, "in": ["older"]},
   {"out": true, "in": ["same"]},
@@ -2004,6 +2011,10 @@
   {"out": true, "in": ["erasure", true, false]},
   {"out": false, "in": ["erasure", false, true]},
   {"out": false, "in": ["erasure", false, false]}],
+ "Proxiima.Goals.fullListRows":
+ [{"out": false, "in": ["omitted"]},
+  {"out": false, "in": ["withoutText"]},
+  {"out": true, "in": ["withText"]}],
  "Proxiima.Goals.followRevision":
  [{"out": "replace", "in": ["set"]},
   {"out": "replace", "in": ["decompose"]},

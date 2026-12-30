@@ -1032,9 +1032,11 @@ as a local `core_search_memories` hit does. Every search with a query that names
 no schema also excludes the conversation turns' schema (`exclude_schema_ids`),
 and a second question asks for the turns alone. An adapter passes the exclusion
 on and returns what the store answers of a turn: `RemoteHit::turn`, `copies`,
-`title` and `occurred_at`. The extra-store transaction is separate from a Proxiima
-`UnitOfWork`; use host-state participation when the change must be atomic with
-a Fact write.
+`title` and `occurred_at`. A turn whose metadata does not fit the store's answer
+comes without `turn`: read it at the hit's `uri` and fill it in, or leave the hit
+out, since a turn without it makes the whole store count as unanswered. The
+extra-store transaction is separate from a Proxiima `UnitOfWork`; use host-state
+participation when the change must be atomic with a Fact write.
 
 For a sidecar read/check/append precondition, pass the advisory key to
 `UnitOfWork::read_own_sidecar(key, owner, &read)` and append through that same

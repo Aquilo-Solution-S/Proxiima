@@ -67,9 +67,12 @@ order.
    `read` pins: they are what the writer had read, and they ground nothing.
    When time matters, read those Facts in the order they occurred: a later
    Fact may change what an earlier one said.
-5. **Name the tool and the day of what was said elsewhere.** A turn's `turn`
-   holds the `tool` it was said in and the time, `said_at`. When your answer
-   rests on one, say both in the same sentence, though nobody asked. Why: the
+5. **Name the tool and the day of what was said elsewhere.** In search
+   results, `schema_id: "core/utterance-v1"` identifies a turn. Check
+   `omitted`. If `turn` is missing, follow the hit's `uri` for that exact
+   version before attributing the words. If unavailable, report the gap and
+   leave the words unattributed. When your answer rests on a turn, name its
+   `tool` and the day from `said_at` in the same sentence. Why: the
    person remembers the conversation, not the memory, and can go back to it.
    Example: "You told Codex on 16 December to renew the passport in March."
    A `null` is not known: leave that part out and do not put `created_at` or

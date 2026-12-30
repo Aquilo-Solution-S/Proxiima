@@ -19,6 +19,17 @@ const INTERPRET_NAMESPACE: uuid::Uuid = uuid::Uuid::from_bytes([
     0x1b, 0x6a, 0x4c, 0x9e, 0x2d, 0x77, 0x4f, 0x0b, 0xa5, 0x31, 0x8e, 0x24, 0x6c, 0x0d, 0x91, 0xf3,
 ]);
 
+pub(in crate::catalog::core_tools) fn claim_doc() -> String {
+    format!(
+        "What the subjects mean and why. {}",
+        super::trimmed_doc(MAX_CLAIM_CHARS)
+    )
+}
+
+pub(in crate::catalog::core_tools) fn confidence_doc() -> String {
+    format!("A whole number from 0 to {CONFIDENCE_MAX}. Defaults to {CONFIDENCE_DEFAULT}.")
+}
+
 pub(crate) fn default_confidence() -> u8 {
     CONFIDENCE_DEFAULT
 }
@@ -27,31 +38,31 @@ pub(crate) fn default_confidence() -> u8 {
 pub struct InterpretArgs {
     #[schemars(
         length(min = 1, max = MAX_CLAIM_CHARS),
-        description = "The claim being made about the subjects — what you take them to mean, and why. Trimmed before the length check."
+        description = claim_doc()
     )]
     pub claim: String,
     #[serde(default = "default_confidence")]
-    #[schemars(range(max = CONFIDENCE_MAX), description = "Confidence in the claim.")]
+    #[schemars(range(max = CONFIDENCE_MAX), description = confidence_doc())]
     pub confidence: u8,
     #[schemars(
         length(max = MAX_SUBJECTS),
-        description = "At least one memory the claim is about, of any layer: memory UUIDs."
+        description = format!("1 to {MAX_SUBJECTS} memory UUIDs of any layer, at least one from this store.")
     )]
     pub subjects: Vec<String>,
     #[serde(default)]
     #[schemars(
-        length(max = 120),
-        description = "Label of the model/agent authoring this. Omit for the host-supplied model id."
+        length(max = crate::catalog::MAX_OPERATOR_LABEL_CHARS),
+        description = super::model_id_doc()
     )]
     pub model_id: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "Memory space key from core_memory_spaces. The interpretation is authored in this space; subjects may live in other readable spaces."
+        description = "Write space from core_memory_spaces. Subjects may be in other readable spaces."
     )]
     pub space: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "Working Goal handle for scoped collaboration. Mutually exclusive with space."
+        description = super::WORKING_GOAL_DOC
     )]
     pub working_goal: Option<String>,
     #[serde(default)]

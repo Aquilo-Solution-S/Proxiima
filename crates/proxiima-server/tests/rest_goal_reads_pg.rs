@@ -12,6 +12,7 @@ use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use common::{create_core_db, db_url, drop_db, storage};
 use proxiima_core::SpiiceServices;
+use proxiima_core::catalog::core_tools::goal_reads::{GoalRows, ListGoalsOutput};
 use proxiima_core::test_fixtures::authenticated_context;
 use proxiima_core::{AuthPath, AuthzContext, Engine, OwnerId, SpiiceRegistry, UserId};
 use proxiima_server::{AuthContext, ToolHost};
@@ -68,6 +69,49 @@ fn set(key: &str, follows: Option<&str>) -> serde_json::Value {
     body
 }
 
+async fn assert_empty_lists(router: &Router, ctx: &AuthContext) -> TestResult {
+    for uri in [
+        "/v1/resources/goals",
+        "/v1/resources/goals?include_text=true",
+    ] {
+        let page = get(router, ctx, uri).await?;
+        assert_eq!(page["goals"], serde_json::json!([]), "{uri}");
+        assert!(page.get("omitted").is_none(), "{uri}");
+        let decoded: ListGoalsOutput = serde_json::from_value(page)?;
+        match decoded.goals {
+            GoalRows::Complete(rows) => assert!(rows.is_empty()),
+            GoalRows::Compact(rows) => assert!(rows.is_empty()),
+        }
+    }
+    Ok(())
+}
+
+async fn assert_compact_list(router: &Router, ctx: &AuthContext, next_series: &str) -> TestResult {
+    let compact = get(router, ctx, "/v1/resources/goals").await?;
+    assert_eq!(
+        compact,
+        get(router, ctx, "/v1/resources/goals?include_text=false").await?
+    );
+    assert!(
+        compact["omitted"]
+            .as_str()
+            .ok_or("recovery hint")?
+            .contains("include_text=true")
+    );
+    assert!(
+        compact["goals"]
+            .as_array()
+            .ok_or("goals")?
+            .contains(&serde_json::json!({
+                "handle": next_series, "title": "next", "state": "Active",
+                "kind": "Goal", "uri": format!("proxiima://goal/{next_series}")
+            }))
+    );
+    let decoded: ListGoalsOutput = serde_json::from_value(compact)?;
+    assert!(matches!(decoded.goals, GoalRows::Compact(rows) if !rows.is_empty()));
+    Ok(())
+}
+
 #[tokio::test]
 async fn goal_reads_over_rest_carry_closure_and_follow_ups() -> TestResult {
     let db_name = create_core_db().await?;
@@ -91,6 +135,7 @@ async fn goal_reads_over_rest_carry_closure_and_follow_ups() -> TestResult {
         ),
     };
     let result: TestResult = async {
+        assert_empty_lists(&router, &ctx).await?;
         let done = post(&router, &ctx, "set", set("done", None)).await?;
         let done_series = done["goal_handle"]
             .as_str()
@@ -126,7 +171,9 @@ async fn goal_reads_over_rest_carry_closure_and_follow_ups() -> TestResult {
             "the owner's open head"
         );
 
-        let page = get(&router, &ctx, "/v1/resources/goals").await?;
+        assert_compact_list(&router, &ctx, &next_series).await?;
+        let page = get(&router, &ctx, "/v1/resources/goals?include_text=true").await?;
+        assert!(page.get("omitted").is_none());
         let offered: Vec<(String, bool)> = page["goals"]
             .as_array()
             .ok_or("goals")?
@@ -139,6 +186,8 @@ async fn goal_reads_over_rest_carry_closure_and_follow_ups() -> TestResult {
             })
             .collect();
         assert!(offered.contains(&(next_series.clone(), true)), "{page}");
+        let decoded: ListGoalsOutput = serde_json::from_value(page)?;
+        assert!(matches!(decoded.goals, GoalRows::Complete(rows) if !rows.is_empty()));
         let versions = get(
             &router,
             &ctx,

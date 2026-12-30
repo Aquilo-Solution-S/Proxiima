@@ -125,40 +125,48 @@ async fn filter_guided_by_on_connection(
     Ok(())
 }
 
-/// The newest version of the series of one memory `read_owners` can read.
-///
+/// The newest readable version for each readable input (`Causa.selectsReadableMemory`).
+/// A Goal grant can expose an earlier version than the owner's current head.
 ///
 /// # Errors
 /// Returns storage errors from query execution.
-pub(crate) async fn load_series_head_on_connection(
+pub(crate) async fn load_series_heads_on_connection(
     connection: &mut PgConnection,
     read_owners: &[proxiima_core::OwnerId],
-    memory_id: MemoryId,
-) -> Result<Option<MemoryId>, StorageError> {
-    if read_owners.is_empty() {
-        return Ok(None);
+    memory_ids: &[MemoryId],
+) -> Result<HashMap<MemoryId, MemoryId>, StorageError> {
+    if read_owners.is_empty() || memory_ids.is_empty() {
+        return Ok(HashMap::new());
     }
     let owner_ids: Vec<uuid::Uuid> = read_owners
         .iter()
         .copied()
         .map(proxiima_core::OwnerId::into_inner)
         .collect();
-    let head: Option<uuid::Uuid> = sqlx::query_scalar(
+    let ids: Vec<_> = memory_ids.iter().map(|id| id.into_inner()).collect();
+    let heads: Vec<(uuid::Uuid, uuid::Uuid)> = sqlx::query_as(
         "WITH source AS MATERIALIZED (
-             SELECT m.handle FROM proxiima_core.live_memory m
-              WHERE m.t=$1 AND m.owner_id=ANY($2::uuid[])
+             SELECT m.t AS requested, m.handle FROM proxiima_core.live_memory m
+              WHERE m.t=ANY($1::uuid[]) AND m.owner_id=ANY($2::uuid[])
          ), candidates AS (
-             SELECT h.t FROM source s JOIN proxiima_core.memory_head h ON h.handle=s.handle JOIN proxiima_core.live_memory current_head ON current_head.t=h.t
-             UNION
-             SELECT v.memory_t FROM source s JOIN proxiima_core.goal_visible_memory_heads() v ON v.memory_handle=s.handle
-         ) SELECT t FROM candidates ORDER BY t DESC LIMIT 1"
+             SELECT s.requested, h.t FROM source s
+               JOIN proxiima_core.memory_head h ON h.handle=s.handle
+               JOIN proxiima_core.live_memory current_head ON current_head.t=h.t
+             UNION ALL
+             SELECT s.requested, v.memory_t FROM source s
+               JOIN proxiima_core.goal_visible_memory_heads() v ON v.memory_handle=s.handle
+         ) SELECT DISTINCT ON (requested) requested, t
+             FROM candidates ORDER BY requested, t DESC",
     )
-    .bind(memory_id.into_inner())
+    .bind(&ids)
     .bind(&owner_ids)
-    .fetch_optional(&mut *connection)
+    .fetch_all(connection)
     .await
     .map_err(map_err)?;
-    Ok(head.map(MemoryId::new))
+    Ok(heads
+        .into_iter()
+        .map(|(source, head)| (MemoryId::new(source), MemoryId::new(head)))
+        .collect())
 }
 
 /// What a memory's row says of its payload and the object it cites.

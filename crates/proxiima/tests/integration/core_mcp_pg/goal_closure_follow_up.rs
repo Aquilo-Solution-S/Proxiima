@@ -146,7 +146,7 @@ async fn completion_is_offered_to_whom_the_write_admits() {
         let uri = format!("proxiima://goal/{goal}");
 
         // The paged read and the single read answer for their reader.
-        let listed = env.read("proxiima://goals").await?;
+        let listed = env.read("proxiima://goals?include_text=true").await?;
         let row = listed["goals"]
             .as_array()
             .ok_or("goals")?
@@ -192,7 +192,9 @@ async fn completion_is_offered_to_whom_the_write_admits() {
         assert!(handles(&seen["children"]).is_empty(), "{seen}");
         let text = seen.to_string();
         assert!(!text.contains(child.as_str()) && !text.contains(child_series.as_str()));
-        let listed = env.read_as(worker, "proxiima://goals").await?;
+        let listed = env
+            .read_as(worker, "proxiima://goals?include_text=true")
+            .await?;
         assert!(!listed.to_string().contains(child.as_str()), "{listed}");
 
         // A paused child is still open; an abandoned one is closed.

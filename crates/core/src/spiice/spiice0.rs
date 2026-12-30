@@ -1900,13 +1900,14 @@ const RESOURCES: &[ResourceContract] = &[
         answer: ResourceAnswer::of::<GetMemoryOutput>(),
     },
     ResourceContract {
-        uri_template: "proxiima://memories{?ids}",
+        uri_template: "proxiima://memories{?ids,version}",
         path: "memories",
         name: "proxiima-memories",
         title: "Proxiima Memories",
         description: "Batch memory read by comma-separated bare UUIDs, \
-                      at most 100 per call; unknown or invisible ids are reported as missing, \
-                      a Goal found among them apart, with the resource that reads it.",
+                      at most 100 per call. Read exact versions by default or use version=head \
+                      for the latest readable versions. Unknown or invisible ids are missing. \
+                      Readable Goals appear separately with their resource addresses.",
         scope_key: scope::MEMORIES,
         is_template: true,
         read_only: true,
@@ -1993,11 +1994,11 @@ const RESOURCES: &[ResourceContract] = &[
         answer: ResourceAnswer::of::<WalkMemoryLineageOutput>(),
     },
     ResourceContract {
-        uri_template: "proxiima://goals{?state,space,limit,cursor}",
+        uri_template: "proxiima://goals{?state,space,limit,cursor,include_text}",
         path: "goals",
         name: "proxiima-goals",
         title: "Proxiima Goals",
-        description: "Owner-scoped goal listing with an optional comma-separated state union (omit for all states), optional `space` filter (a space where the caller holds a role; omit for all readable goals, including guest-shared ones), stable series handles, each goal's `space`, and keyset cursor.",
+        description: "Owner-scoped goal listing with an optional comma-separated state union (omit for all states), optional `space` filter (a space where the caller holds a role; omit for all readable goals, including guest-shared ones), stable series handles and keyset cursor. Use include_text=true for full rows with prompt text, space, evidence, readiness and the head version UUID.",
         scope_key: scope::GOALS,
         is_template: true,
         read_only: true,
@@ -2042,11 +2043,11 @@ const RESOURCES: &[ResourceContract] = &[
         answer: ResourceAnswer::of::<GoalVersionsOutput>(),
     },
     ResourceContract {
-        uri_template: "proxiima://goal/{id}/surroundings{?depth,limit,cursor}",
+        uri_template: "proxiima://goal/{id}/surroundings{?depth,limit,cursor,version}",
         path: "goal",
         name: "proxiima-goal-surroundings",
         title: "Proxiima Goal Surroundings",
-        description: "Declared Goal and memory links in both directions to a bounded depth, page by page, and the Goal's children and bound work series, each with its readable head. Other stores' memories are caller-authorized leaves; unreadable leaves are counted without identities.",
+        description: "Declared Goal and memory links around the current head (optional version=head), one hop by default (depth=1–8), in both directions page by page, and the Goal's children and bound work series, each with its readable head. Other stores' memories are caller-authorized leaves; unreadable leaves are counted without identities.",
         scope_key: scope::GOAL_SURROUNDINGS,
         is_template: true,
         read_only: true,

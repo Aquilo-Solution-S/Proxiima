@@ -229,9 +229,10 @@ impl Shop {
                     format!("proxiima://memory/{decision}?version=head"),
                     format!("proxiima://memory/{decision}?neighbor_edges=all"),
                 ],
-                "proxiima://memories{?ids}" => {
-                    vec![format!("proxiima://memories?ids={decision}")]
-                }
+                "proxiima://memories{?ids,version}" => vec![
+                    format!("proxiima://memories?ids={decision}"),
+                    format!("proxiima://memories?ids={decision}&version=head"),
+                ],
                 // By a conversation or a turn: `conversation_tells_nothing`.
                 "proxiima://conversation{?id,space,from,limit,cursor}" => {
                     vec![format!("proxiima://conversation?from={decision}")]
@@ -248,15 +249,21 @@ impl Shop {
                     format!("proxiima://memory/{decision}/lineage?direction={direction}&edges=all")
                 })
                 .to_vec(),
-                "proxiima://goals{?state,space,limit,cursor}" => {
-                    vec!["proxiima://goals".to_owned()]
+                "proxiima://goals{?state,space,limit,cursor,include_text}" => {
+                    vec![
+                        "proxiima://goals".to_owned(),
+                        "proxiima://goals?include_text=true".to_owned(),
+                    ]
                 }
                 "proxiima://goal/{id}" => vec![format!("proxiima://goal/{goal}")],
                 "proxiima://goal/{id}/versions{?limit,cursor}" => {
                     vec![format!("proxiima://goal/{goal}/versions")]
                 }
-                "proxiima://goal/{id}/surroundings{?depth,limit,cursor}" => {
-                    vec![format!("proxiima://goal/{goal}/surroundings")]
+                "proxiima://goal/{id}/surroundings{?depth,limit,cursor,version}" => {
+                    vec![
+                        format!("proxiima://goal/{goal}/surroundings"),
+                        format!("proxiima://goal/{goal}/surroundings?version=head&depth=3"),
+                    ]
                 }
                 "proxiima://memories/counts{?space}" => {
                     vec!["proxiima://memories/counts".to_owned()]
@@ -440,6 +447,7 @@ async fn share_with_one_ticked_sentence_tells_nobody_the_other() -> TestResult {
         r#"core_think {"seeds":["DECISION"]}"#,
         "proxiima://goal/GOAL",
         "proxiima://goal/GOAL/surroundings",
+        "proxiima://goal/GOAL/surroundings?version=head&depth=3",
         "proxiima://goal/GOAL/versions",
         "proxiima://memory/DECISION",
         "proxiima://memory/DECISION/impact",

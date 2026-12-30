@@ -1266,8 +1266,9 @@ pub struct GoalLinks {
 
 /// One linked series: its handle and the head version the caller's read
 /// returned for it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GoalLink {
+    pub kind: EntityKind,
     pub handle: uuid::Uuid,
     pub head: uuid::Uuid,
 }

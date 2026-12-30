@@ -238,6 +238,51 @@ async fn a_perspective_guided_by_another_goal_is_not_listed() {
     result.expect("only the asked Goal's guidance");
 }
 
+fn assert_depth_notice(page: &serde_json::Value, depth: u8) {
+    let notice = page["omitted"].as_str().expect("depth notice");
+    assert!(!notice.contains("omitted"), "unverified omission: {notice}");
+    assert!(
+        notice.contains(&format!("limited to depth {depth}")),
+        "{notice}"
+    );
+    assert!(notice.contains(&format!("depth={}", depth + 1)), "{notice}");
+}
+
+#[tokio::test]
+async fn an_isolated_goal_reports_the_walk_limit_without_claiming_more_pins() {
+    let env = Env::new("proxiima_surroundings_isolated")
+        .await
+        .expect("PG required for tests");
+    let result: TestResult = async {
+        let created = env
+            .call(
+                "core_goal",
+                serde_json::json!({
+                    "action": "set", "schema_id": "core/simple-text-v1",
+                    "title": "Isolated", "text": "No links"
+                }),
+            )
+            .await?;
+        let goal = handle_of(&created)?;
+        let direct = around(&env, &goal, "").await?;
+        assert_eq!(direct["nodes"].as_array().ok_or("nodes")?.len(), 1);
+        assert!(edges(&direct).is_empty());
+        assert_eq!(direct["has_more"], false);
+        assert_depth_notice(&direct, 1);
+        assert_depth_notice(&around(&env, &goal, "?depth=7").await?, 7);
+        assert!(
+            around(&env, &goal, "?depth=8")
+                .await?
+                .get("omitted")
+                .is_none()
+        );
+        Ok(())
+    }
+    .await;
+    env.shutdown().await;
+    result.expect("walk coverage on an isolated Goal");
+}
+
 /// Only the asked Goal is read by its series. Another Goal on the way is the
 /// exact version a memory named, so its revision changes no other answer.
 #[tokio::test]
@@ -250,7 +295,28 @@ async fn a_revised_neighbour_goal_stays_the_version_that_was_named() {
         let first = goal(&env, "neighbour").await?;
         let link = guided(&env, "asked and neighbour", &[&asked, &first]).await?;
         let on_first = guided(&env, "on the neighbour's first", &[&first]).await?;
-        let before = around(&env, &asked, "").await?;
+        let direct = around(&env, &asked, "").await?;
+        assert_eq!(direct, around(&env, &asked, "?depth=1").await?);
+        assert_eq!(direct, around(&env, &asked, "?version=head").await?);
+        assert_eq!(guidance(&direct), [edge(&link, &asked, "guided_by")]);
+        assert_absent(&direct, &[&first, &on_first]);
+        assert_depth_notice(&direct, 1);
+        for node in direct["nodes"].as_array().ok_or("nodes")? {
+            let id = node["id"].as_str().ok_or("node id")?;
+            let resource = if node["kind"] == "Goal" {
+                "goal"
+            } else {
+                "memory"
+            };
+            assert_eq!(node["uri"], format!("proxiima://{resource}/{id}"));
+            let detail = env.read(node["uri"].as_str().ok_or("node URI")?).await?;
+            assert_eq!(detail[resource], id);
+            assert_eq!(detail["kind"], node["kind"]);
+        }
+        let two = around(&env, &asked, "?depth=2").await?;
+        assert_eq!(node(&two, &first)["distance"], 2);
+        assert_absent(&two, &[&on_first]);
+        let before = around(&env, &asked, "?depth=3").await?;
         assert_eq!(
             guidance(&before),
             sorted([
@@ -263,11 +329,11 @@ async fn a_revised_neighbour_goal_stays_the_version_that_was_named() {
 
         let second = revise(&env, &first, "neighbour-again").await?;
         let on_second = guided(&env, "on the neighbour's second", &[&second]).await?;
-        assert_eq!(around(&env, &asked, "").await?, before);
+        assert_eq!(around(&env, &asked, "?depth=3").await?, before);
 
         let late = goal(&env, "set later").await?;
         let late_link = guided(&env, "later and neighbour", &[&late, &second]).await?;
-        let page = around(&env, &late, "").await?;
+        let page = around(&env, &late, "?depth=3").await?;
         assert_eq!(
             guidance(&page),
             sorted([

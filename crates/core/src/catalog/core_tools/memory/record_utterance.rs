@@ -27,12 +27,12 @@ pub struct RecordUtteranceArgs {
     pub conversation_id: String,
     #[schemars(
         length(min = 1, max = AUTHORING_BODY_MAX),
-        description = "Turn text, trimmed before measuring."
+        description = super::trimmed_doc(AUTHORING_BODY_MAX)
     )]
     pub text: String,
     #[schemars(
         length(min = 1, max = crate::IdempotencyKey::MAX_CHARS),
-        description = "Reuse to replay. Changed content returns `idempotency_conflict`."
+        description = super::replay_key_doc()
     )]
     pub idempotency_key: Option<String>,
     #[serde(default)]

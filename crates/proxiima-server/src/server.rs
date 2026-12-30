@@ -8,7 +8,7 @@ use proxiima_core::catalog::core_tools::{
     get_conversation::{ConversationArgs, get_conversation},
     get_graph::{GetGraphArgs, get_graph},
     get_memories::{GetMemoriesArgs, get_memories},
-    get_memory::{GetMemoryArgs, get_memory},
+    get_memory::{GetMemoryArgs, VersionSelector, get_memory},
     goal_reads::{GoalVersionsArgs, ListGoalsArgs, get_goal, goal_versions, list_goals},
     goal_surroundings::{GoalSurroundingsArgs, goal_surroundings},
     list_schemas::{ListSchemasArgs, get_schema, list_schemas},
@@ -1112,11 +1112,21 @@ fn parse_resource_uri(uri: &str) -> Result<ParsedResource, ResourceUriError> {
         resource_path::TOOLS => Ok(ParsedResource::Tools(ListSubstrateToolsArgs {})),
         resource_path::GRAPH => Ok(ParsedResource::Graph(GetGraphArgs {})),
         resource_path::MEMORIES => {
-            let ids = query_value(&query, "ids")
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct BatchQuery {
+                ids: Option<String>,
+                #[serde(default)]
+                version: VersionSelector,
+            }
+
+            let BatchQuery { ids, version } = query_args_with_id(None, &query)?;
+            let ids = ids
                 .filter(|ids| !ids.is_empty())
                 .ok_or(ResourceUriError::MissingParam { param: "ids" })?;
             Ok(ParsedResource::Memories(GetMemoriesArgs {
                 memories: ids.split(',').map(ToOwned::to_owned).collect(),
+                version,
             }))
         }
         path if resource_path::tail(path, resource_path::MEMORIES)
@@ -1178,7 +1188,7 @@ fn parse_id_resource(
         return match id.split_once('/') {
             None if !id.is_empty() => Ok(ParsedResource::Goal(id.to_string())),
             Some((goal, "surroundings")) if !goal.is_empty() => {
-                query_args("goal", goal, query).map(ParsedResource::GoalSurroundings)
+                parse_goal_surroundings(goal, query).map(ParsedResource::GoalSurroundings)
             }
             Some((goal, "versions")) if !goal.is_empty() => {
                 query_args("goal", goal, query).map(ParsedResource::GoalVersions)
@@ -1187,6 +1197,29 @@ fn parse_id_resource(
         };
     }
     Err(ResourceUriError::UnknownPath)
+}
+
+/// Surroundings always read the head. Accept an explicit `version=head`
+/// without passing a choice of version to the walk.
+fn parse_goal_surroundings(
+    goal: &str,
+    query: &[(&str, &str)],
+) -> Result<GoalSurroundingsArgs, ResourceUriError> {
+    let mut args = Vec::new();
+    let mut head = false;
+    for &(key, value) in query {
+        match (key, value) {
+            ("version", _) if head => {
+                return Err(ResourceUriError::InvalidQuery(
+                    "duplicate field `version`".into(),
+                ));
+            }
+            ("version", "head") => head = true,
+            ("version", _) => return Err(QueryValue { key, value }.invalid("`head`")),
+            pair => args.push(pair),
+        }
+    }
+    query_args("goal", goal, &args)
 }
 
 /// `rest` is the path after `<memory path>/`.

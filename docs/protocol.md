@@ -195,20 +195,25 @@ on `proxiima://graph` to track the asynchronous backlog.
 Reads return committed rows admitted by owner or Goal authority. In a stored
 row, `t` identifies one version and `handle` its series. A read of
 `proxiima://memory/{id}` names the version `memory` and the series `series`. A
-Goal read (`proxiima://goals`, `proxiima://goal/{id}`, its versions) names the
-version `goal` and the series `handle`. A `core_recall` sketch of a Goal and a
-Goal write name the version `handle`; the write names the series `goal_handle`.
+full Goal read (`proxiima://goals?include_text=true`, `proxiima://goal/{id}`,
+its versions) names the version `goal` and the series `handle`. A `core_recall`
+sketch of a Goal and a Goal write name the version `handle`. The write names
+the series `goal_handle`.
 To change or split a Goal, `core_goal` takes its latest version. Every other
 field that names a Goal by its series (`prerequisites`, `follows`,
 `working_goal`, and `goal` where `core_goal` shares, publishes or binds) and
 `proxiima://goal/{id}` take the series or any version the caller reads;
 `core_goal` answers with the series. Its `memory` is the exact version to
-publish, and for a working binding the series or any version of it. Head
-queries and exact-version reads are different operations. A Goal handle read returns its current head; explicit
-version selectors can retrieve historical rows. An explicit `space` on a
+publish, and for a working binding the series or any version of it. A Goal
+handle read returns its current head. Read `proxiima://goal/{id}/versions`
+for earlier versions. An explicit `space` on a
 `proxiima://memory/{id}` read must be readable, including when the memory comes from
 another store. When `space` is omitted, only the local route requires read
 access to the session's own space.
+
+Where a result includes `uri`, use it to open the item. A memory URI names
+the exact version returned. A Goal URI opens its current head. For a tool
+argument that takes an ID, copy the full hyphenated UUID.
 
 To see why a decision was made, read `proxiima://memory/{id}/why` with the
 handle `core_decide` returned. It answers the sentences the decision rests
@@ -355,8 +360,10 @@ keep their relevance order. For example, with one such Perspective and a limit o
 and its Goal. A subject or a `cue_touch` Perspective keeps its place.
 
 Pagination uses an opaque cursor bound to the read's filters. Memory recency
-uses `(created_at, t)` by default and `(occurred_at, t)` for observation-time
-search. Goal pages use `(handle, t)`, so changing an Active Goal to Paused
+uses the [selected clock](#search-across-stores) (`observed` by default),
+with `t` breaking ties. For ingestion checkpoints, set `time_basis: "created"`
+so `since` uses `created_at` even for backdated Facts.
+Goal pages use `(handle, t)`, so changing an Active Goal to Paused
 keeps its series on the same side of the page boundary. Concurrent writes
 can change later results.
 Lexical searches and hybrid searches that degrade completely to lexical emit
@@ -409,8 +416,13 @@ past it. Either way in needs read access to the space: a turn that a Goal
 publishes to a guest does not open the rest of its conversation. A conversation
 with no readable turn answers an empty `turns`. The read covers this store.
 
-A search hit, a read by handle, a batch read and this one carry the object
-`turn` where the memory is a conversation turn, also one of another store:
+In a search hit, `schema_id: "core/utterance-v1"` identifies a conversation
+turn even when the page size limit leaves out `turn`. Check the page's
+`omitted` for details. If the caller's token permits a memory read, follow
+the hit's `uri` to read the exact version with its full `turn` metadata.
+
+Conversation reads include this `turn` object, as do reads by handle and
+batch reads of turns from this or another store.
 
 ```json
 {"speaker": "user", "conversation_id": "codex/0198c2f4-6d1e-7a3b-9c55-2f4e8a1b7d90",
@@ -419,9 +431,8 @@ A search hit, a read by handle, a batch read and this one carry the object
 
 All four members are present. `tool` is the listed tool that the ID names
 before its first `/` ([`Proxiima.Memory`](ledger.md#memory)), and `said_at`
-the time sent with the turn. `null` means not known. In the reads named here a
-memory without `turn` is no turn; others, such as a lineage, show a turn's
-words without it. `created_at` is only when a turn was stored, and
+the time sent with the turn. `null` means not known. Other reads, such as a
+lineage, show a turn's words without it. `created_at` is when a turn was stored.
 `occurred_at` of a turn sent without a time shows that same instant. A recall
 leaves the `conversation_id` out of `turn`: it would be about a fifth of the
 answer, and `?from=<handle>` opens the conversation without it.
@@ -506,16 +517,20 @@ Goal read through a share of it alone, and of every text of a store that keeps
 its vectors in a host's index. A Goal's `text` is of what it asks for. `text` is absent where `sketch` says all of it. A memory
 that was forgotten before a recall reads the memories it shows is left out.
 
-A memory that was revised carries `earlier`: in `text` the start of what the
-version before it said, cut like `text`, and in `read` the address that reads
-that version and those before it, newest first, at most
-[`Proxiima.Query.earlierVersionsMax`](ledger.md#query) versions. Only live
-versions the caller reads count, and without one `earlier` is absent. `read` is
-absent where the caller's token does not offer that resource.
+For a revised memory, `earlier.text` shows the start of the previous version.
+Only live versions the caller can read count. Without one, `earlier` is absent.
+The optional `earlier.read` links to earlier versions, newest first, up to
+[`Proxiima.Query.earlierVersionsMax`](ledger.md#query). It requires batch read
+access here. For a connected store, recall rebuilds the link only if that
+store supplies `proxiima://memories?ids=…` with a nonempty list of its own
+hyphenated UUIDs within that bound. The only other parameter allowed is
+`version=exact`. Without a usable link, the sketch keeps the earlier text.
 
-A Goal carries `earlier` too, here and in `proxiima://goal/{id}`, once its title
-or `text` was changed: in `title` and `text` what of them was another one, and in
-`read` the address of all its versions. A change of its state is none.
+In recall and `proxiima://goal/{id}`, a Goal's `earlier` shows the previous
+`title` or `text` where either changed. A state change alone does not count.
+For a local Goal, `earlier.read` links to all its versions when the token
+grants that read. Recall omits `earlier.read` for a remote Goal. Read its
+versions in the store that holds it.
 
 A turn's `since`, `until` and recency are the time it was said, unless
 `time_basis` is `created`. One sent without a time was said on no known day: a
@@ -564,8 +579,12 @@ page follows, not the count.
 
 ## Search across stores
 
-`core_search_memories` also lists memories newest first when `query` is omitted
-and `order=recency` is explicit, without embedding or text matching.
+`core_search_memories` defaults to relevance with a `query`. Omit `query` to
+list memories newest first without embedding or text matching. A listing
+accepts only recency order. Follow `next_cursor` for the next local page and
+check `omitted` for how to retrieve details left out of the answer.
+If `omitted` reports the relevance depth limit, restart without `cursor`
+and narrow the query or set `order=recency`.
 `exclude_schema_ids` removes schemas before the page limit for listings and
 query searches, including searches of other stores. See the
 [live catalog](#protocol) for arguments and defaults.
@@ -595,25 +614,28 @@ An other-store search carries the caller's filters and requested mode through
 `RemoteSearch`. Each store resolves its own embedding availability and returns
 `RemoteSearchResult`, including whether it fell back to lexical even when it
 found no hits. The merged answer reports a fallback if any answer did.
-A search that answers `conversations` asks each store twice: once without the
-turns' schema, and once for it alone. Each turn comes with its `turn` and the
-`copies` its store joined; copies are not joined across stores. The turns of a
-store that sends no `turn`, as an older server does, are left out, and the store
-stands in `unanswered` beside the memories it found. So does a store whose
-turns took places of its memories because the request's own
-`exclude_schema_ids` left no room to leave the turns out.
+A search that answers `conversations` asks each store twice, once without the
+turns' schema and once for it alone. Each store must supply `turn` for every
+conversation turn in `RemoteSearchResult`, along with any `copies` it joined.
+Copies are joined only within a store. If a store omits `turn`, the search
+drops that hit and lists the store in `unanswered`.
+It also lists a store whose turns took places of its memories because the
+request's own `exclude_schema_ids` left no room to leave the turns out.
+To fit the merged page, the search may omit `turn` while keeping an
+authorized `next_turn`.
 Requested bodies and one-hop edges are returned for other stores' hits as for
 local hits; a store that cannot serve them is listed in `unanswered`. Another
 store's edges stay only while they touch one of its own hits on the merged page,
 or a copy that hit names.
 
-A store that cannot honor the request returns `UnsupportedSearch`; it is
-reported in `unanswered` as `{store, why}`, where `why` is that error,
-without a retry that drops filters. A store that does not answer in time
-carries the deadline error the same way. Recency orders the
+A store that cannot honor the request returns `UnsupportedSearch`. The search
+reports it in `unanswered` as `{store, why}` without a retry that drops filters.
+A timeout appears there as a deadline error. The search shortens the error
+text in `why` only when needed to fit the page. Recency orders the
 combined candidates newest first before the result limit. Other stores answer
-on the first page; the local page retains its own cursor. A listing that skips
-its newest memories asks this store only.
+only on the first page. Follow `next_cursor` for local hits displaced by
+other stores, even when the first page contains only remote hits. A listing
+that skips its newest memories asks this store only.
 
 When other stores are wired but their list does not answer (it failed or timed
 out), a search that names no store returns this store's hits with
@@ -668,19 +690,22 @@ or unreadable target other than one the request named
 Goal-owned motivation is read through the Goal resource. Owner export keeps
 the stored declarations, including historical assignments.
 
-`proxiima://goals{?state,space,limit,cursor}` lists readable Goal heads across
+`proxiima://goals{?state,space,limit,cursor,include_text}` lists readable Goal heads across
 accessible spaces (including guest-shared goals), optionally filtered by a
 comma-separated `state` union and/or a `space` key where the caller holds an
-owner role (`current` or an owner UUID from `core_memory_spaces`).
+owner role (`current` or an owner UUID from `core_memory_spaces`). The default
+list is compact. Add `include_text=true` for full rows with prompt text,
+evidence, readiness and the version UUID needed for edits.
 `proxiima://goal/{id}` and `proxiima://goal/{id}/surroundings` also name the
 Goal's children, bound work, dependents (the Goals whose current head waits
 on it as a prerequisite) and follow-ups (the Goals that follow it up), each as its series `handle` and the readable `head`
 version to read it by; their fields are in the answer schemas
 (`proxiima://schemas`).
 
-`proxiima://goal/{id}/surroundings` reads the declarations around a Goal in both
-directions, including dependencies, evidence, motivation, guidance and memory
-pins. The memories that name any version of the Goal are listed, and an edge's
+`proxiima://goal/{id}/surroundings` reads one hop in both directions around
+the current head. Explicit `version=head` has the same effect. Set `depth=2`
+through `8` to go further along dependencies, evidence, motivation, guidance
+and memory pins. The memories that name any version of the Goal are listed, and an edge's
 `target` is the version the memory named; an earlier version is a node at
 distance 0, and its own declarations are not listed. The read reports distances
 from the Goal and pages the declarations without a client-side walk. Other-store
@@ -710,8 +735,8 @@ each time, since a Goal read does not show it, and a version from before version
 stored their text needs a `text`. A `schema_version` left out is the one registered
 for the schema.
 
-Every Goal read, the `proxiima://goals` page included, says in
-`may_mark_achieved` whether its caller may mark that exact version achieved
+Use `proxiima://goals?include_text=true` to list full Goal rows. Each full
+row's `may_mark_achieved` says whether the caller may mark that version achieved
 now: it is the series' head, Active or InProgress, no child is open (hidden
 and paused children included), and the caller administers the space or holds
 a current Goal grant that works the Goal
@@ -940,9 +965,10 @@ Goal evidence (`core_goal` set, modify, decompose children, `mark_achieved`)
 may name a memory on another store. The write reads it there as the caller
 first, so an unreadable memory is `not_found` and an unanswering store is
 `store_unavailable`, both before any write; nothing of the memory is copied.
-A Goal version's `evidence`, in `proxiima://goal/{id}` and `proxiima://goals`,
-is the evidence in force at that version: the series' declarations replayed up
-to it. A modify that supplies a list, `[]` included, replaces it; a modify
+In `proxiima://goal/{id}` and `proxiima://goals?include_text=true`, the
+`evidence` field shows the evidence in force at the returned Goal version
+by replaying the series' declarations through that version.
+A modify that supplies a list, `[]` included, replaces it; a modify
 that omits evidence and every lifecycle change keep it and read no store;
 `mark_achieved` adds its list after it. Only a list the write supplies is
 read. A listed id is a pointer: opening it is an ordinary read, which may
@@ -950,7 +976,9 @@ answer `not_found`. `proxiima://memory/{id}` reads the version
 named (`version=exact`, the default); `?version=head` returns the newest
 version of its series the caller may read, from this store or from the store
 that issued the UUID, and the output's `memory` and `series` say which version
-and series that is.
+and series that is. The same choice applies to a batch of comma-separated
+full UUIDs. Use `proxiima://memories?ids=…` for exact versions or
+`proxiima://memories?ids=…&version=head` for readable heads.
 
 Each Goal version reads in `change` what its write did: `kind` (`set`,
 `modify`, `decompose_child`, `start`, `release`, `pause`, `resume`,

@@ -468,7 +468,7 @@ impl RecallQuestion<'_> {
             time_basis: SearchTimeBasis::default(),
             since: None,
             until: None,
-            order: SearchOrder::Relevance,
+            order: Some(SearchOrder::Relevance),
             min_score: None,
             semantic_weight: None,
             neighbor_edges: NeighborEdges::None,

@@ -272,6 +272,7 @@ impl RowReader<'_> {
             req.include_payloads = false;
             for row in self.query(&req).await?.goals {
                 let link = GoalLink {
+                    kind: crate::EntityKind::Goal,
                     handle: row.handle,
                     head: row.id.into_inner(),
                 };
@@ -297,15 +298,20 @@ impl RowReader<'_> {
                 .memories
                 .into_iter()
                 .map(|row| GoalLink {
+                    kind: row.kind,
                     handle: row.handle,
                     head: row.id.into_inner(),
                 })
                 .collect();
         }
-        links.children.sort_unstable();
-        links.dependents.sort_unstable();
-        links.follow_ups.sort_unstable();
-        links.work.sort_unstable();
+        for group in [
+            &mut links.children,
+            &mut links.dependents,
+            &mut links.follow_ups,
+            &mut links.work,
+        ] {
+            group.sort_unstable_by_key(|link| (link.handle, link.head));
+        }
         links.work.dedup();
         Ok(links)
     }
@@ -525,6 +531,28 @@ impl RowReader<'_> {
             .await
             .map_err(|err| storage_error("load_memories_by_ids", &err))?;
         Ok(GetMemoriesReadResponse { memories })
+    }
+
+    /// Readable heads keyed by the readable version that named each series.
+    pub(crate) async fn get_memory_heads(
+        &self,
+        memory_ids: &[MemoryId],
+    ) -> Result<HashMap<MemoryId, crate::read_models::MemorySnapshot>, ProtocolError> {
+        if self.owners.is_empty() || memory_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        self.engine
+            .storage
+            .read_verb
+            .memory_inspect
+            .load_memory_heads_by_ids(
+                self.authz.owner_scope(),
+                &self.owners,
+                memory_ids,
+                &self.engine.memory_schema_specs(),
+            )
+            .await
+            .map_err(|err| storage_error("load_memory_heads_by_ids", &err))
     }
 
     /// The owners whose rows this reader reads.

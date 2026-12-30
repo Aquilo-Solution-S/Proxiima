@@ -681,6 +681,40 @@ impl MemoryInspectPort for PgStorage {
         memory_id: MemoryId,
     ) -> Result<Option<MemoryId>, StorageError> {
         let mut read = crate::owner_scope::begin_owner_read(&self.pool, owner_scope).await?;
-        verbs::consolidate::load_series_head_on_connection(&mut read, read_owners, memory_id).await
+        let mut heads = verbs::consolidate::load_series_heads_on_connection(
+            &mut read,
+            read_owners,
+            &[memory_id],
+        )
+        .await?;
+        Ok(heads.remove(&memory_id))
+    }
+
+    async fn load_memory_heads_by_ids(
+        &self,
+        owner_scope: Option<&proxiima_core::OwnerScope>,
+        read_owners: &[OwnerId],
+        memory_ids: &[MemoryId],
+        schemas: &[MemorySchemaSpec],
+    ) -> Result<HashMap<MemoryId, MemorySnapshot>, StorageError> {
+        let mut read =
+            crate::owner_scope::begin_owner_read_snapshot(&self.pool, owner_scope).await?;
+        let heads =
+            verbs::consolidate::load_series_heads_on_connection(&mut read, read_owners, memory_ids)
+                .await?;
+        let ids: Vec<_> = heads.values().copied().collect();
+        let rows = verbs::consolidate::load_memories_by_ids_on_connection(
+            &mut read,
+            &self.sidecars,
+            read_owners,
+            &ids,
+            schemas,
+        )
+        .await?;
+        let by_head: HashMap<_, _> = rows.into_iter().map(|row| (row.memory_id, row)).collect();
+        Ok(heads
+            .into_iter()
+            .filter_map(|(id, head)| Some((id, by_head.get(&head)?.clone())))
+            .collect())
     }
 }

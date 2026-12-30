@@ -1,4 +1,4 @@
-//! A listed goal, and the single-goal read, name the space the goal lives in;
+//! A goal listed with its text, and the single-goal read, name the space the goal lives in;
 //! a goal write answers with the owner it wrote the version in.
 
 use super::decisions::{Shop, TestResult};
@@ -97,8 +97,13 @@ async fn a_goal_names_the_space_it_lives_in() {
             ));
         }
 
-        let list =
-            read_test_model_resource(&tools, authz.clone(), member, "proxiima://goals").await?;
+        let list = read_test_model_resource(
+            &tools,
+            authz.clone(),
+            member,
+            "proxiima://goals?include_text=true",
+        )
+        .await?;
         for (title, space, series) in &sets {
             let row = list["goals"]
                 .as_array()
@@ -284,6 +289,21 @@ async fn a_goal_names_the_space_it_lives_in() {
         let all =
             read_test_model_resource(&tools, authz.clone(), member, "proxiima://goals").await?;
         let all_handles = handles_of(&all);
+        let restricted = read_test_model_resource(
+            &tools,
+            authz
+                .clone()
+                .with_tool_scope(super::palette_of(&["resource:goals"])),
+            member,
+            "proxiima://goals",
+        )
+        .await?;
+        assert_eq!(handles_of(&restricted), all_handles);
+        for row in restricted["goals"].as_array().ok_or("goals")? {
+            assert_eq!(row["kind"], "Goal");
+            assert!(row.get("uri").is_none(), "{row}");
+        }
+
         for expected in [
             own_series,
             group_paused_series,
@@ -298,8 +318,11 @@ async fn a_goal_names_the_space_it_lives_in() {
 
         // `space=current` and `space=<member-uuid>` return only `member`'s own goals.
         for own_uri in [
-            "proxiima://goals?space=current".to_owned(),
-            format!("proxiima://goals?space={}", member.into_inner()),
+            "proxiima://goals?space=current&include_text=true".to_owned(),
+            format!(
+                "proxiima://goals?space={}&include_text=true",
+                member.into_inner()
+            ),
         ] {
             let own_only =
                 read_test_model_resource(&tools, authz.clone(), member, &own_uri).await?;
@@ -312,7 +335,7 @@ async fn a_goal_names_the_space_it_lives_in() {
             &tools,
             authz.clone(),
             member,
-            &format!("proxiima://goals?space={group_key}"),
+            &format!("proxiima://goals?space={group_key}&include_text=true"),
         )
         .await?;
         let mut group_handles = handles_of(&group_only);
@@ -355,10 +378,14 @@ async fn a_goal_names_the_space_it_lives_in() {
             &tools,
             authz.clone(),
             member,
-            &format!("proxiima://goals?space={group_key}&limit=1&cursor={cursor}"),
+            &format!(
+                "proxiima://goals?space={group_key}&limit=1&cursor={cursor}&include_text=true"
+            ),
         )
         .await?;
         assert_eq!(page2["has_more"], serde_json::json!(false));
+        assert!(page1["goals"][0].get("text").is_none());
+        assert!(page2["goals"][0].get("text").is_some());
         let mut paged_handles = handles_of(&page1);
         paged_handles.extend(handles_of(&page2));
         paged_handles.sort();
@@ -403,13 +430,34 @@ async fn a_goal_names_the_space_it_lives_in() {
         // Fact-only member sees both guest-granted goals when unfiltered, and
         // under `?space=<group>` keeps `group_active` with its published
         // `motivated_by` while excluding `stranger`'s guest-granted goal.
-        let guest_all = read_test_model_resource(
+        let compact = read_test_model_resource(
             &tools,
             fact_only_authz.clone(),
             fact_only_member,
             "proxiima://goals",
         )
         .await?;
+        let guest_all = read_test_model_resource(
+            &tools,
+            fact_only_authz.clone(),
+            fact_only_member,
+            "proxiima://goals?include_text=true",
+        )
+        .await?;
+        assert_eq!(handles_of(&compact), handles_of(&guest_all));
+        for row in compact["goals"].as_array().ok_or("goals")? {
+            let single = read_test_model_resource(
+                &tools,
+                fact_only_authz.clone(),
+                fact_only_member,
+                row["uri"].as_str().ok_or("guest detail URI")?,
+            )
+            .await?;
+            assert_eq!(single["handle"], row["handle"]);
+            assert_eq!(single["title"], row["title"]);
+            assert_eq!(single["state"], row["state"]);
+            assert!(row.get("text").is_none());
+        }
         let mut guest_all_handles = handles_of(&guest_all);
         guest_all_handles.sort();
         let mut expected_guest_all = vec![group_active_series.clone(), stranger_series.clone()];
@@ -430,7 +478,7 @@ async fn a_goal_names_the_space_it_lives_in() {
             &tools,
             fact_only_authz.clone(),
             fact_only_member,
-            &format!("proxiima://goals?space={group_key}"),
+            &format!("proxiima://goals?space={group_key}&include_text=true"),
         )
         .await?;
         assert_eq!(

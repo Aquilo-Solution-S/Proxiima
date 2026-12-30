@@ -41,13 +41,13 @@ const NOTE_STANDS: &str = "If a note says otherwise, it still stands: replace it
 pub struct DecideArgs {
     #[schemars(
         length(min = 1, max = STATEMENT_MAX),
-        description = "The decision in one sentence, as it holds from now on. Add no scope, condition or reason from the task or chat that its sentences lack."
+        description = format!("What holds from now on in one sentence. {} Add no scope, condition or reason its sentences lack.", super::trimmed_doc(STATEMENT_MAX))
     )]
     pub statement: String,
     #[serde(default)]
     #[schemars(
         length(max = SENTENCE_MAX),
-        description = "The exact sentences with the choice and its reason, also from an earlier message, in the order said, an agent's question before its \"yes\"."
+        description = format!("Quote the choice and reason in order, even from earlier messages, with the question before its \"yes\". Up to {SENTENCE_MAX} sentences including your retained ones, at most {SENTENCE_MAX_CHARS} characters per sentence.")
     )]
     pub rests_on: Vec<RestsOn>,
     #[serde(default)]
@@ -61,7 +61,7 @@ pub struct DecideArgs {
     #[serde(default)]
     #[schemars(
         length(min = 1, max = crate::IdempotencyKey::MAX_CHARS),
-        description = "Reuse to replay. Changed content returns `idempotency_conflict`."
+        description = super::replay_key_doc()
     )]
     pub idempotency_key: Option<String>,
 }

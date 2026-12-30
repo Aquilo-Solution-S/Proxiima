@@ -6,8 +6,8 @@ use crate::{FactPayload, UtteranceV1};
 use super::super::turn::{TurnPlace, turn_place};
 use super::{
     LaneArm, ListPosition, MergeKind, OnlyPage, SearchMemoriesArgs, SpaceSearchResult, Statement,
-    StatementFailure, StatementShared, ToolError, degrade_unavailable_statements,
-    paginate_merged_outputs_with_plan, paginate_rank_fused_with_plan, ranked_lists, ranking_for,
+    StatementFailure, StatementShared, ToolError, degrade_unavailable_statements, pagination,
+    ranked_lists, ranking_for,
 };
 
 /// The most turns a search shows beside its memories.
@@ -90,38 +90,34 @@ pub(super) async fn every_row(
     let degraded = statements
         .iter()
         .any(|statement| matches!(statement.arm, LaneArm::Degraded));
-    let merge = MergeKind::of(ranking_for(&statements), shared.args.order);
+    let merge = MergeKind::of(ranking_for(&statements), shared.args.order());
     let positions = vec![ListPosition::default(); statements.len()];
     let ranked = ranked_lists(&statements, positions, results)?;
     // Every row read, in order: the cut follows the merge, and no page follows.
-    let (rows, more_rows, _) = match merge {
-        MergeKind::Keyset => paginate_merged_outputs_with_plan(
+    let window = match merge {
+        MergeKind::Keyset => pagination::keyset(
             ranked
                 .lists
                 .into_iter()
                 .flat_map(|list| list.rows)
                 .collect(),
-            shared.args.order,
+            shared.args.order(),
             shared.args.time_basis,
             usize::MAX,
             ranked.any_space_has_more,
             ranked.recency_resume_before,
             None,
-            "",
-            || None,
         ),
-        MergeKind::Rank => paginate_rank_fused_with_plan(
+        MergeKind::Rank => pagination::ranked(
             ranked.lists,
             shared.args.time_basis,
             usize::MAX,
             ranked.any_space_has_more,
-            "",
-            || None,
         ),
     };
     let page = OnlyPage {
-        hits: rows,
-        has_more: more_rows,
+        hits: window.hits,
+        has_more: window.more,
     };
     Ok((page, degraded))
 }

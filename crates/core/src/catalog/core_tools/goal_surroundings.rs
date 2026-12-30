@@ -13,7 +13,10 @@ use crate::verbs::query::{GoalRow, PinStar, QueryRequest, SurroundingPin};
 use crate::{EntityKind, EntityRef, GoalId, ToolCtx, ToolError};
 
 use super::ancestry::{self, Unread};
-use super::goal_reads::{GoalStructure, head_of, project_goal};
+use super::get_memory::memory_uri;
+use super::goal_reads::{GoalStructure, head_of, readable_goal_uri};
+
+const MAX_DEPTH: u8 = crate::ledger!(Proxiima.Edges.maxWalkDepth);
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -31,8 +34,9 @@ pub struct GoalSurroundingsArgs {
     pub cursor: Option<String>,
 }
 
+// `Proxiima.Goals.short_reads_by_default` applies only to the Goal walk.
 fn default_depth() -> u8 {
-    crate::ledger!(Proxiima.Edges.defaultWalkDepth)
+    crate::ledger!(Proxiima.Goals.defaultSurroundingsDepth)
 }
 fn default_limit() -> u32 {
     super::DEFAULT_PAGE_LIMIT
@@ -42,6 +46,9 @@ fn default_limit() -> u32 {
 pub struct SurroundingsNode {
     pub id: Uuid,
     pub kind: String,
+    /// Read the named memory version or the Goal's current head.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uri: Option<String>,
     pub store: u16,
     pub owner: String,
     /// Pins between this node and the Goal; 0 for every version of the Goal.
@@ -72,6 +79,9 @@ pub struct UnansweredSurroundings {
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct GoalSurroundingsOutput {
     pub goal: Uuid,
+    /// How to request a deeper walk within the depth bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub omitted: Option<String>,
     /// The Goal's children, bound work series and dependents. They are not
     /// pins, so they are whole on every page and in no `nodes` or `edges`
     /// entry.
@@ -164,6 +174,7 @@ async fn load_nodes(
                 Some(SurroundingsNode {
                     id: row.id.into_inner(),
                     kind: row.kind.as_str().into(),
+                    uri: memory_uri(ctx, row.id.into_inner()),
                     store: ctx.engine().store_number(),
                     owner: row.owner.to_string(),
                     distance: 0,
@@ -179,6 +190,7 @@ async fn load_nodes(
                 Some(SurroundingsNode {
                     id: row.id.into_inner(),
                     kind: EntityKind::Goal.as_str().into(),
+                    uri: readable_goal_uri(ctx, row.id.into_inner()),
                     store: ctx.engine().store_number(),
                     owner: row.owner.to_string(),
                     distance: 0,
@@ -284,7 +296,6 @@ async fn surroundings(
     ctx: &ToolCtx,
     args: GoalSurroundingsArgs,
 ) -> Result<GoalSurroundingsOutput, ToolError> {
-    const MAX_DEPTH: u8 = crate::ledger!(Proxiima.Edges.maxWalkDepth);
     if !(1..=MAX_DEPTH).contains(&args.depth) {
         return Err(ToolError::InvalidInput(format!(
             "depth must be between 1 and {MAX_DEPTH}"
@@ -298,7 +309,7 @@ async fn surroundings(
     let limit = super::resolve_page_limit(Some(args.limit))?.min(remote_limit);
     let named = ctx.resolve_goal(&args.goal)?;
     let reader = ctx.engine().row_reader(ctx.authz()).await?;
-    let (head, structure) = head_of(&reader, named).await?;
+    let (head, structure) = head_of(ctx, &reader, named).await?;
     let (root, series) = (head.id, head.handle);
     let root_id = root.into_inner();
     let fingerprint = wire_cursor::fingerprint(&format!("{root_id}:{}", args.depth));
@@ -317,7 +328,7 @@ async fn surroundings(
     } else {
         None
     };
-    project(ctx, head, structure, page, next_cursor).await
+    project(ctx, head, structure, page, args.depth, next_cursor).await
 }
 
 async fn project(
@@ -325,10 +336,10 @@ async fn project(
     head: GoalRow,
     structure: GoalStructure,
     mut page: WalkPage,
+    depth: u8,
     next_cursor: Option<String>,
 ) -> Result<GoalSurroundingsOutput, ToolError> {
     let root = EntityRef::Goal(head.id);
-    let head = project_goal(ctx, head);
     let endpoints: HashSet<_> = page
         .pins
         .iter()
@@ -357,6 +368,7 @@ async fn project(
                 None => read.space.map(|owner| SurroundingsNode {
                     id,
                     kind: read.kind,
+                    uri: memory_uri(ctx, id),
                     owner,
                     store: crate::memory_store_number(id),
                     distance,
@@ -408,8 +420,12 @@ async fn project(
     Ok(GoalSurroundingsOutput {
         goal: endpoint_id(root),
         structure,
-        prerequisites: head.prerequisites,
-        readiness: head.readiness,
+        omitted: (depth < MAX_DEPTH).then(|| format!(
+            "This walk is limited to depth {depth}. For a wider walk, restart with depth={} (maximum {MAX_DEPTH}).",
+            depth + 1
+        )),
+        prerequisites: head.prerequisites.into_iter().map(|handle| handle.into_inner().to_string()).collect(),
+        readiness: head.readiness.label().to_owned(),
         nodes,
         edges,
         unreadable,

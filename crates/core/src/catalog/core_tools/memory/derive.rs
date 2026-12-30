@@ -86,43 +86,43 @@ fn check_sources_admitted(
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct DeriveArgs {
-    #[schemars(description = "Derived memory kind to author: Abstraction or Perspective.")]
+    #[schemars(description = "Abstraction or Perspective.")]
     pub kind: DerivedKind,
     #[schemars(
         length(min = 1, max = AUTHORING_TITLE_MAX),
-        description = "Short title, trimmed before the length check."
+        description = super::title_doc()
     )]
     pub title: String,
     #[schemars(
         length(min = 1, max = AUTHORING_BODY_MAX),
-        description = "Body text, trimmed before the length check."
+        description = super::trimmed_doc(AUTHORING_BODY_MAX)
     )]
     pub body: String,
     #[serde(default)]
     #[schemars(
         length(max = super::util::MAX_TAGS),
         inner(length(min = 1, max = super::util::MAX_TAG_CHARS)),
-        description = "Search tags; stored and matched lowercase."
+        description = super::tags_doc()
     )]
     pub tags: Vec<String>,
     #[schemars(
-        description = "At least one handle the new memory is made from: Facts or Abstractions, in any mix, for an Abstraction; Abstractions for a Perspective."
+        description = format!("1 to {MAX_SOURCE_HANDLES} memory UUIDs, at least one from this store. Use Facts or Abstractions for an Abstraction, only Abstractions for a Perspective.")
     )]
     pub source_handles: Vec<String>,
     #[serde(default)]
     #[schemars(
-        length(max = 120),
-        description = "Label of the model/agent authoring this, e.g. `example-model`. Omit for the host-supplied model id."
+        length(max = crate::catalog::MAX_OPERATOR_LABEL_CHARS),
+        description = super::model_id_doc()
     )]
     pub model_id: Option<String>,
     #[schemars(
         length(min = 1, max = crate::IdempotencyKey::MAX_CHARS),
-        description = "Optional key naming this one request: same key and content replays; changed content is `idempotency_conflict`. Omit to key on title, body, tags and sources. Use `supersedes` for a new version."
+        description = format!("{} Omit to key on content. Use `supersedes` for a new version.", super::replay_key_doc())
     )]
     pub idempotency_key: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "Optional memory handle of a live Abstraction or Perspective of the same kind to revise. Requires a new `idempotency_key`."
+        description = "Live handle of the same kind to revise. Needs a new `idempotency_key`."
     )]
     pub supersedes: Option<String>,
     #[serde(default)]
@@ -130,12 +130,12 @@ pub struct DeriveArgs {
     pub if_head: bool,
     #[serde(default)]
     #[schemars(
-        description = "Memory space key from core_memory_spaces. The new memory is authored in this space; source handles may be in other readable spaces."
+        description = "Write space from core_memory_spaces. Sources may be in other readable spaces."
     )]
     pub space: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "Working Goal handle for scoped collaboration. Mutually exclusive with space."
+        description = super::WORKING_GOAL_DOC
     )]
     pub working_goal: Option<String>,
     #[serde(default)]

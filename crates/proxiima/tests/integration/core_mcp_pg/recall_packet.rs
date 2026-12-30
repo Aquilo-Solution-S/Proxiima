@@ -576,3 +576,146 @@ async fn recall_question_leaves_out_turns_that_a_schema_search_finds() {
     built.shutdown().await;
     result.expect("recall leaves out turns a schema search finds");
 }
+
+async fn assert_scoped_recall_uris(
+    env: &Env,
+    asked: &serde_json::Value,
+    fact: &str,
+    goal_version: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // Resource-scope restrictions suppress disallowed URIs without dropping kinds.
+    for (palette, expect_mem, expect_goal) in [
+        (&["core_recall", "resource:memory"][..], true, false),
+        (&["core_recall", "resource:goal"][..], false, true),
+        (&["core_recall"][..], false, false),
+    ] {
+        let limited = super::host_authz(&env.owner, super::palette_of(palette));
+        let scoped = env
+            .call_as_member(env.owner, &limited, "core_recall", asked.clone())
+            .await?;
+        let scoped_sketches = scoped["sketches"].as_array().ok_or("sketches")?;
+        let scoped_fact = scoped_sketches
+            .iter()
+            .find(|row| row["handle"] == fact)
+            .ok_or("scoped fact")?;
+        let scoped_goal = scoped_sketches
+            .iter()
+            .find(|row| row["handle"] == goal_version)
+            .ok_or("scoped goal")?;
+        let scoped_turn = &scoped["conversations"]["turns"][0];
+        assert_eq!(scoped_fact.get("uri").is_some(), expect_mem, "{palette:?}");
+        assert_eq!(scoped_goal.get("uri").is_some(), expect_goal, "{palette:?}");
+        assert_eq!(scoped_turn.get("uri").is_some(), expect_mem, "{palette:?}");
+        assert_eq!(scoped_fact["kind"], "Fact");
+        assert_eq!(scoped_goal["kind"], "Goal");
+        assert_eq!(scoped_turn["kind"], "Fact");
+    }
+
+    // Unrelated caller sees nothing (no visibility widening).
+    let stranger = OwnerId::from(UserId::new(Uuid::now_v7()));
+    let hidden = env.call_as(stranger, "core_recall", asked.clone()).await?;
+    assert_eq!(hidden["sketches"], serde_json::json!([]), "{hidden}");
+    assert_eq!(
+        hidden["conversations"]["turns"],
+        serde_json::json!([]),
+        "{hidden}"
+    );
+    Ok(())
+}
+
+/// Every recalled item carries a usable resource URI and explicit Goal vs
+/// memory `kind` under the caller's resource scope, while keeping sketches and
+/// turns short and never widening visibility.
+#[tokio::test]
+async fn recall_projects_usable_uris_for_goals_memories_and_turns_within_scope() {
+    let env = Env::new("proxiima_recall_uris")
+        .await
+        .expect("PG required for tests");
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let long_body = format!("Bramble orchard note: {}", "b".repeat(400));
+        let fact = handle_of(
+            &env.call(
+                "core_remember",
+                serde_json::json!({"title": "Bramble orchard", "body": long_body}),
+            )
+            .await?,
+        )?;
+        let long_goal = format!("Prune the bramble orchard: {}", "g".repeat(400));
+        let goal = env
+            .call(
+                "core_goal",
+                serde_json::json!({
+                    "action": "set",
+                    "schema_id": "core/simple-text-v1",
+                    "title": "Bramble orchard plan",
+                    "text": long_goal,
+                }),
+            )
+            .await?;
+        let goal_series = goal["goal_handle"]
+            .as_str()
+            .ok_or("goal_handle")?
+            .to_owned();
+        let goal_version = handle_of(&goal)?;
+        let turn = handle_of(
+            &env.call(
+                "core_record_utterance",
+                serde_json::json!({
+                    "speaker": "user",
+                    "conversation_id": "bramble/1",
+                    "text": "Remember to check the bramble orchard fence before autumn.",
+                }),
+            )
+            .await?,
+        )?;
+
+        let asked = serde_json::json!({"query": "bramble orchard"});
+        let packet = env.call("core_recall", asked.clone()).await?;
+        let sketches = packet["sketches"].as_array().ok_or("sketches")?;
+        let find = |handle: &str| {
+            sketches
+                .iter()
+                .find(|row| row["handle"] == handle)
+                .ok_or_else(|| format!("missing {handle} in {packet}"))
+        };
+
+        let fact_row = find(&fact)?;
+        assert_eq!(fact_row["kind"], "Fact", "{fact_row}");
+        let fact_uri = fact_row["uri"].as_str().ok_or("fact uri")?;
+        assert_eq!(fact_uri, format!("proxiima://memory/{fact}"));
+        assert!(
+            fact_row["text"]
+                .as_str()
+                .is_some_and(|t| t.ends_with('…') && t.chars().count() <= 241),
+            "recalled memory text stays short: {fact_row}"
+        );
+        let read_fact = env.read(fact_uri).await?;
+        assert_eq!(read_fact["memory"], fact, "{read_fact}");
+
+        let goal_row = find(&goal_version)?;
+        assert_eq!(goal_row["kind"], "Goal", "{goal_row}");
+        let goal_uri = goal_row["uri"].as_str().ok_or("goal uri")?;
+        assert_eq!(goal_uri, format!("proxiima://goal/{goal_series}"));
+        assert!(
+            goal_row["text"]
+                .as_str()
+                .is_some_and(|t| t.ends_with('…') && t.chars().count() <= 241),
+            "recalled goal text stays short: {goal_row}"
+        );
+        let read_goal = env.read(goal_uri).await?;
+        assert_eq!(read_goal["handle"], goal_series, "{read_goal}");
+
+        let turn_row = &packet["conversations"]["turns"][0];
+        assert_eq!(turn_row["handle"], turn, "{turn_row}");
+        assert_eq!(turn_row["kind"], "Fact", "{turn_row}");
+        let turn_uri = turn_row["uri"].as_str().ok_or("turn uri")?;
+        assert_eq!(turn_uri, format!("proxiima://memory/{turn}"));
+        let read_turn = env.read(turn_uri).await?;
+        assert_eq!(read_turn["memory"], turn, "{read_turn}");
+
+        assert_scoped_recall_uris(&env, &asked, &fact, &goal_version).await
+    }
+    .await;
+    env.shutdown().await;
+    result.expect("recall projects usable URIs within scope");
+}

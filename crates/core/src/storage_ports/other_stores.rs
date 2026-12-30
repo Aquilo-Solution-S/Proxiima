@@ -887,7 +887,7 @@ impl OtherStoresService {
         handles: &[Uuid],
         deadline: tokio::time::Instant,
     ) -> Vec<Result<RemoteOriginRead, OtherStoresError>> {
-        self.read_many_until(caller, handles, deadline)
+        self.read_many_until(caller, handles, ReadAt::Version, deadline)
             .await
             .into_iter()
             .zip(handles)
@@ -917,14 +917,26 @@ impl OtherStoresService {
         caller: StoreCaller<'_>,
         handles: &[Uuid],
     ) -> Vec<Result<RemoteRead, OtherStoresError>> {
+        self.read_many_at(caller, handles, ReadAt::Version).await
+    }
+
+    /// As [`Self::read_many_bounded`], selecting the requested version of
+    /// each series. Only exact reads can supply origin witnesses.
+    pub(crate) async fn read_many_at(
+        &self,
+        caller: StoreCaller<'_>,
+        handles: &[Uuid],
+        at: ReadAt,
+    ) -> Vec<Result<RemoteRead, OtherStoresError>> {
         let deadline = tokio::time::Instant::now() + DEFAULT_REMOTE_BATCH_DEADLINE;
-        self.read_many_until(caller, handles, deadline).await
+        self.read_many_until(caller, handles, at, deadline).await
     }
 
     async fn read_many_until(
         &self,
         caller: StoreCaller<'_>,
         handles: &[Uuid],
+        at: ReadAt,
         deadline: tokio::time::Instant,
     ) -> Vec<Result<RemoteRead, OtherStoresError>> {
         let mut by_store: std::collections::BTreeMap<u16, Vec<(usize, Uuid)>> =
@@ -942,12 +954,9 @@ impl OtherStoresService {
                     let result = if tokio::time::Instant::now() >= deadline {
                         Err(OtherStoresError::DeadlineExceeded)
                     } else {
-                        tokio::time::timeout_at(
-                            deadline,
-                            self.read_bounded(caller, handle, ReadAt::Version),
-                        )
-                        .await
-                        .unwrap_or(Err(OtherStoresError::DeadlineExceeded))
+                        tokio::time::timeout_at(deadline, self.read_bounded(caller, handle, at))
+                            .await
+                            .unwrap_or(Err(OtherStoresError::DeadlineExceeded))
                     };
                     (index, result)
                 })

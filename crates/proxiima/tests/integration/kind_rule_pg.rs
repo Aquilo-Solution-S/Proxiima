@@ -373,73 +373,54 @@ async fn assert_reads_as(
     let readable = |kind: EntityKind| role.may_read_entry(kind);
     let ids = seeded.ids()?;
 
-    for mode in ["lexical", "semantic", "hybrid"] {
-        let out = call(
-            tools,
-            &authz,
-            group,
-            "core_search_memories",
-            json!({"query": "kindrule", "mode": mode, "limit": 50,
-                   "neighbor_edges": "structural"}),
-        )
-        .await?;
-        assert_eq!(out["degraded_to_lexical"], false, "{name} {mode}");
-        let hits = out["memories"].as_array().ok_or("memories")?;
-        for hit in hits {
-            let kind = hit["kind"].as_str().ok_or("kind")?;
-            assert!(
-                KINDS.iter().any(|k| k.as_str() == kind && readable(*k)),
-                "{name} {mode} returned a {kind}"
-            );
-        }
-        for (kind, t) in ids {
-            let found = hits.iter().any(|hit| hit["memory"] == t.to_string());
-            assert_eq!(found, readable(kind), "{name} {mode} finds the {kind:?}");
-        }
-        let edges = serde_json::to_string(&out["neighbor_edges"])?;
-        for (kind, t) in ids {
-            if !readable(kind) {
+    // Structural edges can push even a tied hit onto the next page. Check
+    // each page under this role and keep the requested window in search order.
+    let search = async |mode: &str, mut args: Value, limit: usize| -> TestResult<Vec<Value>> {
+        let mut memories = Vec::new();
+        while memories.len() < limit {
+            args["limit"] = json!(limit - memories.len());
+            let page = call(tools, &authz, group, "core_search_memories", args.clone()).await?;
+            assert_eq!(page["degraded_to_lexical"], false, "{name} {mode}");
+            let hits = page["memories"].as_array().ok_or("memories")?;
+            for hit in hits {
+                let kind = hit["kind"].as_str().ok_or("kind")?;
                 assert!(
-                    !edges.contains(&t.to_string()),
-                    "{name} {mode} edge names {kind:?}"
+                    KINDS.iter().any(|k| k.as_str() == kind && readable(*k)),
+                    "{name} {mode} returned a {kind}"
                 );
+                memories.push(hit["memory"].clone());
             }
+            let edges = serde_json::to_string(&page["neighbor_edges"])?;
+            for (kind, t) in ids {
+                if !readable(kind) {
+                    assert!(
+                        !edges.contains(&t.to_string()),
+                        "{name} {mode} edge names {kind:?}"
+                    );
+                }
+            }
+            assert!(memories.len() <= limit, "{name} {mode} limit");
+            let Some(cursor) = page["next_cursor"].as_str() else {
+                break;
+            };
+            assert!(!hits.is_empty(), "{name} {mode} made no progress");
+            args["cursor"] = json!(cursor);
+        }
+        Ok(memories)
+    };
+    for mode in ["lexical", "semantic", "hybrid"] {
+        let args = json!({"query": "kindrule", "mode": mode, "neighbor_edges": "structural"});
+        let memories = search(mode, args, 50).await?;
+        for (kind, t) in ids {
+            let found = memories.contains(&json!(t));
+            assert_eq!(found, readable(kind), "{name} {mode} finds the {kind:?}");
         }
     }
 
-    // A listing's window counts only rows the role reads: the kinds above
-    // its limit, newer than the Fact, move nothing. The window asks one row
-    // less, so it ends where the unskipped page does even when more rows exist.
-    let listed = |out: &Value| -> TestResult<Vec<Value>> {
-        Ok(out["memories"]
-            .as_array()
-            .ok_or("memories")?
-            .iter()
-            .map(|hit| hit["memory"].clone())
-            .collect())
-    };
-    let whole = call(
-        tools,
-        &authz,
-        group,
-        "core_search_memories",
-        json!({"order": "recency", "limit": 50}),
-    )
-    .await?;
-    let whole = listed(&whole)?;
-    let window = call(
-        tools,
-        &authz,
-        group,
-        "core_search_memories",
-        json!({"order": "recency", "limit": 49, "skip": 1}),
-    )
-    .await?;
-    assert_eq!(
-        listed(&window)?,
-        whole.get(1..).unwrap_or_default(),
-        "{name} window"
-    );
+    // Skipping one readable row and asking for one less ends at the same row.
+    let whole = search("recency", json!({"order": "recency"}), 50).await?;
+    let window = search("recency", json!({"order": "recency", "skip": 1}), 49).await?;
+    assert_eq!(window, whole.get(1..).unwrap_or_default(), "{name} window");
 
     for (kind, t) in ids {
         let read = engine

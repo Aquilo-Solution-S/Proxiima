@@ -15,7 +15,7 @@ pub fn parse_wire_uuid(raw: &str) -> Result<uuid::Uuid, ToolError> {
         .map_err(|_| {
             let shown: String = raw.chars().take(SHOWN_CHARS).collect();
             ToolError::InvalidInput(format!(
-                "id must be a hyphenated UUID and nothing else, got {shown:?}"
+                "Use the full UUID from the result. Expected a hyphenated UUID (36 characters), got {shown:?}"
             ))
         })
 }

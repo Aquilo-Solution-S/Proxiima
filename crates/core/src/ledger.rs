@@ -621,6 +621,10 @@ macro_rules! ledger {
     (Proxiima.Goals.operatorAuthorship) => {
         "system_operator"
     };
+    // The number of hops from a Goal when the reader omits depth. Explicit depths keep the walk bounds.
+    (Proxiima.Goals.defaultSurroundingsDepth) => {
+        1
+    };
     // Timestamp width in the time-ordered UUIDv8 layout, in milliseconds since the Unix epoch.
     (Proxiima.Identity.uuidTimestampBits) => {
         48
@@ -1168,6 +1172,10 @@ macro_rules! ledger {
     // The shared ceiling in characters for tool text and hydrated search bodies.
     (Proxiima.Search.textMaxChars) => {
         8000
+    };
+    // Maximum bytes of a serialized search answer.
+    (Proxiima.Search.answerBytesMax) => {
+        32768
     };
     // The default requested search page size.
     (Proxiima.Search.defaultPageSize) => {
