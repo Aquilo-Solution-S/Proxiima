@@ -1399,6 +1399,44 @@ fn push_conversations(out: &mut String, s: Surface) {
     out.push_str("\n\n");
 }
 
+/// The first step of a forget.
+fn push_finding_every_version(out: &mut String, s: Surface) {
+    out.push_str(
+        "1. **Find every version that holds the subject.** Search the requested `spaces` for \
+         each word of its name, one call per word, with `mode: \"lexical\"`, \
+         `order: \"recency\"` and `supersession: \"all\"`: this lists every version that has \
+         the word, with no depth limit. In a call of several words a filler word, as `Will` is, \
+         counts for nothing. Send the same calls with `schema_id: \"core/utterance-v1\"` for \
+         the conversation turns, and take the memories that a turn's `copies` name too. Search \
+         every other name and spelling the same way, also those the hits show. Then look for \
+         what says it in other words: one search per `kind` (`Fact`, `Abstraction`, \
+         `Perspective`) with `supersession: \"all\"`, without `mode` and `order`",
+    );
+    if s.conversation {
+        out.push_str(
+            ", and the replies after each turn you found, in each copy's conversation \
+             (`proxiima://conversation?from=<memory>`)",
+        );
+    }
+    out.push_str(
+        ". Other words, a misspelt name or one glued into a longer word can still stay \
+         unfound. Only a listing with `supersession: \"all\"` and neither `query` nor `mode` \
+         shows everything, and it reads the whole space: keep it for a small space, for a \
+         subject that no word names, or for a user who asks for it, and otherwise say what \
+         may be left. Where `stores` is offered, select this store alone. Follow every \
+         `next_cursor`, even after an empty page. Check `omitted` even when `has_more` is \
+         `false` and recover missing details before forgetting anything. Keep the later \
+         replies that repeated the subject in other words",
+    );
+    if let Some(read) = hydrate_read(s) {
+        let _ = write!(
+            out,
+            ", and read each candidate whole, title and tags included, through {read}"
+        );
+    }
+    out.push_str(".\n");
+}
+
 fn push_forgetting(out: &mut String, s: Surface) {
     if !(s.forget && s.search && s.lineage) {
         return;
@@ -1412,23 +1450,7 @@ fn push_forgetting(out: &mut String, s: Surface) {
          still say what the Fact said, and its lineage shows the Fact as `forgotten`. A walk \
          stops at a forgotten memory, so find everything before you forget anything:\n\n",
     );
-    out.push_str(
-        "1. **Find every version that holds the subject.** In each requested space \
-         (`spaces`), list each `kind` (`Fact`, `Abstraction`, `Perspective`) with \
-         `supersession: \"all\"` and `order: \"recency\"`. Omit `query` and \
-         `mode` to cover alternate wordings and avoid the relevance depth limit. Where \
-         `stores` is offered, select this store alone. Follow every `next_cursor`, even after \
-         an empty page. Check `omitted` even when `has_more` is `false` and recover missing \
-         details before forgetting anything. Keep the later replies that \
-         repeated the subject in other words",
-    );
-    if let Some(read) = hydrate_read(s) {
-        let _ = write!(
-            out,
-            ", and read each candidate whole, title and tags included, through {read}"
-        );
-    }
-    out.push_str(".\n");
+    push_finding_every_version(out, s);
     out.push_str(
         "2. **Walk what grew from them.** For each memory from step 1 read \
          `proxiima://memory/{id}/lineage?direction=descendants&edges=all` and follow \

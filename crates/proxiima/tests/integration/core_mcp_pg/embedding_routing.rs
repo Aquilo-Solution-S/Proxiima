@@ -4,6 +4,8 @@
 
 use super::*;
 
+#[path = "found_by_its_words.rs"]
+mod found_by_its_words;
 #[path = "later_turns.rs"]
 mod later_turns;
 #[path = "long_texts.rs"]
