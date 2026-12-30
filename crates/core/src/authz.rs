@@ -1303,6 +1303,17 @@ impl AuthzContext {
         })
     }
 
+    /// Whether the subject forgets and restores `owner`'s Goals: it
+    /// [works them](Self::may_work_goals) and its role
+    /// [forgets them](crate::Role::forgets_goals).
+    #[must_use]
+    pub fn may_forget_goals(&self, owner: &OwnerId) -> bool {
+        self.may_work_goals(owner)
+            && self
+                .role_for_owner(owner)
+                .is_some_and(crate::access::Role::forgets_goals)
+    }
+
     /// Whether the subject reads `owner`'s Goals
     /// ([`Role::reads_goals`](crate::Role::reads_goals)).
     #[must_use]

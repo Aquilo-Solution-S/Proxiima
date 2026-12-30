@@ -1188,6 +1188,15 @@
   {"out": false, "in": ["system", true, false]},
   {"out": false, "in": ["system", false, true]},
   {"out": false, "in": ["system", false, false]}],
+ "Proxiima.OwnerAuthority.goalForgetAdmitted":
+ [{"out": false, "in": ["none", true]},
+  {"out": false, "in": ["none", false]},
+  {"out": true, "in": ["fact", true]},
+  {"out": false, "in": ["fact", false]},
+  {"out": true, "in": ["abstraction", true]},
+  {"out": false, "in": ["abstraction", false]},
+  {"out": true, "in": ["perspective", true]},
+  {"out": false, "in": ["perspective", false]}],
  "Proxiima.OwnerAuthority.destinationRoute":
  [{"out": "requestRole", "in": ["rolePresent"]},
   {"out": "storedMembership", "in": ["eligibleSubjectWithoutRole"]},

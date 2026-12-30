@@ -1,5 +1,5 @@
 //! Forget and restore of a closed Goal, for the people who work the Goals of
-//! its owner.
+//! its owner and write in its space.
 
 use crate::error::ProtocolError;
 use crate::storage_ports::{RepeatedGoalEdit, StoredGoal};
@@ -7,15 +7,14 @@ use crate::{AuthzContext, GoalHandle, GoalId, OwnerId};
 
 use super::Engine;
 use super::memory_authoring::NOT_FOUND;
-use super::naming::Naming;
 use super::pipeline::WritePermit;
 
-/// A Goal, live or forgotten, that its worker may forget and restore. Only
-/// [`Engine::worked_goal`] makes one.
+/// A Goal, live or forgotten, that the caller may forget and restore. Only
+/// [`Engine::forgettable_goal`] makes one.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WorkedGoal(StoredGoal);
+pub struct ForgettableGoal(StoredGoal);
 
-impl WorkedGoal {
+impl ForgettableGoal {
     #[must_use]
     pub const fn owner(&self) -> OwnerId {
         self.0.owner
@@ -25,40 +24,54 @@ impl WorkedGoal {
     pub const fn series(&self) -> GoalHandle {
         self.0.series
     }
-
-    /// What the stored version says, to compare a repeated request with. It is
-    /// not for an answer: the Goal may be forgotten.
-    pub(crate) fn into_stored(self) -> StoredGoal {
-        self.0
-    }
 }
 
 impl Engine {
     /// The Goal version `named`, or the head of the series it names, when
-    /// `authz` works the Goals of its owner ([`crate::Role::works_goals`]). A
-    /// Goal it reaches through a grant alone, one it may not reach and an id
-    /// of no Goal all answer `None`.
+    /// `authz` may forget the Goals of its owner
+    /// ([`crate::Role::forgets_goals`]). A Goal it reaches through a grant
+    /// alone, one of a space it only reads, one it may not reach and an id of
+    /// no Goal all answer `None`.
     ///
     /// # Errors
     ///
     /// Returns `Forbidden` for a context that may name no committed state, and
     /// `Internal` for storage failures.
-    pub async fn worked_goal(
+    pub async fn forgettable_goal(
         &self,
         authz: &AuthzContext,
         named: GoalId,
-    ) -> Result<Option<WorkedGoal>, ProtocolError> {
+    ) -> Result<Option<ForgettableGoal>, ProtocolError> {
+        let goal = self.goal_in_either_state(authz, named).await?;
+        Ok(goal
+            .filter(|goal| authz.may_forget_goals(&goal.owner))
+            .map(ForgettableGoal))
+    }
+
+    /// What the version `named` says, live or forgotten, when `authz` works
+    /// the Goals of its owner, to compare a repeated request with. It is not
+    /// for an answer: the Goal may be forgotten.
+    pub(crate) async fn goal_to_repeat(
+        &self,
+        authz: &AuthzContext,
+        named: GoalId,
+    ) -> Result<Option<StoredGoal>, ProtocolError> {
+        let goal = self.goal_in_either_state(authz, named).await?;
+        Ok(goal.filter(|goal| authz.may_work_goals(&goal.owner) && goal.version == named))
+    }
+
+    async fn goal_in_either_state(
+        &self,
+        authz: &AuthzContext,
+        named: GoalId,
+    ) -> Result<Option<StoredGoal>, ProtocolError> {
         self.admit_committed_lookup(authz)?;
-        let goal = self
-            .storage()
+        self.storage()
             .goal_command
             .goal_write
             .goal_in_either_state(authz.owner_scope(), named)
             .await
-            .map_err(|err| super::errors::internal_storage_error("goal_in_either_state", &err))?;
-        Ok(goal
-            .filter(|goal| authz.may_work_goals(&goal.owner))
-            .map(WorkedGoal))
+            .map_err(|err| super::errors::internal_storage_error("goal_in_either_state", &err))
     }
 
     /// The version an edit of the series `goal` is made from
@@ -85,14 +98,14 @@ impl Engine {
     ///
     /// # Errors
     ///
-    /// Returns `NotFound` when the series is forgotten already or the host
-    /// refuses `authz` the write; `InvalidArgument` (field `memory`) when it is
+    /// Returns `NotFound` when the series is forgotten already, or the host or
+    /// the role stored by now refuses `authz` the write; `InvalidArgument` (field `memory`) when it is
     /// open or an open Goal waits on it, naming the next step
     /// ([`crate::GoalForgetRefusal`]); `Internal` for storage failures.
     pub async fn forget_goal(
         &self,
         authz: &AuthzContext,
-        goal: &WorkedGoal,
+        goal: &ForgettableGoal,
     ) -> Result<(), ProtocolError> {
         let permit = self.goal_lifecycle_permit(authz, goal).await?;
         self.storage()
@@ -109,13 +122,13 @@ impl Engine {
     ///
     /// # Errors
     ///
-    /// Returns `NotFound` when the series was erased meanwhile or the host
-    /// refuses `authz` the write; a route error as any other Goal write does;
+    /// Returns `NotFound` when the series was erased meanwhile, or the host or
+    /// the role stored by now refuses `authz` the write; a route error as any other Goal write does;
     /// `Internal` for storage failures.
     pub async fn restore_goal(
         &self,
         authz: &AuthzContext,
-        goal: &WorkedGoal,
+        goal: &ForgettableGoal,
     ) -> Result<bool, ProtocolError> {
         let permit = self.goal_lifecycle_permit(authz, goal).await?;
         let (goals, permit) = (
@@ -134,15 +147,19 @@ impl Engine {
     async fn goal_lifecycle_permit(
         &self,
         authz: &AuthzContext,
-        goal: &WorkedGoal,
+        goal: &ForgettableGoal,
     ) -> Result<WritePermit, ProtocolError> {
-        self.authorize_goal_work(authz, &goal.owner(), Naming::Committed)
+        self.authorize_goal_forget(authz, &goal.owner())
             .await
             .map_err(|_| ProtocolError::not_found(NOT_FOUND))
     }
 }
 
-/// An absent Goal answers as an absent memory does: the id named neither.
+/// An absent Goal answers as an absent memory does: the id named neither. So
+/// does one of a space whose stored role no longer admits the write.
 fn map_lifecycle_error(err: crate::StorageError) -> ProtocolError {
-    super::errors::map_write_storage_error(err, "memory", NOT_FOUND)
+    match err {
+        crate::StorageError::Forbidden(_) => ProtocolError::not_found(NOT_FOUND),
+        err => super::errors::map_write_storage_error(err, "memory", NOT_FOUND),
+    }
 }

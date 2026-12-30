@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use super::super::get_memories::{MAX_BATCH_GET_MEMORIES, distinct_ids};
 use super::super::memory_spaces::resolve_space_for_write;
 use crate::catalog::ToolErrorKind;
-use crate::{AuthzContext, GoalId, MemoryId, OwnerId, ToolCtx, ToolError, WorkedGoal};
+use crate::{AuthzContext, ForgettableGoal, GoalId, MemoryId, OwnerId, ToolCtx, ToolError};
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ChosenArgs {
@@ -54,10 +54,10 @@ pub(super) struct Chosen<'a> {
 }
 
 impl Chosen<'_> {
-    /// The Goal the id names, where it names one the caller works.
-    pub(super) async fn goal(&self) -> Result<Option<WorkedGoal>, ToolError> {
+    /// The Goal the id names, where it names one the caller may forget.
+    pub(super) async fn goal(&self) -> Result<Option<ForgettableGoal>, ToolError> {
         let id = GoalId::new(self.id.into_inner());
-        Ok(self.ctx.engine().worked_goal(self.authz, id).await?)
+        Ok(self.ctx.engine().forgettable_goal(self.authz, id).await?)
     }
 }
 

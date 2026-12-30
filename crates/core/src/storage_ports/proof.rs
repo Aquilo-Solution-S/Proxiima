@@ -19,6 +19,9 @@ pub enum WriteAuthority {
     /// work command declares for its Goal. No row-level memory call runs
     /// under it.
     GoalWork,
+    /// Forget and restore of the owner's Goals with the Facts that tell of
+    /// them ([`crate::Role::forgets_goals`]).
+    GoalForget,
     /// The owner itself ([`crate::Role::administers`]): transfer and erase
     /// reach every row of the owner, whatever its kind.
     Administration,
@@ -30,7 +33,7 @@ impl WriteAuthority {
     pub const fn memory_limit(self) -> Option<MemoryKind> {
         match self {
             Self::Memory(kind) => Some(kind),
-            Self::GoalWork => None,
+            Self::GoalWork | Self::GoalForget => None,
             Self::Administration => Some(MemoryKind::Perspective),
         }
     }
@@ -41,6 +44,7 @@ impl WriteAuthority {
         match self {
             Self::Memory(kind) => role.may_write(kind),
             Self::GoalWork => role.works_goals(),
+            Self::GoalForget => role.forgets_goals(),
             Self::Administration => role.administers(),
         }
     }

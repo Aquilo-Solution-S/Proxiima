@@ -9987,6 +9987,19 @@ stateDiagram-v2
 
 - goal work admitted: Goal work requires its own capability, with administration also required for delegated and system work.
 
+| write | works | goal forget admitted |
+| --- | --- | --- |
+| none | yes | no |
+| none | no | no |
+| fact | yes | yes |
+| fact | no | no |
+| abstraction | yes | yes |
+| abstraction | no | no |
+| perspective | yes | yes |
+| perspective | no | no |
+
+- goal forget admitted: Whether a role that works an owner's Goals forgets and restores them. The Facts that tell of a Goal go and come back with it, so the role also writes the owner's Facts. The request path is asked by `goalWorkAdmitted`.
+
 | transfer endpoint | transfer role source | transfer consent |
 | --- | --- | --- |
 | source | personalRole | administer |
@@ -10061,6 +10074,10 @@ stateDiagram-v2
 ✓ **a request for a group has no own space**: A request for a group has no own space, and neither has a sign-in confined to a group, although its principal is a person. So neither writes to one.
 
 `∀ (acts : Proxiima.OwnerAuthority.ActsFor) (inScope writesFacts : Bool), acts = Proxiima.OwnerAuthority.ActsFor.forwardedGroup ∨ inScope = false → Proxiima.OwnerAuthority.writesOwnSpace (Proxiima.OwnerAuthority.ownSpace acts inScope) writesFacts = false`
+
+✓ **an editor forgets a goal and a viewer does not**: An editor of a group forgets its closed Goals, and a viewer works them and forgets none.
+
+`Proxiima.OwnerAuthority.goalForgetAdmitted (Proxiima.OwnerAuthority.rolePresets (Proxiima.OwnerAuthority.Preset.member Proxiima.OwnerAuthority.Relation.editor)).write (Proxiima.OwnerAuthority.rolePresets (Proxiima.OwnerAuthority.Preset.member Proxiima.OwnerAuthority.Relation.editor)).goals.canWork = true ∧ (Proxiima.OwnerAuthority.rolePresets (Proxiima.OwnerAuthority.Preset.member Proxiima.OwnerAuthority.Relation.viewer)).goals.canWork = true ∧ Proxiima.OwnerAuthority.goalForgetAdmitted (Proxiima.OwnerAuthority.rolePresets (Proxiima.OwnerAuthority.Preset.member Proxiima.OwnerAuthority.Relation.viewer)).write (Proxiima.OwnerAuthority.rolePresets (Proxiima.OwnerAuthority.Preset.member Proxiima.OwnerAuthority.Relation.viewer)).goals.canWork = false`
 
 ✓ **membership roles rechecked**: Every role a membership removal can take away is read again at commit, the delegated one included.
 

@@ -335,7 +335,7 @@ async fn a_host_index_loses_a_forgotten_goal_and_gets_it_back() -> TestResult {
     assert_eq!(indexed().await?, ids(&[first]));
     assert_eq!(w.entities(Rows::Jobs).await?, ids(&[last]));
 
-    let worked = w.engine.worked_goal(&w.authz, first).await?;
+    let worked = w.engine.forgettable_goal(&w.authz, first).await?;
     let worked = worked.ok_or("the person works it")?;
     w.engine.forget_goal(&w.authz, &worked).await?;
     w.pg.drain_vector_index_debt(20).await?;

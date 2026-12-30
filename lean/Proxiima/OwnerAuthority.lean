@@ -302,6 +302,19 @@ def goalWorkAdmitted : GoalWorkPath → (works administers : Bool) → Bool
   | .system, false, true | .system, false, false
   | .delegated, true, false | .system, true, false => false
 
+/-- Whether a role that works an owner's Goals forgets and restores them. The Facts that tell of a Goal go and come back with it, so the role also writes the owner's Facts. The request path is asked by `goalWorkAdmitted`. -/
+def goalForgetAdmitted : (write : AccessCeiling) → (works : Bool) → Bool
+  | .fact, true | .abstraction, true | .perspective, true => true
+  | .none, true
+  | .none, false | .fact, false | .abstraction, false | .perspective, false => false
+
+/-- An editor of a group forgets its closed Goals, and a viewer works them and forgets none. -/
+theorem an_editor_forgets_a_goal_and_a_viewer_does_not :
+    goalForgetAdmitted (rolePresets (.member .editor)).write (rolePresets (.member .editor)).goals.canWork = true ∧
+      (rolePresets (.member .viewer)).goals.canWork = true ∧
+      goalForgetAdmitted (rolePresets (.member .viewer)).write (rolePresets (.member .viewer)).goals.canWork = false := by
+  decide
+
 /-- Owner lists put the subject's owner first and then sort by owner ID. -/
 inductive OwnerListKey where
   | personalFirst

@@ -2039,7 +2039,7 @@ async fn a_forgotten_goal_comes_over_forgotten() -> TestResult {
         .await?;
     let worked = source
         .engine
-        .worked_goal(&authz, GoalId::new(gone))
+        .forgettable_goal(&authz, GoalId::new(gone))
         .await?
         .ok_or("the person works it")?;
     source.engine.forget_goal(&authz, &worked).await?;
@@ -2077,7 +2077,7 @@ async fn a_forgotten_goal_comes_over_forgotten() -> TestResult {
 
     let worked = receiving
         .engine
-        .worked_goal(&authz, GoalId::new(gone))
+        .forgettable_goal(&authz, GoalId::new(gone))
         .await?
         .ok_or("the person works it there")?;
     assert!(receiving.engine.restore_goal(&authz, &worked).await?);

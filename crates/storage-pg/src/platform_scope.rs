@@ -583,7 +583,7 @@ impl MembershipRole {
         let admitted = match permit.authority() {
             WriteAuthority::Memory(kind) => scope.may_write(permit.owner(), kind),
             WriteAuthority::Administration => scope.administers(permit.owner()),
-            WriteAuthority::GoalWork => false,
+            WriteAuthority::GoalWork | WriteAuthority::GoalForget => false,
         };
         if !admitted {
             return Err(refused(
