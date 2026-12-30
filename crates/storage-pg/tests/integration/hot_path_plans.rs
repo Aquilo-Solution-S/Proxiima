@@ -2189,8 +2189,9 @@ const CLAIM_LIMIT: usize = 32;
 const DRAIN_COST: f64 = 50_000.0;
 
 /// `QUEUE_OWNERS` owners with `QUEUE_JOBS_PER_OWNER` pending jobs each, every
-/// job's memory a live Fact, queued round-robin across the owners. Returns
-/// the owners and each job with its owner, in queue order.
+/// job's memory a live Fact, queued round-robin across the owners, the last
+/// `QUEUE_OWNERS` Facts before all others. Returns the owners and each job with its
+/// owner, in queue order.
 async fn seed_embedding_queue(
     pool: &sqlx::PgPool,
 ) -> Result<(Vec<Uuid>, Vec<(Uuid, Uuid)>), Box<dyn std::error::Error>> {
@@ -2199,7 +2200,8 @@ async fn seed_embedding_queue(
         .map(|n| owners[n % QUEUE_OWNERS])
         .collect();
     let entities: Vec<Uuid> = job_owners.iter().map(|_| Uuid::now_v7()).collect();
-    let job_ids: Vec<Uuid> = job_owners.iter().map(|_| Uuid::now_v7()).collect();
+    let mut job_ids: Vec<Uuid> = job_owners.iter().map(|_| Uuid::now_v7()).collect();
+    job_ids.rotate_left(QUEUE_OWNERS);
     let mut tx = pool.begin().await?;
     // One coarse lock instead of one advisory lock per memory.
     sqlx::query("LOCK TABLE proxiima_core.memory, proxiima_core.goal IN SHARE ROW EXCLUSIVE MODE")
@@ -2253,7 +2255,7 @@ async fn seed_embedding_queue(
     .execute(pool)
     .await?;
     let mut queue: Vec<(Uuid, Uuid)> = job_ids.into_iter().zip(job_owners).collect();
-    queue.sort_unstable();
+    queue.reverse();
     Ok((owners, queue))
 }
 

@@ -244,7 +244,8 @@ pub struct EmbeddingAnnObservability {
 #[async_trait::async_trait]
 pub trait EmbeddingJobPort: Send + Sync {
     /// Claim up to `limit` pending jobs in queue order, across every
-    /// space. Skip entire Owners whose routes failed, and exact Owner/space
+    /// space: the newest memory's first, those of one memory as they were queued,
+    /// then the deferred, the longest deferred first. Skip entire Owners whose routes failed, and exact Owner/space
     /// pairs whose clients are paused or waiting. Each claim carries its space.
     async fn claim_pending_embedding_jobs(
         &self,
@@ -264,13 +265,15 @@ pub trait EmbeddingJobPort: Send + Sync {
     /// Refresh `claimed_at` for still-live, token-matching claims.
     ///
     /// Returns the number renewed. Missing rows are allowed: another step in
-    /// the same drain may already have completed them. Every terminal write
+    /// the same drain may already have completed them. So are locked ones, until
+    /// the next beat: a renewal waits for nobody. Every terminal write
     /// remains fenced by the claim token.
     async fn renew_embedding_jobs(&self, claims: &[EmbeddingJobClaim])
     -> Result<u64, StorageError>;
 
     /// Return `processing` jobs claimed more than `older_than_seconds` ago
-    /// to `pending`, for every model. Returns the number reclaimed.
+    /// to `pending`, for every model. Returns the number reclaimed. A locked
+    /// one is left to a later call.
     ///
     /// The one recovery path for a drainer that died holding a claim: the
     /// job's unique key blocks any re-enqueue, so nothing else can ever
@@ -321,8 +324,8 @@ pub trait EmbeddingJobPort: Send + Sync {
         error: &str,
     ) -> Result<(), StorageError>;
 
-    /// Return attempted jobs to `pending` behind every job queued before
-    /// them, and claim them as deferred from then on.
+    /// Return attempted jobs to `pending` behind every job that is not deferred
+    /// and those deferred before them, and claim them as deferred from then on.
     ///
     /// Used when the provider failed them for a retryable cause. A job that
     /// fails on every attempt then waits its turn instead of holding the

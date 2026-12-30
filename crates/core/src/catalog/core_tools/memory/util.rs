@@ -157,6 +157,46 @@ pub fn parse_observed_at(raw: Option<&str>) -> Result<Option<time::OffsetDateTim
     .transpose()
 }
 
+/// When the matter of a note happened, from the caller's `observed_at` at the
+/// clock reading `now`: a time, or the day alone, which counts from its midnight
+/// UTC. `None` is the time of writing.
+///
+/// A writer who knows only the day names an hour of it all the same, and today's
+/// noon lies ahead until noon. Within the next day that is taken for now.
+///
+/// # Errors
+///
+/// Returns [`ToolError::InvalidInput`] when the value is neither, and when it
+/// lies a day or more ahead: nobody has seen that yet.
+pub(super) fn parse_happened_at(
+    raw: Option<&str>,
+    now: time::OffsetDateTime,
+) -> Result<Option<time::OffsetDateTime>, ToolError> {
+    let Some(raw) = raw else { return Ok(None) };
+    let time = |raw: &str| {
+        time::OffsetDateTime::parse(raw, &time::format_description::well_known::Rfc3339)
+    };
+    let at = time(raw)
+        .or_else(|_| time(&format!("{raw}T00:00:00Z")))
+        .map_err(|_| {
+            ToolError::InvalidInput(format!(
+                "observed_at must be a day such as 2026-01-31 or an RFC 3339 time such as \
+                 2026-01-31T09:30:00Z, not {raw:?}"
+            ))
+        })?;
+    if at <= now {
+        Ok(Some(at))
+    } else if at < now.saturating_add(time::Duration::DAY) {
+        Ok(None)
+    } else {
+        Err(ToolError::InvalidInput(
+            "observed_at is when it happened or was said, so it cannot lie a day or more ahead: \
+             omit it for now, and name a later day in the body"
+                .into(),
+        ))
+    }
+}
+
 /// The refusal of a time argument: what it takes, by example, and why this
 /// value is none.
 pub(in crate::catalog::core_tools) fn not_a_timestamp(
@@ -426,6 +466,39 @@ mod tests {
         assert_eq!(added(None), builder().absent_uuid_set("supersedes").build());
         assert_eq!(added(Some(RevisedVersion::Live(version))), live);
         assert_ne!(added(Some(RevisedVersion::Head(version))), live);
+    }
+
+    #[test]
+    fn a_note_takes_the_day_alone_and_an_hour_of_today_that_is_still_to_come() {
+        let now = time::macros::datetime!(2026-03-22 07:30 UTC);
+        let happened = |raw| super::parse_happened_at(Some(raw), now);
+        for (raw, at) in [
+            ("2026-03-21", time::macros::datetime!(2026-03-21 00:00 UTC)),
+            (
+                "2026-03-21T12:00:00Z",
+                time::macros::datetime!(2026-03-21 12:00 UTC),
+            ),
+            (
+                "2026-03-22T08:00:00+01:00",
+                time::macros::datetime!(2026-03-22 07:00 UTC),
+            ),
+        ] {
+            assert_eq!(happened(raw).expect(raw), Some(at), "{raw}");
+        }
+        for raw in ["2026-03-22T12:00:00Z", "2026-03-23", "2026-03-23T07:00:00Z"] {
+            assert_eq!(happened(raw).expect(raw), None, "{raw}");
+        }
+        let refusal = |raw| happened(raw).expect_err(raw).to_string();
+        for raw in ["2026-03-24", "2026-03-23T07:30:00Z"] {
+            assert!(
+                refusal(raw).contains("name a later day in the body"),
+                "{raw}"
+            );
+        }
+        for raw in ["22.03.2023", "2026-02-30", "-0001-01-01", "2026-03-21 ", ""] {
+            assert!(refusal(raw).contains("a day such as 2026-01-31"), "{raw}");
+        }
+        assert_eq!(super::parse_happened_at(None, now).expect("now"), None);
     }
 
     #[test]

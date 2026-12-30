@@ -5,6 +5,7 @@ use crate::error::map_err;
 use crate::sidecars::int_to_u64;
 
 use super::ensure_nonnegative_limit;
+use super::jobs::reclaim_stale_claims;
 
 use proxiima_core::storage_ports::{ReconcileBackend, ReconcileBackendProbe, UnsettledBackends};
 pub use proxiima_core::{
@@ -347,26 +348,14 @@ SELECT DISTINCT owner_id
 /// `Proxiima.Embeddings.settleClaim` for the Owners `$2`, in every space: a
 /// pass over every Owner reclaims the claims of the Owners whose minimum
 /// route revision admits it.
-const RECLAIM_ADMITTED_STALE_EMBEDDING_JOBS_SQL: &str = "UPDATE proxiima_core.embedding_jobs
-            SET status = 'pending',
-                claimed_at = NULL,
-                claim_token = NULL
-          WHERE status = 'processing'
-            AND claimed_at < now() - make_interval(secs => ($1::bigint)::double precision)
-            AND owner_id = ANY($2::uuid[])";
+const RECLAIM_ADMITTED_STALE_EMBEDDING_JOBS_SQL: &str =
+    reclaim_stale_claims!("AND owner_id = ANY($2::uuid[])");
 
 /// `Proxiima.Embeddings.settleClaim` for the Owners `$2` in the space
 /// `($3, $4)` a reconcile fills: the abandoned claims that reconcile can
 /// reach, and no other Owner's job.
-const RECLAIM_OWNERS_STALE_EMBEDDING_JOBS_SQL: &str = "UPDATE proxiima_core.embedding_jobs
-            SET status = 'pending',
-                claimed_at = NULL,
-                claim_token = NULL
-          WHERE status = 'processing'
-            AND claimed_at < now() - make_interval(secs => ($1::bigint)::double precision)
-            AND owner_id = ANY($2::uuid[])
-            AND model_id = $3
-            AND dim = $4";
+const RECLAIM_OWNERS_STALE_EMBEDDING_JOBS_SQL: &str =
+    reclaim_stale_claims!("AND owner_id = ANY($2::uuid[]) AND model_id = $3 AND dim = $4");
 
 /// The reconcile page statement, for EXPLAIN-based plan guards.
 #[cfg(any(test, feature = "testkit"))]

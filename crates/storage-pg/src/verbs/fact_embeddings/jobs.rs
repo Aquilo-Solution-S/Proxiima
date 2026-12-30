@@ -11,16 +11,17 @@ use crate::pg_enums::PgMemoryKind;
 use super::ensure_nonnegative_limit;
 use crate::sidecars::int_to_u64;
 
-/// `Proxiima.Embeddings.claimEligible`. Claims span spaces in queue order: a
-/// job waits at its `job_id` until a deferral gives it a `retry_position`
-/// behind the jobs queued before it. The UPDATE returns rows in plan order,
-/// so the answer is ordered by an outer `SELECT`: a drain that groups the
-/// claims starts the Owners in queue order whatever plan the UPDATE ran
-/// under.
+/// `Proxiima.Embeddings.claimEligible`. Claims span spaces in queue order: the
+/// newest memory's jobs first, so what was just written does not wait for what an
+/// import or a new model queued; of one memory in the order they were queued, the
+/// space that searches read before the next one. Then the deferred jobs by their
+/// `retry_position`, the longest deferred first. The UPDATE returns rows in plan
+/// order, so the answer is ordered by an outer `SELECT`: a drain that groups the
+/// claims starts the Owners in queue order whatever plan the UPDATE ran under.
 ///
 /// One arm: `status = 'pending'`, minus failed-route Owners and exact
 /// Owner/space pairs whose clients are blocked. Rides
-/// `embedding_jobs_pending_claim_idx (COALESCE(retry_position, job_id), job_id)
+/// `embedding_jobs_pending_claim_idx (retry_position NULLS FIRST, entity_id DESC, job_id)
 /// WHERE status = 'pending'`. The `cardinality` arm keeps the blocked pairs a
 /// hashed `SubPlan`: pulled up into an anti-join, they were scanned once per row
 /// the claim walked past. Locked unclaimed rows release with the statement's
@@ -47,7 +48,7 @@ const CLAIM_EMBEDDING_JOBS_SQL: &str = "WITH claimed AS (
                       AND blocked.model_id = embedding_jobs.model_id
                       AND blocked.dim = embedding_jobs.dim
                 ))
-              ORDER BY COALESCE(retry_position, job_id) ASC, job_id ASC
+              ORDER BY retry_position NULLS FIRST, entity_id DESC, job_id
               FOR UPDATE SKIP LOCKED
               LIMIT $1
          )
@@ -81,7 +82,7 @@ const CLAIM_EMBEDDING_JOBS_SQL: &str = "WITH claimed AS (
          SELECT job_id, owner_id, entity_kind, entity_id, model_id, dim, claim_token,
                 retry_position IS NOT NULL AS deferred
            FROM settled
-          ORDER BY COALESCE(retry_position, job_id), job_id";
+          ORDER BY retry_position NULLS FIRST, entity_id DESC, job_id";
 
 /// The claim statement, for EXPLAIN-based plan guards. Same cfg gate as
 /// `search.rs`'s `*_sql_for_tests` exports.
@@ -92,14 +93,32 @@ pub fn claim_embedding_jobs_sql_for_tests() -> &'static str {
     CLAIM_EMBEDDING_JOBS_SQL
 }
 
-/// `Proxiima.Embeddings.settleClaim`. An index condition on the partial
-/// `embedding_jobs_processing_idx`.
-const RECLAIM_STALE_EMBEDDING_JOBS_SQL: &str = "UPDATE proxiima_core.embedding_jobs
-            SET status = 'pending',
-                claimed_at = NULL,
-                claim_token = NULL
-          WHERE status = 'processing'
-            AND claimed_at < now() - make_interval(secs => ($1::bigint)::double precision)";
+/// `Proxiima.Embeddings.settleClaim`: the claims older than `$1` seconds that also
+/// meet `$condition`, ended. An index condition on the partial
+/// `embedding_jobs_processing_idx`. A job that somebody holds locked is skipped, so
+/// nothing waits for it; a later pass ends its claim if that is stale then.
+macro_rules! reclaim_stale_claims {
+    ($condition:literal) => {
+        concat!(
+            "UPDATE proxiima_core.embedding_jobs j
+                SET status = 'pending',
+                    claimed_at = NULL,
+                    claim_token = NULL
+               FROM (SELECT job_id
+                       FROM proxiima_core.embedding_jobs
+                      WHERE status = 'processing'
+                        AND claimed_at < now() - make_interval(secs => ($1::bigint)::double precision)
+                        ",
+            $condition,
+            "
+                        FOR UPDATE SKIP LOCKED) AS stale
+              WHERE j.job_id = stale.job_id"
+        )
+    };
+}
+pub(super) use reclaim_stale_claims;
+
+const RECLAIM_STALE_EMBEDDING_JOBS_SQL: &str = reclaim_stale_claims!("");
 
 /// The reclaim statement, for EXPLAIN-based plan guards.
 #[cfg(any(test, feature = "testkit"))]
@@ -346,6 +365,30 @@ pub(super) fn bind_claim_fence<'q>(query: PgQuery<'q>, fence: ClaimFence<'q>) ->
         .bind(crate::pgvector::Lane::of(fence.space.dim()).width)
 }
 
+/// Lock the jobs `claims` still hold in the order [`delete_claimed_jobs`] locks
+/// them, for statements that go through the claims, which come newest memory first.
+async fn lock_claimed_jobs(
+    pool: &mut PgConnection,
+    claims: &[EmbeddingJobClaim],
+) -> Result<(), StorageError> {
+    let job_ids: Vec<uuid::Uuid> = claims.iter().map(|claim| claim.job_id).collect();
+    let claim_tokens: Vec<uuid::Uuid> = claims.iter().map(|claim| claim.claim_token).collect();
+    sqlx::query(
+        "SELECT 1
+           FROM proxiima_core.embedding_jobs j
+           JOIN unnest($1::uuid[], $2::uuid[]) AS claim(job_id, claim_token)
+             ON j.job_id = claim.job_id AND j.claim_token = claim.claim_token
+          ORDER BY j.entity_id, j.model_id COLLATE \"C\", j.dim, j.job_id
+            FOR UPDATE OF j",
+    )
+    .bind(&job_ids)
+    .bind(&claim_tokens)
+    .execute(pool)
+    .await
+    .map_err(map_err)?;
+    Ok(())
+}
+
 /// Delete the jobs `fences` still hold, locked in canonical
 /// `(entity_id, model_id, dim)` byte order, and count them.
 pub(super) async fn delete_claimed_jobs(
@@ -415,7 +458,7 @@ enum ClaimExit {
     /// Claimed but not attempted: claimable again at once, in its place.
     Released,
     /// Attempted and failed for a retryable cause: claimable again behind
-    /// every job queued before now.
+    /// every job that was not, and those deferred before now.
     Deferred,
 }
 
@@ -496,7 +539,8 @@ pub async fn complete_embedding_job<'e, E: PgExecutor<'e>>(
 /// Missing claims are skipped rather than treated as a conflict: a batch
 /// heartbeat includes claims that earlier steps may already have completed.
 /// Claim-token fencing still prevents an old drainer from renewing or
-/// mutating a successor claim.
+/// mutating a successor claim. A job that somebody holds locked is skipped as
+/// well, until the next beat: a renewal that waits for nobody cannot deadlock.
 ///
 /// # Errors
 ///
@@ -517,12 +561,16 @@ pub async fn renew_embedding_jobs<'e, E: PgExecutor<'e>>(
     let result = sqlx::query(
         "UPDATE proxiima_core.embedding_jobs j
             SET claimed_at = now()
-           FROM unnest($1::uuid[], $2::uuid[], $3::uuid[])
-                AS claim(job_id, claim_token, owner_id)
-          WHERE j.job_id = claim.job_id
-            AND j.claim_token = claim.claim_token
-            AND j.owner_id = claim.owner_id
-            AND j.status = 'processing'",
+           FROM (SELECT held.job_id
+                   FROM proxiima_core.embedding_jobs held
+                   JOIN unnest($1::uuid[], $2::uuid[], $3::uuid[])
+                        AS claim(job_id, claim_token, owner_id)
+                     ON held.job_id = claim.job_id
+                    AND held.claim_token = claim.claim_token
+                    AND held.owner_id = claim.owner_id
+                  WHERE held.status = 'processing'
+                    FOR UPDATE OF held SKIP LOCKED) AS held
+          WHERE j.job_id = held.job_id",
     )
     .bind(&job_ids)
     .bind(&claim_tokens)
@@ -632,8 +680,8 @@ pub async fn release_embedding_jobs_on_connection(
 }
 
 /// Return attempted jobs the provider failed for a retryable cause to
-/// `pending`, each at a new queue position behind every job queued before
-/// it, in claim order. `error` is kept on the row.
+/// `pending`, each at a new queue position behind every job that is not
+/// deferred and those deferred before it, in claim order. `error` is kept on the row.
 ///
 /// # Errors
 ///
@@ -654,6 +702,7 @@ async fn exit_claims(
     exit: ClaimExit,
     error: &str,
 ) -> Result<(), StorageError> {
+    lock_claimed_jobs(pool, claims).await?;
     for claim in claims {
         exit_claim(&mut *pool, claim, exit, error).await?;
     }

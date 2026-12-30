@@ -110,7 +110,7 @@ See [`Proxiima.Transport`](ledger.md#transport) for listener and MCP defaults.
 | PROXIIMA_EMBED_MATRYOSHKA | nested-prefix request switch | Matryoshka model | boolean | `false` |
 | PROXIIMA_EMBED_MAX_INPUT_CHARS | embedding input ceiling in characters, at least 4095 | provider input tuning | integer | `16384` |
 | PROXIIMA_EMBED_QUERY_INSTRUCTION | template every search query is embedded in; holds `{query}`, and `\n` is a newline | instruction-tuned model | text |  |
-| PROXIIMA_RERANK_BASE_URL | server that ranks what `core_recall` found a second time, at `/rerank`; it is sent the question and a passage of each found text, a message with the lines around it, of every space the caller reads and of Goals shared with them; redirects are refused | a reranking model is served | URL |  |
+| PROXIIMA_RERANK_BASE_URL | experimental: server that ranks what `core_recall` found a second time, at `/rerank`; it is sent the question and a passage of each found text, a message with the lines around it, of every space the caller reads and of Goals shared with them; redirects are refused | a reranking model is served | URL |  |
 | PROXIIMA_RERANK_MODEL | reranking model | with `PROXIIMA_RERANK_BASE_URL` | text |  |
 | PROXIIMA_RERANK_API_KEY | reranking bearer | hosted reranking endpoint | secret |  |
 | OTEL_EXPORTER_OTLP_ENDPOINT | metrics are exported over OTLP to this endpoint; the OpenTelemetry SDK reads it and the other standard `OTEL_EXPORTER_OTLP_*` variables from the process environment | export metrics | URL |  |

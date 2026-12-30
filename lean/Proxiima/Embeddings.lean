@@ -314,7 +314,7 @@ def diagnosticClaimAge : JobState → Bool
   | .processing => true
   | .pending | .failed | .failedPermanent => false
 
-/-- Events on a token-fenced processing claim; a deferral also queues the job behind the jobs queued before it. -/
+/-- Events on a token-fenced processing claim; the newest memory's pending jobs are claimed first, and a deferral queues the job behind all others that wait. -/
 inductive ClaimEvent where
   | renew | finish | retryableFailure | permanentFailure | release | defer | expire
   deriving DecidableEq

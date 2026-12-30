@@ -4947,7 +4947,7 @@ stateDiagram-v2
 - queued
 - failed
 
-**Claim event**: Events on a token-fenced processing claim; a deferral also queues the job behind the jobs queued before it.
+**Claim event**: Events on a token-fenced processing claim; the newest memory's pending jobs are claimed first, and a deferral queues the job behind all others that wait.
 
 - renew
 - finish

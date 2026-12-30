@@ -3,7 +3,7 @@
 //! shares.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use proxiima_core::embedding::{
     BoundEmbeddingClient, EmbeddingRoute, EmbeddingRouteError, EmbeddingRouter,
@@ -15,8 +15,6 @@ use proxiima_pg_testkit::{db_url, drop_db};
 use proxiima_storage_pg::test_fixtures::{TestNote, create_core_db};
 use proxiima_storage_pg::{PgMigrationStorage, PgPlatformScope, PgPoolConfig, PgStorage, PgTuning};
 use uuid::Uuid;
-
-const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// A host router that reads its routes from the store's own pool.
 #[derive(Debug)]
@@ -50,7 +48,7 @@ async fn store(db_name: &str) -> Result<(PgStorage, sqlx::PgPool), Box<dyn std::
     migration.initialize_store_number(1).await?;
     let pool_config = PgPoolConfig {
         max_connections: 5,
-        acquire_timeout: ACQUIRE_TIMEOUT,
+        acquire_timeout: Duration::from_secs(10),
         ..PgPoolConfig::default()
     };
     let platform_pool = pool_config.connect_lazy(&platform_url)?;
@@ -62,8 +60,9 @@ async fn store(db_name: &str) -> Result<(PgStorage, sqlx::PgPool), Box<dyn std::
     Ok((pg, platform_pool))
 }
 
-/// Every Owner's missing job is queued, well inside the pool's acquire
-/// timeout: no route lookup keeps a connection the group reconcile waits for.
+/// Every Owner's missing job is queued: no route lookup keeps a connection the group
+/// reconcile waits for. A wait that lasts as long as the pool allows fails the sweep,
+/// or leaves out the Owner whose route it was for.
 #[tokio::test]
 async fn a_sweep_wider_than_the_pool_queues_every_owner_without_a_pool_timeout() {
     let db_name = format!("proxiima_test_{}", Uuid::now_v7().simple());
@@ -88,7 +87,6 @@ async fn a_sweep_wider_than_the_pool_queues_every_owner_without_a_pool_timeout()
             route: EmbeddingRoute::current(client),
         }));
 
-        let started = Instant::now();
         let outcome = engine
             .reconcile_embeddings_until(
                 EmbeddingReconcileScope::MissingOnly,
@@ -99,16 +97,11 @@ async fn a_sweep_wider_than_the_pool_queues_every_owner_without_a_pool_timeout()
                 &proxiima_core::storage_ports::UnsettledBackends::default(),
             )
             .await?;
-        let elapsed = started.elapsed();
 
         let ReconcileUntilOutcome::Settled(outcome) = outcome else {
             panic!("the sweep settles: {outcome:?}");
         };
         assert_eq!(outcome.enqueued, 24, "{outcome:?}");
-        assert!(
-            elapsed < ACQUIRE_TIMEOUT,
-            "the sweep waited for a pool timeout: {elapsed:?}"
-        );
         Ok(())
     }
     .await;

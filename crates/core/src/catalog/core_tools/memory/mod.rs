@@ -58,8 +58,7 @@ pub(super) fn model_id_doc() -> String {
 pub(super) const IF_HEAD_DOC: &str =
     "With `supersedes`: fails with `head_moved` unless it names the head.";
 const LANGUAGE_DOC: &str = "Lexical search (PostgreSQL config, ISO, BCP-47 or `auto`). DB default if omitted or uncertain.";
-const OBSERVED_AT_DOC: &str =
-    "When it happened, if earlier (yesterday, on Tuesday, 3 November): RFC3339. Defaults to now.";
+const OBSERVED_AT_DOC: &str = "When it happened, if earlier (yesterday, on Tuesday, 3 November): day or RFC3339. Omit for now.";
 const SAID_AT_DOC: &str = "When it was said, also if just now: RFC3339. Omit if unknown.";
 const WORKING_GOAL_DOC: &str = "Goal handle for collaboration. Excludes `space`.";
 const SPACE_DOC: &str = "Space key from core_memory_spaces. Defaults to current.";

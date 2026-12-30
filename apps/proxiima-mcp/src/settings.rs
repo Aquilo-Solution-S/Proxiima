@@ -53,7 +53,7 @@ proxiima::settings! {
         when_needed: "instruction-tuned model",
     }
     PROXIIMA_RERANK_BASE_URL: Url {
-        purpose: "server that ranks what `core_recall` found a second time, at `/rerank`; it is sent the question and a passage of each found text, a message with the lines around it, of every space the caller reads and of Goals shared with them; redirects are refused",
+        purpose: "experimental: server that ranks what `core_recall` found a second time, at `/rerank`; it is sent the question and a passage of each found text, a message with the lines around it, of every space the caller reads and of Goals shared with them; redirects are refused",
         when_needed: "a reranking model is served",
     }
     PROXIIMA_RERANK_MODEL: Text {
