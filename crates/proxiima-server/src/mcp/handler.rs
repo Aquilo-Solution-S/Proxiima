@@ -959,7 +959,7 @@ fn version_conflict_data(conflict: &ProtocolError) -> serde_json::Value {
 
 fn generic_internal_error(err: impl std::fmt::Display) -> ErrorData {
     tracing::error!(error = %err, "mcp internal error");
-    ErrorData::internal_error("internal server error", None)
+    ErrorData::internal_error(ToolError::INTERNAL_FAULT, None)
 }
 
 fn structured_tool_output(
@@ -968,7 +968,7 @@ fn structured_tool_output(
 ) -> Result<(serde_json::Value, String), ErrorData> {
     if !output.is_object() {
         tracing::error!(tool = %tool_name, "mcp tool output must be a JSON object");
-        return Err(ErrorData::internal_error("internal server error", None));
+        return Err(ErrorData::internal_error(ToolError::INTERNAL_FAULT, None));
     }
     let text = serde_json::to_string(&output).map_err(generic_internal_error)?;
     Ok((output, text))

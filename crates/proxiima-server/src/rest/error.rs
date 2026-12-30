@@ -5,7 +5,7 @@
 //!
 //! - `detail` is [`ToolError::client_message`], never `Display` and never
 //!   a formatted source chain. That single call is what keeps an
-//!   internal-kind error redacted to `internal server error` before the HTTP
+//!   internal-kind error redacted to `ToolError::INTERNAL_FAULT` before the HTTP
 //!   layer can see the storage DSN inside it, and what lets `Unavailable`
 //!   through verbatim because it is a caller-actionable precondition.
 //! - The status map matches on **variants**, exhaustively, with no wildcard

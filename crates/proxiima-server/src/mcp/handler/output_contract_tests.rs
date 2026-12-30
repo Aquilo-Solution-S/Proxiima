@@ -188,7 +188,7 @@ fn nonobject_tool_output_is_redacted_and_logs_only_the_tool_name() {
             structured_tool_output("host_shapes", output).expect_err("non-object output refused")
         });
         assert_eq!(error.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
-        assert_eq!(error.message, "internal server error");
+        assert_eq!(error.message, proxiima_core::ToolError::INTERNAL_FAULT);
         assert!(error.data.is_none());
         let events = logs.0.lock().unwrap();
         assert!(

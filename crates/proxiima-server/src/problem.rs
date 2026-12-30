@@ -140,7 +140,7 @@ impl Problem {
             ProblemStatus::SERVICE_UNAVAILABLE,
             "auth-unavailable",
             "Authentication temporarily unavailable",
-            "retry with the same bearer token",
+            "access could not be checked just now. Make the same call once more.",
             instance,
         )
     }

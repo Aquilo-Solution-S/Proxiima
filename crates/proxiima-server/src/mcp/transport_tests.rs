@@ -1643,7 +1643,10 @@ async fn tools_call_refuses_host_nonobject_outputs_and_preserves_object_outputs(
         } else {
             assert!(message.get("result").is_none(), "{message}");
             assert_eq!(message["error"]["code"], -32603);
-            assert_eq!(message["error"]["message"], "internal server error");
+            assert_eq!(
+                message["error"]["message"],
+                proxiima_core::ToolError::INTERNAL_FAULT
+            );
             assert!(message["error"].get("data").is_none());
             assert!(!message.to_string().contains("private-output"));
         }
@@ -3681,7 +3684,8 @@ async fn host_read_cannot_claim_reserved_or_invalid_content_uri_over_mcp() {
         assert!(reply.get("result").is_none(), "{uri}: {reply}");
         assert_eq!(reply["error"]["code"], -32603, "{uri}: {reply}");
         assert_eq!(
-            reply["error"]["message"], "internal server error",
+            reply["error"]["message"],
+            proxiima_core::ToolError::INTERNAL_FAULT,
             "{uri}: {reply}"
         );
     }
@@ -3713,7 +3717,8 @@ async fn structured_with_links_validates_link_uris_and_allows_substrate_links_ov
     assert!(bad_reply.get("result").is_none(), "{bad_reply}");
     assert_eq!(bad_reply["error"]["code"], -32603, "{bad_reply}");
     assert_eq!(
-        bad_reply["error"]["message"], "internal server error",
+        bad_reply["error"]["message"],
+        proxiima_core::ToolError::INTERNAL_FAULT,
         "{bad_reply}"
     );
 

@@ -290,7 +290,7 @@ mod tests {
             "the internal diagnostic must retain enough context for server logs: {err:?}",
         );
         assert_eq!(err.kind(), ToolErrorKind::Internal);
-        assert_eq!(err.client_message(), "internal server error");
+        assert_eq!(err.client_message(), ToolError::INTERNAL_FAULT);
     }
 
     #[test]
@@ -303,7 +303,7 @@ mod tests {
             let error = serialize_tool_output(output)
                 .expect_err("a typed output cannot emit a nonobject structured result");
             assert_eq!(error.kind(), ToolErrorKind::Internal);
-            assert_eq!(error.client_message(), "internal server error");
+            assert_eq!(error.client_message(), ToolError::INTERNAL_FAULT);
             assert!(matches!(error, ToolError::Other(ref message)
                 if message == "tool output must serialize to a JSON object"));
         }

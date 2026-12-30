@@ -775,7 +775,7 @@ fn tool_output_serialization_errors_are_internal_and_redacted() {
         "serialize tool output: fixture secret from output serializer".into(),
     ));
     assert_eq!(err.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
-    assert_eq!(err.message, "internal server error");
+    assert_eq!(err.message, ToolError::INTERNAL_FAULT);
     assert!(!err.message.contains("fixture secret"));
 }
 

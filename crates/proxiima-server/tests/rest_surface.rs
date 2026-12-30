@@ -422,7 +422,10 @@ async fn rest_refuses_nonobject_outputs_introduced_by_request_behaviors() {
             answer.header(header::CACHE_CONTROL),
             Some("private, no-store")
         );
-        assert_eq!(answer.json()["detail"], "internal server error");
+        assert_eq!(
+            answer.json()["detail"],
+            proxiima_core::ToolError::INTERNAL_FAULT
+        );
         assert!(!String::from_utf8_lossy(&answer.body).contains("private-output"));
     }
 }

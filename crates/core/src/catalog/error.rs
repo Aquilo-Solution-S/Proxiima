@@ -169,6 +169,14 @@ impl ToolError {
         }
     }
 
+    /// All that a caller hears of a fault of the server; its log has the rest.
+    /// Most are over by the next call, as a database connection that was just
+    /// lost is, and a small model gives its whole task up unless it is told to
+    /// call again. A write may have been stored before its answer was lost, and
+    /// only its `idempotency_key` keeps a repeat from storing it twice.
+    pub const INTERNAL_FAULT: &str = "internal server error. Make the same call once more; \
+         for a write without an `idempotency_key`, first look whether it was stored.";
+
     #[must_use]
     pub fn client_message(&self) -> String {
         if let Self::NotAuthorized(name) = self {
@@ -184,7 +192,7 @@ impl ToolError {
             | ToolErrorKind::CapacityExhausted
             // Verbatim: names the store number and nothing from the port.
             | ToolErrorKind::StoreUnavailable => self.to_string(),
-            ToolErrorKind::Internal => "internal server error".to_string(),
+            ToolErrorKind::Internal => Self::INTERNAL_FAULT.to_string(),
         }
     }
 }
@@ -221,7 +229,7 @@ mod tests {
             err.client_message(),
             "semantic search unavailable: no embedding client is configured for this host"
         );
-        assert_ne!(err.client_message(), "internal server error");
+        assert_ne!(err.client_message(), ToolError::INTERNAL_FAULT);
     }
 
     /// The other four refusals keep the classes they already had, so the
@@ -275,6 +283,6 @@ mod tests {
         let unavailable = ToolError::Unavailable("semantic search unavailable".into());
         assert_eq!(unavailable.kind(), ToolErrorKind::InvalidRequest);
         assert_eq!(unavailable.client_message(), "semantic search unavailable");
-        assert_ne!(unavailable.client_message(), "internal server error");
+        assert_ne!(unavailable.client_message(), ToolError::INTERNAL_FAULT);
     }
 }

@@ -24,7 +24,7 @@ use crate::error::BlobError;
 /// Config/S3/database faults are infrastructure unavailability; state
 /// violations (missing/expired upload, invalid input) are caller-fixable
 /// `ConstraintViolation`s, which the MCP error mapper surfaces verbatim
-/// instead of redacting to "internal server error". `Denied` is NOT
+/// instead of redacting to `ToolError::INTERNAL_FAULT`. `Denied` is NOT
 /// caller-fixable model input: the storage taxonomy has no forbidden
 /// class, so it lands in `ConstraintViolation` only as a defense-in-depth
 /// backstop — `core_upload` gates the same owner authority before the

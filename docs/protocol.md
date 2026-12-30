@@ -852,7 +852,11 @@ negotiated MCP revision controls wire error-code compatibility. Internal errors
 redact source chains and credentials. No PostgreSQL or driver sentence reaches
 a caller: a constraint refusal names the constraint and its SQLSTATE, a core
 SQL refusal or backstop keeps core's own sentence, any other database fault
-only its SQLSTATE, and the server logs the full error.
+only its SQLSTATE, and the server logs the full error. An internal error asks the
+caller to make the same call once more, since most are over by then, such as a
+lost database connection. A write that failed so is hardly ever stored. Where it
+is, its `idempotency_key` keeps the repeat from storing it twice, as
+[Writes](#writes) describes; for one without a key the answer says to look first.
 
 PostgreSQL stores U+0000 in neither `text` nor `jsonb`. A tool argument
 holding it in any string or key is refused as invalid input naming the string's

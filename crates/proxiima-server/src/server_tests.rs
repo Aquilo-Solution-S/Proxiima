@@ -133,7 +133,7 @@ async fn direct_host_tool_calls_require_object_outputs() {
             };
             assert!(matches!(&error, ToolError::Other(_)));
             assert_eq!(error.kind(), ToolErrorKind::Internal);
-            assert_eq!(error.client_message(), "internal server error");
+            assert_eq!(error.client_message(), ToolError::INTERNAL_FAULT);
             assert!(!error.to_string().contains("private-output"));
         }
     }
@@ -1606,7 +1606,7 @@ async fn a_listed_entry_cannot_replace_a_call_service() {
         panic!("a colliding entry service must be an internal error: {result:?}");
     };
     assert_eq!(error.kind(), ToolErrorKind::Internal);
-    assert_eq!(error.client_message(), "internal server error");
+    assert_eq!(error.client_message(), ToolError::INTERNAL_FAULT);
 }
 
 fn without_output_schema() -> HostTool {
@@ -1669,7 +1669,7 @@ async fn replies_are_checked_where_they_leave_the_behaviors() {
         panic!("expected an internal tool error, got {error:?}");
     };
     assert_eq!(error.kind(), ToolErrorKind::Internal);
-    assert_eq!(error.client_message(), "internal server error");
+    assert_eq!(error.client_message(), ToolError::INTERNAL_FAULT);
 
     // A failure is the host's own content: delivered as built, schema or no.
     let (server, _) = scripted(Ok(vec![host_tool("host_out", READ)]), failure.clone());
@@ -1774,7 +1774,7 @@ async fn a_structured_failure_is_refused_from_a_tool_with_an_output_schema() {
         panic!("expected an internal tool error, got {error:?}");
     };
     assert_eq!(error.kind(), ToolErrorKind::Internal);
-    assert_eq!(error.client_message(), "internal server error");
+    assert_eq!(error.client_message(), ToolError::INTERNAL_FAULT);
 }
 
 /// A behavior that answers content for every call.
