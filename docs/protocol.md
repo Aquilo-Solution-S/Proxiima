@@ -465,6 +465,11 @@ They share the places one wording has, so the answer grows no longer. The relate
 memories and later turns below belong to the first ones of that order. Without a
 `query` the other words are the query.
 
+An answer of `core_recall` to a question ends with `before_you_answer` where the
+caller may store a note and `kind` is omitted or `Fact`: a sentence that asks the
+agent to store what the user has just said and no hit holds. A program can
+ignore it. The answers of other homes bring none of their own.
+
 A talk that changed a matter often shares no words with the question, only with
 the talk that settled it first. So a recall asks once more with the words of the
 best turn it found, in that turn's space, and adds at most

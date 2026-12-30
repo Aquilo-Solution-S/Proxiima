@@ -82,6 +82,84 @@ async fn a_recall_shows_the_start_of_what_each_memory_says() {
     result.expect("a recall shows the start of each memory's text");
 }
 
+/// An agent asks first and, finding nothing, answers and lets the news go. So the
+/// answer to a question ends with what is left to do, for whoever may do it.
+#[tokio::test]
+async fn an_answered_question_asks_for_what_is_not_stored_yet() {
+    let env = Env::new("proxiima_recall_store_what_is_new")
+        .await
+        .expect("PG required for tests");
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let kiln = handle_of(
+            &env.call(
+                "core_remember",
+                serde_json::json!({"title": "Kiln", "body": "The kiln takes nine hours."}),
+            )
+            .await?,
+        )?;
+        let asked = serde_json::json!({"query": "How long does the kiln take?"});
+        let found = env.call("core_recall", asked.clone()).await?;
+        assert_eq!(found["sketches"][0]["handle"], kiln.as_str(), "{found}");
+        let other_words = serde_json::json!({"other_words": "Who feeds the cat?"});
+        let nothing = env.call("core_recall", other_words).await?;
+        assert_eq!(nothing["sketches"], serde_json::json!([]), "{nothing}");
+        for answer in [&found, &nothing] {
+            assert_eq!(
+                answer["before_you_answer"],
+                "What the user has just told you and no hit here holds is still to be stored: \
+                 store what will still hold after this task with core_remember (a decision with \
+                 core_decide), before you answer. What changes a stored note or decision names it \
+                 in `supersedes`; what a hit already says is not stored again.",
+                "{answer}"
+            );
+        }
+        let notes_only = host_authz(&env.owner, palette_of(&["core_recall", "core_remember"]));
+        let answer = env
+            .call_as_member(env.owner, &notes_only, "core_recall", asked.clone())
+            .await?;
+        assert_eq!(
+            answer["before_you_answer"],
+            "What the user has just told you and no hit here holds is still to be stored: store \
+             what will still hold after this task with core_remember, before you answer. What \
+             changes a stored note names it in `supersedes`; what a hit already says is not \
+             stored again.",
+            "{answer}"
+        );
+
+        let group = OwnerId::from(GroupId::new(Uuid::now_v7()));
+        let user = env.owner.as_user();
+        let guest = AuthzContext::for_subject_with_role(
+            user,
+            [(group, Role::viewer())],
+            AuthPath::HostBearer,
+        );
+        let guest = verified(guest.narrowed_to_owner(group).ok_or("a guest's session")?);
+        let asks_only = host_authz(&env.owner, palette_of(&["core_recall"]));
+        let silent = [
+            // No question, so no message that brought one, or one about Goals.
+            env.call("core_recall", serde_json::json!({"subjects": [kiln]}))
+                .await?,
+            env.call(
+                "core_recall",
+                serde_json::json!({"query": "kiln", "kind": "Goal"}),
+            )
+            .await?,
+            // The token lacks the tool, or the session a space to write to.
+            env.call_as_member(env.owner, &asks_only, "core_recall", asked.clone())
+                .await?,
+            env.call_as_member(group, &guest, "core_recall", asked)
+                .await?,
+        ];
+        for answer in silent {
+            assert_eq!(answer.get("before_you_answer"), None, "{answer}");
+        }
+        Ok(())
+    }
+    .await;
+    env.shutdown().await;
+    result.expect("a recall asks for what is not stored yet");
+}
+
 #[tokio::test]
 async fn recall_preserves_question_rank_order_when_capped() {
     let split_db = clone_split_core_db("proxiima_recall_question_rank")

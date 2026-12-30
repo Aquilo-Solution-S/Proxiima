@@ -86,14 +86,16 @@ pub trait RequestBehavior: Send + Sync + std::fmt::Debug {
     /// Only narrows. A tool is listed when the palette, the owner role and
     /// every behavior allow it, so `true` never lists a tool the other
     /// filters hide, and a dispatcher is listed when one of its actions is
-    /// visible. Only a listing asks: the call path never does, so a
-    /// behavior that hides a tool still refuses its call in [`Self::handle`],
-    /// where the arguments are known.
+    /// visible. It lets no call through and refuses none, so a behavior that
+    /// hides a tool still refuses its call in [`Self::handle`], where the
+    /// arguments are known.
     ///
     /// `proxiima://memories/forgotten` asks it too: it lists nothing for a
     /// caller who may not see `core_restore`. A behavior that shows
     /// `core_restore` and refuses its calls in [`Self::handle`] refuses this
     /// resource there too, or its caller reads what they may not restore.
+    /// `core_recall` asks it too, before its answer names `core_remember` and
+    /// `core_decide`.
     fn visible(&self, _ctx: &ToolCtx, _tool: &ToolDescriptorView<'_>) -> bool {
         true
     }

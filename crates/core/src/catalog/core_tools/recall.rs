@@ -135,6 +135,12 @@ pub struct RecallOutput {
     /// question asked this store only. Absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inventory_unanswered: Option<bool>,
+    /// What is left to do with the message that brought the question: store what
+    /// it tells and no hit holds. A small agent asks first and, when it finds
+    /// nothing, answers and lets the news go. Absent without a question, where
+    /// `kind` asks for no Facts, and for a caller who may not store a note.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_you_answer: Option<String>,
 }
 
 impl RecallOutput {
@@ -147,6 +153,7 @@ impl RecallOutput {
             degraded_to_lexical: false,
             unanswered: None,
             inventory_unanswered: None,
+            before_you_answer: None,
         }
     }
 }
@@ -441,6 +448,10 @@ async fn recall(ctx: ToolCtx, args: RecallArgs) -> Result<RecallOutput, ToolErro
     };
     let (mut answer, there) = futures::future::try_join(here, async { Ok(there.await) }).await?;
     answer.inventory_unanswered = stores.inventory_unanswered.then_some(true);
+    let of_facts = matches!(args.kind, None | Some(EntityKind::Fact));
+    if question.is_some() && of_facts {
+        answer.before_you_answer = store_what_is_new(&ctx);
+    }
     if let Some((answered, unanswered)) = there {
         answer.add(answered.into_iter().map(|(_, found)| found).collect());
         let unanswered = unanswered.into_iter();
@@ -448,6 +459,30 @@ async fn recall(ctx: ToolCtx, args: RecallArgs) -> Result<RecallOutput, ToolErro
         answer.unanswered = Some(unanswered.collect());
     }
     Ok(answer)
+}
+
+/// `RecallOutput::before_you_answer` for `ctx`, which names a tool where the
+/// caller's listing does: one that writes to a space the call names needs any
+/// that takes a write, `core_decide` the caller's own.
+fn store_what_is_new(ctx: &ToolCtx) -> Option<String> {
+    let authz = ctx.authz();
+    let decides = ctx.may_call(protocol_tool::CORE_DECIDE)
+        && authz.own_space().is_some_and(crate::OwnSpace::is_writable);
+    let (decision, revised) = if decides {
+        (" (a decision with core_decide)", "note or decision")
+    } else {
+        ("", "note")
+    };
+    let stores = ctx.may_call(protocol_tool::CORE_REMEMBER)
+        && !authz.writable_owners(MemoryKind::Fact).is_empty();
+    stores.then(|| {
+        format!(
+            "What the user has just told you and no hit here holds is still to be stored: store \
+             what will still hold after this task with core_remember{decision}, before you \
+             answer. What changes a stored {revised} names it in `supersedes`; what a hit already \
+             says is not stored again."
+        )
+    })
 }
 
 /// The question of a recall in the wordings it is given in.
@@ -1894,14 +1929,7 @@ mod wire_tests {
             serde_json::json!("string")
         );
 
-        let empty = RecallOutput {
-            space: "current".into(),
-            sketches: Vec::new(),
-            conversations: None,
-            degraded_to_lexical: false,
-            unanswered: None,
-            inventory_unanswered: None,
-        };
+        let empty = RecallOutput::empty("current".into());
         let wire = serde_json::to_value(&empty).expect("serializes");
         assert_eq!(
             wire,
