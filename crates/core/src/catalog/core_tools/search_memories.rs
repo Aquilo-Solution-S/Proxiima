@@ -1559,7 +1559,7 @@ async fn resolve_or_resume_local_plan(
         (None, _) | (Some(_), false) => {
             let lanes = crate::stage_timing::timed(
                 "search_planning",
-                embed_owner_routes(mode, query, routed),
+                embed_owner_routes(ctx, mode, query, routed),
             )
             .instrument(span.clone())
             .await?;
@@ -2191,6 +2191,7 @@ async fn resolve_owner_routes(
 /// left spaces out (`left_out`), so the person still learns which spaces
 /// were not covered; Hybrid degrades just that Owner.
 async fn embed_owner_routes(
+    ctx: &ToolCtx,
     requested: SearchMode,
     query: Option<&str>,
     RoutedSpaces { plans, left_out }: RoutedSpaces,
@@ -2225,10 +2226,13 @@ async fn embed_owner_routes(
                 })
         }));
     }
+    // One deadline for all: a search of many spaces waits no longer.
+    let until =
+        tokio::time::Instant::now() + ctx.engine().embedding_runtime_policy().query_timeout();
     let embedded = per_space(
         clients
             .iter()
-            .map(|(client, _)| embed_query_for_search(client, query))
+            .map(|(client, _)| embed_query_for_search(client, query, until))
             .collect::<Vec<_>>(),
     )
     .await;
@@ -2284,7 +2288,7 @@ async fn plan_owner_lanes(
     spaces: Vec<ResolvedMemorySpace>,
 ) -> Result<Vec<OwnerLane>, ToolError> {
     let routed = resolve_owner_routes(ctx, requested, query, spaces, false, false).await?;
-    embed_owner_routes(requested, query, routed).await
+    embed_owner_routes(ctx, requested, query, routed).await
 }
 
 /// Freeze page one's statements into a continuation plan's body.
@@ -3397,18 +3401,24 @@ fn weight_for_effective_mode(requested: Option<f32>, effective: SearchMode) -> O
     requested.filter(|_| matches!(effective, SearchMode::Hybrid))
 }
 
-/// Embed the query in `embed`'s space, mapping provider failure to a
-/// caller-actionable message. The caller decides whether that message
+/// Embed the query in `embed`'s space, mapping provider failure, and no
+/// answer by `until`, to a caller-actionable message. The caller decides whether that message
 /// hard-fails (pure Semantic) or degrades the Owner to lexical (Hybrid).
 async fn embed_query_for_search(
     embed: &BoundEmbeddingClient,
     query: &str,
+    until: tokio::time::Instant,
 ) -> Result<crate::SpaceVector, String> {
     use tracing::Instrument as _;
-    crate::stage_timing::timed(
-        "query_embedding",
-        embed.embed_query(query, crate::embedding::QueryTask::DEFAULT),
-    )
+    crate::stage_timing::timed("query_embedding", async {
+        tokio::select! {
+            biased; // the deadline first: a call whose turn comes later is given up
+            () = tokio::time::sleep_until(until) => {
+                Err(crate::embedding::LlmError::retryable("a search waits no longer"))
+            }
+            vector = embed.embed_query(query, crate::embedding::QueryTask::DEFAULT) => vector,
+        }
+    })
     .instrument(
         tracing::debug_span!(target: "proxiima::stage_timing", "query_embedding", work = "query"),
     )

@@ -434,13 +434,18 @@ their old bindings are no longer active. Healthy clients continue draining.
 The engine does not queue provider calls: the provider queues or refuses what
 exceeds its capacity, and a 429 or 503 backs the client off. A drain pass sends
 up to `PROXIIMA_EMBED_DRAIN_CONCURRENCY` batches at once (default 1), and each batch sends its Owners' calls at once. A search
-embeds its query through the explicit query operation as soon as it is asked;
-the HTTP adapter marks it with `x-proxiima-embedding-purpose: search`, and
-ordinary single and batch operations send no purpose header. A search passes a
+embeds its query through the explicit query operation as soon as it is asked,
+at up to 8 providers at once ([`laneConcurrency`](ledger.md#search)) where its
+spaces have more; the HTTP adapter marks it with
+`x-proxiima-embedding-purpose: search`, and ordinary single and batch operations send no purpose header. A search passes a
 backoff that indexing published, and its own transient failure goes back to
 the search without backing the client off. A configuration pause stops both.
 A call already in flight can finish, but its success cannot clear a newer
-refusal. The request deadline covers the provider call.
+refusal. The request deadline covers the provider call. A search waits for
+the vector of its words that long too, but at most 10 seconds
+([`querySecondsMax`](ledger.md#embeddings)). After that it goes on as when the
+provider refuses: a hybrid search and a recall answer by words and say so. A
+router client gives a route lookup at most 10 seconds as well.
 
 `proxiima::serve` and `RunningProxiima::until_shutdown_signal` drain on
 SIGTERM/SIGINT: readiness fails, listeners stop accepting, requests and streams

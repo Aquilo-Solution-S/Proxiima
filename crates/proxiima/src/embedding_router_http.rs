@@ -69,6 +69,11 @@ const ROUTE_BODY_BYTES: usize = proxiima_core::ledger!(Proxiima.Embeddings.route
 /// could never be recorded and would block every lower revision once kept.
 pub const MAX_ROUTE_REVISION: u64 = i64::MAX.unsigned_abs();
 
+/// The longest a lookup may take, waiting for a gateway slot included. A search
+/// and a write wait for it.
+const ROUTE_LOOKUP_TIMEOUT: Duration =
+    Duration::from_secs(proxiima_core::ledger!(Proxiima.Embeddings.routeSecondsMax));
+
 /// How many lookups one route call starts when an invalidation keeps
 /// superseding the lookup under way, before it gives up.
 const ROUTE_LOOKUP_ATTEMPTS: usize = 4;
@@ -84,7 +89,8 @@ pub struct EmbeddingRouterConfig {
     pub base_url: String,
     /// Sent as the bearer token on every route lookup and embedding call.
     pub bearer_token: Option<String>,
-    /// Bounds each route lookup and each embedding call.
+    /// Bounds each embedding call, and each route lookup where it is shorter
+    /// than `Proxiima.Embeddings.routeSecondsMax`.
     pub timeout: Duration,
     /// How long a route answer is reused; zero asks the gateway every time.
     pub cache_ttl: Duration,
@@ -427,6 +433,7 @@ impl EmbeddingRouterClient {
         let fetch = tokio::spawn(Arc::clone(&self.inner).admit_and_fetch(
             *owner,
             id,
+            deadline,
             Arc::clone(&abandoned),
             Arc::clone(&invalidated),
         ))
@@ -755,12 +762,13 @@ impl Drop for FinishGuard {
     }
 }
 
+/// When a lookup that starts now is given up.
 fn lookup_deadline(
     timeout: Duration,
     owner: &OwnerId,
 ) -> Result<tokio::time::Instant, EmbeddingRouteError> {
     tokio::time::Instant::now()
-        .checked_add(timeout)
+        .checked_add(timeout.min(ROUTE_LOOKUP_TIMEOUT))
         .ok_or_else(|| {
             EmbeddingRouteError::new(format!(
                 "embedding route for {owner}: lookup timeout overflows monotonic clock"
@@ -778,12 +786,14 @@ impl Inner {
 
     /// Wait for one in-flight gateway slot (exiting immediately if all callers
     /// cancel or an invalidation supersedes the lookup before admission) and
-    /// then run [`Self::fetch`] while holding the permit until completion,
-    /// sharing one wall-clock deadline across admission and the HTTP exchange.
+    /// then run [`Self::fetch`] while holding the permit until completion. The
+    /// `deadline` of the caller that began it ends both, also when that caller
+    /// is gone by then.
     async fn admit_and_fetch(
         self: Arc<Self>,
         owner: OwnerId,
         fetch_id: u64,
+        deadline: tokio::time::Instant,
         abandoned: Arc<tokio::sync::Notify>,
         invalidated: Arc<tokio::sync::Notify>,
     ) -> Result<Fetched, EmbeddingRouteError> {
@@ -793,7 +803,6 @@ impl Inner {
             fetch_id,
             armed: true,
         };
-        let deadline = lookup_deadline(self.config.timeout, &owner)?;
         let permit = {
             let abandoned_notified = abandoned.notified();
             tokio::pin!(abandoned_notified);
@@ -1263,6 +1272,18 @@ mod tests {
 
     fn owner(n: u128) -> OwnerId {
         OwnerId::new(uuid::Uuid::from_u128(n))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lookup_does_not_take_as_long_as_an_embedding_call_may() {
+        let waits = |timeout| {
+            let deadline = lookup_deadline(timeout, &owner(1)).expect("deadline");
+            deadline - tokio::time::Instant::now()
+        };
+        let request = proxiima_core::embedding::DEFAULT_EMBED_REQUEST_TIMEOUT;
+        assert_eq!(waits(request), ROUTE_LOOKUP_TIMEOUT);
+        let shorter = Duration::from_secs(1);
+        assert_eq!(waits(shorter), shorter);
     }
 
     fn answer(revision: u64) -> Answer {

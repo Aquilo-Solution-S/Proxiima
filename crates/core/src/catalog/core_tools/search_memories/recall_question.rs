@@ -423,7 +423,7 @@ impl RecallQuestion<'_> {
         let only_share = resolve_owner_routes(ctx, MODE, query, only_share, true, false).await?;
         let mut revisions = route_revisions(&read.plans);
         revisions.extend(route_revisions(&only_share.plans));
-        let mut lanes = embed_owner_routes(MODE, query, read).await?;
+        let mut lanes = embed_owner_routes(ctx, MODE, query, read).await?;
         let goal_statements = statements(goal_lanes(owners, &lanes, only_share.plans));
         lanes.retain(|lane| asked(lane.space.owner));
         Ok(Routed {

@@ -367,7 +367,7 @@ async fn read_for(
     let mode = SearchMode::from(by);
     let routed = resolve_owner_routes(shared.ctx, mode, Some(&words), spaces, false, false).await?;
     let revisions = route_revisions(&routed.plans);
-    let asked = statements(embed_owner_routes(mode, Some(&words), routed).await?);
+    let asked = statements(embed_owner_routes(shared.ctx, mode, Some(&words), routed).await?);
 
     let args = SearchMemoriesArgs {
         mode: Some(by),

@@ -170,8 +170,9 @@ and the engine bounds its own per-space work with `laneConcurrency`.
 
 Each lookup or query holds a store connection or a gateway request for its whole
 duration, so without the bound a search over every space would claim as many as
-the reader has spaces. The results keep their order: the bound changes how long
-a search takes, never what it answers.
+the reader has spaces. The results keep their order. The bound changes how long
+a search takes. What it answers changes only where providers are so slow that
+some vectors do not come within the time a search waits for them.
 -/
 
 /-- The maximum number of search space selectors before deduplication. -/

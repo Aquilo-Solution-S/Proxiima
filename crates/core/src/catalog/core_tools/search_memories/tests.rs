@@ -1676,6 +1676,67 @@ async fn route_lookups_for_multiple_owners_run_concurrently() {
     assert_eq!(lanes.len(), 2);
 }
 
+/// A person waits for a search: with a provider that hangs it answers by words
+/// after `Proxiima.Embeddings.querySecondsMax`, long before the request timeout
+/// of the indexing worker, however many spaces and clients it asks. A vector that
+/// came by then counts, and a client whose turn comes later is not asked.
+#[tokio::test(start_paused = true)]
+async fn a_hanging_provider_holds_a_search_up_for_the_query_timeout() {
+    #[derive(Debug)]
+    struct Hangs;
+
+    #[async_trait::async_trait]
+    impl crate::embedding::EmbeddingClient for Hangs {
+        async fn embed(&self, _text: &str) -> Result<Vec<f32>, crate::embedding::LlmError> {
+            std::future::pending().await
+        }
+        fn model_id(&self) -> &'static str {
+            "hangs"
+        }
+        fn dim(&self) -> usize {
+            384
+        }
+    }
+
+    let spaces: Vec<_> = (1..=2 * super::LANE_CONCURRENCY as u128)
+        .map(|owner| lane(owner, None).space)
+        .collect();
+    let router = crate::test_fixtures::TestEmbeddingRouter::default();
+    let route = |space: usize, client: Arc<dyn crate::embedding::EmbeddingClient>| {
+        let client = crate::embedding::BoundEmbeddingClient::bind(client);
+        router.set_owner(spaces[space].owner, Some(client.expect("384 is a lane")));
+    };
+    let last = spaces.len() - 1;
+    let [in_time, late] = [(); 2].map(|()| Arc::new(RecordingEmbedding::default()));
+    route(0, in_time);
+    (1..last).for_each(|space| route(space, Arc::new(Hangs)));
+    route(last, late.clone());
+    let engine = crate::Engine::new_or_panic_for_tests(
+        crate::SpiiceRegistry::new().try_freeze().expect("freeze"),
+        crate::StoragePorts::rejecting_for_tests(),
+    )
+    .with_embedding_router(Arc::new(router));
+    let policy = engine.embedding_runtime_policy();
+    assert!(policy.query_timeout() < policy.request_timeout());
+    let own = spaces[0].owner;
+    let ctx = crate::test_fixtures::tool_ctx_on(
+        own,
+        crate::AuthzContext::for_subject(own.as_user(), crate::AuthPath::HostBearer),
+        Arc::new(engine),
+        SpiiceServices::default(),
+        ToolCaller::new("test", "test", "0"),
+    );
+    let asked = tokio::time::Instant::now();
+    let lanes = super::plan_owner_lanes(&ctx, SearchMode::Hybrid, Some("needle"), spaces)
+        .await
+        .expect("a hybrid search does without vectors");
+    assert_eq!(asked.elapsed(), policy.query_timeout());
+    assert!(matches!(lanes[0].arm, super::LaneArm::Hybrid { .. }));
+    let degraded = |lane: &OwnerLane| matches!(lane.arm, super::LaneArm::Degraded);
+    assert!(lanes[1..].iter().all(degraded));
+    assert!(late.0.lock().expect("recording").is_empty());
+}
+
 fn ranked_row(owner: u128, id: u128, score: f32) -> super::RankedMemoryOutput {
     use crate::verbs::query::{EntityKind, MemorySearchResult};
     let space = lane(owner, None).space;

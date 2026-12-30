@@ -5109,6 +5109,8 @@ stateDiagram-v2
 
 **request seconds max** = 3600: Longest request timeout in seconds.
 
+**query seconds max** = 10: Longest wait in seconds of a search for the vector of its words. A person waits for the answer, and a search by words needs none. A shorter request timeout of the host still counts.
+
 **batch size** = 32: Texts per provider batch when the host leaves it unset.
 
 **batch size max** = 1024: Maximum texts per provider batch.
@@ -5180,6 +5182,8 @@ stateDiagram-v2
 **query placeholder** = "{query}": The placeholder required and substituted by a query instruction.
 
 **query newline escape** = "\\\\n": The environment sequence expanded to a newline in the query template.
+
+**route seconds max** = 10: Longest wait in seconds of a router client for an Owner's route. A search, and a write, wait for the answer. A shorter request timeout of the client still counts.
 
 **route cache seconds** = 10: Seconds a router client reuses an Owner's route before it asks the router again.
 
@@ -12263,8 +12267,9 @@ and the engine bounds its own per-space work with `laneConcurrency`.
 
 Each lookup or query holds a store connection or a gateway request for its whole
 duration, so without the bound a search over every space would claim as many as
-the reader has spaces. The results keep their order: the bound changes how long
-a search takes, never what it answers.
+the reader has spaces. The results keep their order. The bound changes how long
+a search takes. What it answers changes only where providers are so slow that
+some vectors do not come within the time a search waits for them.
 
 **Requested order**: Which order the caller requested, if any.
 

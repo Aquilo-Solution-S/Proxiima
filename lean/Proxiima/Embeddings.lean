@@ -8,6 +8,8 @@ namespace Proxiima.Embeddings
 def requestSeconds : Nat := 120
 /-- Longest request timeout in seconds. -/
 def requestSecondsMax : Nat := 3600
+/-- Longest wait in seconds of a search for the vector of its words. A person waits for the answer, and a search by words needs none. A shorter request timeout of the host still counts. -/
+def querySecondsMax : Nat := 10
 /-- Texts per provider batch when the host leaves it unset. -/
 def batchSize : Nat := 32
 /-- Maximum texts per provider batch. -/
@@ -178,6 +180,8 @@ def routeOfTargets : (current : Bool) → (next : Bool) → Route
   | false, true => .nextOnly
   | true, true => .moving
 
+/-- Longest wait in seconds of a router client for an Owner's route. A search, and a write, wait for the answer. A shorter request timeout of the client still counts. -/
+def routeSecondsMax : Nat := 10
 /-- Seconds a router client reuses an Owner's route before it asks the router again. -/
 def routeCacheSeconds : Nat := 10
 /-- Owners whose routes one router client keeps at once. -/

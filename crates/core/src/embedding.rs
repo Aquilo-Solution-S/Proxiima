@@ -128,6 +128,9 @@ pub const DEFAULT_EMBED_STALE_CLAIM_TIMEOUT: Duration =
 
 pub const MAX_EMBED_REQUEST_TIMEOUT: Duration =
     Duration::from_secs(crate::ledger!(Proxiima.Embeddings.requestSecondsMax));
+/// The longest a search waits for an embedding provider.
+const MAX_EMBED_QUERY_TIMEOUT: Duration =
+    Duration::from_secs(crate::ledger!(Proxiima.Embeddings.querySecondsMax));
 pub const MAX_EMBED_BATCH_SIZE: usize = crate::ledger!(Proxiima.Embeddings.batchSizeMax);
 pub const MAX_EMBED_DRAIN_CONCURRENCY: usize =
     crate::ledger!(Proxiima.Embeddings.drainConcurrencyMax);
@@ -139,11 +142,13 @@ pub const MAX_EMBED_STALE_CLAIM_TIMEOUT: Duration =
 /// Generic host policy for durable embedding work.
 ///
 /// The engine and maintenance boundaries apply one request deadline to each
-/// provider call. The shipped OpenAI-compatible adapter also applies its
-/// timeout at the HTTP layer. Calls are not queued in the engine: a drain pass
-/// sends up to `drain_concurrency` batches at once and each batch its Owners'
-/// claims at once, a search query goes out
-/// when it is asked, and the provider queues or refuses what exceeds its capacity.
+/// provider call, and a search gives its calls [`Self::query_timeout`]. The
+/// shipped OpenAI-compatible adapter also applies its timeout at the HTTP layer.
+/// Calls are not queued in the engine: a drain pass sends up to
+/// `drain_concurrency` batches at once and each batch its Owners' claims at once,
+/// a search query goes out when it is asked, to at most
+/// `Proxiima.Search.laneConcurrency` providers at once, and the provider queues
+/// or refuses what exceeds its capacity.
 /// Claims are renewed on a separate task every third of
 /// `stale_claim_timeout`, so long texts and poison isolation may make
 /// several bounded provider calls without looking abandoned to a concurrent
@@ -322,6 +327,13 @@ impl EmbeddingRuntimePolicy {
     #[must_use]
     pub const fn request_timeout(self) -> Duration {
         self.request_timeout
+    }
+
+    /// How long a search waits for the vector of its words: the request
+    /// timeout, at most `Proxiima.Embeddings.querySecondsMax`.
+    #[must_use]
+    pub fn query_timeout(self) -> Duration {
+        self.request_timeout.min(MAX_EMBED_QUERY_TIMEOUT)
     }
 
     #[must_use]
