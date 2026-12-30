@@ -7,15 +7,17 @@ capability, so each CLI's own plugin enable/disable is the opt-in.
 
 | Plugin | What it adds |
 |---|---|
-| [`proxiima`](proxiima/) | The [`recall`](proxiima/skills/recall/SKILL.md) skill: choose between `core_recall`, `core_search_memories` and `core_think`, read the hits whole, and walk down to the Facts under a conclusion. The [`consolidate`](proxiima/skills/consolidate/SKILL.md) skill: decide what the session established, remember the observations no Fact holds yet, then derive an Abstraction per conclusion. The [`forget`](proxiima/skills/forget/SKILL.md) skill: follow the server's how-to to forget every version of a subject's memories, what was made from them and the Goals that name it, then derive replacements from what remains |
+| [`proxiima`](proxiima/) | The [standing instruction](proxiima/standing-instruction.md): at the start of a session the agent is told to use its memory without being asked. The [`recall`](proxiima/skills/recall/SKILL.md) skill: choose between `core_recall`, `core_search_memories` and `core_think`, read the hits whole, and walk down to the Facts under a conclusion. The [`consolidate`](proxiima/skills/consolidate/SKILL.md) skill: decide what the session established, remember the observations no Fact holds yet, then derive an Abstraction per conclusion. The [`forget`](proxiima/skills/forget/SKILL.md) skill: follow the server's how-to to forget every version of a subject's memories, what was made from them and the Goals that name it, then derive replacements from what remains |
 | [`proxiima-goals`](proxiima-goals/) | The [`goals`](proxiima-goals/skills/goals/SKILL.md) skill, for agents that work with Goals: frame a goal so its end can be checked, record its motivations and evidence, decompose it, share or publish it only after asking, and mark it achieved with evidence. Opt-in: a separate plugin, so an agent that sets no goals carries none of it |
 | [`proxiima-compaction`](proxiima-compaction/) | After the agent's context is compacted, its next tool call carries a reminder to run `consolidate`. Needs `proxiima` and `python3` |
 | [`proxiima-conversations`](proxiima-conversations/) | Sends what the user typed and the answers they got to Proxiima as conversation turns when a turn ends. The [`conversations`](proxiima-conversations/skills/conversations/SKILL.md) skill sets it up with the user and changes what is sent; the [`learn`](proxiima-conversations/skills/learn/SKILL.md) skill turns stored turns into notes. Opt-in, with a sign-in of its own; see [Conversations](#conversations). Needs `python3` 3.9 or newer on macOS or Linux |
 
-The compaction reminder arrives with a tool result because that is the one
-place all three CLIs let a hook speak to the model: Grok's hooks cannot add
-context at session start, and no CLI's compaction hooks can. How it works is
-in [`compaction.py`](proxiima-compaction/hooks/compaction.py).
+The standing instruction arrives by a `SessionStart` hook in Claude Code and
+Codex: at a start, after a clear and after a compaction. A resumed session
+holds it already. Grok's hooks cannot add context there. The compaction
+reminder arrives with a tool result, the one place all three CLIs let a hook
+speak to the model: no CLI's compaction hooks can. How it works is in
+[`compaction.py`](proxiima-compaction/hooks/compaction.py).
 
 ## Install
 
@@ -31,12 +33,15 @@ server, see [get started](../docs/get-started.md#4-connect-an-agent).
 | Codex | `codex mcp add proxiima --url <url>` | `codex plugin marketplace add Aquilo-Solution-S/proxiima`, then `codex plugin add <plugin>@proxiima`; trust a plugin's hooks in `/hooks` |
 | Grok | `grok mcp add --transport http proxiima <url>` | `grok plugin marketplace add Aquilo-Solution-S/proxiima`, then `grok plugin install <plugin> --trust` |
 
-Then add [`standing-instruction.md`](standing-instruction.md) to the
-instructions file the CLI reads in every session: `~/.claude/CLAUDE.md` for
-Claude Code, `~/.codex/AGENTS.md` (under `CODEX_HOME` if set) for Codex. The
-server's instructions say when to use memory too, but Codex shows a server's
-instructions only as a short tool description, so only this file reaches it
-whole.
+In Codex, trust the hook of `proxiima` in `/hooks`: until then its agents are
+not told to use the memory. The server's instructions say it too, but Codex
+shows them only as a short tool description, which its models pass over.
+
+Where no hook can tell it, in Grok or without the plugin, copy
+[`standing-instruction.md`](proxiima/standing-instruction.md) to the
+instructions file the CLI reads in every session. If you copied it to
+`~/.claude/CLAUDE.md` or `~/.codex/AGENTS.md` before the plugin brought it,
+remove that copy: it keeps the old words.
 
 Codex asks before each `core_derive`, which the server marks open-world. To
 let the skill derive without asking, set `approval_mode = "approve"` under
@@ -163,7 +168,7 @@ Its docstring describes the scenarios:
   the conversations are stored, and counts the questions that lose a note from
   the first three and the first eight results. And it asks each question once in
   a fresh session with the released `proxiima` and `proxiima-conversations`
-  plugins and `standing-instruction.md`: is the answer right, does it name the
+  plugins, so with the standing instruction: is the answer right, does it name the
   tool and the day it was said, does it invent something, how many memory calls
   and seconds did it take, and was one message shown twice. `right` is about the
   answer alone. No question asks for the tool or the day, so those two figures
@@ -182,9 +187,9 @@ database holds a memory, so give each run an empty one, or while an
 instructions file lies above the run directory. The default run directory is
 `/var/tmp/proxiima-probe`. If you override it, choose a directory outside any
 checkout and outside your home, whose `.claude` and `.codex` would count as
-instructions above it. `--standing-block FILE` writes FILE as both sessions'
-user-level instructions. For this option, keep the run directory outside
-`/tmp` and `$TMPDIR`, where Claude Code skips the instructions file.
+instructions above it. `--standing-block FILE` has the plugin tell FILE at the
+start of both sessions in place of its standing instruction; an empty file
+measures the plugin without one.
 `--with-plugin DIR` loads another plugin, such as a hook under test, and
 `--judge MODEL` has a tool-free Claude call decide what only meaning decides.
 
@@ -195,7 +200,7 @@ index; Codex in `AGENTS.md` and its memory summary, which the run switches
 on with `-c` overrides (recorded as `codex_flags`), so Codex numbers are for
 a Codex with memories on.
 
-`conversations` runs under the same isolation and refusals as `bring`. Claude
+`conversations` runs under the same isolation and refusals as `unasked`. Claude
 Code and the judge sign in with the token in `--token-file`, a file only its
 owner can read; the run passes it to their processes alone. It fails if a
 record, an event stream or a failure's message holds that token or

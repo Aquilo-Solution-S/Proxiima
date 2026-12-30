@@ -1,5 +1,6 @@
 {
   "name": "proxiima",
-  "description": "Skills for coding agents that keep their memory in Proxiima. Add the Proxiima MCP server with your CLI first.",
-  "skills": "./skills/"
+  "description": "Skills for coding agents that keep their memory in Proxiima. At a session's start it tells Claude Code and Codex to use it. Add the Proxiima MCP server with your CLI first.",
+  "skills": "./skills/",
+  "hooks": "./hooks/hooks.json"
 }

@@ -476,6 +476,15 @@ def under_test(plugin: Path) -> Path:
     return copy
 
 
+def telling(block: str | None) -> Path:
+    """The `proxiima` plugin under test, which tells the text of the file `block`, where one is
+    given, at the start of a session in place of its own standing instruction."""
+    plugin = under_test(TESTS.parent / "proxiima")
+    if block is not None:
+        shutil.copyfile(block, plugin / "standing-instruction.md")
+    return plugin
+
+
 def with_server(plugin: Path) -> Path:
     """Adds the local server to a plugin, standing in for `mcp add`: the isolation switches off
     servers the user added, so the test server comes with the plugin."""
@@ -846,13 +855,8 @@ def unasked_trial(kind, args) -> None:
     target = args.target if args.target is not None else seed % 3
     t = unasked.trial(seed, family, target)
     refuse_unclean()
-    standing = Path(args.standing_block).read_text() if args.standing_block else None
-    if standing is not None:
-        refuse_temporary("the instructions file --standing-block writes")
-    name = bring.INSTRUCTIONS[kind.__name__.lower()]
-    files = (lambda _: {name: standing}) if standing is not None else (lambda _: {})
-    shipped = TESTS.parent
-    plugins = [with_server(under_test(shipped / "proxiima"))]
+    files = lambda _: {}
+    plugins = [with_server(telling(args.standing_block))]
     plugins += [under_test(Path(extra).resolve()) for extra in args.with_plugin]
     model = args.model or kind.model
     tools = ["Read(./**)", "Glob"] if args.workload == "long" else []
@@ -911,7 +915,7 @@ def bring_trial(kind, args) -> None:
     refuse_unclean()
     refuse_temporary("the instructions file and memory the trial seeds")
     cli = kind.__name__.lower()
-    plugins = [with_server(under_test(TESTS.parent / "proxiima"))]
+    plugins = [with_server(telling(args.standing_block))]
     plugins += [under_test(Path(extra).resolve()) for extra in args.with_plugin]
     model = args.model or kind.model
     ledger, timings = Ledger(), {}
@@ -1193,7 +1197,6 @@ def conversations_trial(kind, args) -> None:
     token = Token(Path(args.token_file)) if needs_token else None
     guard = guard_of(token)
     refuse_unclean()
-    refuse_temporary("the standing instruction")
     cli, today = kind.__name__.lower(), datetime.date.today()
     # Claude Code answers with the model it starts with: that is what a person gets.
     model = args.model or (None if kind is Claude else kind.model)
@@ -1233,9 +1236,9 @@ def conversations_trial(kind, args) -> None:
         return
     shipped = TESTS.parent
     if args.setup == "released":
-        plugins = [with_server(under_test(shipped / "proxiima")), under_test(shipped / "proxiima-conversations")]
+        plugins = [with_server(telling(args.standing_block)), under_test(shipped / "proxiima-conversations")]
         plugins += [under_test(Path(extra).resolve()) for extra in args.with_plugin]
-        written = {bring.INSTRUCTIONS[cli]: Path(args.standing_block or shipped / "standing-instruction.md").read_text()}
+        written = {}
     else:
         plugins, written = [], server_only(kind)
     ledger, timings, transcript = Ledger(), {}, []
@@ -1378,8 +1381,8 @@ def main() -> None:
     unasked_args.add_argument("--target", type=int, choices=(0, 1, 2), help="the fact session 2 needs")
     unasked_args.add_argument("--workload", choices=("short", "long"), default="short",
                               help="long adds a reconciliation of 24 case slips before the closing turn")
-    unasked_args.add_argument("--standing-block", help="a file written as the user-level instructions of each session "
-                              "(conversations: default the shipped standing-instruction.md)")
+    unasked_args.add_argument("--standing-block", help="a file the proxiima plugin tells at the start of each session in "
+                              "place of its standing-instruction.md")
     unasked_args.add_argument("--prompt-file", help="bring: the file whose text is the only prompt")
     unasked_args.add_argument("--with-plugin", action="append", default=[], help="another plugin to load")
     unasked_args.add_argument("--judge", metavar="MODEL", help="a Claude model that judges what code cannot")
@@ -1390,8 +1393,7 @@ def main() -> None:
     unasked_args.add_argument("--ask", default="scored", metavar="scored|development|none|KEY,KEY",
                               help="conversations: the questions to ask; none measures only the notes' places")
     unasked_args.add_argument("--setup", choices=("released", "server-only"), default="released",
-                              help="conversations: what the sessions have besides the server: the released plugins and the "
-                              "standing instruction, or nothing")
+                              help="conversations: what the sessions have besides the server: the released plugins, or nothing")
     unasked_args.add_argument("--token-file", help="conversations: the file, readable by its owner alone, with the "
                               "sign-in from `claude setup-token`; it reaches only the sessions' environment")
     args = parser.parse_args()
@@ -1405,22 +1407,22 @@ def main() -> None:
     if args.scenario in trials:
         if not args.self_test:
             shutil.rmtree(RUN, ignore_errors=True)
-            RUN.mkdir(parents=True)
+            RUN.mkdir(mode=0o700, parents=True)  # a trial's files can be private
             (RUN / MARK).touch()
         trials[args.scenario](clis[args.cli], args)
         return
     shutil.rmtree(RUN, ignore_errors=True)
-    RUN.mkdir()
+    RUN.mkdir(mode=0o700)
     (RUN / MARK).touch()
     nonce = uuid.uuid4().hex[:8]
     (RUN / "nonce").write_text(nonce)
     phase("setup")
     shipped = TESTS.parent
     plugins = {"probe": lambda: [under_test(TESTS / "proxiima-probe")],
-               "smoke": lambda: [with_server(under_test(shipped / "proxiima"))],
-               "restraint": lambda: [with_server(under_test(shipped / "proxiima"))],
+               "smoke": lambda: [with_server(telling(args.standing_block))],
+               "restraint": lambda: [with_server(telling(args.standing_block))],
                "goals": lambda: [with_server(under_test(shipped / "proxiima-goals"))],
-               "compaction": lambda: [with_server(under_test(shipped / "proxiima")),
+               "compaction": lambda: [with_server(telling(args.standing_block)),
                                       under_test(shipped / "proxiima-compaction")],
                }[args.scenario]()
     endpoint = None if args.scenario == "probe" else os.environ["PROXIIMA_MCP_URL"]
