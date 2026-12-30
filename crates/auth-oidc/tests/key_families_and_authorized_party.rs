@@ -19,15 +19,14 @@ use axum::{Router, routing::get};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use jsonwebtoken::DecodingKey;
 use proxiima_auth_oidc::{
-    AuthorizedPartyPolicy, HttpJwksResolver, KeyResolver, OidcAuthConfig, OidcAuthenticator,
-    OidcBinding, OidcBindingSet, OidcRejection, OidcSubjectMap, OidcTokenValidator,
+    AllowedSubjects, AuthorizedPartyPolicy, HttpJwksResolver, KeyResolver, OidcAuthConfig,
+    OidcAuthenticator, OidcBinding, OidcBindingSet, OidcRejection, OidcTokenValidator,
     StaticJwksResolver,
 };
 use proxiima_core::{
     AccessError, AuthError, Authenticator, Credentials, OwnerAccessPort, OwnerRoles, UserId,
 };
 use serde_json::{Value, json};
-use uuid::Uuid;
 
 const ISSUER: &str = "https://issuer.example";
 const AUDIENCE: &str = "proxiima-api";
@@ -214,7 +213,7 @@ fn config(issuer: &str, audience: &str) -> OidcAuthConfig {
         issuer: issuer.to_owned(),
         jwks_uri: None,
         audience: audience.to_owned(),
-        allowed_subjects: None,
+        allowed_subjects: AllowedSubjects::Everyone,
         leeway_secs: 0,
     }
 }
@@ -567,23 +566,12 @@ impl OwnerAccessPort for NoRoles {
     }
 }
 
-fn subject_map() -> OidcSubjectMap {
-    let mut map = OidcSubjectMap::new();
-    map.insert(ISSUER, "subject-1", UserId::new(Uuid::from_u128(0xA9E1)))
-        .expect("subject map");
-    map
-}
-
 #[tokio::test]
 async fn the_authenticator_enforces_its_policy_as_invalid_credentials() {
-    let authenticator = OidcAuthenticator::new(
-        config(ISSUER, AUDIENCE),
-        pinned(),
-        subject_map(),
-        Arc::new(NoRoles),
-    )
-    .expect("authenticator")
-    .with_authorized_party_policy(policy(&["web"]));
+    let authenticator =
+        OidcAuthenticator::new(config(ISSUER, AUDIENCE), pinned(), Arc::new(NoRoles))
+            .expect("authenticator")
+            .with_authorized_party_policy(policy(&["web"]));
     let authenticate = |token: String| {
         let authenticator = &authenticator;
         async move {
@@ -608,14 +596,9 @@ async fn the_authenticator_enforces_its_policy_as_invalid_credentials() {
 #[tokio::test]
 async fn bindings_on_one_issuer_enforce_their_own_sets() {
     let binding = |audience: &str, allowed: &[&str]| {
-        OidcBinding::new(
-            config(ISSUER, audience),
-            pinned(),
-            subject_map(),
-            Arc::new(NoRoles),
-        )
-        .expect("binding")
-        .with_authorized_party_policy(policy(allowed))
+        OidcBinding::new(config(ISSUER, audience), pinned(), Arc::new(NoRoles))
+            .expect("binding")
+            .with_authorized_party_policy(policy(allowed))
     };
     let set = OidcBindingSet::new([
         binding(AUDIENCE, &["web"]),

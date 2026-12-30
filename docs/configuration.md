@@ -49,7 +49,7 @@ See [`Proxiima.Transport`](ledger.md#transport) for listener and MCP defaults.
 | PROXIIMA_ALLOWED_HOSTS | Host allowlist; when unset, the host of `PROXIIMA_PUBLIC_URL` and the allowed origins; loopback is always allowed | non-loopback listener | comma-separated list |  |
 | PROXIIMA_STREAM_MAX_LIFETIME | authenticated stream lifetime | long-lived MCP streams | seconds | `3600` |
 | PROXIIMA_REQUEST_HEADERS | forwarded request-header names | tools need selected headers | comma-separated list |  |
-| PROXIIMA_FORWARDER_SUBJECTS | user UUIDs of subjects requiring a verified owner claim; set with `PROXIIMA_FORWARDER_ROLE` | forwarded owner access | comma-separated list |  |
+| PROXIIMA_FORWARDER_SUBJECTS | logins (`sub`) of the issuer that act for the owner their token claims; set with `PROXIIMA_FORWARDER_ROLE` and `PROXIIMA_OIDC_ISSUER`. They sign in without standing in `PROXIIMA_OIDC_ALLOWED_SUBJECTS` | forwarded owner access | comma-separated list |  |
 | PROXIIMA_FORWARDER_ROLE | non-managing forwarding ceiling: `viewer`, `ingest` or `editor` | forwarded owner access | choice |  |
 | PROXIIMA_HEALTH_ENDPOINTS | health route switch | probes need HTTP health | boolean | `false` |
 | PROXIIMA_MAX_REQUEST_BODY_BYTES | request body ceiling in bytes, at least 1 | listener sizing | integer | `4194304` |
@@ -59,14 +59,13 @@ See [`Proxiima.Transport`](ledger.md#transport) for listener and MCP defaults.
 | PROXIIMA_MCP_SESSIONS | server-side session switch | stateful MCP clients | boolean | `true` |
 | PROXIIMA_MCP_JSON_RESPONSE | JSON response switch | stateless MCP clients | boolean | `false` |
 | PROXIIMA_PUBLIC_URL | public OAuth URL: `http` or `https`, with a host and no credentials, query or fragment | OIDC/public serving | URL |  |
-| PROXIIMA_OIDC_ISSUER | turns on OIDC authentication when code supplies no authenticator. Requires `PROXIIMA_OIDC_AUDIENCE`, `PROXIIMA_PUBLIC_URL` and `PROXIIMA_OIDC_SUBJECT_MAP_JSON` | OIDC serving | URL |  |
+| PROXIIMA_OIDC_ISSUER | turns on OIDC authentication when code supplies no authenticator. Requires `PROXIIMA_OIDC_AUDIENCE`, `PROXIIMA_PUBLIC_URL` and who may sign in: `PROXIIMA_OIDC_ALLOWED_SUBJECTS` or `PROXIIMA_FORWARDER_SUBJECTS` | OIDC serving | URL |  |
 | PROXIIMA_OIDC_AUDIENCE | token audience: this resource server, never an OAuth client id | OIDC serving | text |  |
 | PROXIIMA_OIDC_REQUIRE_ACCESS_TOKEN_TYP | require JWT `typ` `at+jwt` or `application/at+jwt`; off, an absent `typ` or `JWT` also passes and any other is refused | whenever the issuer sends RFC 9068 access tokens | boolean | `false` |
 | PROXIIMA_OIDC_JWKS_URI | explicit JWKS endpoint; discovered from the issuer when unset | pinned discovery override | URL |  |
 | PROXIIMA_OIDC_JWKS_JSON | pinned JWKS document; nothing is fetched from the issuer; excludes `PROXIIMA_OIDC_JWKS_URI` | issuer network unavailable | JSON |  |
 | PROXIIMA_OIDC_HTTP_TIMEOUT_SECONDS | OIDC discovery and JWKS request timeout, 1 to 300 seconds | tune issuer requests | seconds | `10` |
-| PROXIIMA_OIDC_ALLOWED_SUBJECTS | subject allowlist, in addition to the subject map | restrict principals | comma-separated list |  |
-| PROXIIMA_OIDC_SUBJECT_MAP_JSON | issuer-aware subject map: a JSON array of `{iss, sub, user_id}` objects | required with `PROXIIMA_OIDC_ISSUER` | JSON |  |
+| PROXIIMA_OIDC_ALLOWED_SUBJECTS | logins (`sub`) that may sign in, or `*` alone for everyone the issuer signs in. A login that holds a comma cannot stand here; a host names it in Rust, in `AllowedSubjects::Only` | OIDC serving to people | comma-separated list |  |
 | PROXIIMA_PUBLICATION_SOURCE | `CloudEvent` source identity: an absolute URI or URN | listenable Fact publication | text |  |
 | PROXIIMA_OUTBOX_MAX_PENDING | pending outbox ceiling, at least 1 | outbox backpressure tuning | integer | `100000` |
 | PROXIIMA_OUTBOX_MAX_PAYLOAD_BYTES | captured payload ceiling in bytes, at least 1 | outbox export sizing | integer | `524288` |

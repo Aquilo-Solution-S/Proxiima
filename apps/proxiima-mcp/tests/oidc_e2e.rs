@@ -22,7 +22,7 @@ use aws_lc_rs::signature::{KeyPair as _, RSA_PKCS1_SHA256, RsaKeyPair};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use jsonwebtoken::DecodingKey;
 use proxiima::{AuthorizationServers, Proxiima, ResourceServerMetadata, S3RuntimeConfig};
-use proxiima_auth_oidc::{OidcAuthConfig, OidcAuthenticator, OidcSubjectMap, StaticJwksResolver};
+use proxiima_auth_oidc::{AllowedSubjects, OidcAuthConfig, OidcAuthenticator, StaticJwksResolver};
 #[cfg(feature = "rest")]
 use proxiima_core::ToolScope;
 use proxiima_core::storage_ports::{MembershipWritePermit, OwnerMembershipAdminPort};
@@ -49,13 +49,19 @@ fn keypair() -> (RsaKeyPair, StaticJwksResolver) {
 }
 
 fn mint(signing: &RsaKeyPair, sub: &str) -> String {
+    mint_naming_palette(signing, sub, None)
+}
+
+/// A token of `sub` with the claim `CallerScopeByPalette` reads.
+fn mint_naming_palette(signing: &RsaKeyPair, sub: &str, palette: Option<&str>) -> String {
     let exp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs()
         + 3600;
     let header = json!({"alg": "RS256", "kid": KID, "typ": "JWT"});
-    let claims = json!({"iss": ISSUER, "aud": AUDIENCE, "sub": sub, "exp": exp});
+    let claims =
+        json!({"iss": ISSUER, "aud": AUDIENCE, "sub": sub, "exp": exp, "palette": palette});
     let signing_input = format!(
         "{}.{}",
         URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).expect("serialize header")),
@@ -85,12 +91,10 @@ async fn oidc_e2e_discovery_public_and_core_tools_behind_bearer()
     let (database_url, created_db) = live_database_url().await?;
     let (runtime_url, platform_url) = common::split_roles(&database_url).await?;
 
-    let subject = UserId::new(Uuid::now_v7());
+    let subject = UserId::of_login(ISSUER, "operator-sub");
     let owner: OwnerId = OwnerId::from(subject);
     let owner_key = owner_header(owner);
     let (enc, resolver) = keypair();
-    let mut subject_map = OidcSubjectMap::new();
-    subject_map.insert(ISSUER, "operator-sub", subject)?;
     let owner_access: Arc<dyn OwnerAccessPort> =
         Arc::new(common::owner_access(&runtime_url, &platform_url).await?);
     let authn = OidcAuthenticator::new(
@@ -98,11 +102,10 @@ async fn oidc_e2e_discovery_public_and_core_tools_behind_bearer()
             issuer: ISSUER.to_string(),
             jwks_uri: None,
             audience: AUDIENCE.to_string(),
-            allowed_subjects: None,
+            allowed_subjects: AllowedSubjects::Everyone,
             leeway_secs: 60,
         },
         Arc::new(resolver),
-        subject_map,
         owner_access,
     )?;
 
@@ -447,17 +450,17 @@ async fn oidc_e2e_discovery_public_and_core_tools_behind_bearer()
 async fn oidc_e2e_rest_openapi_matches_the_mcp_scope_on_the_mounted_runtime()
 -> Result<(), Box<dyn std::error::Error>> {
     #[derive(Debug)]
-    struct CallerScopeBySubject;
-    impl proxiima_auth_oidc::OidcRoleShaper for CallerScopeBySubject {
+    struct CallerScopeByPalette;
+    impl proxiima_auth_oidc::OidcRoleShaper for CallerScopeByPalette {
         fn shape(
             &self,
             context: AuthzContext,
             token: &proxiima_auth_oidc::ValidatedOidcToken<proxiima_auth_oidc::OidcClaimMap>,
         ) -> Result<AuthzContext, proxiima_core::AuthError> {
-            let names: &[&str] = match token.claims.subject.as_str() {
-                "rest-operator-sub" => return Ok(context),
-                "exact-command-sub" => &["core_memory_spaces"],
-                "exact-reads-sub" => &[
+            let names: &[&str] = match token.custom["palette"].as_str() {
+                None => return Ok(context),
+                Some("exact-command") => &["core_memory_spaces"],
+                Some("exact-reads") => &[
                     "core_memory_spaces",
                     "core_search_memories",
                     "resource:memory",
@@ -476,14 +479,10 @@ async fn oidc_e2e_rest_openapi_matches_the_mcp_scope_on_the_mounted_runtime()
     let (database_url, created_db) = live_database_url().await?;
     let (runtime_url, platform_url) = common::split_roles(&database_url).await?;
 
-    let subject = UserId::new(Uuid::now_v7());
+    let subject = UserId::of_login(ISSUER, "rest-operator-sub");
     let owner: OwnerId = OwnerId::from(subject);
     let owner_key = owner_header(owner);
     let (enc, resolver) = keypair();
-    let mut subject_map = OidcSubjectMap::new();
-    for name in ["rest-operator-sub", "exact-command-sub", "exact-reads-sub"] {
-        subject_map.insert(ISSUER, name, subject)?;
-    }
     let owner_access: Arc<dyn OwnerAccessPort> =
         Arc::new(common::owner_access(&runtime_url, &platform_url).await?);
     let binding = proxiima_auth_oidc::OidcBinding::with_role_shape(
@@ -491,13 +490,12 @@ async fn oidc_e2e_rest_openapi_matches_the_mcp_scope_on_the_mounted_runtime()
             issuer: ISSUER.to_string(),
             jwks_uri: None,
             audience: AUDIENCE.to_string(),
-            allowed_subjects: None,
+            allowed_subjects: AllowedSubjects::Everyone,
             leeway_secs: 60,
         },
         Arc::new(resolver),
-        subject_map,
         owner_access,
-        proxiima_auth_oidc::OidcRoleShape::Host(Arc::new(CallerScopeBySubject)),
+        proxiima_auth_oidc::OidcRoleShape::Host(Arc::new(CallerScopeByPalette)),
     )?;
     let authn = proxiima_auth_oidc::OidcBindingSet::new([binding])?;
 
@@ -723,8 +721,9 @@ async fn oidc_e2e_rest_openapi_matches_the_mcp_scope_on_the_mounted_runtime()
     let memory = remembered["handle"]
         .as_str()
         .ok_or("missing memory handle")?;
-    for (name, reads) in [("exact-command-sub", false), ("exact-reads-sub", true)] {
-        let scoped_bearer = format!("Bearer {}", mint(&enc, name));
+    for (name, reads) in [("exact-command", false), ("exact-reads", true)] {
+        let scoped_token = mint_naming_palette(&enc, "rest-operator-sub", Some(name));
+        let scoped_bearer = format!("Bearer {scoped_token}");
         let scoped_session = initialize(&client, &mcp_url, &scoped_bearer, &owner_key).await?;
         initialized(&client, &mcp_url, &scoped_session, &scoped_bearer).await?;
         let listed = post_rpc(
@@ -892,7 +891,7 @@ async fn oidc_e2e_rest_openapi_matches_the_mcp_scope_on_the_mounted_runtime()
 }
 
 /// Default host-resolved group-auth path, end to end against real Postgres:
-/// the validated `(iss, sub)` maps through an `OidcSubjectMap` to a
+/// the validated `(iss, sub)` is a
 /// `UserId`, `PgOwnerAccessResolver` resolves its current
 /// `proxiima_core.group_memberships` row into `OwnerRoles`, and
 /// `EdgeAuth::with_host` narrows that to the deployment-configured Group
@@ -905,11 +904,9 @@ async fn oidc_e2e_group_auth_host_resolved_editor_role_permits_tool_call()
     let (runtime_url, platform_url) = common::split_roles(&database_url).await?;
 
     let group_owner: OwnerId = OwnerId::from(GroupId::new(Uuid::now_v7()));
-    let subject = UserId::new(Uuid::now_v7());
+    let subject = UserId::of_login(ISSUER, "group-member-sub");
     let (enc, resolver) = keypair();
 
-    let mut subject_map = OidcSubjectMap::new();
-    subject_map.insert(ISSUER, "group-member-sub", subject)?;
     let owner_access: Arc<dyn OwnerAccessPort> =
         Arc::new(common::owner_access(&runtime_url, &platform_url).await?);
 
@@ -918,11 +915,10 @@ async fn oidc_e2e_group_auth_host_resolved_editor_role_permits_tool_call()
             issuer: ISSUER.to_string(),
             jwks_uri: None,
             audience: AUDIENCE.to_string(),
-            allowed_subjects: None,
+            allowed_subjects: AllowedSubjects::Everyone,
             leeway_secs: 60,
         },
         Arc::new(resolver),
-        subject_map,
         owner_access,
     )?;
 
@@ -1041,9 +1037,14 @@ async fn imported_versions_and_historical_origin_survive_an_authenticated_mcp_re
             .status()?
             .success()
     );
+    // The person signs in here with another issuer than where they exported.
+    let subject = "imported-person";
+    let owner = OwnerId::from(UserId::of_login(ISSUER, subject));
     let import = || {
         common::owner_import_command(&database, &number, "import")
             .arg(&archive)
+            .args(["--login", subject])
+            .env("PROXIIMA_OIDC_ISSUER", ISSUER)
             .output()
     };
     let receipt = import()?;
@@ -1058,10 +1059,7 @@ async fn imported_versions_and_historical_origin_survive_an_authenticated_mcp_re
     );
 
     let (signing, jwks) = keypair();
-    let subject = "imported-person";
     let bearer = format!("Bearer {}", mint(&signing, subject));
-    let mut subject_map = OidcSubjectMap::new();
-    subject_map.insert(ISSUER, subject, user)?;
     let owner_access =
         common::migrated_owner_access(database.runtime_url(), database.platform_url()).await?;
     let authenticator = Arc::new(OidcAuthenticator::new(
@@ -1069,11 +1067,10 @@ async fn imported_versions_and_historical_origin_survive_an_authenticated_mcp_re
             issuer: ISSUER.to_owned(),
             jwks_uri: None,
             audience: AUDIENCE.to_owned(),
-            allowed_subjects: None,
+            allowed_subjects: AllowedSubjects::Everyone,
             leeway_secs: 60,
         },
         Arc::new(jwks),
-        subject_map,
         Arc::new(owner_access),
     )?);
     let client = reqwest::Client::new();

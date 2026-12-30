@@ -16,8 +16,8 @@ use super::{
     OwnerExportHeader, OwnerExportPin, OwnerExportRecord, OwnerExportTarget, OwnerExportTrailer,
     OwnerSurfaces,
 };
-use crate::OwnerId;
 use crate::spiice::{ImportRule, KeyShape, Surface};
+use crate::{OwnerId, UserId};
 
 /// The trailer key the pin count is reported under.
 pub const EDGES_COUNT_KEY: &str = "edges";
@@ -77,6 +77,8 @@ pub enum OwnerImportRefusal {
     GoalHeadsRefused { detail: String },
     #[error("this store holds no owner {owner} of the stream's kind")]
     OwnerKindDiffers { owner: OwnerId },
+    #[error("the stream is of the group {owner}, and only a person's space goes to another person")]
+    GroupForPerson { owner: OwnerId },
     #[error("a row of {table} names {column}, a column this store does not have")]
     UnknownColumn { table: String, column: String },
     #[error("a row of {table} names {column}, a column its export does not carry")]
@@ -158,6 +160,8 @@ pub struct OwnerExportStream {
     surfaces: Vec<(String, Vec<Value>)>,
     pins: Vec<OwnerExportPin>,
     trailer: OwnerExportTrailer,
+    /// Who the import writes for, when it is not the header's owner.
+    recipient: Option<UserId>,
 }
 
 impl OwnerExportStream {
@@ -232,9 +236,32 @@ impl OwnerExportStream {
             surfaces,
             pins,
             trailer,
+            recipient: None,
         })
     }
 
+    /// The same stream, imported for `person`, whose ID here is another one
+    /// than the exported owner's. The owner of every row and every writer who
+    /// was that owner become `person`. Texts, versions, sessions and other
+    /// writers stay as they are.
+    ///
+    /// # Errors
+    ///
+    /// [`OwnerImportRefusal::GroupForPerson`] when the stream is a group's.
+    pub fn for_person(self, person: UserId) -> Result<Self, OwnerImportRefusal> {
+        match self.header.target {
+            OwnerExportTarget::GroupOwner { .. } => Err(OwnerImportRefusal::GroupForPerson {
+                owner: self.header.owner,
+            }),
+            OwnerExportTarget::PersonalOwner { .. } => Ok(Self {
+                recipient: Some(person),
+                ..self
+            }),
+        }
+    }
+
+    /// The stream's first line. It names the exported owner, whoever the
+    /// import writes for.
     #[must_use]
     pub const fn header(&self) -> &OwnerExportHeader {
         &self.header
@@ -432,10 +459,11 @@ impl OwnerImport {
         store_number: u16,
     ) -> Result<StagedOwnerImport, OwnerImportRefusal> {
         let OwnerExportStream {
-            header,
+            mut header,
             surfaces: streamed,
             pins,
             trailer: _,
+            recipient,
         } = stream;
         if header.store_number != store_number {
             return Err(OwnerImportRefusal::StoreNumber {
@@ -480,6 +508,11 @@ impl OwnerImport {
             staged.push(StagedSurface { surface, rows });
         }
         check_owner(&staged, surfaces, header.owner)?;
+        if let Some(person) = recipient {
+            hand_over(&mut staged, header.owner, person);
+            header.owner = OwnerId::from(person);
+            header.target = OwnerExportTarget::PersonalOwner { user_id: person };
+        }
         let versions = series_versions(&staged, surfaces, header.store_number)?;
         check_version_keys(&staged, &versions)?;
         let endpoints = endpoints(&pins, &versions)?;
@@ -500,12 +533,14 @@ impl OwnerImport {
         })
     }
 
+    /// The stream's header, naming the owner the import writes for.
     #[must_use]
     pub const fn header(&self) -> &OwnerExportHeader {
         &self.rows.header
     }
 
-    /// The owner the stream is of, and the import writes for.
+    /// The owner the import writes for: the stream's, or the person it was
+    /// handed to ([`OwnerExportStream::for_person`]).
     #[must_use]
     pub fn owner(&self) -> OwnerId {
         self.rows.header.owner
@@ -685,18 +720,16 @@ fn check_owner(
     surfaces: &OwnerSurfaces,
     owner: OwnerId,
 ) -> Result<(), OwnerImportRefusal> {
-    let owner_value = Value::String(owner.into_inner().to_string());
     for surface in staged {
         let table = surface.surface.table;
         let foreign = || OwnerImportRefusal::ForeignRow {
             table: table.to_owned(),
         };
         if let Some(column) = surface.surface.owner_column {
-            if surface
-                .rows
-                .iter()
-                .any(|row| row.get(column).is_some_and(|value| *value != owner_value))
-            {
+            let owners = |row: &Map<String, Value>| {
+                !row.contains_key(column) || uuid_field(row, column) == Some(owner.into_inner())
+            };
+            if !surface.rows.iter().all(owners) {
                 return Err(foreign());
             }
             continue;
@@ -725,6 +758,39 @@ fn check_owner(
         }
     }
     Ok(())
+}
+
+/// Where core's own tables are, and the columns there that say who wrote a
+/// row: a memory or a Goal, and the original of a decision's sentence. In a
+/// spiice's table such a name means what the spiice says.
+const CORE_TABLES: &str = "proxiima_core.";
+const WRITER_COLUMNS: [&str; 2] = ["by", "noted_by"];
+
+/// Name `to` as the owner of every row, and as its writer where `from` wrote
+/// it. A session (`via`), an ID and a text stay, whatever they hold.
+fn hand_over(staged: &mut [StagedSurface], from: OwnerId, to: UserId) {
+    let person = Value::String(to.into_inner().to_string());
+    for StagedSurface { surface, rows } in staged {
+        // A core sidecar has no owner column, and its columns are its payload's.
+        let Some(owner_column) = surface.owner_column else {
+            continue;
+        };
+        let writers: &[&str] = if surface.table.starts_with(CORE_TABLES) {
+            &WRITER_COLUMNS
+        } else {
+            &[]
+        };
+        for row in rows {
+            if let Some(owner) = row.get_mut(owner_column) {
+                owner.clone_from(&person);
+            }
+            for column in writers {
+                if uuid_field(row, column) == Some(from.into_inner()) {
+                    row.insert((*column).to_owned(), person.clone());
+                }
+            }
+        }
+    }
 }
 
 /// The rows an import reads and leaves out, and the rows it writes.

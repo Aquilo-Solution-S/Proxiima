@@ -61,7 +61,7 @@ crate::settings! {
         when_needed: "tools need selected headers",
     }
     PROXIIMA_FORWARDER_SUBJECTS: List {
-        purpose: "user UUIDs of subjects requiring a verified owner claim; set with `PROXIIMA_FORWARDER_ROLE`",
+        purpose: "logins (`sub`) of the issuer that act for the owner their token claims; set with `PROXIIMA_FORWARDER_ROLE` and `PROXIIMA_OIDC_ISSUER`. They sign in without standing in `PROXIIMA_OIDC_ALLOWED_SUBJECTS`",
         when_needed: "forwarded owner access",
     }
     PROXIIMA_FORWARDER_ROLE: Choice {
@@ -108,7 +108,7 @@ crate::settings! {
         when_needed: "OIDC/public serving",
     }
     PROXIIMA_OIDC_ISSUER: Url {
-        purpose: "turns on OIDC authentication when code supplies no authenticator. Requires `PROXIIMA_OIDC_AUDIENCE`, `PROXIIMA_PUBLIC_URL` and `PROXIIMA_OIDC_SUBJECT_MAP_JSON`",
+        purpose: "turns on OIDC authentication when code supplies no authenticator. Requires `PROXIIMA_OIDC_AUDIENCE`, `PROXIIMA_PUBLIC_URL` and who may sign in: `PROXIIMA_OIDC_ALLOWED_SUBJECTS` or `PROXIIMA_FORWARDER_SUBJECTS`",
         when_needed: "OIDC serving",
     }
     PROXIIMA_OIDC_AUDIENCE: Text {
@@ -142,12 +142,8 @@ crate::settings! {
         default: "10",
     }
     PROXIIMA_OIDC_ALLOWED_SUBJECTS: List {
-        purpose: "subject allowlist, in addition to the subject map",
-        when_needed: "restrict principals",
-    }
-    PROXIIMA_OIDC_SUBJECT_MAP_JSON: Json {
-        purpose: "issuer-aware subject map: a JSON array of `{iss, sub, user_id}` objects",
-        when_needed: "required with `PROXIIMA_OIDC_ISSUER`",
+        purpose: "logins (`sub`) that may sign in, or `*` alone for everyone the issuer signs in. A login that holds a comma cannot stand here; a host names it in Rust, in `AllowedSubjects::Only`",
+        when_needed: "OIDC serving to people",
     }
     PROXIIMA_PUBLICATION_SOURCE: Text {
         purpose: "`CloudEvent` source identity: an absolute URI or URN",

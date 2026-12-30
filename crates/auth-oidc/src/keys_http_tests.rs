@@ -878,7 +878,7 @@ async fn fetched_rsa_entries_require_signing_metadata() {
             issuer: issuer.clone(),
             jwks_uri: None,
             audience: "proxiima-api".into(),
-            allowed_subjects: None,
+            allowed_subjects: crate::AllowedSubjects::Everyone,
             leeway_secs: 0,
         },
         Arc::new(resolver),

@@ -21,9 +21,8 @@ use aws_lc_rs::signature::{KeyPair as _, RSA_PKCS1_SHA256, RsaKeyPair};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use jsonwebtoken::DecodingKey;
 use proxiima_auth_oidc::{
-    OidcAuthConfig, OidcAuthenticator, OidcBinding, OidcBindingSet, OidcClaimMap, OidcRoleShape,
-    OidcRoleShaper, OidcSubjectMap, OidcTokenValidator, StaticJwksResolver, SubjectBinding,
-    ValidatedOidcToken,
+    AllowedSubjects, OidcAuthConfig, OidcAuthenticator, OidcBinding, OidcBindingSet, OidcClaimMap,
+    OidcRoleShape, OidcRoleShaper, OidcTokenValidator, StaticJwksResolver, ValidatedOidcToken,
 };
 use proxiima_core::{
     AccessError, ActionName, AuthError, AuthPath, AuthProvenance, Authenticator, AuthzContext,
@@ -124,8 +123,6 @@ impl OwnerAccessPort for StaticOwnerAccess {
 struct TwoAudienceHost {
     agent_validator: OidcTokenValidator,
     owner_validator: OidcTokenValidator,
-    agent_principal: OwnerId,
-    owner_principal: OwnerId,
     owner_access: Arc<dyn OwnerAccessPort>,
 }
 
@@ -138,14 +135,14 @@ impl TwoAudienceHost {
             issuer: ISSUER.to_owned(),
             jwks_uri: None,
             audience: AGENT_AUD.to_owned(),
-            allowed_subjects: None,
+            allowed_subjects: AllowedSubjects::Everyone,
             leeway_secs: 0,
         };
         let owner_config = OidcAuthConfig {
             issuer: ISSUER.to_owned(),
             jwks_uri: None,
             audience: OWNER_AUD.to_owned(),
-            allowed_subjects: None,
+            allowed_subjects: AllowedSubjects::Everyone,
             leeway_secs: 0,
         };
         Self {
@@ -153,15 +150,13 @@ impl TwoAudienceHost {
                 .expect("valid agent oidc config"),
             owner_validator: OidcTokenValidator::new(owner_config, keys)
                 .expect("valid owner oidc config"),
-            agent_principal: OwnerId::from(UserId::new(Uuid::from_u128(0xA9E1))),
-            owner_principal: OwnerId::from(UserId::new(Uuid::from_u128(0x0E1E))),
             owner_access,
         }
     }
 
     async fn authenticate(&self, token: &str) -> Result<AuthzContext, AuthError> {
         if let Ok(claims) = self.agent_validator.validate(token).await {
-            let subject = self.agent_principal.as_user();
+            let subject = UserId::of_login(&claims.issuer, &claims.subject);
             let roles = self
                 .owner_access
                 .resolve_roles_for_subject(subject)
@@ -172,7 +167,7 @@ impl TwoAudienceHost {
                 .with_tool_scope(ToolScope::Palette(vec![key("core_goal:set")])));
         }
         if let Ok(claims) = self.owner_validator.validate(token).await {
-            let subject = self.owner_principal.as_user();
+            let subject = UserId::of_login(&claims.issuer, &claims.subject);
             return Ok(AuthzContext::for_subject(subject, AuthPath::HostBearer)
                 .with_expires_at(Some(claims.expires_at))
                 .with_tool_scope(ToolScope::All));
@@ -254,102 +249,66 @@ async fn unknown_audience_is_rejected_by_both_validators() {
 
 // ------------------------------------- trusted model provenance at the edge
 
-/// The default host-resolved path with a subject map, as a deployment
-/// configures it. Only the map decides whether a principal is a configured
-/// runner; nothing on the wire does.
-fn mapped_authenticator(keys: &TestKeys, map: OidcSubjectMap, group: GroupId) -> OidcAuthenticator {
+const RUNNER_SUB: &str = "agent-service-user";
+const RUNNER_MODEL: &str = "acme/runner-v3";
+
+/// A host that runs configured agents: the stock authenticator says who a
+/// login is, and the host adds which of its runners that login is. Nothing on
+/// the wire decides it. A runner has no space it starts in: it names one.
+struct RunnerHost(OidcAuthenticator);
+
+#[async_trait]
+impl Authenticator for RunnerHost {
+    async fn authenticate(&self, creds: &Credentials) -> Result<AuthzContext, AuthError> {
+        let context = self.0.authenticate(creds).await?;
+        if context.subject() != UserId::of_login(ISSUER, RUNNER_SUB) {
+            return Ok(context);
+        }
+        context
+            .with_trusted_model_id(RUNNER_MODEL)
+            .map(AuthzContext::without_default_owner)
+            .map_err(|_| AuthError::InvalidCredentials)
+    }
+}
+
+/// The runner a host names reaches the engine bound to the `AuthzContext`, the
+/// value spiices read through `ctx.caller()`, and another login gets none.
+#[tokio::test]
+async fn a_host_names_the_runner_a_login_is() {
+    let keys = test_keys();
+    let group = GroupId::new(Uuid::now_v7());
     let config = OidcAuthConfig {
         issuer: ISSUER.to_owned(),
         jwks_uri: None,
         audience: AGENT_AUD.to_owned(),
-        allowed_subjects: None,
+        allowed_subjects: AllowedSubjects::Everyone,
         leeway_secs: 0,
     };
-    OidcAuthenticator::new(
-        config,
-        resolver(keys.decoding.clone()),
-        map,
-        Arc::new(StaticOwnerAccess { group }),
-    )
-    .expect("valid oidc config")
-}
-
-const RUNNER_SUB: &str = "agent-service-user";
-const RUNNER_MODEL: &str = "acme/runner-v3";
-
-fn runner_map(user_id: UserId, trusted: bool) -> OidcSubjectMap {
-    let mut map = OidcSubjectMap::new();
-    let binding = if trusted {
-        SubjectBinding::new(user_id).with_trusted_model_id(RUNNER_MODEL)
-    } else {
-        SubjectBinding::new(user_id)
-    };
-    map.insert_binding(ISSUER, RUNNER_SUB, binding)
-        .expect("subject map");
-    map
-}
-
-/// A principal the deployment declared as a configured runner reaches the
-/// engine with that runner identity bound to its `AuthzContext` — the value
-/// spiices read through `ctx.caller()`.
-#[tokio::test]
-async fn a_mapped_runner_principal_reaches_the_edge_with_its_trusted_model_id() {
-    let keys = test_keys();
-    let group = GroupId::new(Uuid::now_v7());
-    let user_id = UserId::new(Uuid::now_v7());
-    let auth = mapped_authenticator(&keys, runner_map(user_id, true), group);
-    let token = token(&keys, ISSUER, AGENT_AUD, RUNNER_SUB, future_exp());
-
-    let ctx = auth
-        .authenticate(&Credentials::Bearer(token))
-        .await
-        .expect("mapped principal authenticates");
-
-    assert_eq!(ctx.trusted_model_id(), Some(RUNNER_MODEL));
-    assert_eq!(ctx.subject(), user_id);
-
-    // Owner narrowing is the last thing the edge does before dispatch; the
-    // bound identity must still be there afterwards.
-    let narrowed = ctx
-        .narrowed_to_owner(OwnerId::from(group))
-        .expect("editor narrows to the group owner");
-    assert_eq!(narrowed.trusted_model_id(), Some(RUNNER_MODEL));
-}
-
-/// The same principal, with no `trusted_model_id` in the map: authenticated
-/// exactly as before, certifying no model. Unmapped deployments are
-/// unchanged by this feature.
-#[tokio::test]
-async fn a_principal_the_map_declares_no_runner_for_carries_none() {
-    let keys = test_keys();
-    let group = GroupId::new(Uuid::now_v7());
-    let user_id = UserId::new(Uuid::now_v7());
-    let auth = mapped_authenticator(&keys, runner_map(user_id, false), group);
-    let token = token(&keys, ISSUER, AGENT_AUD, RUNNER_SUB, future_exp());
-
-    let ctx = auth
-        .authenticate(&Credentials::Bearer(token))
-        .await
-        .expect("mapped principal authenticates");
-
-    assert_eq!(ctx.trusted_model_id(), None);
-    assert_eq!(ctx.subject(), user_id);
-}
-
-/// A caller that merely *presents* the runner's `sub` gains nothing: an
-/// entry in the map is what binds a runner, and a subject that is not in
-/// the map is not authenticated at all.
-#[tokio::test]
-async fn an_unmapped_subject_cannot_claim_the_runner_identity() {
-    let keys = test_keys();
-    let group = GroupId::new(Uuid::now_v7());
-    let auth = mapped_authenticator(&keys, runner_map(UserId::new(Uuid::now_v7()), true), group);
-    let token = token(&keys, ISSUER, AGENT_AUD, "some-other-sub", future_exp());
-
-    assert_eq!(
-        auth.authenticate(&Credentials::Bearer(token)).await,
-        Err(AuthError::InvalidCredentials)
+    let access = Arc::new(StaticOwnerAccess { group });
+    let host = RunnerHost(
+        OidcAuthenticator::new(config, resolver(keys.decoding.clone()), access)
+            .expect("valid oidc config"),
     );
+    for (login, model) in [(RUNNER_SUB, Some(RUNNER_MODEL)), ("heinrich", None)] {
+        let token = token(&keys, ISSUER, AGENT_AUD, login, future_exp());
+        let ctx = host
+            .authenticate(&Credentials::Bearer(token))
+            .await
+            .expect("the login authenticates");
+        assert_eq!(ctx.trusted_model_id(), model, "{login}");
+        let person = UserId::of_login(ISSUER, login);
+        assert_eq!(ctx.subject(), person);
+        assert_eq!(
+            ctx.default_owner(),
+            model.is_none().then_some(OwnerId::from(person)),
+            "{login}"
+        );
+        // Owner narrowing is the last thing the edge does before dispatch.
+        let narrowed = ctx
+            .narrowed_to_owner(OwnerId::from(group))
+            .expect("editor narrows to the group owner");
+        assert_eq!(narrowed.trusted_model_id(), model, "{login}");
+    }
 }
 
 /// A custom host that shapes its own context binds no model identity unless
@@ -375,18 +334,17 @@ const FORWARDING_AUDIENCE: &str = "proxiima-forwarded";
 const FORWARDING_SUBJECT: &str = "forwarder-subject";
 const ORDINARY_SUBJECT: &str = "ordinary-subject";
 const UNAVAILABLE_POLICY_SUBJECT: &str = "unavailable-policy-subject";
-const FORWARDING_MODEL: &str = "example/forwarder-model";
 
 fn forwarding_subject() -> UserId {
-    UserId::new(Uuid::from_u128(0xf100))
+    UserId::of_login(ISSUER, FORWARDING_SUBJECT)
 }
 
 fn ordinary_subject() -> UserId {
-    UserId::new(Uuid::from_u128(0xf101))
+    UserId::of_login(ISSUER, ORDINARY_SUBJECT)
 }
 
 fn unavailable_policy_subject() -> UserId {
-    UserId::new(Uuid::from_u128(0xf102))
+    UserId::of_login(ISSUER, UNAVAILABLE_POLICY_SUBJECT)
 }
 
 #[derive(Debug)]
@@ -429,35 +387,20 @@ fn forwarding_config(audience: &str) -> OidcAuthConfig {
         issuer: ISSUER.to_owned(),
         jwks_uri: None,
         audience: audience.to_owned(),
-        allowed_subjects: None,
+        // The forwarder comes in because the host's policy names it.
+        allowed_subjects: AllowedSubjects::Only(
+            [ORDINARY_SUBJECT, UNAVAILABLE_POLICY_SUBJECT]
+                .map(str::to_owned)
+                .into(),
+        ),
         leeway_secs: 0,
     }
-}
-
-fn forwarding_subject_map() -> OidcSubjectMap {
-    let mut map = OidcSubjectMap::new();
-    map.insert_binding(
-        ISSUER,
-        FORWARDING_SUBJECT,
-        SubjectBinding::new(forwarding_subject()).with_trusted_model_id(FORWARDING_MODEL),
-    )
-    .expect("forwarding subject binding");
-    map.insert(ISSUER, ORDINARY_SUBJECT, ordinary_subject())
-        .expect("ordinary subject binding");
-    map.insert(
-        ISSUER,
-        UNAVAILABLE_POLICY_SUBJECT,
-        unavailable_policy_subject(),
-    )
-    .expect("unavailable policy subject binding");
-    map
 }
 
 fn forwarding_authenticator(keys: &TestKeys) -> OidcAuthenticator {
     OidcAuthenticator::new(
         forwarding_config(FORWARDING_AUDIENCE),
         resolver(keys.decoding.clone()),
-        forwarding_subject_map(),
         Arc::new(ForwardingOwnerAccess),
     )
     .expect("forwarding authenticator")
@@ -469,7 +412,6 @@ fn forwarding_bindings(keys: &TestKeys, shape: OidcRoleShape) -> OidcBindingSet 
         OidcBinding::with_role_shape(
             forwarding_config(FORWARDING_AUDIENCE),
             resolver(keys.decoding.clone()),
-            forwarding_subject_map(),
             access.clone(),
             shape,
         )
@@ -477,7 +419,6 @@ fn forwarding_bindings(keys: &TestKeys, shape: OidcRoleShape) -> OidcBindingSet 
         OidcBinding::new(
             forwarding_config("proxiima-other-audience"),
             resolver(keys.decoding.clone()),
-            forwarding_subject_map(),
             access,
         )
         .expect("other audience binding"),
@@ -544,7 +485,7 @@ async fn stock_authentication_keeps_each_requests_claims_through_owner_narrowing
             let credentials = Credentials::Bearer(signed_claims(&keys, claims, "JWT"));
             let context = proxiima_core::authenticate(authenticator.as_ref(), &credentials)
                 .await
-                .expect("ordinary mapped subject authenticates");
+                .expect("an ordinary login authenticates");
             assert_eq!(context.verified_claims(), claims.as_object(), "{path}");
             let narrowed = context
                 .narrowed_to_owner(OwnerId::from(ordinary_subject()))
@@ -575,7 +516,7 @@ async fn overlapping_stock_requests_keep_separate_verified_claims() {
             async move {
                 let context = proxiima_core::authenticate(authenticator.as_ref(), &credentials)
                     .await
-                    .expect("ordinary mapped subject authenticates");
+                    .expect("an ordinary login authenticates");
                 // Both contexts exist before either reads its retained request claims.
                 both_authenticated.wait().await;
                 assert_eq!(context.verified_claims(), claims.as_object(), "{path}");
@@ -617,7 +558,6 @@ async fn forwarded_owner_remains_pending_in_single_and_multiple_bindings() {
             forwarded_writer(),
             "{path}"
         );
-        assert_eq!(context.trusted_model_id(), Some(FORWARDING_MODEL), "{path}");
         assert!(context.expires_at().is_some(), "{path}");
         assert!(
             context.readable_owners(MemoryKind::Fact).is_empty(),
@@ -893,7 +833,7 @@ async fn forwarded_owner_still_requires_valid_token_credentials() {
         for (field, value) in [
             ("iss", serde_json::json!("https://other-issuer.example")),
             ("aud", serde_json::json!("unconfigured-audience")),
-            ("sub", serde_json::json!("unmapped-subject")),
+            ("sub", serde_json::json!("unlisted-subject")),
             ("exp", serde_json::json!(1)),
             ("nbf", serde_json::json!(future_exp())),
         ] {
@@ -982,9 +922,6 @@ impl OidcRoleShaper for ForwardingShape {
                 AuthPath::HostBearer,
             ),
         };
-        let context = context
-            .with_trusted_model_id(FORWARDING_MODEL)
-            .map_err(|_| AuthError::InvalidCredentials)?;
         context
             .with_publication_extensions(
                 proxiima_core::publication::PublicationExtensions::new()
@@ -1015,7 +952,6 @@ async fn forwarded_owner_host_shaping_preserves_the_pending_binding() {
     assert_eq!(context.verified_forwarded_owner(), Some(owner));
     assert_eq!(context.subject(), forwarding_subject());
     assert_eq!(context.writer(), forwarded_writer());
-    assert_eq!(context.trusted_model_id(), Some(FORWARDING_MODEL));
     assert_eq!(
         context.publication_extensions().get("forwarding"),
         Some(&proxiima_core::publication::ExtensionValue::from(

@@ -449,15 +449,43 @@ for the frame limit and end conditions.
 ### Credential verification and identity mapping
 
 Provide an `Authenticator` through `RuntimeBuilder::authenticator`, or use the
-OIDC adapter from `auth-oidc`. The authenticator validates the bearer, maps
-`(iss, sub)` to a `UserId`, and produces owner access for the request. The
+OIDC adapter from `auth-oidc`. The authenticator validates the bearer, says
+which person the login is, and produces owner access for the request. The
 `X-Proxiima-Owner` value is a raw owner UUID selected from that authorized
 scope. It is not an authorization proof.
 
+With the OIDC adapter a person is a login: `UserId::of_login(iss, sub)`, the
+UUIDv5 of the token's `sub` in the namespace that the UUIDv5 of its `iss` in the
+URL namespace is. Nothing stores or assigns that ID, and any UUID library gives
+it:
+
+```sh
+python3 -c 'import sys, uuid
+issuer, login = sys.argv[1:]
+print(uuid.uuid5(uuid.uuid5(uuid.NAMESPACE_URL, issuer), login))' \
+  https://issuer.example alice
+```
+
+Both strings count to the letter. Two logins of one human are two people, and
+an issuer that changes its address or its subjects makes new people of
+everyone: they start with empty spaces. `proxiima-mcp import --login` gives a
+new login the space an [archive](data-and-erasure.md#receipts-and-export) of the
+old one holds. A host that keeps a directory of people, where one human has
+several logins or a name, reads it in its own `Authenticator`: it validates the
+token with `OidcTokenValidator` and names the `UserId` itself. So does a host
+whose people keep IDs it gave them before.
+
+A host that runs agents of its own says there which one a login is:
+`AuthzContext::with_trusted_model_id` binds the model identity its writes carry,
+and `without_default_owner` makes such a runner name the space it works in.
+
+`OidcAuthConfig::allowed_subjects` says who may come in: `AllowedSubjects::Only`
+those logins, or `Everyone` the issuer signs in. A forwarder the host's
+`OwnerAccessPort` names comes in beside them.
+
 The stock `OidcAuthenticator` and `OidcBindingSet` retain the verified token
 payload on that request's `AuthzContext`. For an unconfined ordinary person's
-sign-in (no `trusted_model_id`, not a forwarder, and no `owner` claim on the
-token) whose resolved roles carry their personal space, they also set that
+sign-in (not a forwarder, and no `owner` claim on the token) whose resolved roles carry their personal space, they also set that
 personal space as the trusted default owner so clients omitting
 `X-Proxiima-Owner` start there on `/mcp`, `/v1`, and host `mount_http` routes
 ([`Proxiima.Transport.oidcDefaultOwner`](ledger.md#transport)). A token carrying
@@ -625,7 +653,11 @@ policy. Reads are set-based and owner-scoped; writes pass through the engine's
 authorization and command ports. Do not recreate owner predicates in a spiice
 or add a caller-controlled ACL/share set.
 
-For subjects in `PROXIIMA_FORWARDER_SUBJECTS`, the signed token must carry an
+`PROXIIMA_FORWARDER_SUBJECTS` names the forwarding logins by their `sub` at
+`PROXIIMA_OIDC_ISSUER`; in Rust, `ForwarderPolicy` takes their
+`UserId::of_login`. A named forwarder signs in without standing in
+`PROXIIMA_OIDC_ALLOWED_SUBJECTS`, and a host that names no other login lets in
+nobody else. For such a login the signed token must carry an
 `owner` UUID claim, a `read` claim, a `goals` claim, a `by` principal UUID and
 an explicitly present `via` claim containing a session UUID or `null` for a
 direct principal call. `read` names the highest memory kind the request reads
@@ -705,7 +737,7 @@ or grounding sources. A custom authenticator binds `WriterAttribution` with
 `AuthzContext::with_attested_writer` before `proxiima::authenticate` seals the
 context. For a forwarder it supplies the verified pair to
 `AuthzContext::from_verified_forwarded_owner(subject, owner, reach, writer)`.
-Ordinary OIDC calls record their mapped principal with `via: null`.
+Ordinary OIDC calls record their own person with `via: null`.
 There are no author headers or caller-supplied author arguments. A host role
 shaper must preserve the attested pair, and a sealed context cannot replace it.
 

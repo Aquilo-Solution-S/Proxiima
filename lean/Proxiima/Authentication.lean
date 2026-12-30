@@ -64,22 +64,22 @@ def keyTransport : (loopbackIssuer : Bool) → Transport → Bool
   | true, .https | false, .https | true, .loopbackHttp => true
   | false, .loopbackHttp | true, .other | false, .other => false
 
-/-- The URL boundary checked before reading the subject map or opening storage. -/
+/-- The URL boundary checked before opening storage. -/
 inductive BootstrapUrl where
   | publicUrl | issuer | explicitKeyEndpoint
 
-/-- The URL checks performed before subject-map and storage intake. -/
+/-- The URL checks performed before storage intake. -/
 def bootstrapUrlChecks : List BootstrapUrl := [.publicUrl, .issuer, .explicitKeyEndpoint]
 
 /-- The setting categories an operator may supply with an issuer. -/
 inductive IssuerCompanion where
-  | audience | publicUrl | subjectMap | keyUri | inlineKeys | timeout | subjects | strictType
+  | audience | publicUrl | admission | keyUri | inlineKeys | timeout | strictType
 
-/-- An environment issuer requires a resource audience, a public URL and an issuer-aware subject map. -/
-def requiredIssuerCompanions : List IssuerCompanion := [.audience, .publicUrl, .subjectMap]
+/-- An environment issuer requires a resource audience, a public URL and who may sign in, through a subject allowlist, a named forwarder or both. -/
+def requiredIssuerCompanions : List IssuerCompanion := [.audience, .publicUrl, .admission]
 
 /-- The remaining issuer settings may be omitted. -/
-def optionalIssuerCompanions : List IssuerCompanion := [.keyUri, .inlineKeys, .timeout, .subjects, .strictType]
+def optionalIssuerCompanions : List IssuerCompanion := [.keyUri, .inlineKeys, .timeout, .strictType]
 
 /-- The source of the public verification keys. -/
 inductive KeySource where
@@ -134,19 +134,30 @@ def clockSkewSeconds : Nat := 60
 inductive SubjectAdmission where
   | allow | refuse
 
-/-- Which verified subjects are admitted with or without a configured subject allowlist. -/
-def subjectAdmission : (allowlistPresent subjectListed : Bool) → SubjectAdmission
-  | false, false | false, true | true, true => .allow
-  | true, false => .refuse
+/-- A verified subject comes in when the allowlist admits it or the host names it as a forwarder. -/
+def subjectAdmission : (allowlisted forwarder : Bool) → SubjectAdmission
+  | true, true | true, false | false, true => .allow
+  | false, false => .refuse
 
 /-- The configured subject allowlist at settings intake. -/
 inductive SubjectAllowlistSetting where
-  | omitted | empty | populated
+  /-- Not set. -/
+  | omitted
+  /-- Set, and naming no login. -/
+  | empty
+  /-- Naming single logins. -/
+  | populated
+  /-- The mark for everyone the issuer signs in, on its own. -/
+  | everyone
+  /-- That mark beside single logins. -/
+  | everyoneBesideOthers
 
-/-- An omitted or populated subject allowlist is accepted, while an explicitly empty list is refused. -/
-def admitSubjectAllowlist : SubjectAllowlistSetting → Bool
-  | .omitted | .populated => true
-  | .empty => false
+/-- Who may sign in is stated: single logins or everyone, and left out only where a forwarder is named, who then is the only one to come in. -/
+def admitSubjectAllowlist : SubjectAllowlistSetting → (forwarderNamed : Bool) → Bool
+  | .populated, true | .populated, false | .everyone, true | .everyone, false | .omitted, true => true
+  | .omitted, false
+  | .empty, true | .empty, false
+  | .everyoneBesideOthers, true | .everyoneBesideOthers, false => false
 
 /-- The presented authorized party after reading the validated token's audience and exact nonempty route allowset. -/
 inductive PartyCheck where

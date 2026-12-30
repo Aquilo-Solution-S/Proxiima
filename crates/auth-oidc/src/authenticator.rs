@@ -9,13 +9,12 @@
 //! [`ValidatedOidcClaims`] — see `tests/custom_host_validation.rs`.
 //!
 //! [`OidcAuthenticator`] is the default [`Authenticator`] built on top of
-//! it: [`OidcAuthenticator::new`] maps the validated `(iss, sub)` through an
-//! issuer-aware [`OidcSubjectMap`] to a [`UserId`] and resolves ordinary
-//! [`proxiima_core::OwnerRoles`] through an `OwnerAccessPort`. A configured
+//! it: the validated `(iss, sub)` is the person
+//! [`proxiima_core::UserId::of_login`] calculates, and ordinary
+//! [`proxiima_core::OwnerRoles`] resolve through an `OwnerAccessPort`. A configured
 //! forwarder instead carries its verified owner and writer claims without a
 //! role until request owner agreement is checked at the edge.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -27,9 +26,8 @@ use serde::de::DeserializeOwned;
 
 use crate::authorized_party::AuthorizedPartyPolicy;
 use crate::binding_set::OidcBinding;
-use crate::config::{OidcAuthConfig, OidcConfigError};
+use crate::config::{AllowedSubjects, OidcAuthConfig, OidcConfigError};
 use crate::keys::{KeyError, KeyResolver};
-use crate::subject_map::OidcSubjectMap;
 
 pub(crate) const fn verified_algorithms(family: AlgorithmFamily) -> &'static [Algorithm] {
     // `Proxiima.Authentication.signatureAlgorithms`.
@@ -192,7 +190,7 @@ pub struct OidcTokenValidator {
     issuer: String,
     audience: String,
     leeway_secs: u64,
-    allowed_subjects: Option<HashSet<String>>,
+    allowed_subjects: AllowedSubjects,
     keys: Arc<dyn KeyResolver>,
     authorized_party: Option<AuthorizedPartyPolicy>,
     require_access_token_typ: bool,
@@ -283,8 +281,11 @@ impl OidcTokenValidator {
         token: &str,
     ) -> Result<ValidatedOidcToken<C>, OidcRejection> {
         let token = self.verify_with(token).await?;
-        self.check_subject(&token.claims)?;
-        Ok(token)
+        if self.admits(&token.claims) {
+            Ok(token)
+        } else {
+            Err(OidcRejection::UnauthorizedSubject)
+        }
     }
 
     // Binding sets count cryptographically verified routes before applying subject policy.
@@ -349,16 +350,8 @@ impl OidcTokenValidator {
         })
     }
 
-    pub(crate) fn check_subject(&self, claims: &ValidatedOidcClaims) -> Result<(), OidcRejection> {
-        // `Proxiima.Authentication.subjectAdmission`.
-        if self
-            .allowed_subjects
-            .as_ref()
-            .is_some_and(|allowed| !allowed.contains(&claims.subject))
-        {
-            return Err(OidcRejection::UnauthorizedSubject);
-        }
-        Ok(())
+    pub(crate) fn admits(&self, claims: &ValidatedOidcClaims) -> bool {
+        self.allowed_subjects.admits(&claims.subject)
     }
 }
 
@@ -378,13 +371,13 @@ impl std::fmt::Debug for OidcAuthenticator {
 }
 
 impl OidcAuthenticator {
-    /// Default host-resolved path: the validated `(iss, sub)` maps through
-    /// `subject_map` to a `UserId`, whose `OwnerRoles` are resolved through
+    /// Default host-resolved path: the `OwnerRoles` of the validated login's
+    /// [`proxiima_core::UserId::of_login`] are resolved through
     /// `owner_access`. Returns
     /// `AuthzContext::server_resolved(owner_roles, AuthPath::HostBearer)`,
     /// naming the subject's personal space as the default owner for an ordinary
-    /// person's sign-in without a `trusted_model_id` or `owner` claim when that
-    /// context carries the personal role
+    /// person's sign-in without an `owner` claim when that context carries the
+    /// personal role
     /// (`Proxiima.Transport.oidcDefaultOwner`). Because `OidcAuthenticator`
     /// takes no role shaper, a host that wants headerless requests refused
     /// wraps it and calls `AuthzContext::without_default_owner` on its result,
@@ -397,11 +390,10 @@ impl OidcAuthenticator {
     pub fn new(
         config: OidcAuthConfig,
         keys: Arc<dyn KeyResolver>,
-        subject_map: OidcSubjectMap,
         owner_access: Arc<dyn OwnerAccessPort>,
     ) -> Result<Self, OidcConfigError> {
         Ok(Self {
-            binding: OidcBinding::new(config, keys, subject_map, owner_access)?,
+            binding: OidcBinding::new(config, keys, owner_access)?,
         })
     }
 

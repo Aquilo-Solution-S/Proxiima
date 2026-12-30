@@ -263,9 +263,12 @@ for the deployed workload.
 REST needs a host built with `--features rest` and the runtime switch. Discover
 its routes from `/v1/openapi.json`; see [protocol](protocol.md#rest-projection).
 
-OIDC validates issuer, audience, signature, expiry, and the configured subject
-binding. Use the issuer-aware JSON subject map. The local issuer is a
-development tool; production uses an operated issuer and trusted JWKS. A
+OIDC validates issuer, audience, signature and expiry, and lets in the logins
+`PROXIIMA_OIDC_ALLOWED_SUBJECTS` lists, or everyone the issuer signs in with
+`*`. A login's ID follows from the issuer's address and its `sub`
+([who a login is](host-integration.md#credential-verification-and-identity-mapping)),
+so nobody assigns one, and an issuer that moves to another address makes a new
+person of everyone. The local issuer is a development tool; production uses an operated issuer and trusted JWKS. A
 forwarder policy is a separate host decision and never inferred from arbitrary
 request headers.
 

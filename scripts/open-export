@@ -104,18 +104,18 @@ def wait_for_mcp(server, connection):
     raise RuntimeError("MCP did not accept an authenticated session")
 
 
-def serve(owner, mcp, idp, mcp_port, db_env):
+def serve(login, mcp, idp, mcp_port, db_env):
     base = f"http://127.0.0.1:{mcp_port}"
     with ExitStack() as stack:
-        issuer = start(stack, [idp, "--bind", "127.0.0.1:0", "--user-id", owner,
-                               "--key-file", STATE / "issuer.pkcs8", "--server-url", base,
+        issuer = start(stack, [idp, "--bind", "127.0.0.1:0", "--issuer", login["issuer"],
+                               "--subject", login["subject"], "--key-file", STATE / "issuer.pkcs8", "--server-url", base,
                                "--connection-json"], stdout=subprocess.PIPE)
         connection = issuer_connection(issuer)
         no_proxy = ",".join(filter(None, (db_env.get("NO_PROXY"), db_env.get("no_proxy"), "127.0.0.1")))
         server = start(stack, [mcp, "--bind", f"127.0.0.1:{mcp_port}"], env=dict(
             db_env, NO_PROXY=no_proxy, no_proxy=no_proxy, PROXIIMA_PUBLIC_URL=base, PROXIIMA_TOOL_PROFILE="full",
             PROXIIMA_OIDC_ISSUER=connection["issuer"], PROXIIMA_OIDC_AUDIENCE=connection["audience"],
-            PROXIIMA_OIDC_SUBJECT_MAP_JSON=json.dumps(connection["subject_map"]),
+            PROXIIMA_OIDC_JWKS_URI=connection["jwks_uri"], PROXIIMA_OIDC_ALLOWED_SUBJECTS=login["subject"],
         ))
         wait_for_mcp(server, connection)
         path = STATE / "connection.json"
@@ -178,7 +178,7 @@ def open_export(archive):
         if imported["already_imported"]:
             print("Archive already imported.", flush=True)
         db_env["PROXIIMA_STORE_NUMBER"] = str(imported["store_number"])
-        serve(imported["owner"], mcp, idp, mcp_port, db_env)
+        serve(imported, mcp, idp, mcp_port, db_env)
 
 
 def interrupted(_signum, _frame):

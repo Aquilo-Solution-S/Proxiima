@@ -98,9 +98,11 @@ impl Shared {
 
 /// A host at which each person signs in for themselves.
 async fn nobody_forwards(stack: &Stack) -> TestResult<(RunningProxiima, String)> {
-    let nobody = Uuid::now_v7().to_string();
     stack
-        .boot(&[("PROXIIMA_FORWARDER_SUBJECTS", nobody.as_str())])
+        .boot(&[
+            ("PROXIIMA_FORWARDER_SUBJECTS", "nobody"),
+            ("PROXIIMA_OIDC_ALLOWED_SUBJECTS", "*"),
+        ])
         .await
 }
 

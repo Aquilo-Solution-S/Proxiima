@@ -17,18 +17,19 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use proxiima_core::{Authenticator, Setting};
+use proxiima_core::{Authenticator, Setting, UserId};
 use proxiima_server::{AuthorizationServers, ResourceServerMetadata};
 
 use crate::OwnerAccessPort;
 use crate::config::parse_bool_value;
+use crate::owner_access::{EVERYONE, logins};
 use crate::runtime_config::ProxiimaError;
 use crate::settings::{
+    PROXIIMA_FORWARDER_SUBJECTS as FORWARDER_SUBJECTS,
     PROXIIMA_OIDC_ALLOWED_SUBJECTS as ALLOWED_SUBJECTS, PROXIIMA_OIDC_AUDIENCE,
     PROXIIMA_OIDC_HTTP_TIMEOUT_SECONDS as OIDC_HTTP_TIMEOUT_SECONDS, PROXIIMA_OIDC_ISSUER,
     PROXIIMA_OIDC_JWKS_JSON as JWKS_JSON, PROXIIMA_OIDC_JWKS_URI as JWKS_URI,
-    PROXIIMA_OIDC_REQUIRE_ACCESS_TOKEN_TYP as OIDC_REQUIRE_ACCESS_TOKEN_TYP,
-    PROXIIMA_OIDC_SUBJECT_MAP_JSON as SUBJECT_MAP_JSON, PROXIIMA_PUBLIC_URL,
+    PROXIIMA_OIDC_REQUIRE_ACCESS_TOKEN_TYP as OIDC_REQUIRE_ACCESS_TOKEN_TYP, PROXIIMA_PUBLIC_URL,
 };
 
 /// How much clock skew a token may carry, in seconds.
@@ -44,8 +45,8 @@ pub(crate) const OIDC_ENV_KEYS: [Setting; 9] = [
     JWKS_URI,
     JWKS_JSON,
     ALLOWED_SUBJECTS,
+    FORWARDER_SUBJECTS,
     OIDC_HTTP_TIMEOUT_SECONDS,
-    SUBJECT_MAP_JSON,
     OIDC_REQUIRE_ACCESS_TOKEN_TYP,
 ];
 
@@ -65,14 +66,33 @@ pub type OidcBundle = (Arc<dyn Authenticator>, ResourceServerMetadata);
 /// A host that pins which clients (`azp`) may call a binding attaches an
 /// [`AuthorizedPartyPolicy`] to it.
 pub use proxiima_auth_oidc::{
-    AuthorizedPartyPolicy, AuthorizedPartyPolicyError, DEFAULT_HTTP_REQUEST_TIMEOUT,
-    HttpJwksResolver, KeyError, KeyResolver, MAX_HTTP_REQUEST_TIMEOUT, OidcAuthConfig,
-    OidcAuthenticator, OidcBinding, OidcBindingRoute, OidcBindingSet, OidcBindingSetError,
-    OidcClaimMap, OidcConfigError, OidcRejection, OidcRoleShape, OidcRoleShaper, OidcSubjectMap,
-    OidcSubjectMapError, OidcTokenValidator, StaticJwksResolver, SubjectBinding,
-    ValidatedOidcClaims, ValidatedOidcToken,
+    AllowedSubjects, AuthorizedPartyPolicy, AuthorizedPartyPolicyError,
+    DEFAULT_HTTP_REQUEST_TIMEOUT, HttpJwksResolver, KeyError, KeyResolver,
+    MAX_HTTP_REQUEST_TIMEOUT, OidcAuthConfig, OidcAuthenticator, OidcBinding, OidcBindingRoute,
+    OidcBindingSet, OidcBindingSetError, OidcClaimMap, OidcConfigError, OidcRejection,
+    OidcRoleShape, OidcRoleShaper, OidcTokenValidator, StaticJwksResolver, ValidatedOidcClaims,
+    ValidatedOidcToken,
 };
 pub use proxiima_core::{AccessError, OwnerRoles};
+
+/// The person `login` is at `PROXIIMA_OIDC_ISSUER`, the issuer a server with
+/// this environment signs people in with.
+///
+/// # Errors
+///
+/// [`ProxiimaError::Config`] when no issuer is set, or one the server would
+/// not start with.
+pub fn person_of_login(
+    lookup: &(impl proxiima_core::EnvLookup + ?Sized),
+    login: &str,
+) -> Result<UserId, ProxiimaError> {
+    let issuer = PROXIIMA_OIDC_ISSUER
+        .read_source(lookup)
+        .ok_or_else(|| ProxiimaError::Config(format!("a login needs {PROXIIMA_OIDC_ISSUER}")))?;
+    proxiima_auth_oidc::validate_issuer_url(&issuer)
+        .map_err(|err| ProxiimaError::Config(err.to_string()))?;
+    Ok(UserId::of_login(&issuer, login))
+}
 
 /// Build the OIDC authenticator and resource metadata from an environment
 /// lookup (the runtime builder's captured environment, or a test's map).
@@ -80,8 +100,8 @@ pub use proxiima_core::{AccessError, OwnerRoles};
 /// Returns `Ok(None)` when `PROXIIMA_OIDC_ISSUER` is unset — a host with no
 /// issuer is not misconfigured, it simply is not serving authenticated MCP,
 /// and an embedded host using the Host API needs no issuer at all. Once an
-/// issuer is set, audience, public URL and subject map are required. The
-/// remaining settings are optional.
+/// issuer is set, the audience, the public URL and who may sign in are
+/// required. The remaining settings are optional.
 ///
 /// Variables:
 /// - `PROXIIMA_OIDC_ISSUER` — the issuer URL; presence switches this on.
@@ -89,14 +109,15 @@ pub use proxiima_core::{AccessError, OwnerRoles};
 ///   names this resource server, never an OAuth client id: an issuer puts a
 ///   client id into the `aud` of the ID tokens it mints for that client.
 /// - `PROXIIMA_PUBLIC_URL` — this server's own URL, advertised to clients.
-/// - `PROXIIMA_OIDC_SUBJECT_MAP_JSON` — which subject maps to which owner.
+/// - `PROXIIMA_OIDC_ALLOWED_SUBJECTS` — the comma-separated logins that may
+///   sign in, or `*`. It may be left out where `PROXIIMA_FORWARDER_SUBJECTS`
+///   names who calls; those logins need no second listing.
 /// - `PROXIIMA_OIDC_JWKS_URI` — optional override; discovered otherwise.
 /// - `PROXIIMA_OIDC_JWKS_JSON` — optional JWKS document pinned in config. When
 ///   set nothing is fetched: the issuer is only matched against `iss`, for a
 ///   host with no network path to it. Mutually exclusive with `JWKS_URI`.
 /// - `PROXIIMA_OIDC_HTTP_TIMEOUT_SECONDS` — optional complete-request timeout;
 ///   default 10 seconds, maximum 300 seconds.
-/// - `PROXIIMA_OIDC_ALLOWED_SUBJECTS` — optional comma-separated allowlist.
 /// - `PROXIIMA_OIDC_REQUIRE_ACCESS_TOKEN_TYP` — optional boolean; when
 ///   `true`, require JWT `typ` to be `at+jwt` or `application/at+jwt`. Set
 ///   it whenever the issuer sends that type (RFC 9068). Otherwise a token
@@ -106,7 +127,7 @@ pub use proxiima_core::{AccessError, OwnerRoles};
 ///
 /// Returns [`ProxiimaError::Config`] when an issuer is set without its
 /// companions, when both JWKS sources are set,
-/// when the subject map or pinned JWKS will not parse, or when the issuer or
+/// when the pinned JWKS will not parse, or when the issuer or
 /// JWKS URI is not a secure URL.
 pub fn oidc_from_lookup(
     lookup: &(impl proxiima_core::EnvLookup + ?Sized),
@@ -160,11 +181,8 @@ pub fn oidc_from_lookup(
             .map_err(|err| ProxiimaError::Config(err.to_string()))?,
         ),
     };
-    let subject_map = subject_map(lookup)?;
-
-    let authenticator =
-        proxiima_auth_oidc::OidcAuthenticator::new(config, resolver, subject_map, owner_access)
-            .map_err(|err| ProxiimaError::Config(err.to_string()))?;
+    let authenticator = proxiima_auth_oidc::OidcAuthenticator::new(config, resolver, owner_access)
+        .map_err(|err| ProxiimaError::Config(err.to_string()))?;
     let authenticator = if require_access_token_typ {
         authenticator.require_access_token_typ()
     } else {
@@ -207,27 +225,26 @@ fn public_url(raw: &str) -> Result<String, ProxiimaError> {
     Ok(raw.to_owned())
 }
 
-/// `PROXIIMA_OIDC_ALLOWED_SUBJECTS` parses comma-separated subjects and distinguishes unset from empty.
+/// Who may sign in: the logins `PROXIIMA_OIDC_ALLOWED_SUBJECTS` lists, or all
+/// with `*`. Without it only the forwarders come in, and a host that names
+/// neither refuses to boot.
 fn allowed_subjects(
     lookup: &(impl proxiima_core::EnvLookup + ?Sized),
-) -> Result<Option<HashSet<String>>, ProxiimaError> {
-    let Some(raw) = ALLOWED_SUBJECTS.read_source(lookup) else {
-        return Ok(None);
-    };
-    let subjects = raw
-        .split(',')
-        .map(str::trim)
-        .filter(|subject| !subject.is_empty())
-        .map(ToOwned::to_owned)
-        .collect::<HashSet<String>>();
-    // Reject an empty list at boot so it cannot silently refuse every token.
+) -> Result<AllowedSubjects, ProxiimaError> {
     // `Proxiima.Authentication.admitSubjectAllowlist`.
-    if subjects.is_empty() {
-        return Err(ProxiimaError::Config(format!(
-            "{ALLOWED_SUBJECTS} is set but names no subject"
-        )));
+    let Some(raw) = ALLOWED_SUBJECTS.read_source(lookup) else {
+        return match FORWARDER_SUBJECTS.read_source(lookup) {
+            Some(_) => Ok(AllowedSubjects::Only(HashSet::new())),
+            None => Err(ProxiimaError::Config(format!(
+                "PROXIIMA_OIDC_ISSUER set without {ALLOWED_SUBJECTS}: list the logins that may \
+                 sign in, or set it to * for everyone the issuer signs in"
+            ))),
+        };
+    };
+    if raw == EVERYONE {
+        return Ok(AllowedSubjects::Everyone);
     }
-    Ok(Some(subjects))
+    logins(&ALLOWED_SUBJECTS, &raw).map(AllowedSubjects::Only)
 }
 
 pub(crate) fn oidc_require_access_token_typ(
@@ -256,20 +273,6 @@ pub(crate) fn oidc_http_timeout(
         )));
     }
     Ok(timeout)
-}
-
-/// Parse the issuer-aware subject map.
-///
-fn subject_map(
-    lookup: &(impl proxiima_core::EnvLookup + ?Sized),
-) -> Result<proxiima_auth_oidc::OidcSubjectMap, ProxiimaError> {
-    let json = SUBJECT_MAP_JSON.read_source(lookup).ok_or_else(|| {
-        ProxiimaError::Config(format!(
-            "PROXIIMA_OIDC_ISSUER set without {SUBJECT_MAP_JSON}"
-        ))
-    })?;
-    proxiima_auth_oidc::OidcSubjectMap::from_json(&json)
-        .map_err(|err| ProxiimaError::Config(format!("{SUBJECT_MAP_JSON}: {err}")))
 }
 
 #[cfg(test)]

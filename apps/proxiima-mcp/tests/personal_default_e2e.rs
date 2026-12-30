@@ -45,6 +45,11 @@ struct LoopbackIssuer {
 }
 
 impl LoopbackIssuer {
+    /// Who signs in here as `login`.
+    fn person(&self, login: &str) -> UserId {
+        UserId::of_login(&self.issuer_url, login)
+    }
+
     async fn start(initial_subject: &str) -> TestResult<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
@@ -289,7 +294,7 @@ struct PlainServer {
 async fn boot_plain_proxiima_mcp(
     db_prefix: &str,
     issuer_url: &str,
-    subjects: &[(&str, UserId)],
+    subjects: &[&str],
 ) -> TestResult<PlainServer> {
     let database = SplitRoleDb::create(db_prefix, &[]).await?;
     let migrated = common::owner_import_command(&database, "0", "migrate").output()?;
@@ -298,18 +303,6 @@ async fn boot_plain_proxiima_mcp(
         "migrate failed: {}",
         String::from_utf8_lossy(&migrated.stderr)
     );
-
-    let subject_map: Vec<Value> = subjects
-        .iter()
-        .map(|(sub, user_id)| {
-            json!({
-                "iss": issuer_url,
-                "sub": sub,
-                "user_id": user_id.into_inner().to_string(),
-            })
-        })
-        .collect();
-    let subject_map_json = serde_json::to_string(&subject_map)?;
 
     let port = free_loopback_port()?;
     let bind = format!("127.0.0.1:{port}");
@@ -326,7 +319,7 @@ async fn boot_plain_proxiima_mcp(
             ("PROXIIMA_PUBLIC_URL", public_url.as_str()),
             ("PROXIIMA_OIDC_ISSUER", issuer_url),
             ("PROXIIMA_OIDC_AUDIENCE", AUDIENCE),
-            ("PROXIIMA_OIDC_SUBJECT_MAP_JSON", subject_map_json.as_str()),
+            ("PROXIIMA_OIDC_ALLOWED_SUBJECTS", &subjects.join(",")),
         ])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -551,15 +544,11 @@ async fn search_turns(
 #[tokio::test]
 async fn conversations_plugin_stores_and_reads_turn_in_personal_space_on_plain_proxiima_mcp()
 -> TestResult {
-    let alice = UserId::new(Uuid::now_v7());
-    let alice_owner = OwnerId::from(alice);
     let issuer = LoopbackIssuer::start("alice").await?;
-    let server = boot_plain_proxiima_mcp(
-        "personal_default_plugin",
-        &issuer.issuer_url,
-        &[("alice", alice)],
-    )
-    .await?;
+    let alice = issuer.person("alice");
+    let alice_owner = OwnerId::from(alice);
+    let server =
+        boot_plain_proxiima_mcp("personal_default_plugin", &issuer.issuer_url, &["alice"]).await?;
 
     let home = tempfile::tempdir()?;
     let turns = home.path().join("turns.jsonl");
@@ -605,14 +594,13 @@ async fn conversations_plugin_stores_and_reads_turn_in_personal_space_on_plain_p
 
 #[tokio::test]
 async fn another_persons_owner_header_is_refused_and_never_lands_in_callers_space() -> TestResult {
-    let alice = UserId::new(Uuid::now_v7());
-    let bob = UserId::new(Uuid::now_v7());
-    let bob_owner = OwnerId::from(bob);
     let issuer = LoopbackIssuer::start("alice").await?;
+    let bob = issuer.person("bob");
+    let bob_owner = OwnerId::from(bob);
     let server = boot_plain_proxiima_mcp(
         "personal_default_refusal",
         &issuer.issuer_url,
-        &[("alice", alice), ("bob", bob)],
+        &["alice", "bob"],
     )
     .await?;
 
@@ -704,17 +692,15 @@ async fn another_persons_owner_header_is_refused_and_never_lands_in_callers_spac
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn two_people_signing_in_land_in_isolated_personal_spaces() -> TestResult {
-    let alice = UserId::new(Uuid::now_v7());
-    let bob = UserId::new(Uuid::now_v7());
+    let issuer = LoopbackIssuer::start("alice").await?;
+    let alice = issuer.person("alice");
+    let bob = issuer.person("bob");
     let alice_owner = OwnerId::from(alice);
     let bob_owner = OwnerId::from(bob);
-    assert_ne!(alice_owner, bob_owner);
-
-    let issuer = LoopbackIssuer::start("alice").await?;
     let server = boot_plain_proxiima_mcp(
         "personal_default_isolation",
         &issuer.issuer_url,
-        &[("alice", alice), ("bob", bob)],
+        &["alice", "bob"],
     )
     .await?;
 
@@ -840,21 +826,20 @@ async fn two_people_signing_in_land_in_isolated_personal_spaces() -> TestResult 
     Ok(())
 }
 
-/// A mapped sender whose token carries an `owner` claim on a store with no
+/// A sender whose token carries an `owner` claim on a store with no
 /// forwarder policy for that sender gets no personal default: opening an MCP
 /// session without `X-Proxiima-Owner` is refused with 403 and stores nothing,
 /// rather than pooling multiple people's forwarded calls into the sender's own
 /// personal space.
 #[tokio::test]
 async fn unconfigured_forwarder_with_owner_claim_is_refused_and_stores_nothing() -> TestResult {
-    let sender = UserId::new(Uuid::now_v7());
     let person_a = Uuid::now_v7();
     let person_b = Uuid::now_v7();
     let issuer = LoopbackIssuer::start("sender").await?;
     let server = boot_plain_proxiima_mcp(
         "personal_default_unconfigured_fwd",
         &issuer.issuer_url,
-        &[("sender", sender)],
+        &["sender"],
     )
     .await?;
 

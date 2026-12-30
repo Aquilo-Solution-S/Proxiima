@@ -12,13 +12,14 @@ use std::sync::{Arc, OnceLock};
 use async_trait::async_trait;
 use proxiima_core::{
     AccessError, ForwardedOwner, ForwarderRole, GroupId, OwnerAccessPort, OwnerId, OwnerRoles,
-    Role, UserId,
+    Role, Setting, UserId,
 };
 use proxiima_storage_pg::RegisteredOwner;
 
 use crate::ProxiimaError;
 use crate::settings::{
     PROXIIMA_FORWARDER_ROLE as FORWARDER_ROLE, PROXIIMA_FORWARDER_SUBJECTS as FORWARDER_SUBJECTS,
+    PROXIIMA_OIDC_ISSUER as ISSUER,
 };
 
 /// Trusted forwarder subjects and their fixed role for a verified owner claim.
@@ -104,8 +105,35 @@ impl OwnerRegistry for proxiima_storage_pg::PgOwnerAccessResolver {
     }
 }
 
-/// `PROXIIMA_FORWARDER_SUBJECTS` (comma-separated user UUIDs, as in the OIDC
-/// subject map's `user_id`) and `PROXIIMA_FORWARDER_ROLE`
+/// What stands for every login in a list of them.
+pub(crate) const EVERYONE: &str = "*";
+
+/// The comma-separated logins `setting` names, each one exact `sub`.
+pub(crate) fn logins<C: FromIterator<String>>(
+    setting: &Setting,
+    raw: &str,
+) -> Result<C, ProxiimaError> {
+    let mut logins = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|login| !login.is_empty())
+        .peekable();
+    // An empty list would refuse every token without a word.
+    if logins.peek().is_none() {
+        return Err(ProxiimaError::Config(format!("{setting} names no login")));
+    }
+    logins
+        .map(|login| match login {
+            EVERYONE => Err(ProxiimaError::Config(format!(
+                "{setting} lists {EVERYONE} beside or in place of single logins"
+            ))),
+            login => Ok(login.to_owned()),
+        })
+        .collect()
+}
+
+/// `PROXIIMA_FORWARDER_SUBJECTS` (comma-separated logins of
+/// `PROXIIMA_OIDC_ISSUER`) and `PROXIIMA_FORWARDER_ROLE`
 /// (`viewer` | `ingest` | `editor`). Both or neither.
 pub(crate) fn forwarder_from_lookup(
     lookup: &(impl proxiima_core::EnvLookup + ?Sized),
@@ -122,18 +150,12 @@ pub(crate) fn forwarder_from_lookup(
             "{FORWARDER_ROLE} set without {FORWARDER_SUBJECTS}"
         ))),
         (Some(subjects), Some(role)) => {
-            let subjects = subjects
-                .split(',')
-                .map(str::trim)
-                .filter(|raw| !raw.is_empty())
-                .map(|raw| {
-                    raw.parse::<uuid::Uuid>().map(UserId::new).map_err(|_| {
-                        ProxiimaError::Config(format!(
-                            "{FORWARDER_SUBJECTS} entry {raw:?} is not a user UUID"
-                        ))
-                    })
-                })
-                .collect::<Result<Vec<_>, _>>()?;
+            let issuer = ISSUER.read_source(lookup).ok_or_else(|| {
+                ProxiimaError::Config(format!("{FORWARDER_SUBJECTS} set without {ISSUER}"))
+            })?;
+            let subjects = logins::<Vec<_>>(&FORWARDER_SUBJECTS, &subjects)?
+                .into_iter()
+                .map(|login| UserId::of_login(&issuer, &login));
             let role = match role.to_ascii_lowercase().as_str() {
                 "viewer" => ForwarderRole::Viewer,
                 "ingest" => ForwarderRole::Ingest,
@@ -472,21 +494,38 @@ mod tests {
 
     #[test]
     fn the_env_policy_is_both_or_neither_and_never_admin() {
-        let id = uuid::Uuid::now_v7().to_string();
-        assert!(forwarder_from_lookup(&lookup(&[])).unwrap().is_none());
+        const ISSUER: &str = "https://issuer.example";
+        let issuer = (super::ISSUER.name(), ISSUER);
+        let named = |logins| (FORWARDER_SUBJECTS, logins);
+        let role = |role| (FORWARDER_ROLE, role);
+        assert!(forwarder_from_lookup(&lookup(&[issuer])).unwrap().is_none());
         let policy = forwarder_from_lookup(&lookup(&[
-            (FORWARDER_SUBJECTS, &id),
-            (FORWARDER_ROLE, "Editor"),
+            issuer,
+            named("home, second-home"),
+            role("Editor"),
         ]))
         .unwrap()
         .unwrap();
         assert_eq!(policy.role(), ForwarderRole::Editor.role());
+        for (at, login, forwards) in [
+            (ISSUER, "home", true),
+            (ISSUER, "second-home", true),
+            (ISSUER, "a-person", false),
+            ("https://another.example", "home", false),
+        ] {
+            assert_eq!(
+                policy.is_forwarder(UserId::of_login(at, login)),
+                forwards,
+                "{login} at {at}"
+            );
+        }
         for pairs in [
-            vec![(FORWARDER_SUBJECTS, id.as_str())],
-            vec![(FORWARDER_ROLE, "viewer")],
-            vec![(FORWARDER_SUBJECTS, id.as_str()), (FORWARDER_ROLE, "admin")],
-            vec![(FORWARDER_SUBJECTS, "user:x"), (FORWARDER_ROLE, "viewer")],
-            vec![(FORWARDER_SUBJECTS, " , "), (FORWARDER_ROLE, "viewer")],
+            vec![issuer, named("home")],
+            vec![issuer, role("viewer")],
+            vec![issuer, named("home"), role("admin")],
+            vec![issuer, named(" , "), role("viewer")],
+            vec![issuer, named("*"), role("viewer")],
+            vec![named("home"), role("viewer")],
         ] {
             assert!(
                 forwarder_from_lookup(&lookup(&pairs)).is_err(),

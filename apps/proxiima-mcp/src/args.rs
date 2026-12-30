@@ -74,10 +74,9 @@ Maintenance:
 Endpoint:
   http://127.0.0.1:31415/mcp
   An ordinary person's OIDC sign-in without an `owner` claim defaults to
-  their personal space. To start in another authorized space, or for a
-  sign-in without a trusted owner default (such as a configured runner),
-  include X-Proxiima-Owner: <uuid> with the owner's bare UUID. The server
-  binds the selected owner to Mcp-Session-Id.
+  their personal space. To start in another authorized space, or with a
+  token that carries one, include X-Proxiima-Owner: <uuid> with the owner's
+  bare UUID. The server binds the selected owner to Mcp-Session-Id.
 
 Tools:
   The MCP tools/list call returns the tools this server serves the caller.
@@ -106,7 +105,13 @@ Import an owner export ZIP into a migrated database and print its JSON receipt.
 Exit status 2 means the import committed and the receipt could not be written.
 
 Optional:
-  --local                 Prepare a local personal store and report the owner and store number\n\
+  --login <SUB>            Import a person's space for whoever signs in as this
+                           login at PROXIIMA_OIDC_ISSUER, instead of for the
+                           owner the archive names. A person who signs in with
+                           another issuer or login has another ID
+  --local                  Prepare a store on this machine, import a person's
+                           space for its local login and report that login and
+                           the store number
   --database-url <URL>     Postgres URL (defaults to DATABASE_URL or proxiima_dev)
   -h, --help               Print this message
 ";
@@ -114,7 +119,18 @@ Optional:
 pub(crate) struct ImportConfig {
     pub archive: PathBuf,
     pub database_url: String,
-    pub local: bool,
+    pub recipient: Recipient,
+}
+
+/// Who gets the space an archive holds.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Recipient {
+    /// The owner the archive names.
+    Exported,
+    /// The person this login at `PROXIIMA_OIDC_ISSUER` is.
+    Login(String),
+    /// The login the opener of a local store signs in with.
+    LocalLogin,
 }
 
 pub const MAINTAIN_USAGE: &str = "\
@@ -430,11 +446,21 @@ pub(crate) fn parse_import_args(
 ) -> Result<ImportConfig, ArgsError> {
     let mut archive = None;
     let mut database_url = None;
-    let mut local = false;
+    let mut recipient = Recipient::Exported;
     let mut flags = Flags::new(args);
     while let Some(arg) = flags.next_flag()? {
         match arg.as_str() {
-            "--local" => local = true,
+            flag @ ("--local" | "--login") => {
+                if recipient != Recipient::Exported {
+                    return Err(ArgsError::Invalid(
+                        "import takes one of --local and --login, once".into(),
+                    ));
+                }
+                recipient = match flag {
+                    "--login" => Recipient::Login(flags.value("--login")?),
+                    _ => Recipient::LocalLogin,
+                };
+            }
             "--database-url" => database_url = Some(flags.value("--database-url")?),
             other if other.starts_with('-') => return Err(unknown_flag(other)),
             _ if archive.is_some() => {
@@ -447,7 +473,7 @@ pub(crate) fn parse_import_args(
         archive: archive
             .ok_or_else(|| ArgsError::Invalid("import requires an archive path".into()))?,
         database_url: database_url.unwrap_or_else(database_url_from_env),
-        local,
+        recipient,
     })
 }
 

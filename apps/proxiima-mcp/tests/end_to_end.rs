@@ -12,7 +12,7 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use boon::{Compiler, Schemas};
 use jsonwebtoken::DecodingKey;
 use proxiima::{AuthorizationServers, Proxiima, ResourceServerMetadata};
-use proxiima_auth_oidc::{OidcAuthConfig, OidcAuthenticator, OidcSubjectMap, StaticJwksResolver};
+use proxiima_auth_oidc::{AllowedSubjects, OidcAuthConfig, OidcAuthenticator, StaticJwksResolver};
 use proxiima_core::{OwnerAccessPort, OwnerId, SpiiceRegistry, UserId, provider_safe_tool_name};
 use proxiima_mcp::ProxiimaMcpApp;
 use serde_json::json;
@@ -293,9 +293,6 @@ async fn migrate_brings_a_fresh_database_current_for_a_serving_start()
         "e": URL_SAFE_NO_PAD.encode(public.exponent().big_endian_without_leading_zero()),
     }]})
     .to_string();
-    let subject = UserId::new(Uuid::now_v7());
-    let subject_map =
-        json!([{"iss": ISSUER, "sub": "migrate-cli", "user_id": subject.into_inner()}]).to_string();
     let command = |subcommand: &str| {
         let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_proxiima-mcp"));
         command
@@ -308,7 +305,7 @@ async fn migrate_brings_a_fresh_database_current_for_a_serving_start()
                 ("PROXIIMA_OIDC_ISSUER", ISSUER),
                 ("PROXIIMA_OIDC_AUDIENCE", AUDIENCE),
                 ("PROXIIMA_OIDC_JWKS_JSON", &jwks),
-                ("PROXIIMA_OIDC_SUBJECT_MAP_JSON", &subject_map),
+                ("PROXIIMA_OIDC_ALLOWED_SUBJECTS", "migrate-cli"),
                 ("PROXIIMA_PUBLIC_URL", "https://proxiima.test"),
                 (UNKNOWN, UNKNOWN_VALUE),
             ]);
@@ -362,7 +359,8 @@ async fn migrate_brings_a_fresh_database_current_for_a_serving_start()
     .await;
     let decided = match &listening {
         Ok(Ok(Some((_, url)))) => {
-            decide_with_the_default_profile(url, &signing, OwnerId::from(subject))
+            let person = UserId::of_login(ISSUER, "migrate-cli");
+            decide_with_the_default_profile(url, &signing, OwnerId::from(person))
                 .await
                 .map_err(|error| error.to_string())
         }
@@ -394,11 +392,9 @@ async fn oidc_host_auth_serves_tools_list() -> Result<(), Box<dyn std::error::Er
     let fixture = proxiima_pg_testkit::SplitRoleDb::create("mcp_catalog_e2e", &[]).await?;
     let runtime_url = fixture.runtime_url().to_owned();
     let platform_url = fixture.platform_url().to_owned();
-    let subject = UserId::new(Uuid::now_v7());
+    let subject = UserId::of_login(ISSUER, "operator-sub");
     let owner_key = OwnerId::from(subject).to_string();
     let (signing, resolver) = keypair();
-    let mut subject_map = OidcSubjectMap::new();
-    subject_map.insert(ISSUER, "operator-sub", subject)?;
     let owner_access: Arc<dyn OwnerAccessPort> =
         Arc::new(common::owner_access(&runtime_url, &platform_url).await?);
     let authn = OidcAuthenticator::new(
@@ -406,11 +402,10 @@ async fn oidc_host_auth_serves_tools_list() -> Result<(), Box<dyn std::error::Er
             issuer: ISSUER.to_string(),
             jwks_uri: None,
             audience: AUDIENCE.to_string(),
-            allowed_subjects: None,
+            allowed_subjects: AllowedSubjects::Everyone,
             leeway_secs: 60,
         },
         Arc::new(resolver),
-        subject_map,
         owner_access,
     )?;
 
@@ -1095,11 +1090,9 @@ async fn a_version_conflict_names_existing_on_mcp_and_rest()
     let fixture = proxiima_pg_testkit::SplitRoleDb::create("mcp_idempotency_e2e", &[]).await?;
     let runtime_url = fixture.runtime_url().to_owned();
     let platform_url = fixture.platform_url().to_owned();
-    let subject = UserId::new(Uuid::now_v7());
+    let subject = UserId::of_login(ISSUER, "idem-operator-sub");
     let owner_key = OwnerId::from(subject).to_string();
     let (signing, resolver) = keypair();
-    let mut subject_map = OidcSubjectMap::new();
-    subject_map.insert(ISSUER, "idem-operator-sub", subject)?;
     let owner_access: Arc<dyn OwnerAccessPort> =
         Arc::new(common::owner_access(&runtime_url, &platform_url).await?);
     let authn = OidcAuthenticator::new(
@@ -1107,11 +1100,10 @@ async fn a_version_conflict_names_existing_on_mcp_and_rest()
             issuer: ISSUER.to_string(),
             jwks_uri: None,
             audience: AUDIENCE.to_string(),
-            allowed_subjects: None,
+            allowed_subjects: AllowedSubjects::Everyone,
             leeway_secs: 60,
         },
         Arc::new(resolver),
-        subject_map,
         owner_access,
     )?;
 

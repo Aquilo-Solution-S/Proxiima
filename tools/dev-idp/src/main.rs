@@ -2,9 +2,8 @@
 //!
 //! Proxiima authenticates MCP callers one way: a signed bearer (`RS256`,
 //! `RS384`, `RS512`, `ES256` or `EdDSA`; this issuer signs `RS256`), verified
-//! against a JWKS discovered from the configured issuer, with `(iss, sub)`
-//! mapped to a user through an explicit subject map. That is the only auth
-//! path, deliberately — there is no dev bypass in the server, and adding one
+//! against a JWKS discovered from the configured issuer. Its `iss` and `sub`
+//! say who the caller is. That is the only auth path, deliberately — there is no dev bypass in the server, and adding one
 //! would mean the thing you test locally is not the thing you deploy.
 //!
 //! So the local story is a local *issuer*, not a local exception. This binary
@@ -32,7 +31,6 @@ use aws_lc_rs::rand::{SecureRandom as _, SystemRandom};
 use aws_lc_rs::rsa::{KeySize, PublicKeyComponents};
 use aws_lc_rs::signature::{KeyPair as _, RSA_PKCS1_SHA256, RsaKeyPair};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use uuid::Uuid;
 
 const DEFAULT_BIND: &str = "127.0.0.1:31416";
 const DEFAULT_AUDIENCE: &str = "proxiima-mcp";
@@ -45,14 +43,6 @@ const DEFAULT_KEY_PATH: &str = ".proxiima/dev-idp.pkcs8";
 #[cfg(unix)]
 const UNIX_KEY_MODE: u32 = 0o600;
 const KID: &str = "dev-idp";
-
-/// Namespace for deriving a stable user id from a subject name. Fixed so a
-/// given `--subject` always maps to the same Proxiima user across restarts and
-/// across machines — otherwise a restart would strand every memory you wrote
-/// under the previous id.
-const USER_ID_NAMESPACE: Uuid = Uuid::from_bytes([
-    0x70, 0x72, 0x6f, 0x78, 0x69, 0x6d, 0x61, 0x2d, 0x64, 0x65, 0x76, 0x2d, 0x69, 0x64, 0x70, 0x00,
-]);
 
 fn usage(f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
     write!(
@@ -67,7 +57,9 @@ Options:
   --bind <ADDR:PORT>    Issuer bind address (loopback only) [default: {DEFAULT_BIND}]
   --audience <AUD>      Token audience, must match PROXIIMA_OIDC_AUDIENCE [default: {DEFAULT_AUDIENCE}]
   --subject <SUB>       Token subject [default: {DEFAULT_SUBJECT}]
-  --user-id <UUID>      Proxiima user id for that subject [default: derived from --subject]
+  --issuer <URL>        Issuer the tokens name [default: http://<ADDR:PORT>]. The
+                        issuer and the subject are who you are to Proxiima, so
+                        name one to stay the same person on another port
   --ttl-days <N>        Token lifetime in days, {}..={} [default: {DEFAULT_TTL_DAYS}]
   --server-url <URL>    Proxiima MCP base URL, for the printed client config
                         [default: {DEFAULT_SERVER_URL}]
@@ -88,7 +80,7 @@ struct Config {
     bind: SocketAddr,
     audience: String,
     subject: String,
-    user_id: Uuid,
+    issuer: Option<String>,
     ttl_days: u64,
     server_url: String,
     key_file: Option<PathBuf>,
@@ -118,7 +110,7 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Config, ArgError
     let mut bind = DEFAULT_BIND.to_string();
     let mut audience = DEFAULT_AUDIENCE.to_string();
     let mut subject = DEFAULT_SUBJECT.to_string();
-    let mut user_id: Option<Uuid> = None;
+    let mut issuer = None;
     let mut ttl_days = DEFAULT_TTL_DAYS;
     let mut server_url = DEFAULT_SERVER_URL.to_string();
     let mut key_file = default_key_file();
@@ -140,13 +132,7 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Config, ArgError
             "--key-file" => key_file = Some(PathBuf::from(value("--key-file")?)),
             "--ephemeral" => ephemeral = true,
             "--connection-json" => connection_json = true,
-            "--user-id" => {
-                let raw = value("--user-id")?;
-                user_id =
-                    Some(raw.parse().map_err(|_| {
-                        ArgError::Message(format!("--user-id is not a UUID: {raw}"))
-                    })?);
-            }
+            "--issuer" => issuer = Some(value("--issuer")?),
             "--ttl-days" => {
                 let raw = value("--ttl-days")?;
                 ttl_days = raw
@@ -176,6 +162,12 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Config, ArgError
     if subject.trim().is_empty() {
         return Err(ArgError::Message("--subject must not be empty".into()));
     }
+    // The server takes its logins as a comma-separated list, or * for everyone.
+    if subject.contains(',') || subject.trim() == "*" {
+        return Err(ArgError::Message(format!(
+            "--subject must be one login without a comma: {subject}"
+        )));
+    }
     if audience.trim().is_empty() {
         return Err(ArgError::Message("--audience must not be empty".into()));
     }
@@ -183,9 +175,8 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Config, ArgError
     Ok(Config {
         bind,
         audience: audience.trim().to_string(),
-        user_id: user_id
-            .unwrap_or_else(|| Uuid::new_v5(&USER_ID_NAMESPACE, subject.trim().as_bytes())),
         subject: subject.trim().to_string(),
+        issuer,
         ttl_days,
         server_url: server_url.trim_end_matches('/').to_string(),
         key_file: if ephemeral { None } else { key_file },
@@ -344,11 +335,16 @@ fn json_route(
 
 use axum::response::IntoResponse as _;
 
-fn print_instructions(config: &Config, issuer: &str, token: &str, key_file: Option<&PathBuf>) {
+fn print_instructions(
+    config: &Config,
+    issuer: &str,
+    jwks_uri: &str,
+    token: &str,
+    key_file: Option<&PathBuf>,
+) {
     let Config {
         audience,
         subject,
-        user_id,
         server_url,
         ttl_days,
         ..
@@ -356,7 +352,7 @@ fn print_instructions(config: &Config, issuer: &str, token: &str, key_file: Opti
     println!("dev-idp — loopback OIDC issuer for Proxiima. Do not deploy.\n");
     println!("  issuer    {issuer}");
     println!("  audience  {audience}");
-    println!("  subject   {subject} -> user {user_id}");
+    println!("  subject   {subject}");
     println!("  token     valid for {ttl_days} days");
     match key_file {
         Some(path) => println!("  key       {} (0600, reused on restart)", path.display()),
@@ -368,28 +364,20 @@ fn print_instructions(config: &Config, issuer: &str, token: &str, key_file: Opti
          \n\
          export PROXIIMA_OIDC_ISSUER={issuer}\n\
          export PROXIIMA_OIDC_AUDIENCE={audience}\n\
-         export PROXIIMA_OIDC_SUBJECT_MAP_JSON={subject_map}\n\
+         export PROXIIMA_OIDC_JWKS_URI={jwks_uri}\n\
+         export PROXIIMA_OIDC_ALLOWED_SUBJECTS={subject}\n\
          export PROXIIMA_PUBLIC_URL={server_url}\n\
          export PROXIIMA_TOOL_PROFILE=full\n\
          cargo run -p proxiima-mcp\n",
-        subject_map = shell_single_quote(&subject_map(config, issuer).to_string()),
+        subject = shell_single_quote(subject),
     );
     println!(
         "2. Connect your coding agent:\n\
          \n\
          claude mcp add --transport http proxiima {server_url}/mcp \\\n\
-         \x20 --header \"Authorization: Bearer {token}\" \\\n\
-         \x20 --header \"X-Proxiima-Owner: <the user UUID printed after -> user above>\"\n"
+         \x20 --header \"Authorization: Bearer {token}\"\n"
     );
     println!("Serving. Ctrl-C to stop.");
-}
-
-fn subject_map(config: &Config, issuer: &str) -> serde_json::Value {
-    serde_json::json!([{
-        "iss": issuer,
-        "sub": config.subject,
-        "user_id": config.user_id,
-    }])
 }
 
 /// Quote generated values for POSIX shell copy/paste guidance.
@@ -402,12 +390,8 @@ mod instruction_tests {
     use super::shell_single_quote;
 
     #[test]
-    fn generated_json_is_shell_quoted_at_the_output_boundary() {
-        let json = r#"[{"iss":"https://issuer.test","sub":"o'b","user_id":"00000000-0000-7000-8000-000000000001"}]"#;
-        assert_eq!(
-            shell_single_quote(json),
-            "'[{\"iss\":\"https://issuer.test\",\"sub\":\"o'\\''b\",\"user_id\":\"00000000-0000-7000-8000-000000000001\"}]'"
-        );
+    fn a_subject_is_shell_quoted_at_the_output_boundary() {
+        assert_eq!(shell_single_quote("o'b $(id)"), "'o'\\''b $(id)'");
     }
 }
 
@@ -427,13 +411,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let key = load_or_create_key(config.key_file.as_ref())?;
     let listener = tokio::net::TcpListener::bind(config.bind).await?;
-    let issuer = format!("http://{}", listener.local_addr()?);
+    let served_at = format!("http://{}", listener.local_addr()?);
+    let jwks_uri = format!("{served_at}/keys");
+    let issuer = config.issuer.clone().unwrap_or(served_at);
     let token = mint(&key, &issuer, &config, epoch_secs(SystemTime::now())?)?;
 
     let discovery = Arc::new(
         serde_json::json!({
             "issuer": issuer,
-            "jwks_uri": format!("{issuer}/keys"),
+            "jwks_uri": jwks_uri,
             "response_types_supported": ["id_token"],
             "subject_types_supported": ["public"],
             "id_token_signing_alg_values_supported": ["RS256"],
@@ -453,18 +439,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let connection = serde_json::json!({
             "issuer": issuer,
             "audience": config.audience,
-            "subject_map": subject_map(&config, &issuer),
+            "jwks_uri": jwks_uri,
             "url": format!("{}/mcp", config.server_url),
-            "headers": {
-                "Authorization": format!("Bearer {token}"),
-                "X-Proxiima-Owner": config.user_id,
-            },
+            "headers": { "Authorization": format!("Bearer {token}") },
         });
         let mut output = std::io::stdout().lock();
         writeln!(output, "{connection}")?;
         output.flush()?;
     } else {
-        print_instructions(&config, &issuer, &token, config.key_file.as_ref());
+        print_instructions(
+            &config,
+            &issuer,
+            &jwks_uri,
+            &token,
+            config.key_file.as_ref(),
+        );
     }
 
     axum::serve(listener, app)
@@ -479,15 +468,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 mod tests {
     use super::*;
 
-    fn args(raw: &[&str]) -> Result<Config, ArgError> {
-        parse_args(raw.iter().map(|s| (*s).to_string()))
+    /// The server's setting would read these as two logins, and as everyone.
+    #[test]
+    fn a_subject_the_server_cannot_list_is_refused() {
+        for subject in ["alice,bob", "*", " * "] {
+            let refused = args(&["--subject", subject]).expect_err("must refuse");
+            assert!(refused.to_string().contains("one login"), "{subject}");
+        }
     }
 
-    #[test]
-    fn distinct_subjects_get_distinct_users() {
-        let a = args(&["--subject", "alice"]).expect("parse");
-        let b = args(&["--subject", "bob"]).expect("parse");
-        assert_ne!(a.user_id, b.user_id);
+    fn args(raw: &[&str]) -> Result<Config, ArgError> {
+        parse_args(raw.iter().map(|s| (*s).to_string()))
     }
 
     /// A token-minting issuer on a routable interface would hand anyone who
@@ -505,7 +496,7 @@ mod tests {
     /// over it.
     #[test]
     fn an_unreadable_key_file_is_not_replaced() {
-        let dir = std::env::temp_dir().join(format!("dev-idp-key-{}", Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("dev-idp-key-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("scratch dir");
         // A directory where the key file should be cannot be read as a file.
         let error = load_or_create_key(Some(&dir)).expect_err("must refuse");
@@ -517,7 +508,7 @@ mod tests {
     /// A key that appeared after the read is the key used; the file is not truncated over it.
     #[test]
     fn a_key_created_meanwhile_is_kept() {
-        let dir = std::env::temp_dir().join(format!("dev-idp-key-{}", Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("dev-idp-key-{}", uuid::Uuid::new_v4()));
         let path = dir.join("key.pkcs8");
         let first = create_key(&path).expect("created");
         let bytes = std::fs::read(&path).expect("stored");
@@ -534,7 +525,7 @@ mod tests {
 
     #[test]
     fn a_missing_key_file_is_generated_and_reused() {
-        let dir = std::env::temp_dir().join(format!("dev-idp-key-{}", Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("dev-idp-key-{}", uuid::Uuid::new_v4()));
         let path = dir.join("key.pkcs8");
         let first = load_or_create_key(Some(&path)).expect("generated");
         let second = load_or_create_key(Some(&path)).expect("reused");
@@ -557,7 +548,6 @@ mod tests {
 
     #[test]
     fn rejects_malformed_values() {
-        assert!(args(&["--user-id", "nope"]).is_err());
         assert!(args(&["--ttl-days", "soon"]).is_err());
         for refused in ["0", "3651", "18446744073709551615"] {
             assert!(args(&["--ttl-days", refused]).is_err(), "{refused}");

@@ -404,7 +404,7 @@ impl Idp {
     }
 }
 
-// --- one database, one issuer, two mapped subjects -------------------------
+// --- one database, one issuer, two logins ----------------------------------
 
 struct Stack {
     /// Dropped with the stack: the clone is the stack's to tear down.
@@ -423,11 +423,12 @@ impl Stack {
             .await
             .expect("explicit migration before serving");
         let idp = Idp::start().await.expect("loopback identity provider");
+        let person = |login| proxiima::UserId::of_login(&idp.issuer, login).into_inner();
         Self {
             database,
+            forwarder: person(FORWARDER_SUB),
+            member: person(MEMBER_SUB),
             idp,
-            forwarder: Uuid::now_v7(),
-            member: Uuid::now_v7(),
         }
     }
 
@@ -443,18 +444,14 @@ impl Stack {
             ),
             ("PROXIIMA_MCP_BIND", "127.0.0.1:0".to_owned()),
             ("PROXIIMA_OIDC_ISSUER", self.idp.issuer.clone()),
-            ("PROXIIMA_OIDC_JWKS_URI", format!("{}/jwks", self.idp.issuer)),
+            (
+                "PROXIIMA_OIDC_JWKS_URI",
+                format!("{}/jwks", self.idp.issuer),
+            ),
             ("PROXIIMA_OIDC_AUDIENCE", AUDIENCE.to_owned()),
             ("PROXIIMA_PUBLIC_URL", PUBLIC_URL.to_owned()),
-            (
-                "PROXIIMA_OIDC_SUBJECT_MAP_JSON",
-                serde_json::json!([
-                    {"iss": self.idp.issuer.clone(), "sub": FORWARDER_SUB, "user_id": self.forwarder},
-                    {"iss": self.idp.issuer.clone(), "sub": MEMBER_SUB, "user_id": self.member},
-                ])
-                .to_string(),
-            ),
-            ("PROXIIMA_FORWARDER_SUBJECTS", self.forwarder.to_string()),
+            ("PROXIIMA_OIDC_ALLOWED_SUBJECTS", MEMBER_SUB.to_owned()),
+            ("PROXIIMA_FORWARDER_SUBJECTS", FORWARDER_SUB.to_owned()),
             ("PROXIIMA_FORWARDER_ROLE", "editor".to_owned()),
             ("PROXIIMA_REQUEST_HEADERS", TICKET_HEADER.to_owned()),
         ]
@@ -716,7 +713,7 @@ async fn sse_json(response: reqwest::Response) -> TestResult<Value> {
 
 /// A forwarder subject selects a Group it is no member of and holds the
 /// configured role there; the call's allowlisted header reaches the tool and
-/// nothing else does; a mapped subject that is not a forwarder cannot select
+/// nothing else does; a login that is not a forwarder cannot select
 /// the same Group.
 #[tokio::test]
 async fn a_forwarded_call_reaches_the_tool_with_its_ticket_under_the_fixed_role() {
@@ -781,7 +778,7 @@ async fn a_forwarded_call_reaches_the_tool_with_its_ticket_under_the_fixed_role(
         assert_eq!(unticketed["ticket"], Value::Null, "{unticketed}");
         assert_eq!(unticketed["header_names"], json!([]), "{unticketed}");
 
-        // A mapped subject that is not a forwarder: its token is good for its
+        // A login that is not a forwarder: its token is good for its
         // own owner, and refused for the Group it does not belong to.
         let member = stack.idp.bearer_for_owner(MEMBER_SUB, group)?;
         open_session(&client, &base, &member, Some(&stack.member.to_string())).await?;

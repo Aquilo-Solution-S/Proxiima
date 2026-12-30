@@ -9,7 +9,7 @@ pub use args::{
     parse_maintain_blobs_args, parse_migrate_args, parse_storage_maintenance_args, usage,
 };
 
-use args::{IMPORT_USAGE, ImportConfig, parse_import_args};
+use args::{IMPORT_USAGE, ImportConfig, Recipient, parse_import_args};
 use proxiima_blob_s3::{BlobError, S3RuntimeConfig};
 
 use std::collections::{BTreeSet, HashSet};
@@ -18,13 +18,14 @@ use std::num::NonZeroU32;
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use proxiima::auth::person_of_login;
 use proxiima::spiice::SpiiceBundle;
 use proxiima::{
     AppContext, AppInfo, ArchiveImportError, AuthzContext, BootedEngine, ConnectedStorage,
-    EmbeddingRuntimePolicy, OwnerExportArchiveError, OwnerExportTarget, OwnerImportError,
-    OwnerImportReceipt, OwnerImportRefusal, OwnerRoles, Proxiima, ProxiimaError, RunningProxiima,
-    RuntimeBuilder, Setting, SpiiceApp, SpiiceServiceError, SpiiceServices, StorageProxiima,
-    StorageUploadSweeper, UserId, embedding_runtime_policy_from_lookup, open_owner_export_archive,
+    EmbeddingRuntimePolicy, OwnerExportArchiveError, OwnerId, OwnerImportError, OwnerImportReceipt,
+    OwnerImportRefusal, OwnerRoles, Proxiima, ProxiimaError, RunningProxiima, RuntimeBuilder,
+    Setting, SpiiceApp, SpiiceServiceError, SpiiceServices, StorageProxiima, StorageUploadSweeper,
+    UserId, embedding_runtime_policy_from_lookup, open_owner_export_archive,
 };
 use proxiima_core::embedding::{
     BoundEmbeddingClient, EmbeddingRouter, QueryInstruction, QueryInstructions, QueryTask,
@@ -332,6 +333,28 @@ async fn run_migrate(
     Ok(())
 }
 
+/// The issuer and the login that open a store `import --local` prepares. The
+/// login carries the exported owner's ID as its name, so each person's archive
+/// opens as a space of its own. The issuer is a name alone: its keys are read
+/// from where the local issuer serves them.
+struct LocalLogin {
+    subject: String,
+}
+
+impl LocalLogin {
+    const ISSUER: &str = "http://localhost/open-export";
+
+    fn of(exported: OwnerId) -> Self {
+        Self {
+            subject: exported.to_string(),
+        }
+    }
+
+    fn person(&self) -> UserId {
+        UserId::of_login(Self::ISSUER, &self.subject)
+    }
+}
+
 async fn run_import(
     config: ImportConfig,
     lookup: impl EnvLookup + Send + Sync,
@@ -339,7 +362,7 @@ async fn run_import(
     let ImportConfig {
         archive,
         database_url,
-        local,
+        recipient,
     } = config;
     let archive = tokio::task::spawn_blocking(move || {
         let file = std::fs::File::open(archive).map_err(CliError::OpenArchive)?;
@@ -347,11 +370,26 @@ async fn run_import(
     })
     .await
     .map_err(CliError::ArchiveTask)??;
-    let owner = archive.stream().header().owner;
-    let store_number = archive.stream().header().store_number;
-    // The object store the archive's files are placed in, settled before
-    // anything touches the database.
-    let s3 = if archive.stream().names_files() {
+    let (stream, mut files) = archive.into_parts();
+    // Who gets the space is settled before anything touches the database, as
+    // the object store is.
+    let (person, local) = match recipient {
+        Recipient::Exported => (None, None),
+        Recipient::Login(login) => (Some(person_of_login(&lookup, &login)?), None),
+        Recipient::LocalLogin => {
+            let local = LocalLogin::of(stream.header().owner);
+            (Some(local.person()), Some(local))
+        }
+    };
+    let stream = match person {
+        Some(person) => stream
+            .for_person(person)
+            .map_err(OwnerImportError::Refused)?,
+        None => stream,
+    };
+    let store_number = stream.header().store_number;
+    // The object store the archive's files are placed in.
+    let s3 = if stream.names_files() {
         let s3 = S3RuntimeConfig::from_lookup_source(&lookup).map_err(|err| {
             ProxiimaError::Config(format!("import reads the PROXIIMA_S3_* block: {err}"))
         })?;
@@ -360,19 +398,11 @@ async fn run_import(
         None
     };
     let mut app = maintenance_app(database_url, lookup);
-    if local {
-        if !matches!(
-            archive.stream().header().target,
-            OwnerExportTarget::PersonalOwner { .. }
-        ) {
-            return Err(CliError::Args(ArgsError::Invalid(
-                "local import requires a personal export".into(),
-            )));
-        }
+    if local.is_some() {
         app = app.configure(|b| b.store_number(store_number));
     }
     let booted = match boot_import_engine(&app, s3.clone()).await {
-        Err(ProxiimaError::MigrationRequired { .. }) if local => {
+        Err(ProxiimaError::MigrationRequired { .. }) if local.is_some() => {
             app.migrate().await?;
             boot_import_engine(&app, s3).await?
         }
@@ -384,23 +414,25 @@ async fn run_import(
         booted.system_authority(),
         OwnerRoles::empty_for_subject(UserId::new(uuid::Uuid::nil())),
     );
-    let (stream, mut files) = archive.into_parts();
     let imported = booted
         .engine()
         .import_owner_archive(&operator, stream, &mut files)
         .await
         .map_err(CliError::from);
+    let Some(local) = local else {
+        return write_import_receipt(io::stdout().lock(), &imported?);
+    };
     let already_imported = match imported {
-        Ok(receipt) if !local => return write_import_receipt(io::stdout().lock(), &receipt),
         Ok(_) => false,
         Err(CliError::Import(OwnerImportError::Refused(OwnerImportRefusal::SeriesHeld {
             owner: Some(held_by),
             ..
-        }))) if local && held_by == owner => true,
+        }))) if held_by == OwnerId::from(local.person()) => true,
         Err(error) => return Err(error),
     };
     let connection = serde_json::json!({
-        "owner": owner,
+        "issuer": LocalLogin::ISSUER,
+        "subject": local.subject,
         "store_number": store_number,
         "already_imported": already_imported,
     });

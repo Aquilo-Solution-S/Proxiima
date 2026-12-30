@@ -388,7 +388,7 @@
 - loopbackHttp
 - other
 
-**Bootstrap url**: The URL boundary checked before reading the subject map or opening storage.
+**Bootstrap url**: The URL boundary checked before opening storage.
 
 - publicUrl
 - issuer
@@ -398,11 +398,10 @@
 
 - audience
 - publicUrl
-- subjectMap
+- admission
 - keyUri
 - inlineKeys
 - timeout
-- subjects
 - strictType
 
 **Key source**: The source of the public verification keys.
@@ -431,9 +430,11 @@
 
 **Subject allowlist setting**: The configured subject allowlist at settings intake.
 
-- omitted
-- empty
-- populated
+- omitted: Not set.
+- empty: Set, and naming no login.
+- populated: Naming single logins.
+- everyone: The mark for everyone the issuer signs in, on its own.
+- everyoneBesideOthers: That mark beside single logins.
 
 **Party check**: The presented authorized party after reading the validated token's audience and exact nonempty route allowset.
 
@@ -649,11 +650,11 @@
 
 **issuer url excluded delimiters** = \["?", "\#"]: Raw query and fragment delimiters excluded from issuer URLs.
 
-**bootstrap url checks** = \[publicUrl, issuer, explicitKeyEndpoint]: The URL checks performed before subject-map and storage intake.
+**bootstrap url checks** = \[publicUrl, issuer, explicitKeyEndpoint]: The URL checks performed before storage intake.
 
-**required issuer companions** = \[audience, publicUrl, subjectMap]: An environment issuer requires a resource audience, a public URL and an issuer-aware subject map.
+**required issuer companions** = \[audience, publicUrl, admission]: An environment issuer requires a resource audience, a public URL and who may sign in, through a subject allowlist, a named forwarder or both.
 
-**optional issuer companions** = \[keyUri, inlineKeys, timeout, subjects, strictType]: The remaining issuer settings may be omitted.
+**optional issuer companions** = \[keyUri, inlineKeys, timeout, strictType]: The remaining issuer settings may be omitted.
 
 **refresh cooldown seconds** = 60: Minimum seconds between JWKS fetch attempts, including failed attempts.
 
@@ -783,22 +784,29 @@ stateDiagram-v2
 
 - cached key lookup: Aging hits may use an incumbent during refresh; absent or untrusted keys wait for the gate.
 
-| allowlist present | subject listed | subject admission |
+| allowlisted | forwarder | subject admission |
 | --- | --- | --- |
 | yes | yes | allow |
-| yes | no | refuse |
+| yes | no | allow |
 | no | yes | allow |
-| no | no | allow |
+| no | no | refuse |
 
-- subject admission: Which verified subjects are admitted with or without a configured subject allowlist.
+- subject admission: A verified subject comes in when the allowlist admits it or the host names it as a forwarder.
 
-| subject allowlist setting | admit subject allowlist |
-| --- | --- |
-| omitted | yes |
-| empty | no |
-| populated | yes |
+| subject allowlist setting | forwarder named | admit subject allowlist |
+| --- | --- | --- |
+| omitted | yes | yes |
+| omitted | no | no |
+| empty | yes | no |
+| empty | no | no |
+| populated | yes | yes |
+| populated | no | yes |
+| everyone | yes | yes |
+| everyone | no | yes |
+| everyoneBesideOthers | yes | no |
+| everyoneBesideOthers | no | no |
 
-- admit subject allowlist: An omitted or populated subject allowlist is accepted, while an explicitly empty list is refused.
+- admit subject allowlist: Who may sign in is stated: single logins or everyone, and left out only where a forwarder is named, who then is the only one to come in.
 
 | party check | admit authorized party |
 | --- | --- |
@@ -13477,9 +13485,8 @@ stateDiagram-v2
 
 **Oidc sign in**: The sign-in kinds distinguished when stock OIDC authentication decides whether to name a default owner.
 
-- person: An ordinary person's sign-in without an `owner` claim (not a forwarder and not a configured runner with a `trusted_model_id`), with ordinary roles resolved.
+- person: An ordinary person's sign-in without an `owner` claim (not a forwarder), with ordinary roles resolved.
 - namesOwnerClaim: An ordinary sign-in whose verified token carries an `owner` claim, whatever its value.
-- runner: A configured runner principal bound with a `trusted_model_id` in the subject map.
 - forwarder: A configured forwarder subject whose request owner comes from a verified forwarded claim.
 - forwardedOnly: A forwarded-only authentication path where ordinary roles are not resolved.
 
@@ -13698,10 +13705,6 @@ stateDiagram-v2
 | namesOwnerClaim | yes | no | none |
 | namesOwnerClaim | no | yes | none |
 | namesOwnerClaim | no | no | none |
-| runner | yes | yes | none |
-| runner | yes | no | none |
-| runner | no | yes | none |
-| runner | no | no | none |
 | forwarder | yes | yes | none |
 | forwarder | yes | no | none |
 | forwarder | no | yes | none |

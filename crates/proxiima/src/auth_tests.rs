@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::{
-    allowed_subjects, oidc_from_lookup, oidc_http_timeout, oidc_require_access_token_typ,
-    public_url,
+    AllowedSubjects, allowed_subjects, oidc_from_lookup, oidc_http_timeout,
+    oidc_require_access_token_typ, public_url,
 };
 use crate::ProxiimaError;
 
@@ -51,14 +51,21 @@ async fn every_variable_read_is_captured_by_the_runtime_env_layer() {
         ("PROXIIMA_OIDC_JWKS_URI", "https://issuer.test/jwks"),
         ("PROXIIMA_OIDC_ALLOWED_SUBJECTS", "a,b"),
         ("PROXIIMA_OIDC_HTTP_TIMEOUT_SECONDS", "5"),
-        (
-            "PROXIIMA_OIDC_SUBJECT_MAP_JSON",
-            r#"[{"iss":"https://issuer.test","sub":"a","user_id":"00000000-0000-7000-8000-000000000001"}]"#,
-        ),
     ]);
     let recording = |key: &str| {
         asked.lock().unwrap().push(key.to_owned());
         full(key)
+    };
+    oidc_from_lookup(&recording, owner_access()).expect("valid env");
+    let forwarded = env(&[
+        ("PROXIIMA_OIDC_ISSUER", "https://issuer.test"),
+        ("PROXIIMA_OIDC_AUDIENCE", "proxiima"),
+        ("PROXIIMA_PUBLIC_URL", "https://mcp.test"),
+        ("PROXIIMA_FORWARDER_SUBJECTS", "home"),
+    ]);
+    let recording = |key: &str| {
+        asked.lock().unwrap().push(key.to_owned());
+        forwarded(key)
     };
     oidc_from_lookup(&recording, owner_access()).expect("valid env");
     for key in asked.into_inner().unwrap() {
@@ -97,27 +104,48 @@ fn a_public_url_that_is_not_a_base_url_is_refused_without_echoing_it() {
     }
 }
 
+/// Who may sign in is stated, or the host does not start. A forwarder alone is
+/// a statement too: then nobody else comes in.
 #[test]
-fn an_allowed_subjects_value_that_names_no_subject_is_refused() {
-    let lookup = |value: &'static str| env(&[("PROXIIMA_OIDC_ALLOWED_SUBJECTS", value)]);
-    assert_eq!(allowed_subjects(&lookup("")).expect("blank is unset"), None);
-    for bad in [",", ", ,"] {
-        let Err(ProxiimaError::Config(message)) = allowed_subjects(&lookup(bad)) else {
-            panic!("{bad:?} must be refused");
-        };
-        assert!(
-            message.contains("PROXIIMA_OIDC_ALLOWED_SUBJECTS"),
-            "{message}"
-        );
+fn who_may_sign_in_matches_the_ledger_vectors() {
+    let vectors: serde_json::Value =
+        serde_json::from_str(include_str!("../../core/tests/ledger_vectors.json"))
+            .expect("ledger vectors");
+    let rows = vectors["Proxiima.Authentication.admitSubjectAllowlist"]
+        .as_array()
+        .expect("rows");
+    let only = |logins: &[&str]| {
+        AllowedSubjects::Only(logins.iter().map(|login| (*login).to_owned()).collect())
+    };
+    for row in rows {
+        let forwarded = row["in"][1].as_bool().expect("forwarder named");
+        let settings: Vec<(&str, AllowedSubjects)> =
+            match row["in"][0].as_str().expect("allowlist setting") {
+                "omitted" => vec![("", only(&[])), (" ", only(&[]))],
+                "empty" => vec![(",", only(&[])), (", ,", only(&[]))],
+                "populated" => vec![("a", only(&["a"])), (" a, b ,", only(&["a", "b"]))],
+                "everyone" => vec![("*", AllowedSubjects::Everyone)],
+                "everyoneBesideOthers" => vec![("*,a", only(&[])), ("a, *", only(&[]))],
+                other => panic!("unknown setting {other}"),
+            };
+        for (value, admitted) in settings {
+            let mut pairs = vec![("PROXIIMA_OIDC_ALLOWED_SUBJECTS", value)];
+            if forwarded {
+                pairs.push(("PROXIIMA_FORWARDER_SUBJECTS", "home"));
+            }
+            match allowed_subjects(&env(&pairs)) {
+                Ok(allowed) => {
+                    assert_eq!(row["out"], true, "{pairs:?}");
+                    assert_eq!(allowed, admitted, "{pairs:?}");
+                }
+                Err(error) => {
+                    assert_eq!(row["out"], false, "{pairs:?}");
+                    let error = error.to_string();
+                    assert!(error.contains("PROXIIMA_OIDC_ALLOWED_SUBJECTS"), "{error}");
+                }
+            }
+        }
     }
-    let kept = allowed_subjects(&lookup(" a, b ,")).expect("two subjects");
-    assert_eq!(
-        kept,
-        Some(std::collections::HashSet::from([
-            "a".to_owned(),
-            "b".to_owned()
-        ]))
-    );
 }
 
 #[test]
@@ -181,10 +209,7 @@ async fn oidc_http_timeout_override_is_wired_and_invalid_values_are_refused() {
         ("PROXIIMA_OIDC_ISSUER", "https://idp.test"),
         ("PROXIIMA_OIDC_AUDIENCE", "proxiima-mcp"),
         ("PROXIIMA_PUBLIC_URL", "https://mcp.test"),
-        (
-            "PROXIIMA_OIDC_SUBJECT_MAP_JSON",
-            r#"[{"iss":"https://idp.test","sub":"sub","user_id":"0195a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"}]"#,
-        ),
+        ("PROXIIMA_OIDC_ALLOWED_SUBJECTS", "sub"),
         ("PROXIIMA_OIDC_HTTP_TIMEOUT_SECONDS", "17"),
     ];
     oidc_from_lookup(&env(&configured), owner_access())
@@ -196,10 +221,7 @@ async fn oidc_http_timeout_override_is_wired_and_invalid_values_are_refused() {
             ("PROXIIMA_OIDC_ISSUER", "https://idp.test"),
             ("PROXIIMA_OIDC_AUDIENCE", "proxiima-mcp"),
             ("PROXIIMA_PUBLIC_URL", "https://mcp.test"),
-            (
-                "PROXIIMA_OIDC_SUBJECT_MAP_JSON",
-                r#"[{"iss":"https://idp.test","sub":"sub","user_id":"0195a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"}]"#,
-            ),
+            ("PROXIIMA_OIDC_ALLOWED_SUBJECTS", "sub"),
             ("PROXIIMA_OIDC_HTTP_TIMEOUT_SECONDS", invalid),
         ];
         let Err(err) = oidc_from_lookup(&env(&invalid_config), owner_access()) else {
@@ -247,10 +269,7 @@ async fn a_plaintext_issuer_is_refused() {
         ("PROXIIMA_OIDC_ISSUER", "http://idp.test"),
         ("PROXIIMA_OIDC_AUDIENCE", "proxiima-mcp"),
         ("PROXIIMA_PUBLIC_URL", "https://mcp.test"),
-        (
-            "PROXIIMA_OIDC_SUBJECT_MAP_JSON",
-            r#"[{"iss":"https://idp.test","sub":"sub","user_id":"0195a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"}]"#,
-        ),
+        ("PROXIIMA_OIDC_ALLOWED_SUBJECTS", "sub"),
     ]);
     assert!(oidc_from_lookup(&insecure, owner_access()).is_err());
 }
@@ -272,7 +291,6 @@ mod pinned_jwks {
         AccessError, AuthError, Authenticator, Credentials, OwnerAccessPort, OwnerRoles, UserId,
     };
     use proxiima_server::AuthorizationServers;
-    use uuid::Uuid;
 
     use super::env;
     use crate::auth::oidc_from_lookup;
@@ -310,6 +328,7 @@ mod pinned_jwks {
         }
     }
 
+    /// Knows the one login every token here is of.
     struct OneSubject(UserId);
 
     #[async_trait]
@@ -373,29 +392,24 @@ mod pinned_jwks {
         ))
     }
 
-    fn pinned(
-        issuer: &str,
-        jwks: &str,
-        user: Uuid,
-    ) -> Result<Option<crate::auth::OidcBundle>, ProxiimaError> {
-        let subject_map = format!(r#"[{{"iss":"{issuer}","sub":"{CALLER}","user_id":"{user}"}}]"#);
+    fn pinned(issuer: &str, jwks: &str) -> Result<Option<crate::auth::OidcBundle>, ProxiimaError> {
         oidc_from_lookup(
             &env(&[
                 ("PROXIIMA_OIDC_ISSUER", issuer),
                 ("PROXIIMA_OIDC_AUDIENCE", FLEET),
                 ("PROXIIMA_PUBLIC_URL", "https://spiice.test"),
-                ("PROXIIMA_OIDC_SUBJECT_MAP_JSON", &subject_map),
+                ("PROXIIMA_OIDC_ALLOWED_SUBJECTS", CALLER),
                 (JWKS_JSON, jwks),
                 // A regression to the HTTP resolver stalls on the silent
                 // issuer; make it fail in one second rather than ten.
                 ("PROXIIMA_OIDC_HTTP_TIMEOUT_SECONDS", "1"),
             ]),
-            Arc::new(OneSubject(UserId::new(user))),
+            Arc::new(OneSubject(UserId::of_login(issuer, CALLER))),
         )
     }
 
-    fn authenticator(issuer: &str, jwks: &str, user: Uuid) -> Arc<dyn Authenticator> {
-        let (authenticator, metadata) = pinned(issuer, jwks, user)
+    fn authenticator(issuer: &str, jwks: &str) -> Arc<dyn Authenticator> {
+        let (authenticator, metadata) = pinned(issuer, jwks)
             .expect("pinned jwks config")
             .expect("an issuer yields a bundle");
         assert_eq!(
@@ -410,22 +424,17 @@ mod pinned_jwks {
         let issuer = SilentIssuer::bind();
         let key = signing_key();
         let keys = jwks(KID, &key);
-        let user = Uuid::now_v7();
-        let subject_map = format!(
-            r#"[{{"iss":"{}","sub":"{CALLER}","user_id":"{user}"}}]"#,
-            issuer.url
-        );
         for (setting, accepted) in [("true", false), ("false", true)] {
             let (auth, _) = oidc_from_lookup(
                 &env(&[
                     ("PROXIIMA_OIDC_ISSUER", &issuer.url),
                     ("PROXIIMA_OIDC_AUDIENCE", FLEET),
                     ("PROXIIMA_PUBLIC_URL", "https://spiice.test"),
-                    ("PROXIIMA_OIDC_SUBJECT_MAP_JSON", &subject_map),
+                    ("PROXIIMA_OIDC_ALLOWED_SUBJECTS", CALLER),
                     (JWKS_JSON, &keys),
                     ("PROXIIMA_OIDC_REQUIRE_ACCESS_TOKEN_TYP", setting),
                 ]),
-                Arc::new(OneSubject(UserId::new(user))),
+                Arc::new(OneSubject(UserId::of_login(&issuer.url, CALLER))),
             )
             .expect("valid pinned configuration")
             .expect("configured authenticator");
@@ -439,15 +448,14 @@ mod pinned_jwks {
     async fn a_token_signed_by_a_pinned_key_authenticates_without_contacting_the_issuer() {
         let issuer = SilentIssuer::bind();
         let key = signing_key();
-        let user = Uuid::now_v7();
-        let authenticator = authenticator(&issuer.url, &jwks(KID, &key), user);
+        let authenticator = authenticator(&issuer.url, &jwks(KID, &key));
 
         let ctx = authenticator
             .authenticate(&token(&key, KID, &issuer.url))
             .await
             .expect("pinned key verifies its token");
 
-        assert_eq!(ctx.subject(), UserId::new(user));
+        assert_eq!(ctx.subject(), UserId::of_login(&issuer.url, CALLER));
         issuer.assert_never_contacted();
     }
 
@@ -458,8 +466,7 @@ mod pinned_jwks {
         let issuer = SilentIssuer::bind();
         let pinned_key = signing_key();
         let other_key = signing_key();
-        let user = Uuid::now_v7();
-        let authenticator = authenticator(&issuer.url, &jwks(KID, &pinned_key), user);
+        let authenticator = authenticator(&issuer.url, &jwks(KID, &pinned_key));
 
         for credentials in [
             token(&other_key, "rotated-in", &issuer.url),
@@ -477,22 +484,15 @@ mod pinned_jwks {
     /// contact it; neither is allowed to win silently.
     #[tokio::test]
     async fn both_jwks_sources_at_once_is_refused() {
-        let user = Uuid::now_v7();
         let both = env(&[
             ("PROXIIMA_OIDC_ISSUER", "https://centauri.test"),
             ("PROXIIMA_OIDC_AUDIENCE", FLEET),
             ("PROXIIMA_PUBLIC_URL", "https://spiice.test"),
-            (
-                "PROXIIMA_OIDC_SUBJECT_MAP_JSON",
-                &format!(
-                    r#"[{{"iss":"https://centauri.test","sub":"{CALLER}","user_id":"{user}"}}]"#
-                ),
-            ),
+            ("PROXIIMA_OIDC_ALLOWED_SUBJECTS", CALLER),
             (JWKS_URI, "https://centauri.test/keys"),
             (JWKS_JSON, &jwks(KID, &signing_key())),
         ]);
-        let Err(ProxiimaError::Config(message)) =
-            oidc_from_lookup(&both, Arc::new(OneSubject(UserId::new(user))))
+        let Err(ProxiimaError::Config(message)) = oidc_from_lookup(&both, super::owner_access())
         else {
             panic!("both JWKS sources must be a config error");
         };
@@ -520,9 +520,7 @@ mod pinned_jwks {
             ("no kid", no_kid.to_string()),
             ("non-RSA key", ec.to_string()),
         ] {
-            let Err(ProxiimaError::Config(message)) =
-                pinned("https://centauri.test", &raw, Uuid::now_v7())
-            else {
+            let Err(ProxiimaError::Config(message)) = pinned("https://centauri.test", &raw) else {
                 panic!("{case} must be a config error");
             };
             assert!(message.contains(JWKS_JSON), "{case}: {message}");

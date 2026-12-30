@@ -12,7 +12,7 @@ use crate::owner_inverse::{
     OwnerExportHeader, OwnerExportPin, OwnerExportPinKind, OwnerExportRecord, OwnerExportTarget,
     OwnerExportTrailer, OwnerSurfaces,
 };
-use crate::{FileLocator, ObjectStoreId, OwnerId, UserId};
+use crate::{FileLocator, GroupId, ObjectStoreId, OwnerId, UserId};
 
 const STORE: u16 = 1;
 const MEMORY: &str = "proxiima_core.memory";
@@ -182,6 +182,111 @@ fn a_stream_stages_with_its_pins_and_endpoints() {
         [outside]
     );
     assert_eq!(import.taken().len(), 2);
+}
+
+/// The exported person's UUID stands in every place a row can hold one. Only
+/// where it says whose the row is or who wrote it does it become the new one.
+#[test]
+fn a_stream_for_another_person_names_that_person_as_owner_and_writer_alone() {
+    const GOAL: &str = "proxiima_core.goal";
+    const ORIGINAL: &str = "proxiima_core.decision_sentence_original";
+    let mut fixture = Fixture::new();
+    let person = Uuid::now_v7();
+    let exported = fixture.user.into_inner();
+    let colleague = Uuid::now_v7();
+    let [mine, theirs, goal] = [(); 3].map(|()| crate::new_memory_uuid(STORE));
+    let shouted = exported.to_string().to_uppercase();
+    let memory = |t: Uuid, owner: Uuid, by: Value| {
+        json!({"t": t, "handle": exported, "kind": "fact", "owner_id": owner,
+               "schema_id": NOTE_SCHEMA, "source_id": exported, "by": by, "via": exported})
+    };
+    let goal = |owner: Uuid, by: Uuid| {
+        json!({"t": goal, "handle": colleague, "owner_id": owner, "schema_id": "core/task-v1",
+               "title": exported, "text": exported, "by": by, "via": exported})
+    };
+    let original = |owner: Uuid, by: Uuid| {
+        json!({"t": mine, "slot": 0, "owner_id": owner, "noted_in": mine, "words": exported,
+               "noted_by": by, "noted_via": exported, "conversation_id": exported})
+    };
+    let note = json!({"t": mine, "title": exported, "by": exported});
+    let mut own = memory(mine, exported, json!(shouted));
+    own["owner_id"] = json!(shouted);
+    fixture.push(MEMORY, own);
+    fixture.push(MEMORY, memory(theirs, exported, json!(colleague)));
+    fixture.push(NOTE, note.clone());
+    fixture.push(GOAL, goal(exported, exported));
+    fixture.push(ORIGINAL, original(exported, exported));
+
+    let import = OwnerExportStream::parse(&fixture.bytes())
+        .and_then(|stream| stream.for_person(UserId::new(person)))
+        .and_then(|stream| OwnerImport::stage(stream, &surfaces(), STORE))
+        .and_then(|staged| staged.place(&FilePlacements::default()))
+        .expect("the stream stages for another person");
+    assert_eq!(import.owner(), OwnerId::from(UserId::new(person)));
+    assert_eq!(import.target().owner(), import.owner());
+    let taken: BTreeMap<&str, Vec<Value>> = import
+        .taken()
+        .iter()
+        .map(|staged| {
+            let rows = staged.rows().iter().cloned().map(Value::Object);
+            (staged.surface().table, rows.collect())
+        })
+        .collect();
+    assert_eq!(
+        taken,
+        BTreeMap::from([
+            (
+                MEMORY,
+                vec![
+                    memory(mine, person, json!(person)),
+                    memory(theirs, person, json!(colleague)),
+                ]
+            ),
+            (NOTE, vec![note]),
+            (GOAL, vec![goal(person, person)]),
+            (ORIGINAL, vec![original(person, person)]),
+        ])
+    );
+}
+
+/// A spiice's table is handed over as a core one is, and its other columns
+/// stay whatever they are called.
+#[test]
+fn a_spiices_row_keeps_every_column_but_its_owner() {
+    let core = surfaces();
+    let surface = crate::Surface {
+        table: "garden.visit_v1",
+        ..core.surface(MEMORY).expect("core declares its memories")
+    };
+    let [exported, person] = [(); 2].map(|()| Uuid::now_v7());
+    let visit = |owner: Uuid| {
+        let row = json!({"owner_id": owner, "by": exported, "noted_by": exported});
+        serde_json::from_value(row).expect("a row is an object")
+    };
+    let mut staged = [super::StagedSurface {
+        surface,
+        rows: vec![visit(exported)],
+    }];
+    super::hand_over(&mut staged, OwnerId::new(exported), UserId::new(person));
+    assert_eq!(staged[0].rows, [visit(person)]);
+}
+
+#[test]
+fn a_groups_stream_goes_to_no_person() {
+    let group = GroupId::new(Uuid::now_v7());
+    let mut records = Fixture::new().records();
+    let OwnerExportRecord::Header(header) = &mut records[0] else {
+        panic!("a stream starts with its header");
+    };
+    header.owner = OwnerId::from(group);
+    header.target = OwnerExportTarget::GroupOwner { group_id: group };
+    assert_eq!(
+        OwnerExportStream::parse(&lines(&records))
+            .and_then(|stream| stream.for_person(UserId::new(Uuid::now_v7()))),
+        Err(OwnerImportRefusal::GroupForPerson {
+            owner: OwnerId::from(group)
+        })
+    );
 }
 
 #[test]
