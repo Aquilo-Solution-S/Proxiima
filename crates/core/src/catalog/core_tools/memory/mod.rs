@@ -24,7 +24,6 @@ pub(super) const AUTHORING_BODY_MAX: usize = crate::ledger!(Proxiima.Memory.body
 pub(super) const IF_HEAD_DOC: &str =
     "With `supersedes`: fails with `head_moved` unless it names the head.";
 const LANGUAGE_DOC: &str = "For lexical search, use a PostgreSQL config, ISO or BCP-47 code or `auto`. Omission or uncertain detection uses the database default.";
-const OBSERVED_AT_DOC: &str =
-    "When it happened, if earlier (yesterday, on Tuesday, 3 November): RFC3339. Defaults to now.";
+const OBSERVED_AT_DOC: &str = "When it happened, if earlier (yesterday, on Tuesday, 3 November): day or RFC3339. Omit for now.";
 const SAID_AT_DOC: &str = "When it was said, also if just now: RFC3339. Omit if unknown.";
 const SPACE_DOC: &str = "Space key from core_memory_spaces. Defaults to current.";

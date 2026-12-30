@@ -299,7 +299,7 @@ pub(crate) async fn prepare_note_write(
         tags,
         idempotency_key,
     };
-    let occurred_at = super::util::parse_observed_at(observed_at)?;
+    let occurred_at = super::util::parse_happened_at(observed_at, time::OffsetDateTime::now_utc())?;
     let lexical_language =
         crate::lexical_language::resolve_lexical_language(language, &format!("{title}\n{body}"))
             .map_err(|err| ToolError::InvalidInput(err.to_string()))?;

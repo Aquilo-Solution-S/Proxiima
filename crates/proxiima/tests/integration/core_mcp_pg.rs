@@ -1543,24 +1543,23 @@ async fn a_remembered_observation_reads_back_when_it_occurred() {
             ])
         );
 
-        let future = (time::OffsetDateTime::now_utc()
-            + proxiima_core::OCCURRED_AT_FUTURE_BOUND * 2_i32)
-            .format(rfc3339)?;
-        let refused = call_test_model_tool(
-            &tools,
-            authz,
-            owner,
-            "core_remember",
-            serde_json::json!({
-                "title": "From the future",
-                "body": "not yet observed",
-                "tags": [],
-                "observed_at": future
-            }),
-        )
-        .await
-        .expect_err("an occurrence beyond the future bound is refused");
+        // Today's noon lies ahead until noon: that is now. A day or more ahead is refused.
+        let ahead = async |by: time::Duration| {
+            let at = (time::OffsetDateTime::now_utc() + by).format(rfc3339)?;
+            let note = serde_json::json!({"title": "From the future", "body": "The post came.",
+                "tags": [], "observed_at": at});
+            let written =
+                call_test_model_tool(&tools, authz.clone(), owner, "core_remember", note).await;
+            Ok::<_, Box<dyn std::error::Error>>(written)
+        };
+        let today = ahead(time::Duration::hours(1)).await??;
+        let today = today["handle"].as_str().expect("handle");
+        let uri = format!("proxiima://memory/{today}");
+        let read = read_test_model_resource(&tools, authz.clone(), owner, &uri).await?;
+        assert_eq!(read["occurred_at"], read["created_at"]);
+        let refused = ahead(time::Duration::days(2)).await?.expect_err("refused");
         assert_eq!(refused.kind(), CoreMcpErrorKind::InvalidInput);
+        assert!(refused.to_string().contains("name a later day in the body"));
 
         built.shutdown().await;
         Ok(())
