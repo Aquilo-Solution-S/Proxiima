@@ -867,7 +867,7 @@ fn goal_lifecycle_guide(s: Surface) -> Vec<(&'static str, String)> {
         (
             a::CORE_GOAL_DECOMPOSE,
             "- **decompose** creates Active child Goals under `goal`, which must be an \
-             Active or InProgress goal named by its latest version (`goal` in a full Goal read). A child \
+             Active or InProgress goal. A child \
              carries payload fields (`schema_id`, `schema_version`, `title`, `text`, `body`) and `evidence`; \
              `motivated_by`, `space` and the required `idempotency_key` belong to the call, and \
              each child's key derives from that key. The parent keeps its head; the reply holds \
@@ -934,9 +934,8 @@ fn push_goals(out: &mut String, s: Surface, advertised: &BTreeSet<&str>) {
         out.push_str(
             "`core_goal` writes a Goal and its lifecycle. Each `action` takes only the fields the \
              schema lists for it, and every field's bounds are in the schema. A lifecycle action \
-             names the Goal by its latest version. A version's UUID is `goal` in a full Goal read and \
-             `handle` in a recall and in the answer of a write, whose `goal_handle` is the series; \
-             a version that is not the latest is refused. `idempotency_key` is optional unless the schema requires it for the action; see Idempotency.\n\n",
+             takes any UUID an answer gives for the Goal: that of the series stands for the \
+             current version, and an older version is refused for a new request. `idempotency_key` is optional unless the schema requires it for the action; see Idempotency.\n\n",
         );
         push_actions(out, advertised, &lifecycle);
         if any(&collaboration) {

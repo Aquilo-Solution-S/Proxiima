@@ -14,7 +14,8 @@ use crate::verbs::goal_write::{
 use crate::verbs::schema::PayloadKind;
 use crate::{
     GoalHandle, GoalNote, GoalPrerequisites, MAX_GOAL_NOTE_CHARS, MAX_GOAL_PAUSE_REASON_CHARS,
-    PauseReason, PendingWork, SchemaId, SchemaVersion, storage_ports::StoredGoal,
+    PauseReason, PendingWork, SchemaId, SchemaVersion,
+    storage_ports::{RepeatedGoalEdit, StoredGoal},
 };
 use crate::{Tool, ToolCtx, ToolError};
 use schemars::JsonSchema;
@@ -38,9 +39,8 @@ const _: () = {
 // One description per field every action shares, so the rendered schema
 // carries one line per field instead of one per action; the per-action
 // teaching is in `proxiima://how-to`.
-const GOAL_DOC: &str = "Use the latest version UUID. Copy `goal` from a detail or full list row, \
-    or `handle` from the latest Goal write or a local recall sketch with `state`. \
-    A list `handle` names the series.";
+const GOAL_DOC: &str =
+    "The Goal's UUID from any answer. A new change or split refuses that of an older version.";
 const WORK_MEMORY_DOC: &str =
     "Memory UUID: publish takes that exact version, bind_work its series.";
 const EVIDENCE_DOC: &str =
@@ -980,17 +980,15 @@ pub struct GoalLifecycleArgs {
     pub idempotency_key: Option<String>,
 }
 
-/// The Goal version `prior` an edit names, in `space` when it names one. With
-/// `key`, the edit may repeat one that was admitted before the Goal was
-/// forgotten, so a forgotten Goal of an owner whose Goals the caller works is
-/// named too: the stored request decides the answer, and a new one finds
-/// nothing to edit.
+/// The version an edit is made from, in `space` when it names one: `raw`
+/// names that version, or the series (`Proxiima.Goals.editedVersion`).
 async fn existing_goal(
     ctx: &ToolCtx,
-    prior: crate::GoalId,
+    raw: &str,
     space: Option<&str>,
-    key: Option<&str>,
+    repeats: Option<RepeatedGoalEdit<'_>>,
 ) -> Result<StoredGoal, ToolError> {
+    let named = ctx.resolve_goal(raw)?;
     let selected = space
         .map(|raw| {
             super::memory_spaces::resolve_space_owner(
@@ -1000,6 +998,28 @@ async fn existing_goal(
             )
         })
         .transpose()?;
+    let series = GoalHandle::new(named.into_inner());
+    let engine = ctx.engine();
+    let version = engine
+        .edited_goal_version(ctx.authz(), series, repeats)
+        .await?
+        .unwrap_or(named);
+    // `Proxiima.Goals.editSpaceMatches`.
+    goal_version(ctx, version, repeats.is_some())
+        .await?
+        .filter(|goal| selected.is_none_or(|space| space.owner == goal.owner))
+        .ok_or_else(|| ToolError::NotFound(crate::engine::GOAL_NOT_FOUND.into()))
+}
+
+/// The Goal version `prior`. An edit with a key `may_repeat` one that was
+/// admitted before the Goal was forgotten, so a forgotten Goal of an owner
+/// whose Goals the caller works is found too: the stored request decides the
+/// answer, and a new one finds nothing to edit.
+async fn goal_version(
+    ctx: &ToolCtx,
+    prior: crate::GoalId,
+    may_repeat: bool,
+) -> Result<Option<StoredGoal>, ToolError> {
     let mut request = crate::verbs::query::QueryRequest::readable();
     request.entity_kind = Some(crate::EntityKind::Goal);
     request.goal_ids = vec![prior];
@@ -1008,8 +1028,8 @@ async fn existing_goal(
     request.limit = 1;
     let engine = ctx.engine();
     let read = engine.query(ctx.authz(), &request).await?.goals.pop();
-    let goal = match (read, key) {
-        (Some(row), _) => Some(StoredGoal {
+    Ok(match read {
+        Some(row) => Some(StoredGoal {
             owner: row.owner,
             series: GoalHandle::new(row.handle),
             version: prior,
@@ -1017,17 +1037,25 @@ async fn existing_goal(
             title: row.title,
             text: row.text,
         }),
-        (None, Some(_)) => engine
+        None if may_repeat => engine
             .worked_goal(ctx.authz(), prior)
             .await?
             .map(crate::engine::WorkedGoal::into_stored)
-            // An edit names a version, never the series.
             .filter(|goal| goal.version == prior),
-        (None, None) => None,
-    };
-    // `Proxiima.Goals.editSpaceMatches`.
-    goal.filter(|goal| selected.is_none_or(|space| space.owner == goal.owner))
-        .ok_or_else(|| ToolError::NotFound(crate::engine::GOAL_NOT_FOUND.into()))
+        None => None,
+    })
+}
+
+/// The key an edit is stored under: the caller's, or a fresh one with `prefix`.
+fn edit_request_id(prefix: &str, key: Option<IdempotencyKey>) -> Result<IdempotencyKey, ToolError> {
+    key.map_or_else(|| IdempotencyKey::generated(prefix), Ok)
+        .map_err(ToolError::InvalidInput)
+}
+
+fn edit_key(raw: Option<String>) -> Result<Option<IdempotencyKey>, ToolError> {
+    raw.map(IdempotencyKey::new)
+        .transpose()
+        .map_err(ToolError::InvalidInput)
 }
 
 async fn goal_transition(
@@ -1037,19 +1065,17 @@ async fn goal_transition(
     transition: GoalTransitionKind,
     idempotency_key: Option<String>,
 ) -> Result<GoalWriteOutput, ToolError> {
-    let prior = ctx.resolve_goal(goal)?;
-    let owner = existing_goal(&ctx, prior, space, idempotency_key.as_deref())
-        .await?
-        .owner;
-    let request_id = IdempotencyKey::optional_or_generated("goal_transition", idempotency_key)
-        .map_err(ToolError::InvalidInput)?;
+    let key = edit_key(idempotency_key)?;
+    let repeats = key.as_ref().map(RepeatedGoalEdit::Edit);
+    let StoredGoal { owner, version, .. } = existing_goal(&ctx, goal, space, repeats).await?;
+    let request_id = edit_request_id("goal_transition", key)?;
     let engine = ctx.engine();
     let outcome = engine
         .transition_goal(
             ctx.authz(),
             &GoalTransitionRequest {
                 owner,
-                prior_goal_id: prior,
+                prior_goal_id: version,
                 transition,
                 authorship: GoalAuthorship::User,
                 request_id,
@@ -1086,16 +1112,15 @@ async fn goal_mark_achieved(
     ctx: ToolCtx,
     args: GoalMarkAchievedArgs,
 ) -> Result<GoalWriteOutput, ToolError> {
-    let prior = ctx.resolve_goal(&args.goal)?;
-    let (space, key) = (args.space.as_deref(), args.idempotency_key.as_deref());
-    let owner = existing_goal(&ctx, prior, space, key).await?.owner;
+    let key = edit_key(args.idempotency_key)?;
+    let repeats = key.as_ref().map(RepeatedGoalEdit::Edit);
+    let StoredGoal { owner, version, .. } =
+        existing_goal(&ctx, &args.goal, args.space.as_deref(), repeats).await?;
     let (evidence, names_another_store) = local_evidence(&ctx, &args.evidence)?;
-    let request_id =
-        IdempotencyKey::optional_or_generated("goal_mark_achieved", args.idempotency_key)
-            .map_err(ToolError::InvalidInput)?;
+    let request_id = edit_request_id("goal_mark_achieved", key)?;
     let mut request = GoalMarkAchievedRequest {
         owner,
-        prior_goal_id: prior,
+        prior_goal_id: version,
         authorship: GoalAuthorship::System(SystemOrigin::Tool),
         request_id,
         evidence,
@@ -1152,10 +1177,10 @@ async fn goal_modify(ctx: ToolCtx, args: GoalModifyArgs) -> Result<GoalWriteOutp
             "modify names no field to change".into(),
         ));
     }
-    let prior = ctx.resolve_goal(&args.goal)?;
-    let (space, key) = (args.space.as_deref(), args.idempotency_key.as_deref());
-    let version = existing_goal(&ctx, prior, space, key).await?;
-    let owner = version.owner;
+    let key = edit_key(args.idempotency_key)?;
+    let repeats = key.as_ref().map(RepeatedGoalEdit::Edit);
+    let version = existing_goal(&ctx, &args.goal, args.space.as_deref(), repeats).await?;
+    let (owner, prior) = (version.owner, version.version);
     let payload = encode_goal_payload(&ctx, args.payload.onto(&ctx, version)?)?;
     let named = match args.evidence.as_ref() {
         Some(handles) => Some(
@@ -1174,8 +1199,7 @@ async fn goal_modify(ctx: ToolCtx, args: GoalModifyArgs) -> Result<GoalWriteOutp
         Some(goals) => Some(goal_prerequisites(&ctx, goals).await?),
         None => None,
     };
-    let request_id = IdempotencyKey::optional_or_generated("goal_modify", args.idempotency_key)
-        .map_err(ToolError::InvalidInput)?;
+    let request_id = edit_request_id("goal_modify", key)?;
     let mut request = GoalModifyRequest {
         owner,
         prior_goal_id: prior,
@@ -1269,11 +1293,20 @@ async fn goal_decompose(
     )
     .map_err(ToolError::InvalidInput)?;
     ChildGoalDrafts::admit_count(args.children.len()).map_err(ToolError::InvalidInput)?;
-    let parent = ctx.resolve_goal(&args.goal)?;
+    let child_key = |index| {
+        // Cannot fail: the root bound leaves room for every child key.
+        root_key
+            .child(DECOMPOSE_CHILD_PREFIX, index)
+            .map_err(|reason| ToolError::Other(format!("decompose child key invariant: {reason}")))
+    };
+    let first_child = child_key(0)?;
+    let repeats = Some(RepeatedGoalEdit::Decompose(&first_child));
     // The children join the parent's own owner, as every other edit of a Goal does.
-    let owner = existing_goal(&ctx, parent, args.space.as_deref(), Some(root_key.as_str()))
-        .await?
-        .owner;
+    let StoredGoal {
+        owner,
+        version: parent,
+        ..
+    } = existing_goal(&ctx, &args.goal, args.space.as_deref(), repeats).await?;
     let motivated_by = resolve_goal_motivations(&ctx, &args.motivated_by)?;
     let topology =
         GoalTopologyWrite::new(motivated_by, Vec::new(), Vec::new()).map_err(ToolError::from)?;
@@ -1292,12 +1325,7 @@ async fn goal_decompose(
                 waited_on.by_ref().take(child.prerequisites.len()).collect(),
             )
             .map_err(ToolError::from)?,
-            // Cannot fail: the root bound leaves room for every child key.
-            request_id: root_key
-                .child(DECOMPOSE_CHILD_PREFIX, index)
-                .map_err(|reason| {
-                    ToolError::Other(format!("decompose child key invariant: {reason}"))
-                })?,
+            request_id: child_key(index)?,
         });
     }
     let mut request = GoalDecomposeRequest {

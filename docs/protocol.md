@@ -199,11 +199,13 @@ full Goal read (`proxiima://goals?include_text=true`, `proxiima://goal/{id}`,
 its versions) names the version `goal` and the series `handle`. A `core_recall`
 sketch of a Goal and a Goal write name the version `handle`. The write names
 the series `goal_handle`.
-To change or split a Goal, `core_goal` takes its latest version. Every other
-field that names a Goal by its series (`prerequisites`, `follows`,
-`working_goal`, and `goal` where `core_goal` shares, publishes or binds) and
-`proxiima://goal/{id}` take the series or any version the caller reads;
-`core_goal` answers with the series. Its `memory` is the exact version to
+`goal`, `prerequisites`, `follows`, `working_goal` and `proxiima://goal/{id}`
+take the series of a Goal or a version the caller reads. To change or split a
+Goal by a version it must be the latest; by the series, the change is made from
+the current one. A repeated request with the same `idempotency_key` answers as
+the first did, also when the Goal has changed since
+([`Proxiima.Goals.editedVersion`](ledger.md#goals)). A `core_goal` that shares,
+publishes or binds answers with the series. Its `memory` is the exact version to
 publish, and for a working binding the series or any version of it. A Goal
 handle read returns its current head. Read `proxiima://goal/{id}/versions`
 for earlier versions. An explicit `space` on a

@@ -5,9 +5,11 @@ use super::{
     ModifyGoalAtomicRequest, OwnerId, PgConnection, Postgres, StorageError, SystemOrigin,
     Transaction, TransitionGoalAtomicRequest, internal, map_err,
 };
-use crate::lifecycle_scope::PgLifecycleScope;
+use crate::lifecycle_scope::{LifecycleRead, PgLifecycleScope};
 use crate::verbs::goal_timeseries::goal_request_join;
+use proxiima_core::OwnerScope;
 use proxiima_core::goal_collaboration::{GoalEditPermit, GoalHandle};
+use proxiima_core::storage_ports::RepeatedGoalEdit;
 use proxiima_core::verbs::goal_write::GoalTransitionKind;
 use proxiima_core::verbs::idempotency::{IdempotencyKey, KeyVerdict, judge};
 use serde::{Deserialize, Serialize, Serializer};
@@ -993,6 +995,51 @@ async fn unread_edit_request_key(
         .map_err(map_err)?,
     };
     edit_request_key(permit, prior, series, original)
+}
+
+/// The version an edit of the series `goal` is made from: that of the stored
+/// request it `repeats`, else the head (`Proxiima.Goals.editedVersion`). Read
+/// in the lifecycle scope, as a repeated request is answered.
+pub(crate) async fn edited_goal_version(
+    pool: &sqlx::PgPool,
+    owner_scope: Option<&OwnerScope>,
+    goal: GoalHandle,
+    repeats: Option<RepeatedGoalEdit<'_>>,
+) -> Result<Option<GoalId>, StorageError> {
+    let (sql, key) = match repeats {
+        None => (
+            "SELECT t FROM proxiima_core.goal_head WHERE handle = $1",
+            None,
+        ),
+        Some(RepeatedGoalEdit::Edit(key)) => (
+            "SELECT COALESCE(d.prior_goal_t, h.t)
+               FROM proxiima_core.goal_head h
+               LEFT JOIN proxiima_core.goal_replay_declaration d
+                 ON d.owner_id = h.owner_id AND d.prior_handle = h.handle
+                AND d.request_id = $2 AND d.edit_request
+              WHERE h.handle = $1",
+            Some(key),
+        ),
+        Some(RepeatedGoalEdit::Decompose(key)) => (
+            "SELECT COALESCE(parent.t, h.t)
+               FROM proxiima_core.goal_head h
+               LEFT JOIN proxiima_core.goal_replay_declaration d
+                 ON d.owner_id = h.owner_id AND d.request_id = $2 AND NOT d.edit_request
+               LEFT JOIN proxiima_core.goal parent
+                 ON parent.t = (d.declaration ->> 'parent_goal_id')::uuid
+                AND parent.handle = h.handle
+              WHERE h.handle = $1",
+            Some(key),
+        ),
+    };
+    let mut read = LifecycleRead::begin(pool, owner_scope).await?;
+    let (connection, _) = read.parts();
+    let mut query = sqlx::query_scalar::<_, uuid::Uuid>(sql).bind(goal.into_inner());
+    if let Some(key) = key {
+        query = query.bind(key.as_str());
+    }
+    let version = query.fetch_optional(connection).await.map_err(map_err)?;
+    Ok(version.map(GoalId::new))
 }
 
 /// What a repeated request is answered, read in the lifecycle scope: its Goal

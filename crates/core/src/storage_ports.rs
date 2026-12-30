@@ -82,7 +82,7 @@ pub use fact::FactIngestPort;
 pub use goal_heads::{
     GoalHeadCause, GoalHeadChange, GoalHeadMove, GoalHeadMoveShapeError, GoalHeadVersion,
 };
-pub use goals::{GoalReadPort, GoalWritePort, StoredGoal};
+pub use goals::{GoalReadPort, GoalWritePort, RepeatedGoalEdit, StoredGoal};
 pub use handles::{
     CitationHandle, EmbeddingJobHandle, EmbeddingMaintenanceHandle, EmbeddingTextHandle,
     EmbeddingWriteHandle, FactIngestHandle, GoalCollaborationHandle, GoalReadHandle,

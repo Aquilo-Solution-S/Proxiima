@@ -457,6 +457,25 @@ def replayIdentity : ReplayField → Bool
   | .command | .expectedHead | .authorCategory => true
   | .sessionSelf | .writeAct => false
 
+/-- What an edit calls its Goal. -/
+inductive EditName where
+  | version
+  | series
+  deriving DecidableEq
+
+/-- The version an edit is made from. -/
+inductive EditedVersion where
+  | named
+  | ofStoredRequest
+  | head
+  deriving DecidableEq
+
+/-- An edit that names a version is made from that one, and a request not stored before is refused unless that is the head. One that names the series is made from the head as it stands; where its key is stored for an edit of that series (`keyStored`), it is made from the version that request was, so that a repeated request meets its own answer and not a changed one. -/
+def editedVersion : EditName → (keyStored : Bool) → EditedVersion
+  | .version, true | .version, false => .named
+  | .series, true => .ofStoredRequest
+  | .series, false => .head
+
 /-- The steps of Goal revision persistence, from owner fencing to target revalidation. The owner fence comes before a set, modify or decomposition admits the series it names as prerequisites, so a whole-owner erase either commits before the admission reads the heads or waits for the write's commit and erases what it wrote. -/
 inductive AdmissionStep where
   | fenceOwners

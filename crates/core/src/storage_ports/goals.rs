@@ -4,7 +4,7 @@ use crate::storage::StorageError;
 use crate::storage_ports::OwnerWritePermit;
 use crate::verbs::goal_write::{
     AchieveGoalAtomicRequest, CreateGoalAtomicRequest, DecomposeGoalAtomicRequest,
-    DecomposeGoalOutcome, GoalReplayOutcome, GoalReplayRequest, GoalWriteOutcome,
+    DecomposeGoalOutcome, GoalReplayOutcome, GoalReplayRequest, GoalWriteOutcome, IdempotencyKey,
     ModifyGoalAtomicRequest, TransitionGoalAtomicRequest,
 };
 use crate::{GoalHandle, GoalId, OwnerId, OwnerScope, SchemaId, WriteSpaces};
@@ -20,6 +20,16 @@ pub struct StoredGoal {
     pub schema_id: SchemaId,
     pub title: String,
     pub text: Option<String>,
+}
+
+/// The stored request that an edit of a Goal may repeat, by the key it is
+/// stored under (`Proxiima.Goals.requestReplay`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepeatedGoalEdit<'a> {
+    /// The caller's own key.
+    Edit(&'a IdempotencyKey),
+    /// The key of the first child of a decomposition.
+    Decompose(&'a IdempotencyKey),
 }
 
 /// The Goal writes. Each queues every version it writes for the
@@ -82,6 +92,17 @@ pub trait GoalWritePort: Send + Sync {
         owner_scope: Option<&OwnerScope>,
         named: GoalId,
     ) -> Result<Option<StoredGoal>, StorageError>;
+
+    /// The version an edit of the series `goal` is made from: the one that
+    /// the stored request it `repeats` was, else the current head
+    /// (`Proxiima.Goals.editedVersion`). `None` where `owner_scope` reads no
+    /// such series, live or, among its owners' Goals, forgotten.
+    async fn edited_goal_version(
+        &self,
+        owner_scope: Option<&OwnerScope>,
+        goal: GoalHandle,
+        repeats: Option<RepeatedGoalEdit<'_>>,
+    ) -> Result<Option<GoalId>, StorageError>;
 
     /// Forget every version of a closed series
     /// (`Proxiima.ForgetRestore.goalForgetAdmission`). A series that is absent

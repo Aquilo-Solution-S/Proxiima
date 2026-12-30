@@ -2143,7 +2143,7 @@ async fn write_limits_reach_clients_in_argument_descriptions() {
 }
 
 #[tokio::test]
-async fn goal_writes_point_to_the_version_in_full_and_scoped_catalogs() {
+async fn goal_writes_say_which_uuid_they_take_in_full_and_scoped_catalogs() {
     use proxiima_core::protocol::{action, tool};
     use proxiima_core::{ScopeKey, ToolScope};
 
@@ -2162,15 +2162,8 @@ async fn goal_writes_point_to_the_version_in_full_and_scoped_catalogs() {
         let argument = goal["inputSchema"]["properties"]["goal"]["description"]
             .as_str()
             .unwrap();
-        assert!(argument.contains("latest version UUID"), "{argument}");
-        assert!(
-            argument.contains("`goal` from a detail or full list row"),
-            "{argument}"
-        );
-        assert!(
-            argument.contains("list `handle` names the series"),
-            "{argument}"
-        );
+        assert!(argument.contains("UUID from any answer"), "{argument}");
+        assert!(argument.contains("older version"), "{argument}");
         let description = goal["description"].as_str().unwrap();
         for uri in ["proxiima://goal/{id}", "proxiima://goals?include_text=true"] {
             assert!(description.contains(uri), "{description}");

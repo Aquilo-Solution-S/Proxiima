@@ -1,6 +1,8 @@
 use proxiima_core::goal_collaboration::GoalEditPermit;
 use proxiima_core::read_models::ActiveGoalSummary;
-use proxiima_core::storage_ports::{GoalReadPort, GoalWritePort, OwnerWritePermit, StoredGoal};
+use proxiima_core::storage_ports::{
+    GoalReadPort, GoalWritePort, OwnerWritePermit, RepeatedGoalEdit, StoredGoal,
+};
 use proxiima_core::verbs::goal_write::{
     AchieveGoalAtomicRequest, CreateGoalAtomicRequest, DecomposeGoalAtomicRequest,
     DecomposeGoalOutcome, GoalReplayOutcome, GoalReplayRequest, GoalWriteOutcome,
@@ -133,6 +135,15 @@ impl GoalWritePort for PgStorage {
         named: GoalId,
     ) -> Result<Option<StoredGoal>, StorageError> {
         verbs::goal_forget::goal_in_either_state(&self.pool, owner_scope, named).await
+    }
+
+    async fn edited_goal_version(
+        &self,
+        owner_scope: Option<&OwnerScope>,
+        goal: GoalHandle,
+        repeats: Option<RepeatedGoalEdit<'_>>,
+    ) -> Result<Option<GoalId>, StorageError> {
+        verbs::goal_write::edited_goal_version(&self.pool, owner_scope, goal, repeats).await
     }
 
     async fn forget_goal(

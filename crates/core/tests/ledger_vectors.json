@@ -2054,6 +2054,11 @@
   {"out": "append", "in": ["achieve", false]},
   {"out": "silent", "in": ["abandon", true]},
   {"out": "silent", "in": ["abandon", false]}],
+ "Proxiima.Goals.editedVersion":
+ [{"out": "named", "in": ["version", true]},
+  {"out": "named", "in": ["version", false]},
+  {"out": "ofStoredRequest", "in": ["series", true]},
+  {"out": "head", "in": ["series", false]}],
  "Proxiima.Goals.editSpaceMatches":
  [{"out": true, "in": [true, true]},
   {"out": false, "in": [true, false]},

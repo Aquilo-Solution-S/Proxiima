@@ -51,5 +51,5 @@ pub(crate) use commands::{
     decompose_goal_atomic, modify_goal_atomic, transition_goal_atomic,
 };
 pub(crate) use insert::owner_follows_refusal;
-pub(crate) use replay::resolve_goal_command_replay_on;
 pub(crate) use replay::rewrite_goal_replay;
+pub(crate) use replay::{edited_goal_version, resolve_goal_command_replay_on};

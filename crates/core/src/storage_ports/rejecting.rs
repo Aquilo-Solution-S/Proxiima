@@ -843,6 +843,15 @@ impl GoalWritePort for RejectingStorage {
         Ok(None)
     }
 
+    async fn edited_goal_version(
+        &self,
+        _owner_scope: Option<&crate::OwnerScope>,
+        _goal: crate::GoalHandle,
+        _repeats: Option<super::RepeatedGoalEdit<'_>>,
+    ) -> Result<Option<crate::GoalId>, StorageError> {
+        Ok(None)
+    }
+
     async fn forget_goal(
         &self,
         _goal: crate::GoalHandle,

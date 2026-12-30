@@ -2,7 +2,7 @@
 //! its owner.
 
 use crate::error::ProtocolError;
-use crate::storage_ports::StoredGoal;
+use crate::storage_ports::{RepeatedGoalEdit, StoredGoal};
 use crate::{AuthzContext, GoalHandle, GoalId, OwnerId};
 
 use super::Engine;
@@ -59,6 +59,24 @@ impl Engine {
         Ok(goal
             .filter(|goal| authz.may_work_goals(&goal.owner))
             .map(WorkedGoal))
+    }
+
+    /// The version an edit of the series `goal` is made from
+    /// (`Proxiima.Goals.editedVersion`), or `None` when `goal` is no series
+    /// `authz` reads. It admits nothing: the edit reads that version next.
+    pub(crate) async fn edited_goal_version(
+        &self,
+        authz: &AuthzContext,
+        goal: GoalHandle,
+        repeats: Option<RepeatedGoalEdit<'_>>,
+    ) -> Result<Option<GoalId>, ProtocolError> {
+        self.admit_committed_lookup(authz)?;
+        self.storage()
+            .goal_command
+            .goal_write
+            .edited_goal_version(authz.owner_scope(), goal, repeats)
+            .await
+            .map_err(|err| super::errors::internal_storage_error("edited_goal_version", &err))
     }
 
     /// Forget every version of the closed `goal`, its words, its vectors, and

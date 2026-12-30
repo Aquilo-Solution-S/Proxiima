@@ -488,7 +488,7 @@ async fn lock_head(
         Ok(LockedGoalWrite(prepared))
     } else {
         Err(StorageError::Conflict(
-            "goal successor prior is no longer current".into(),
+            "this is not the latest version of its Goal; read the Goal for it".into(),
         ))
     }
 }

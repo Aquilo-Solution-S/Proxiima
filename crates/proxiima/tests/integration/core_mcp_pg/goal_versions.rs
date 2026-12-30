@@ -274,6 +274,101 @@ async fn versions_of_an_erased_series_are_not_found() {
     result.expect("erased Goal versions failed");
 }
 
+/// An edit names its Goal by the series or by the latest version. By the
+/// series it is made from the head, and repeated under its key it answers as
+/// it did, whatever happened to the Goal since
+/// (`Proxiima.Goals.editedVersion`).
+#[tokio::test]
+async fn an_edit_takes_the_series_of_a_goal() {
+    let env = Env::new("proxiima_goal_edit_by_series")
+        .await
+        .expect("PG required for tests");
+    let result: TestResult<()> = async {
+        let fact = env.remember("the shelf is brown").await?;
+        let target = env.interpret("the shelf needs paint", &fact).await?;
+        let created = env.set_goal(&[&fact], &target, "paint the shelf").await?;
+        let (first, series) = (handle_of(&created)?, created["goal_handle"].clone());
+        let edits = [
+            // Stored without the spaces around it.
+            serde_json::json!({"action": "start", "idempotency_key": " start "}),
+            serde_json::json!({"action": "modify", "title": "Paint both shelves", "idempotency_key": "same key"}),
+            serde_json::json!({"action": "decompose", "idempotency_key": "same key", "children": [
+                {"schema_id": "core/simple-text-v1", "title": "Buy paint", "text": "Brown."}
+            ]}),
+            serde_json::json!({"action": "pause", "pending": "keep", "reason": "No paint.", "idempotency_key": "pause"}),
+            serde_json::json!({"action": "resume", "idempotency_key": "resume"}),
+        ];
+        let written = |answer: &serde_json::Value| {
+            let children = answer.get("children").cloned();
+            children.map_or(answer["handle"].clone(), |rows| rows[0]["handle"].clone())
+        };
+        let mut answers = Vec::new();
+        for edit in &edits {
+            let mut edit = edit.clone();
+            edit["goal"] = series.clone();
+            let answer = env.call("core_goal", edit.clone()).await?;
+            assert_eq!(answer["idempotent_replay"], false, "{answer}");
+            answers.push((edit, written(&answer)));
+        }
+        // One without a key, which changes what the stored modify kept.
+        env.call(
+            "core_goal",
+            serde_json::json!({"action": "modify", "goal": series, "text": "Dark brown."}),
+        )
+        .await?;
+        // By now each was made from an older version than the head.
+        for (edit, wrote) in &answers {
+            let answer = env.call("core_goal", edit.clone()).await?;
+            assert_eq!(answer["idempotent_replay"], true, "{answer}");
+            assert_eq!(&written(&answer), wrote, "{edit}");
+        }
+        let versions = env
+            .read(&format!("proxiima://goal/{first}/versions"))
+            .await?;
+        let said: Vec<_> = versions["versions"]
+            .as_array()
+            .ok_or("versions")?
+            .iter()
+            .map(|row| (row["title"].clone(), row["text"].clone()))
+            .collect();
+        assert_eq!(said[0], ("Paint both shelves".into(), "Dark brown.".into()));
+        assert_eq!(said.last().map(|row| &row.0), Some(&"paint the shelf".into()));
+        assert_eq!(said.len(), 6, "{versions}");
+        // The key stands for the request, not for the Goal.
+        let changed = serde_json::json!({
+            "action": "modify", "goal": series, "title": "Paint one shelf",
+            "idempotency_key": "same key",
+        });
+        let refused = env.call("core_goal", changed).await.expect_err("changed");
+        assert!(refused.to_string().contains("IdempotencyConflict"), "{refused}");
+        // An older version stays refused: its reader did not see the head.
+        let stale = serde_json::json!({"action": "start", "goal": first});
+        let refused = env.call("core_goal", stale).await.expect_err("stale");
+        assert!(refused.to_string().contains("latest"), "{refused}");
+
+        // A forgotten Goal answers what repeats a stored request, no new one.
+        for child in [&answers[2].1, &series] {
+            let abandon = serde_json::json!({
+                "action": "abandon", "goal": child, "idempotency_key": "abandon",
+            });
+            env.call("core_goal", abandon).await?;
+        }
+        env.call("core_forget", serde_json::json!({"memory": series}))
+            .await?;
+        let (start, started) = &answers[0];
+        let again = env.call("core_goal", start.clone()).await?;
+        assert_eq!(again["idempotent_replay"], true, "{again}");
+        assert_eq!(&written(&again), started);
+        let fresh = serde_json::json!({"action": "start", "goal": series, "idempotency_key": "new"});
+        let refused = env.call("core_goal", fresh).await.expect_err("forgotten");
+        assert!(refused.to_string().contains("not found"), "{refused}");
+        Ok(())
+    }
+    .await;
+    env.shutdown().await;
+    result.expect("Goal edits by series failed");
+}
+
 /// A recall names a Goal by an id that a memory read finds nothing under: the
 /// read says that it is a Goal and where to read it, to those who may.
 #[tokio::test]
