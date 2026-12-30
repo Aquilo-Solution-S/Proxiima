@@ -422,7 +422,7 @@ impl Tool for CoreGoalTool {
     const OPEN_WORLD: bool = true;
     const NAME: &'static str = protocol_tool::CORE_GOAL;
     const TITLE: &'static str = "Goals";
-    const DESCRIPTION: &'static str = "Write Goals: create, decompose, start, release, pause, resume, abandon, modify (send only what changes), achieve, share, publish, or bind work (pause needs pending and reason). Read proxiima://goal/{id} or proxiima://goals?include_text=true.";
+    const DESCRIPTION: &'static str = "Write Goals: create, decompose, start, release, pause, resume, abandon, modify (only what changes), achieve, share, publish, or bind work (pause needs pending, reason). Read proxiima://goal/{id} or proxiima://goals?include_text=true.";
     const PRODUCES_SCHEMA_IDS: &'static [&'static str] = CORE_GOAL_PRODUCES_SCHEMA_IDS;
     // A Goal command's effect: `Proxiima.Goals.commandEffect`.
     const ACTION_ARG_SPECS: &'static [ActionArgSpec] = &[
@@ -559,7 +559,7 @@ impl Tool for CoreGoalTool {
         ActionArgSpec {
             action: "abandon",
             title: "Abandon a goal",
-            allowed_fields: &["goal", "reason", "space", "idempotency_key"],
+            allowed_fields: &["goal", "pending", "reason", "space", "idempotency_key"],
             required_fields: &["goal"],
             effect: ToolEffect::Destructive(Replay::NonIdempotent),
             audience: ToolAudience::Shared,
@@ -918,11 +918,13 @@ async fn goal_unbind_work(
         .map_err(ToolError::from)
 }
 
+const PENDING_DOC: &str = "Queued work: `keep` (pause only) or `discard`.";
+
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct GoalPauseArgs {
     #[schemars(description = GOAL_DOC)]
     pub goal: String,
-    #[schemars(description = "Hold (`keep`) or drop (`discard`) queued work.")]
+    #[schemars(description = PENDING_DOC)]
     pub pending: PendingWork,
     #[schemars(
         with = "String",
@@ -937,10 +939,21 @@ pub struct GoalPauseArgs {
     pub idempotency_key: Option<String>,
 }
 
+/// The one thing that happens to the queued work of an abandoned Goal.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DroppedWork {
+    Discard,
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct GoalAbandonArgs {
     #[schemars(description = GOAL_DOC)]
     pub goal: String,
+    /// What a pause must say, agents say here too.
+    #[serde(default)]
+    #[schemars(with = "PendingWork", description = PENDING_DOC)]
+    pub pending: Option<DroppedWork>,
     #[serde(default)]
     #[schemars(
         with = "Option<String>",

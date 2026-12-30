@@ -4950,10 +4950,9 @@ async fn stale_supersession_transaction_preserves_live_publish_intent_lease() ->
     let index = Arc::new(DrainFailureRaceIndex::default());
     let (pg, _database) =
         fresh_pg_host_index("stale_supersession_preserves_lease", index.clone()).await;
-    let pg = pg.with_vector_debt_lease_for_tests(
-        std::time::Duration::from_millis(250),
-        std::time::Duration::from_secs(60),
-    );
+    // Neither an end nor a renewal of the lease comes in between.
+    let hour = std::time::Duration::from_secs(3_600);
+    let pg = pg.with_vector_debt_lease_for_tests(hour, hour);
     let pool = pg.pool_for_tests().clone();
     let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
     let base = TestNote::new("wanted", "v0").create(&pg, owner).await?;
@@ -4965,12 +4964,11 @@ async fn stale_supersession_transaction_preserves_live_publish_intent_lease() ->
     embed(&pg, owner, note, 1).await?;
     let v1_gen = index.inner.entries(None, 10).await?.entries[0].generation;
 
-    // Pin `stale_tx`'s transaction-start `now()` strictly older than the 250 ms lease.
+    // Pin `stale_tx`'s transaction-start `now()` before the lease begins.
     let mut stale_tx = pool.begin().await?;
     let _: i32 = sqlx::query_scalar("SELECT 1")
         .fetch_one(&mut *stale_tx)
         .await?;
-    tokio::time::sleep(std::time::Duration::from_millis(320)).await;
 
     index.pause_next_put.store(true, Ordering::SeqCst);
     let pub_pg = pg.clone();
@@ -4988,6 +4986,15 @@ async fn stale_supersession_transaction_preserves_live_publish_intent_lease() ->
     });
     tokio::time::timeout(CONCURRENCY_PATIENCE, index.put_entered.notified()).await?;
 
+    let leased_at = || {
+        sqlx::query_scalar::<_, time::OffsetDateTime>(
+            "SELECT enqueued_at FROM proxiima_core.vector_index_debt WHERE entity_id = $1",
+        )
+        .bind(note)
+        .fetch_one(&pool)
+    };
+    let before = leased_at().await?;
+
     // Commit the old head-change transaction while `put_batch` is live.
     sqlx::query("UPDATE proxiima_core.memory_head SET t = $2 WHERE handle = $1")
         .bind(created.handle)
@@ -4997,10 +5004,11 @@ async fn stale_supersession_transaction_preserves_live_publish_intent_lease() ->
     stale_tx.commit().await?;
 
     assert_eq!(
-        pg.drain_vector_index_debt(100).await?,
-        0,
+        leased_at().await?,
+        before,
         "head trigger preserving positive generation must preserve enqueued_at"
     );
+    assert_eq!(pg.drain_vector_index_debt(100).await?, 0);
     let while_paused = index.inner.entries(None, 10).await?.entries;
     assert_eq!(while_paused.len(), 1);
     assert_eq!(while_paused[0].generation, v1_gen);

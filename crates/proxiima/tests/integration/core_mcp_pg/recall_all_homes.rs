@@ -358,14 +358,16 @@ async fn a_recall_asks_every_home_by_its_own_recall() -> TestResult {
     assert_eq!(here.next_door.asked(), [(here.person, asked)]);
     assert_eq!(there.next_door.asked(), [], "nobody asks in a circle");
 
-    for (asked, expected) in [
-        (json!({"stores": [0]}), vec![None, None]),
-        (json!({"space": "current"}), vec![None, None]),
-        (json!({"stores": [1]}), vec![Some(1), Some(1)]),
-        (json!({"kind": "Goal"}), vec![None, Some(1)]),
+    // A Goal of the other home cannot be set right here.
+    for (asked, expected, a_goal_here) in [
+        (json!({"stores": [0]}), vec![None, None], true),
+        (json!({"space": "current"}), vec![None, None], true),
+        (json!({"stores": [1]}), vec![Some(1), Some(1)], false),
+        (json!({"kind": "Goal"}), vec![None, Some(1)], true),
         (
             json!({"stores": [1], "subjects": [ours]}),
             vec![None, Some(1), Some(1)],
+            false,
         ),
     ] {
         let mut args = asked.clone();
@@ -373,6 +375,8 @@ async fn a_recall_asks_every_home_by_its_own_recall() -> TestResult {
         let recalled = here.recall(args).await?;
         let stores = shown(&recalled).into_iter().map(|(store, _)| store);
         assert_eq!(stores.collect::<Vec<_>>(), expected, "{asked}");
+        let left = recalled.before_you_answer.unwrap_or_default();
+        assert_eq!(left.contains("A Goal above"), a_goal_here, "{asked}");
     }
     for asked in [
         json!({"space": "current"}),

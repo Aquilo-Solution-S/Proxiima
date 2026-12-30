@@ -110,7 +110,7 @@ mod manifest_tests {
             ("pause", Some("keep"), Some("   "), vec!["reason", "blank"]),
             ("resume", Some("keep"), None, vec!["pending", "resume"]),
             ("resume", None, Some("blocked"), vec!["reason", "resume"]),
-            ("abandon", Some("discard"), None, vec!["pending", "abandon"]),
+            ("abandon", Some("keep"), None, vec!["keep", "discard"]),
             ("abandon", None, Some("   "), vec!["reason", "blank"]),
             ("release", None, Some("blocked"), vec!["reason", "release"]),
             (

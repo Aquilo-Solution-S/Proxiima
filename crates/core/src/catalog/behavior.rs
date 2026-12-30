@@ -86,14 +86,16 @@ pub trait RequestBehavior: Send + Sync + std::fmt::Debug {
     /// Only narrows. A tool is listed when the palette, the owner role and
     /// every behavior allow it, so `true` never lists a tool the other
     /// filters hide, and a dispatcher is listed when one of its actions is
-    /// visible. Only a listing asks: the call path never does, so a
-    /// behavior that hides a tool still refuses its call in [`Self::handle`],
-    /// where the arguments are known.
+    /// visible. It lets no call through and refuses none, so a behavior that
+    /// hides a tool still refuses its call in [`Self::handle`], where the
+    /// arguments are known.
     ///
     /// `proxiima://memories/forgotten` asks it too: it lists nothing for a
     /// caller who may not see `core_restore`. A behavior that shows
     /// `core_restore` and refuses its calls in [`Self::handle`] refuses this
     /// resource there too, or its caller reads what they may not restore.
+    /// `core_recall` asks it too, before its answer names `core_remember` and
+    /// `core_decide`.
     fn visible(&self, _ctx: &ToolCtx, _tool: &ToolDescriptorView<'_>) -> bool {
         true
     }
@@ -213,6 +215,19 @@ impl ToolCtx {
         self.registry().mcp_tool(tool).is_some_and(|tool| {
             tool.advertised_by(self.authz().capabilities())
                 && self.behaviors_show(&ToolDescriptorView::registry(tool, None))
+        })
+    }
+
+    /// Whether a listing shows this caller `action` of `tool`, a dispatcher,
+    /// for `owner`: palette, owner role, then every behavior, which only
+    /// narrows.
+    #[must_use]
+    pub(crate) fn may_take(&self, tool: &str, action: &str, owner: &crate::OwnerId) -> bool {
+        self.registry().mcp_tool(tool).is_some_and(|tool| {
+            let access = tool.declaration(Some(action)).owner_access();
+            tool.action_advertised_by(self.authz().capabilities(), action)
+                && self.authz().may_run_tool(owner, access)
+                && self.behaviors_show(&ToolDescriptorView::registry(tool, Some(action)))
         })
     }
 
