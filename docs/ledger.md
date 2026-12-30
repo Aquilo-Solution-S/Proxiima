@@ -7246,7 +7246,7 @@ stateDiagram-v2
 | event | command effect | prompt revision | parent revision | may carry note | follow revision | may declare evidence | change fields |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | set | additive (nonIdempotent) | replace | replace | no | replace | yes | plain |
-| decompose | additive (idempotent) | replace | replace | no | replace | yes | parent |
+| decompose | additive (nonIdempotent) | replace | replace | no | replace | yes | parent |
 | modify | additive (nonIdempotent) | replace | carry | no | carry | yes | plain |
 | start | additive (nonIdempotent) | carry | carry | no | carry | no | plain |
 | release | additive (nonIdempotent) | carry | carry | no | carry | no | plain |
@@ -7256,7 +7256,7 @@ stateDiagram-v2
 | achieve | additive (nonIdempotent) | carry | carry | yes | carry | yes | plain |
 | abandon | destructive (nonIdempotent) | carry | carry | yes | carry | no | plain |
 
-- command effect: The effect each Goal command declares as its own tool action: pause may drop queued work and abandon ends the series, so both are destructive; only decomposition, whose key is required, replays a keyless resend.
+- command effect: The effect each Goal command declares as its own tool action: pause may drop queued work and abandon ends the series, so both are destructive; none replays a keyless resend.
 - prompt revision: Declaring writes supply a prompt and lifecycle changes carry the stored prompt byte for byte.
 - parent revision: A child keeps the parent series chosen at birth alongside its exact parent dependency under `Causa.GoalStep`.
 - may carry note: Only an achieve or an abandon may carry a note. The note belongs to the version that change writes; it names nothing, pins nothing and is never evidence.

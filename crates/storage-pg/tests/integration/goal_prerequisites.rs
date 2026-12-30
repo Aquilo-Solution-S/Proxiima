@@ -762,10 +762,11 @@ async fn a_declaration_closes_no_cycle_and_names_no_descendant() {
         let y1 = s
             .modify(y.goal_id, "t4-y-x", Some(&[x.goal_handle]))
             .await?;
-        s.modify(g.goal_id, "t4-g-w", Some(&[w.goal_handle]))
+        let g1 = s
+            .modify(g.goal_id, "t4-g-w", Some(&[w.goal_handle]))
             .await?;
         refused(
-            s.modify(g.goal_id, "t4-g-y", Some(&[y.goal_handle])).await,
+            s.modify(g1.goal_id, "t4-g-y", Some(&[y.goal_handle])).await,
             CYCLE,
         );
         refused(

@@ -869,7 +869,7 @@ fn goal_lifecycle_guide(s: Surface) -> Vec<(&'static str, String)> {
             "- **decompose** creates Active child Goals under `goal`, which must be an \
              Active or InProgress goal. A child \
              carries payload fields (`schema_id`, `schema_version`, `title`, `text`, `body`) and `evidence`; \
-             `motivated_by`, `space` and the required `idempotency_key` belong to the call, and \
+             `motivated_by`, `space` and `idempotency_key` belong to the call, and \
              each child's key derives from that key. The parent keeps its head; the reply holds \
              one head per child. A parent closes only after its children close. An omitted \
              `space` is the parent's owner."

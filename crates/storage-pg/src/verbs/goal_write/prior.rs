@@ -2,6 +2,7 @@ use super::{
     ChildGoalDraft, GoalAuthorship, GoalDraft, GoalId, GoalPayloadWrite, GoalState, MemoryId,
     OwnerId, Postgres, SchemaId, StorageError, StoredGoal, Transaction, map_err,
 };
+use crate::verbs::goal_timeseries::not_the_latest;
 use proxiima_core::verbs::goal_write::{GoalTransitionKind, IdempotencyKey};
 use proxiima_core::verbs::schema::PayloadKind;
 use proxiima_core::{GoalChangeKind, GoalPrerequisites};
@@ -17,6 +18,7 @@ type PriorRow = (
     Vec<uuid::Uuid>,
     Vec<uuid::Uuid>,
     Vec<uuid::Uuid>,
+    bool,
 );
 
 /// A stored version as its row holds it. The row never changes, so an edit
@@ -35,7 +37,8 @@ impl PriorVersion {
     ) -> Result<Option<Self>, StorageError> {
         let row: Option<PriorRow> = sqlx::query_as(
             "SELECT g.handle, g.parent_handle, g.follows_handle, h.schema_id, g.title, g.text,
-                    g.state, g.dependency_t, g.motivated_by, g.prerequisite_handles
+                    g.state, g.dependency_t, g.motivated_by, g.prerequisite_handles,
+                    h.t = g.t
                FROM proxiima_core.goal g
                JOIN proxiima_core.goal_head h ON h.handle = g.handle
               WHERE g.t = $1 AND g.owner_id = $2 AND g.forgotten_at IS NULL",
@@ -52,7 +55,9 @@ impl PriorVersion {
         self.row.0
     }
 
-    /// Read the row under the Goal schema `registry` holds for its series.
+    /// What a new edit is made from, read under the Goal schema `registry` holds
+    /// for its series. An older version is refused before anything is said of its
+    /// state: that is no longer the Goal's.
     pub(super) fn into_stored(
         self,
         registry: &proxiima_core::SpiiceRegistryFrozen,
@@ -77,7 +82,11 @@ fn stored_goal(
         dependency_t,
         motivated_by,
         prerequisites,
+        is_head,
     ) = row;
+    if !is_head {
+        return Err(not_the_latest(handle));
+    }
     let schema_id = SchemaId::new(schema_id);
     let mut schemas = registry
         .schemas()
@@ -131,30 +140,43 @@ pub(super) async fn active_head_series(
     .await
     .map_err(map_err)?;
     let (series, state, is_head) = row.ok_or(StorageError::NotFound)?;
+    if !is_head {
+        return Err(not_the_latest(series));
+    }
     if !state.is_live() {
         return Err(StorageError::ConstraintViolation(
             "the parent goal must be Active or InProgress".into(),
         ));
     }
-    if is_head {
-        Ok(series)
-    } else {
-        Err(StorageError::Conflict(
-            "the parent goal is not the latest version of its Goal; read the Goal for it".into(),
-        ))
-    }
+    Ok(series)
 }
 
 pub(super) fn validate_goal_transition(
     prior: GoalState,
     transition: &GoalTransitionKind,
 ) -> Result<GoalState, StorageError> {
-    transition.from_state(prior).ok_or_else(|| {
-        StorageError::ConstraintViolation(format!(
-            "invalid goal transition: {prior:?} -> {:?}",
-            transition.next_state(),
-        ))
-    })
+    transition
+        .from_state(prior)
+        .ok_or_else(|| refused_transition(prior, transition.next_state()))
+}
+
+/// The refusal of a change `prior` does not take, with the way on where it has
+/// one.
+fn refused_transition(prior: GoalState, next: GoalState) -> StorageError {
+    let way_on = match (prior, next) {
+        _ if prior == next => "; the Goal is there already",
+        (GoalState::InProgress, GoalState::Active) => {
+            "; the Goal is in progress, `release` makes it Active"
+        }
+        (GoalState::Paused, GoalState::Active) => "; `resume` the Goal instead",
+        (GoalState::Paused, _) => "; `resume` the Goal first",
+        (GoalState::Achieved | GoalState::Abandoned, _) => "; the Goal has ended, `set` a new one",
+        // These states take every other change.
+        (GoalState::Active | GoalState::InProgress, _) => "",
+    };
+    StorageError::ConstraintViolation(format!(
+        "invalid goal transition: {prior:?} -> {next:?}{way_on}"
+    ))
 }
 
 /// Validate the head state here. The write checks the children after locking.
@@ -162,10 +184,7 @@ pub(super) fn validate_goal_achievement(prior: GoalState) -> Result<(), StorageE
     if prior.may_achieve() {
         Ok(())
     } else {
-        Err(StorageError::ConstraintViolation(format!(
-            "invalid goal transition: {prior:?} -> {:?}",
-            GoalState::Achieved,
-        )))
+        Err(refused_transition(prior, GoalState::Achieved))
     }
 }
 
@@ -292,4 +311,30 @@ pub(super) fn child_draft(
         authorship.clone(),
         child.request_id.clone(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refused_change_names_the_way_on() {
+        use GoalState::{Abandoned, Achieved, Active, InProgress, Paused};
+        use GoalTransitionKind::{Release, Resume, Start};
+        for (prior, change, way_on) in [
+            (Active, Resume, "there already"),
+            (InProgress, Start, "there already"),
+            (InProgress, Resume, "in progress"),
+            (Paused, Start, "`resume` the Goal first"),
+            (Paused, Release, "`resume` the Goal instead"),
+            (Achieved, Start, "`set` a new one"),
+            (Abandoned, Resume, "`set` a new one"),
+        ] {
+            let refused = validate_goal_transition(prior, &change).expect_err("refused");
+            let refused = refused.to_string();
+            assert!(refused.contains(way_on), "{refused}");
+        }
+        let refused = validate_goal_achievement(Paused).expect_err("refused");
+        assert!(refused.to_string().contains("`resume` the Goal first"));
+    }
 }

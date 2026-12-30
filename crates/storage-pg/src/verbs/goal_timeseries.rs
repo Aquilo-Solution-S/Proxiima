@@ -487,10 +487,16 @@ async fn lock_head(
     if head == Some(replaced) {
         Ok(LockedGoalWrite(prepared))
     } else {
-        Err(StorageError::Conflict(
-            "this is not the latest version of its Goal; read the Goal for it".into(),
-        ))
+        Err(not_the_latest(prepared.handle))
     }
+}
+
+/// The refusal of an edit that names a version of the series `goal` which is no
+/// longer its head.
+pub(super) fn not_the_latest(goal: Uuid) -> StorageError {
+    StorageError::Conflict(format!(
+        "this is not the latest version of its Goal; name the Goal itself, {goal}"
+    ))
 }
 
 /// What a goal write's change Fact is made of, fixed while the write is

@@ -2093,7 +2093,7 @@
   {"out": false, "in": [false, "goal", false, false]}],
  "Proxiima.Goals.commandEffect":
  [{"out": {"additive": ["nonIdempotent"]}, "in": ["set"]},
-  {"out": {"additive": ["idempotent"]}, "in": ["decompose"]},
+  {"out": {"additive": ["nonIdempotent"]}, "in": ["decompose"]},
   {"out": {"additive": ["nonIdempotent"]}, "in": ["modify"]},
   {"out": {"additive": ["nonIdempotent"]}, "in": ["start"]},
   {"out": {"additive": ["nonIdempotent"]}, "in": ["release"]},

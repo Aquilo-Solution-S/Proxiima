@@ -204,12 +204,8 @@ mod tests {
             .expect("decompose action metadata");
         assert_eq!(decompose.scope_key, protocol_action::CORE_GOAL_DECOMPOSE);
         assert!(decompose.description.contains("child Goals"));
-        assert_eq!(decompose.annotations.idempotent, Some(true));
-        assert!(
-            decompose
-                .required_fields
-                .contains(&"idempotency_key".to_string())
-        );
+        assert_eq!(decompose.annotations.idempotent, Some(false));
+        assert_eq!(decompose.required_fields, ["goal", "children"]);
         assert!(decompose.allowed_fields.contains(&"children".to_string()));
         let descriptor = registry
             .list_mcp_tools()

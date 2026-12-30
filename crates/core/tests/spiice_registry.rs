@@ -116,10 +116,13 @@ fn core_goal_action_metadata_preserves_required_fields() {
             .required_fields()
     };
 
-    assert!(
-        required_for("decompose").contains(&"idempotency_key".to_owned()),
-        "decompose must advertise its required idempotency_key",
-    );
+    // A key is optional on every write, a split included.
+    for action in ["set", "modify", "mark_achieved", "decompose"] {
+        assert!(
+            !required_for(action).contains(&"idempotency_key".to_owned()),
+            "{action} must allow an omitted key",
+        );
+    }
     // #524: evidence is optional on every write, including completion.
     for action in ["set", "modify", "mark_achieved"] {
         assert!(
@@ -132,8 +135,7 @@ fn core_goal_action_metadata_preserves_required_fields() {
         .and_then(serde_json::Value::as_str)
         .expect("action guide");
     assert!(
-        guide.contains("\n- decompose: ")
-            && guide.contains("Required: goal, children, idempotency_key."),
+        guide.contains("\n- decompose: ") && guide.contains("Required: goal, children."),
         "the action guide must carry decompose's required fields: {guide}",
     );
 

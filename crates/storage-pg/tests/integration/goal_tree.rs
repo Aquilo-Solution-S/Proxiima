@@ -1371,25 +1371,33 @@ async fn a_paused_abandon_has_no_active_version_between() {
     tree.finish(result, "P2").await;
 }
 
-/// P3: closed goals still refuse abandon, and the refusal writes nothing.
+/// P3: a closed goal refuses abandon and a paused one start. The refusal names
+/// the way on and writes nothing.
 #[tokio::test]
-async fn closed_goals_still_refuse_abandon() {
+async fn a_refused_change_names_the_way_on() {
     let tree = Tree::new().await.expect("fixture");
     let result = async {
         let x = tree.create("p3-x", &[]).await?;
         let x = tree.abandon(x, "p3-x-abandon").await?.goal_id;
         let y = tree.create("p3-y", &[]).await?;
         let y = tree.achieve(y, "p3-y-achieve").await?.goal_id;
+        let z = tree.create("p3-z", &[]).await?;
+        let z = tree.pause(z, "p3-z-pause").await?;
         let before = tree.counts().await?;
         refused_transition(
             tree.abandon(x, "p3-x-again").await,
-            "invalid goal transition: Abandoned -> Abandoned",
+            "invalid goal transition: Abandoned -> Abandoned; the Goal is there already",
             "P3 abandoned",
         )?;
         refused_transition(
             tree.abandon(y, "p3-y-abandon").await,
-            "invalid goal transition: Achieved -> Abandoned",
+            "invalid goal transition: Achieved -> Abandoned; the Goal has ended, `set` a new one",
             "P3 achieved",
+        )?;
+        refused_transition(
+            tree.start_raw(z, "p3-z-start").await,
+            "invalid goal transition: Paused -> InProgress; `resume` the Goal first",
+            "P3 paused",
         )?;
         assert_eq!(tree.counts().await?, before, "refusals write nothing");
         Ok(())
@@ -1413,7 +1421,7 @@ async fn a_paused_abandon_replays_and_then_refuses() {
         assert_eq!(tree.counts().await?, before, "a replay writes nothing");
         refused_transition(
             tree.abandon(first.goal_id, "p4-again").await,
-            "invalid goal transition: Abandoned -> Abandoned",
+            "invalid goal transition: Abandoned -> Abandoned; the Goal is there already",
             "P4",
         )?;
         Ok(())

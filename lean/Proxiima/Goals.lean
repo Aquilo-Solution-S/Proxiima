@@ -102,10 +102,9 @@ def stateLabel : GoalState → String
   | .Achieved => "Achieved"
   | .Abandoned => "Abandoned"
 
-/-- The effect each Goal command declares as its own tool action: pause may drop queued work and abandon ends the series, so both are destructive; only decomposition, whose key is required, replays a keyless resend. -/
+/-- The effect each Goal command declares as its own tool action: pause may drop queued work and abandon ends the series, so both are destructive; none replays a keyless resend. -/
 def commandEffect : Event → ToolSurface.Effect
-  | .set | .modify | .start | .release | .resume | .achieve => .additive .nonIdempotent
-  | .decompose => .additive .idempotent
+  | .set | .decompose | .modify | .start | .release | .resume | .achieve => .additive .nonIdempotent
   | .pause .keep | .pause .discard | .abandon => .destructive .nonIdempotent
 
 /-- An abandoned child leaves the parent free to close. -/

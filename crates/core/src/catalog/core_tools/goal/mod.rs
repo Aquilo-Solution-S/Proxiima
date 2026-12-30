@@ -73,7 +73,7 @@ fn reason_doc(max: usize) -> String {
 
 fn idempotency_key_doc() -> String {
     format!(
-        "1-{} chars; decompose needs one, at most {DECOMPOSE_ROOT_KEY_MAX} chars.",
+        "1-{} chars; decompose: at most {DECOMPOSE_ROOT_KEY_MAX} chars.",
         IdempotencyKey::MAX_CHARS
     )
 }
@@ -608,8 +608,8 @@ impl Tool for CoreGoalTool {
                 "space",
                 "idempotency_key",
             ],
-            required_fields: &["goal", "children", "idempotency_key"],
-            effect: ToolEffect::Additive(Replay::Idempotent),
+            required_fields: &["goal", "children"],
+            effect: ToolEffect::Additive(Replay::NonIdempotent),
             audience: ToolAudience::Shared,
             need: OwnerNeed::Memory,
             answer: ToolAnswer::Value,
@@ -1256,8 +1256,9 @@ pub struct GoalDecomposeArgs {
     #[serde(default)]
     #[schemars(description = SPACE_DOC)]
     pub space: Option<String>,
+    #[serde(default)]
     #[schemars(description = idempotency_key_doc())]
-    pub idempotency_key: String,
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1286,12 +1287,17 @@ async fn goal_decompose(
     args: GoalDecomposeArgs,
 ) -> Result<GoalDecomposeOutput, ToolError> {
     // Check the child-derived root bound first so an overlong key fails before resolution or child construction.
-    let root_key = IdempotencyKey::new_bounded(
-        args.idempotency_key,
-        DECOMPOSE_ROOT_KEY_MAX,
-        "(child keys append \":<index>\")",
-    )
-    .map_err(ToolError::InvalidInput)?;
+    let named = args.idempotency_key.is_some();
+    let root_key = args
+        .idempotency_key
+        .map_or_else(
+            || IdempotencyKey::generated(DECOMPOSE_CHILD_PREFIX),
+            |key| {
+                let hint = "(child keys append \":<index>\")";
+                IdempotencyKey::new_bounded(key, DECOMPOSE_ROOT_KEY_MAX, hint)
+            },
+        )
+        .map_err(ToolError::InvalidInput)?;
     ChildGoalDrafts::admit_count(args.children.len()).map_err(ToolError::InvalidInput)?;
     let child_key = |index| {
         // Cannot fail: the root bound leaves room for every child key.
@@ -1300,7 +1306,7 @@ async fn goal_decompose(
             .map_err(|reason| ToolError::Other(format!("decompose child key invariant: {reason}")))
     };
     let first_child = child_key(0)?;
-    let repeats = Some(RepeatedGoalEdit::Decompose(&first_child));
+    let repeats = named.then_some(RepeatedGoalEdit::Decompose(&first_child));
     // The children join the parent's own owner, as every other edit of a Goal does.
     let StoredGoal {
         owner,
@@ -1595,7 +1601,7 @@ mod tests {
                 .collect(),
             motivated_by: vec![target.into_inner().to_string()],
             space: None,
-            idempotency_key: root,
+            idempotency_key: Some(root),
         }
     }
 

@@ -583,7 +583,18 @@ async fn idempotency_rule_table() -> TestResult {
         .await
         .expect_err("changed decompose");
     assert!(is_idempotency_conflict(&err), "{err}");
-    let _ = gd;
+    // Without a key each call is its own request, as for every other action.
+    let mut keyless = dec_args;
+    keyless
+        .as_object_mut()
+        .ok_or("an object")?
+        .remove("idempotency_key");
+    let one = call("core_goal", keyless.clone()).await?;
+    let other = call("core_goal", keyless).await?;
+    let child = |split: &serde_json::Value| handle(&split["children"][0]);
+    assert_ne!(child(&one)?, child(&gd)?);
+    assert_ne!(child(&other)?, child(&one)?);
+    assert_eq!(other["idempotent_replay"], false);
 
     // episode goal
     let eg = call(

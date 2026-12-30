@@ -341,10 +341,22 @@ async fn an_edit_takes_the_series_of_a_goal() {
         });
         let refused = env.call("core_goal", changed).await.expect_err("changed");
         assert!(refused.to_string().contains("IdempotencyConflict"), "{refused}");
-        // An older version stays refused: its reader did not see the head.
-        let stale = serde_json::json!({"action": "start", "goal": first});
-        let refused = env.call("core_goal", stale).await.expect_err("stale");
-        assert!(refused.to_string().contains("latest"), "{refused}");
+        // An older version stays refused: its reader did not see the head. That
+        // comes before anything of its state, which is not the Goal's any more.
+        let way_on = format!(
+            "not the latest version of its Goal; name the Goal itself, {}",
+            series.as_str().ok_or("series")?
+        );
+        let paused = &answers[3].1;
+        for stale in [
+            serde_json::json!({"action": "start", "goal": first}),
+            serde_json::json!({"action": "start", "goal": paused}),
+            serde_json::json!({"action": "mark_achieved", "goal": paused}),
+            serde_json::json!({"action": "modify", "goal": paused, "title": "Paint it"}),
+        ] {
+            let refused = env.call("core_goal", stale.clone()).await.expect_err("stale");
+            assert!(refused.to_string().contains(&way_on), "{stale}: {refused}");
+        }
 
         // A forgotten Goal answers what repeats a stored request, no new one.
         for child in [&answers[2].1, &series] {
